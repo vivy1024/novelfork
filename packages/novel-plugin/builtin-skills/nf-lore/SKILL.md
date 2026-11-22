@@ -45,7 +45,8 @@ tags:
 ## 改错与退役
 
 - 非正典的错条目可以删除（action=delete）。
-- 正典条目不能删，也不要靠改层级绕过：错了或过期了用 action=retire，写明 reason，并带 confirmCanonEdit=true。退役后它不再进入写作上下文，历史仍保留。
+- 正典写错了可以就地改正文（覆盖或追加都行）：action=update + confirmCanonEdit=true，并按写正典的要求带 reason + source/evidence（记入修订历史，作者可回退）。
+- 正典条目不能删，也不要靠改层级绕过：确实要废弃整条时用 action=retire + confirmCanonEdit=true + reason。退役后它不再进入写作上下文，历史仍保留。
 
 ## 纪律
 

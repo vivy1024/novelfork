@@ -2,7 +2,7 @@
  * jingwei.write handler — 经纬写入工具，支持 layer 分层与 canon 写入保护。
  *
  * layer 语义：
- * - canon: 不可变真相，只能追加内容，不能修改已有部分
+ * - canon: 正典，AI 可就地修改，但需 confirmCanonEdit=true（覆盖正文还要 reason）；不能降级/硬删，退役走 retire
  * - dynamic: 每章可更新（默认）
  * - reference: 按需查阅的参考资料
  */
@@ -180,6 +180,8 @@ function promoteStagingEntry(
     readonly importance: number;
     readonly preferredEntryId?: string;
     readonly confirmCanonEdit: boolean;
+    /** 调用方显式传了 layer 才为 true；未传时 canon 条目保持 canon，不当作降级。 */
+    readonly layerExplicit: boolean;
     readonly now: Date;
   },
 ): { action: "created" | "updated"; entryId: string } {
@@ -230,8 +232,10 @@ function promoteStagingEntry(
   const hasIdentity = tableHasColumn(storage, "story_jingwei_entry", "entry_key");
 
   if (existing) {
-    if (String(existing.layer ?? "dynamic") === "canon" && !options.confirmCanonEdit) throw new Error("canon-confirm-required");
-    if (String(existing.layer ?? options.layer) === "canon" && options.layer !== "canon") throw new Error("canon-immutable");
+    const existingLayer = String(existing.layer ?? options.layer);
+    if (existingLayer === "canon" && !options.confirmCanonEdit) throw new Error("canon-confirm-required");
+    if (existingLayer === "canon" && options.layerExplicit && options.layer !== "canon") throw new Error("canon-immutable");
+    const effectiveLayer = existingLayer === "canon" && !options.layerExplicit ? "canon" : options.layer;
     const snapshot = {
       title: String(existing.title ?? ""),
       contentMd: String(existing.content_md ?? ""),
@@ -270,7 +274,7 @@ function promoteStagingEntry(
       sectionId.id, staging.proposedTitle, staging.contentMd, options.category,
       JSON.stringify(fields), JSON.stringify(fields), JSON.stringify(options.tags), JSON.stringify(aliases),
       JSON.stringify(options.relatedEntryIds), JSON.stringify({ type: options.visibility }),
-      options.priorityTier, options.layer, options.importance, now, staging.bookId, entryId,
+      options.priorityTier, effectiveLayer, options.importance, now, staging.bookId, entryId,
     ];
     if (hasIdentity) values.splice(14, 0, entryKey, JSON.stringify(sourceRefs));
     storage.sqlite.prepare(`
@@ -583,7 +587,7 @@ export async function handleJingweiWrite(
 
   // 分类表态：层级由分类的 defaultLayer 决定（写入方未显式指定时），
   // 是否允许 canon 由 allowCanon 决定 —— 取代此前按内容/分类名正则猜测。
-  const layer: JingweiLayer = explicitLayer ?? getCategoryDefaultLayer(category);
+  let layer: JingweiLayer = explicitLayer ?? getCategoryDefaultLayer(category);
   const isRulesCategory = /(^|[-_])(rules?|rule|platform|book-rules)([-_]|$)|规则/.test(category) || /平台规则|书籍规则|规则/.test(title);
   const writesProtectedLore = layer === "canon" || isRulesCategory;
   const reason = String(input.reason || (staging && stagingDecision === "promote" ? staging.classificationReason : "")).trim();
@@ -638,6 +642,7 @@ export async function handleJingweiWrite(
           importance,
           preferredEntryId: input.entryId,
           confirmCanonEdit: input.confirmCanonEdit === true,
+          layerExplicit: explicitLayer != null,
           now: new Date(),
         }),
       );
@@ -698,25 +703,30 @@ export async function handleJingweiWrite(
           return {
             ok: false,
             error: "canon-confirm-required",
-            summary: `Canon 条目「${title}」需要确认后才能修改。请添加 confirmCanonEdit: true 参数确认修改。`,
+            summary: `Canon 条目「${title}」需要确认后才能修改：加 confirmCanonEdit: true，并按新写 canon 一样提供 reason 与 source/evidence。`,
           };
         }
-        // Critical fix: Canon 条目的 layer 不能被降级（防止先降级再删除的绕过攻击）
-        if (layer !== "canon") {
+        // Critical fix: Canon 条目的 layer 不能被降级（防止先降级再删除的绕过攻击）。
+        // 未显式传 layer 时保持 canon，不当作降级；显式传非 canon 才拒绝。
+        if (explicitLayer && explicitLayer !== "canon") {
           return {
             ok: false,
             error: "canon-immutable",
-            summary: "Canon 条目的 layer 不能被修改。如需废弃，请联系管理员。",
+            summary: `Canon 条目「${title}」的 layer 不能被修改。内容错误或过期时用 action=retire + reason 退役（保留历史），不要降级或删除。`,
           };
         }
-        // Content protection: only check if contentMd is actually provided and different
-        // (allows category/metadata-only updates without triggering canon protection)
+        if (!explicitLayer) layer = "canon";
+        // 覆盖 canon 正文必须写明 reason（进修订历史，作者可在面板回退）；
+        // 追加、元数据修改不需要。判断依据是传入正文是否以旧正文开头。
         const oldContent = existing.content_md;
-        if (contentMd && oldContent && oldContent.length > 0 && !contentMd.startsWith(oldContent)) {
+        if (
+          contentMd && oldContent && oldContent.length > 0 && !contentMd.startsWith(oldContent)
+          && input.mode !== "append" && !input.reason
+        ) {
           return {
             ok: false,
-            error: "canon-immutable",
-            summary: "Canon 条目只能追加内容，不能修改已有部分。",
+            error: "canon-reason-required",
+            summary: `覆盖 Canon 条目「${title}」的正文必须填写 reason 说明修改原因（会记入修订历史，作者可回退）；只追加内容时不需要。`,
           };
         }
       }

@@ -134,3 +134,131 @@ describe("lore.write / jingwei.write retire", () => {
 		expect(rev.reason).toContain("2025");
 	});
 });
+
+describe("jingwei.write canon update", () => {
+	let storage: StorageDatabase;
+
+	beforeEach(async () => {
+		storage = await createStorage();
+	});
+
+	afterEach(async () => {
+		closeStorageDatabase();
+		await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+	});
+
+	function seedDynamicCategoryCanon() {
+		const now = Date.now();
+		storage.sqlite
+			.prepare(
+				`INSERT INTO story_jingwei_section (
+					id, book_id, key, name, description, "order", enabled, show_in_sidebar,
+					participates_in_ai, default_visibility, fields_json, created_at, updated_at
+				) VALUES (?, 'book-1', 'relationships', '关系', '', 0, 1, 1, 1, 'tracked', '[]', ?, ?)`,
+			)
+			.run("sec-relationships", now, now);
+		storage.sqlite
+			.prepare(
+				`INSERT INTO story_jingwei_entry (
+					id, book_id, section_id, title, content_md, tags_json, aliases_json, custom_fields_json,
+					related_chapter_numbers_json, related_entry_ids_json, visibility_rule_json, participates_in_ai,
+					category, fields_json, sort_order, lifecycle, layer, importance, source, revision_history,
+					conflict_status, status, version, created_at, updated_at
+				) VALUES (
+					'canon-rel', 'book-1', 'sec-relationships', '宿敌关系', '旧文本：甲视乙为宿敌。',
+					'[]', '[]', '{}', '[]', '[]', '{"type":"tracked"}', 1,
+					'relationships', '{}', 0, 'active', 'canon', 90, 'user', '[]',
+					'none', 'confirmed', 1, ?, ?
+				)`,
+			)
+			.run(now, now);
+	}
+
+	test("update canon without confirmCanonEdit is refused", async () => {
+		const result = await handleJingweiWrite({
+			bookId: "book-1",
+			action: "update",
+			title: "书籍前提",
+			entryId: "canon-bad",
+			contentMd: "# 书籍前提\n\n修正后的世界线。",
+			reason: "纠正错误世界线",
+			source: "作者口述",
+		});
+		expect(result.ok).toBe(false);
+		if (!result.ok) expect(result.error).toBe("canon-confirm-required");
+	});
+
+	test("update canon overwrite with confirm + reason + source succeeds and keeps layer", async () => {
+		const result = await handleJingweiWrite({
+			bookId: "book-1",
+			action: "update",
+			title: "书籍前提",
+			entryId: "canon-bad",
+			contentMd: "# 书籍前提\n\n2035年灵启，修正后的世界线。",
+			confirmCanonEdit: true,
+			reason: "纠正错误世界线",
+			source: "作者口述",
+		});
+		expect(result.ok).toBe(true);
+		if (result.ok) expect(result.data.action).toBe("updated");
+		const row = storage.sqlite
+			.prepare(`SELECT layer, content_md FROM story_jingwei_entry WHERE id = 'canon-bad'`)
+			.get() as { layer: string; content_md: string };
+		expect(row.layer).toBe("canon");
+		expect(row.content_md).toContain("2035年灵启");
+		expect(row.content_md).not.toContain("2025年灵启");
+		const rev = storage.sqlite
+			.prepare(`SELECT reason, content_md FROM jingwei_revision WHERE entry_id = 'canon-bad' ORDER BY created_at DESC LIMIT 1`)
+			.get() as { reason: string; content_md: string };
+		expect(rev.reason).toContain("纠正错误世界线");
+		expect(rev.content_md).toContain("2025年灵启");
+	});
+
+	test("update canon with explicit non-canon layer is still refused", async () => {
+		const result = await handleJingweiWrite({
+			bookId: "book-1",
+			action: "update",
+			title: "书籍前提",
+			entryId: "canon-bad",
+			layer: "dynamic",
+			contentMd: "降级",
+			confirmCanonEdit: true,
+			reason: "试图降级",
+			source: "作者口述",
+		});
+		expect(result.ok).toBe(false);
+		if (!result.ok) expect(result.error).toBe("canon-immutable");
+	});
+
+	test("canon entry in a dynamic-default category: overwrite needs reason, append does not", async () => {
+		seedDynamicCategoryCanon();
+		const overwrite = await handleJingweiWrite({
+			bookId: "book-1",
+			action: "update",
+			title: "宿敌关系",
+			entryId: "canon-rel",
+			category: "relationships",
+			contentMd: "新文本：甲与乙实为同盟。",
+			confirmCanonEdit: true,
+		});
+		expect(overwrite.ok).toBe(false);
+		if (!overwrite.ok) expect(overwrite.error).toBe("canon-reason-required");
+		const appended = await handleJingweiWrite({
+			bookId: "book-1",
+			action: "update",
+			title: "宿敌关系",
+			entryId: "canon-rel",
+			category: "relationships",
+			contentMd: "补充：第3章后转为暗中合作。",
+			mode: "append",
+			confirmCanonEdit: true,
+		});
+		expect(appended.ok).toBe(true);
+		const row = storage.sqlite
+			.prepare(`SELECT layer, content_md FROM story_jingwei_entry WHERE id = 'canon-rel'`)
+			.get() as { layer: string; content_md: string };
+		expect(row.layer).toBe("canon");
+		expect(row.content_md).toContain("旧文本");
+		expect(row.content_md).toContain("暗中合作");
+	});
+});
