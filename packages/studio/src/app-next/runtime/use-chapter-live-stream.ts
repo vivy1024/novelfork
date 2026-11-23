@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   narratorWSManager,
   type NarratorWsListenerHandle,
+  type NarratorWsSubscriptionHandle,
 } from "@vivy1024/narrafork-runtime-bridge/frontend/narrator-ws";
 
 import { chapterNumberFromRuntimeFilePath } from "./chapter-file-open";
@@ -53,8 +54,12 @@ export function reduceChapterLiveStreamEvent(
   now: number,
 ): ChapterStreamTransition {
   const unchanged = { state, completedChapterNumbers: [] };
-  if (!scope.narratorId || frame.narratorId !== scope.narratorId) return unchanged;
+  if (!scope.narratorId) return unchanged;
+  // 帧可能来自绑定频道,也可能来自本书其他叙述者 / 写手子代理的频道(订阅侧负责送达)。
+  // 跨频道归属不按 frame.narratorId 过滤:父副本里它是目标频道,自副本里它是子代理 id;
+  // 真正的边界由章节路径(必须落在本书 bookRoot)与已跟踪的 toolUseId 裁决。
   if (frame.type === "streaming_reset") {
+    if (frame.narratorId !== scope.narratorId) return unchanged;
     return {
       state: EMPTY_MACHINE,
       completedChapterNumbers: [...new Set([...state.streams.values()].map((stream) => stream.chapterNumber))],
@@ -73,7 +78,9 @@ export function reduceChapterLiveStreamEvent(
     pendingWrites.delete(toolUseId);
     return { state: { streams, pendingWrites }, completedChapterNumbers };
   };
+  // toolUseId 全局唯一:任何频道上的完成帧都能关闭对应流,未跟踪的 id 直接忽略。
   if (frame.type === "tool_completed") return forget(current ? [current.chapterNumber] : []);
+  // 其余帧:只收 Write/Edit 的输入流;未识别路径的先限量缓冲,路径出界即丢弃。
   if (frame.type !== "tool_use_chunk" || (toolName !== "Write" && toolName !== "Edit")) return unchanged;
 
   const extractedPath = frame.extractedFilePath;
@@ -133,15 +140,22 @@ function visibleStream(state: ChapterStreamMachine): LiveChapterStreamState | nu
 }
 
 interface UseChapterLiveStreamOptions extends ChapterStreamScope {
+  /**
+   * 本书其他叙述者(如工作流领导者)的频道:写手子代理的帧经双广播送到
+   * 其直接父频道,不追订阅这些频道就永远看不到别人的写章。
+   */
+  readonly watchedNarratorIds?: readonly string[];
   readonly onChapterWriteCompleted: (chapterNumber: number) => void;
 }
 
-export function useChapterLiveStream({ bookId, narratorId, bookRoot, onChapterWriteCompleted }: UseChapterLiveStreamOptions): LiveChapterStreamState | null {
+export function useChapterLiveStream({ bookId, narratorId, bookRoot, watchedNarratorIds, onChapterWriteCompleted }: UseChapterLiveStreamOptions): LiveChapterStreamState | null {
   const scope = useMemo(() => ({ bookId, narratorId, bookRoot }), [bookId, narratorId, bookRoot]);
   const currentScope = useRef(scope);
   currentScope.current = scope;
   const onCompleted = useRef(onChapterWriteCompleted);
   onCompleted.current = onChapterWriteCompleted;
+  // narratorId 是 nanoid([A-Za-z0-9_-]),不会含 "|"。
+  const watchedKey = (watchedNarratorIds ?? []).join("|");
   const [published, setPublished] = useState<{ scope: ChapterStreamScope; stream: LiveChapterStreamState | null } | null>(null);
 
   useEffect(() => {
@@ -151,13 +165,30 @@ export function useChapterLiveStream({ bookId, narratorId, bookRoot, onChapterWr
     let visible: LiveChapterStreamState | null = null;
     let disposed = false;
     let handle: NarratorWsListenerHandle;
+    const subscriptions: NarratorWsSubscriptionHandle[] = [];
+    const subscribed = new Set<string>();
+    const subscribeTo = (id: string | null | undefined) => {
+      if (!id || subscribed.has(id) || disposed) return;
+      subscribed.add(id);
+      try {
+        subscriptions.push(narratorWSManager.subscribe([id]));
+      } catch {
+        // 轻量宿主或测试替身可能没有 WS 管理器;原有工作区刷新仍可用。
+      }
+    };
     try {
-      // Dock 已负责订阅。这里只旁听，不能改变 Runtime 会话的游标或快照。
+      // list 级订阅只引实时帧:不动 Dock 的消息游标,也不拉快照;引用计数互不干扰。
+      // 绑定频道覆盖主会话与其直属子代理的父副本;watched 频道覆盖其他本书叙述者
+      // (工作流领导者)的直属子代理;再按帧里的 subagentNarratorId 逐层追订阅,
+      // 拿到子代理自副本——只有自副本带 streamingField 正文增量。
+      for (const id of watchedKey ? watchedKey.split("|") : []) subscribeTo(id);
+      subscribeTo(scope.narratorId);
       handle = narratorWSManager.addListener({
-        narratorIds: [scope.narratorId],
         types: ["tool_use_chunk", "tool_completed", "streaming_reset"],
       }, (frame) => {
         if (disposed || currentScope.current !== scope) return;
+        const subagentId = frame.subagentNarratorId;
+        if (typeof subagentId === "string") subscribeTo(subagentId);
         const transition = reduceChapterLiveStreamEvent(state, frame, scope, Date.now());
         state = transition.state;
         const next = visibleStream(state);
@@ -170,14 +201,20 @@ export function useChapterLiveStream({ bookId, narratorId, bookRoot, onChapterWr
         }
       });
     } catch {
-      // 轻量宿主或测试替身可能没有 WS 管理器；原有工作区刷新仍可用。
+      // 轻量宿主或测试替身可能没有 WS 管理器;原有工作区刷新仍可用。
+      for (const sub of subscriptions) {
+        try { narratorWSManager.unsubscribe(sub); } catch { /* 测试替身可能未实现清理。 */ }
+      }
       return;
     }
     return () => {
       disposed = true;
       try { narratorWSManager.removeListener(handle); } catch { /* 测试替身可能未实现清理。 */ }
+      for (const sub of subscriptions) {
+        try { narratorWSManager.unsubscribe(sub); } catch { /* 测试替身可能未实现清理。 */ }
+      }
     };
-  }, [scope]);
+  }, [scope, watchedKey]);
 
   return published?.scope === scope ? published.stream : null;
 }

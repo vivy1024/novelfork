@@ -5,7 +5,7 @@ import { narratorWSManager } from "@vivy1024/narrafork-runtime-bridge/frontend/n
 import { reduceChapterLiveStreamEvent, useChapterLiveStream } from "./use-chapter-live-stream";
 
 vi.mock("@vivy1024/narrafork-runtime-bridge/frontend/narrator-ws", () => ({
-  narratorWSManager: { addListener: vi.fn(), removeListener: vi.fn() },
+  narratorWSManager: { addListener: vi.fn(), removeListener: vi.fn(), subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 
 const scope = { bookId: "book-1", narratorId: "narrator-1", bookRoot: "D:\\books\\本书" };
@@ -39,7 +39,7 @@ describe("reduceChapterLiveStreamEvent", () => {
     expect(reduceChapterLiveStreamEvent(finished.state, complete, scope, 60).completedChapterNumbers).toEqual([]);
   });
 
-  it("忽略非本书、非章节、路径穿越、其它会话和工具", () => {
+  it("忽略非本书、非章节、路径穿越和无关工具", () => {
     for (const frame of [
       { ...start, extractedFilePath: "D:/books/他书/chapters/0012_x.md" },
       { ...start, extractedFilePath: "D:/books/本书-copy/chapters/0012_x.md" },
@@ -47,12 +47,46 @@ describe("reduceChapterLiveStreamEvent", () => {
       { ...start, extractedFilePath: "chapters/index.json" },
       { ...start, extractedFilePath: "chapters/../story/0012_x.md" },
       { ...start, extractedFilePath: filePath, toolName: "Read" },
-      { ...start, extractedFilePath: filePath, narratorId: "other-narrator" },
+      // 其他频道的非 Write/Edit 工具一律忽略
+      { ...start, extractedFilePath: filePath, narratorId: "other-narrator", toolName: "Read" },
     ]) {
       const result = reduceChapterLiveStreamEvent(undefined, frame, scope, 10);
       expect(result.state.streams.size).toBe(0);
       expect(result.completedChapterNumbers).toEqual([]);
     }
+    // 其他频道的 streaming_reset 不影响本书预览
+    const foreignReset = reduceChapterLiveStreamEvent(
+      reduceChapterLiveStreamEvent(undefined, { ...start, extractedFilePath: filePath }, scope, 10).state,
+      { type: "streaming_reset", narratorId: "other-narrator" },
+      scope,
+      20,
+    );
+    expect(foreignReset.state.streams.size).toBe(1);
+    expect(foreignReset.completedChapterNumbers).toEqual([]);
+  });
+
+  it("其他频道上的写手帧也入账:父副本建流、自副本补正文、任一频道完成收尾", () => {
+    // 工作流领导者的父副本:narratorId 是目标频道(领导者),只有路径没有正文。
+    const leader = "leader-narrator";
+    const writer = "writer-subagent";
+    const parentCopy = reduceChapterLiveStreamEvent(undefined, {
+      ...start, narratorId: leader, subagentNarratorId: writer, extractedFilePath: filePath,
+    }, scope, 10);
+    expect(parentCopy.state.streams.get(start.toolUseId)).toMatchObject({
+      chapterNumber: 12, content: "", status: "streaming",
+    });
+    // 写手子代理的自副本:narratorId 是子代理自己的频道,携带正文增量。
+    const selfCopy = reduceChapterLiveStreamEvent(parentCopy.state, {
+      ...start, narratorId: writer, streamingField: text("落雪\n"),
+    }, scope, 20);
+    expect(selfCopy.state.streams.get(start.toolUseId)).toMatchObject({ content: "落雪\n" });
+    // 完成帧先到父频道再到自频道:第一个生效,第二个幂等。
+    const doneParent = reduceChapterLiveStreamEvent(selfCopy.state, { ...complete, narratorId: leader }, scope, 30);
+    expect(doneParent.state.streams.size).toBe(0);
+    expect(doneParent.completedChapterNumbers).toEqual([12]);
+    const doneSelf = reduceChapterLiveStreamEvent(doneParent.state, { ...complete, narratorId: writer }, scope, 40);
+    expect(doneSelf.state.streams.size).toBe(0);
+    expect(doneSelf.completedChapterNumbers).toEqual([]);
   });
 
   it("按 toolUseId 隔离正文，允许 content 先到；Edit 不泄漏替换片段到正文", () => {
@@ -81,19 +115,23 @@ afterEach(() => {
 
 const addListener = vi.mocked(narratorWSManager.addListener);
 const removeListener = vi.mocked(narratorWSManager.removeListener);
+const subscribe = vi.mocked(narratorWSManager.subscribe);
+const unsubscribe = vi.mocked(narratorWSManager.unsubscribe);
 
 describe("useChapterLiveStream", () => {
-  it("只旁听指定会话，完成时调用最新回调且不重绑监听器", () => {
+  it("旁听相关频道并完成时调用最新回调,不重绑监听器", () => {
     const handle = { _id: 1 };
     addListener.mockReturnValue(handle);
+    subscribe.mockReturnValue({ _id: 2 });
     const onCompleted = vi.fn();
     const latestOnCompleted = vi.fn();
     const { result, rerender, unmount } = renderHook((props) => useChapterLiveStream(props), {
       initialProps: { ...scope, onChapterWriteCompleted: onCompleted },
     });
     expect(addListener).toHaveBeenCalledWith({
-      narratorIds: [scope.narratorId], types: ["tool_use_chunk", "tool_completed", "streaming_reset"],
+      types: ["tool_use_chunk", "tool_completed", "streaming_reset"],
     }, expect.any(Function));
+    expect(subscribe).toHaveBeenCalledWith([scope.narratorId]);
     const receive = addListener.mock.calls[0]![1];
     act(() => receive({ ...start, extractedFilePath: filePath }));
     expect(result.current).toMatchObject({ chapterNumber: 12, status: "streaming", content: "" });
@@ -107,6 +145,26 @@ describe("useChapterLiveStream", () => {
     expect(addListener).toHaveBeenCalledTimes(1);
     unmount();
     expect(removeListener).toHaveBeenCalledWith(handle);
+    expect(unsubscribe).toHaveBeenCalledWith({ _id: 2 });
+  });
+
+  it("订阅本书其他叙述者频道,并按帧里的 subagentNarratorId 追订阅", () => {
+    addListener.mockReturnValue({ _id: 1 });
+    subscribe.mockReturnValue({ _id: 2 });
+    const { unmount } = renderHook((props) => useChapterLiveStream(props), {
+      initialProps: { ...scope, watchedNarratorIds: ["leader-1"], onChapterWriteCompleted: vi.fn() },
+    });
+    expect(subscribe).toHaveBeenCalledWith(["leader-1"]);
+    expect(subscribe).toHaveBeenCalledWith([scope.narratorId]);
+    const receive = addListener.mock.calls[0]![1];
+    // 领导者频道上的父副本揭示写手子代理 → 追订阅其自频道
+    act(() => receive({ ...start, narratorId: "leader-1", subagentNarratorId: "writer-9", extractedFilePath: filePath }));
+    expect(subscribe).toHaveBeenCalledWith(["writer-9"]);
+    expect(subscribe).toHaveBeenCalledTimes(3);
+    act(() => receive({ ...start, narratorId: "writer-9", streamingField: text("正文") }));
+    unmount();
+    // 三个订阅句柄(同一句柄返回)都交还
+    expect(unsubscribe).toHaveBeenCalledTimes(3);
   });
 
   it("切书或切会话时清空预览并丢弃旧监听帧", () => {

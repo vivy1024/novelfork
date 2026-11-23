@@ -598,7 +598,12 @@ export function RuntimeWritingWorkbenchRoute({
       if (finishing) setFinishingWrite((current) => current === finishing ? null : current);
     });
   }, [bookId, narratorId, reload]);
-  const liveStream = useChapterLiveStream({ bookId, narratorId, bookRoot, onChapterWriteCompleted: handleChapterWriteCompleted });
+  const liveStream = useChapterLiveStream({
+    bookId, narratorId, bookRoot,
+    // 工作流领导者等其他本书叙述者的频道也要看:其写手子代理的帧不送绑定频道。
+    watchedNarratorIds: narrators.map((candidate) => candidate.id),
+    onChapterWriteCompleted: handleChapterWriteCompleted,
+  });
   liveStreamRef.current = liveStream;
   const liveChapterStream = liveStream ?? (
     finishingWrite && finishingWrite.narratorId === narratorId && finishingWrite.stream.bookId === bookId ? finishingWrite.stream : null
