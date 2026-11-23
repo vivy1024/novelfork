@@ -53,7 +53,7 @@ import { buildWriteRequestMessage } from "../write-request";
 import type { BeatBudgetItem } from "../../../handlers/beat-budget";
 import { buildOnboardingRequestMessage } from "../onboarding-request";
 import { useIdeKeybindings } from "./use-ide-keybindings";
-import { usePanelManager, type ViewId } from "./use-panel-manager";
+import { usePanelManager, VIEW_IDS, type ViewId } from "./use-panel-manager";
 import { CommandPalette } from "./command-palette";
 import { useIdeCommands } from "./use-ide-commands";
 import { ProblemsPanel, type EditorIssue } from "./ProblemsPanel";
@@ -2507,10 +2507,14 @@ export function IdeWorkbench({
                   </span>
                 </div>
               )}
-              {/* PanelManager 宿主:面板容器由 JS 创建,React 通过 portal 往里渲染 */}
+              {/* PanelManager 宿主:面板容器由 React 渲染(归 React 所有),PanelManager 只切换显隐,React 通过 portal 往里渲染 */}
               <div ref={setDissectSidebarHost} className="min-h-0 flex-1" style={{ display: dissectOpen && !overlayPanes ? undefined : "none" }} />
-              <div ref={overlayPanes ? undefined : hostRef} className="flex-1 relative" style={{ display: dissectOpen ? "none" : undefined }} />
-              {/* Portal 渲染各面板内容到 PanelManager 创建的 DOM 容器 */}
+              <div ref={overlayPanes ? undefined : hostRef} className="flex-1 relative" style={{ display: dissectOpen ? "none" : undefined }}>
+                {VIEW_IDS.map((id) => (
+                  <div key={id} data-panel-id={id} style={{ position: "absolute", inset: 0, overflow: "auto", display: "none" }} aria-hidden="true" />
+                ))}
+              </div>
+              {/* Portal 渲染各面板内容到上述 React 容器 */}
               {panelsReady && getContainer("write") && createPortal(
                 <WriteViewPanel
                   bookId={bookId}
@@ -2963,7 +2967,11 @@ export function IdeWorkbench({
                 <X className="size-3.5" />
               </button>
             </div>
-            <div ref={hostRef} className="flex-1 relative min-h-0" />
+            <div ref={hostRef} className="flex-1 relative min-h-0">
+              {VIEW_IDS.map((id) => (
+                <div key={id} data-panel-id={id} style={{ position: "absolute", inset: 0, overflow: "auto", display: "none" }} aria-hidden="true" />
+              ))}
+            </div>
           </div>
         ) : null}
         {overlayPanes && chatVisible && !studioHideChatPane ? (

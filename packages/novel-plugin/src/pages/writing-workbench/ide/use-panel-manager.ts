@@ -28,7 +28,8 @@ export type ViewId =
   | "skills-style"
   | "search";
 
-const VIEW_IDS: ViewId[] = [
+/** 供 host 内 React 渲染容器与 PanelManager 查找共用,保证两边一致。 */
+export const VIEW_IDS: readonly ViewId[] = [
   "write",
   "resources",
   "characters-lore",

@@ -41,6 +41,7 @@ vi.mock("allotment", async () => {
 vi.mock("./use-panel-manager", async () => {
   const React = await import("react");
   return {
+    VIEW_IDS: ["write", "resources", "characters-lore", "storyline", "skills-style", "search"],
     usePanelManager: (initial = "resources") => {
       const [activeView, setActiveView] = React.useState(initial);
       const hostRef = React.useRef<HTMLDivElement>(null);
