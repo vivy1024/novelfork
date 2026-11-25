@@ -73,6 +73,13 @@ export const CRAFT_DOCTRINE_PRINCIPLES: readonly CraftDoctrinePrinciple[] = [
       "按知情落差主动切换悬念（读者与主角同步不知结果）、神秘（读者知更少，禁用扣押正常信息的虚假神秘）与戏剧反讽（读者先知陷阱），以悬念为主干骨架、局部穿插反讽放大张力。",
     generation: 1,
   },
+  {
+    id: "scene.premise-trace",
+    domain: "scene",
+    directive:
+      "每场戏标注戏源（premiseFit）：它从本书哪条前提/机制卡长出，或借自哪本书的哪类桥段（注明出处）。检验法：把本场戏放进另一套设定里，若依然成立就不是这本书的戏。",
+    generation: 2,
+  },
 
   // ─── 人物塑造（character） ───
   {
@@ -114,6 +121,13 @@ export const CRAFT_DOCTRINE_PRINCIPLES: readonly CraftDoctrinePrinciple[] = [
       "前文已交代情绪力度则删冗余副词，把弱修饰收进精准动词与名词，清理叙事段「大概/或许/稍稍/非常」弱化词；用标点休止符与长短句对比控制叙事流，删无意回声、留有意增量重复。",
     generation: 1,
   },
+  {
+    id: "prose.qhbq-basics",
+    domain: "prose",
+    directive:
+      "出口基础七点自检：正文段不超 300 字（手机屏约 4 行），对白段与叙述段交替不成全台词流，感叹号留给真正的高潮句不做情绪通胀，外貌景物删到一两个能打的特征而非形容词连击，段首不每句点名主角。",
+    generation: 2,
+  },
 
   // ─── 返修与裁剪（revision） ───
   {
@@ -138,6 +152,13 @@ export const CRAFT_DOCTRINE_PRINCIPLES: readonly CraftDoctrinePrinciple[] = [
     directive:
       "以理想读者视角标出走神停顿段，并明确区分两类病因：「作者懂但没写清（补交代）」与「因果/设定本身没想透（需重构）」。",
     generation: 1,
+  },
+  {
+    id: "audit.protagonist-agency",
+    domain: "audit",
+    directive:
+      "审校先问主角本章在干什么：主动目标一句话能否复述、谁在挡他、章末他离目标更近还是更远。答不出「主角要什么」的章一律记 error——没有目标的戏只是过场。",
+    generation: 2,
   },
 ];
 

@@ -64,10 +64,13 @@ describe("内置工作流的技能引用", () => {
     if (!created.ok) throw new Error(created.explanation.what);
     const advanced = transition(recipe, created.state, { type: "submit", stepId: "step-context" });
     if (!advanced.ok) throw new Error(advanced.explanation.what);
-    expect(advanced.state.currentStepId).toBe("step-blueprint");
+    expect(advanced.state.currentStepId).toBe("step-deduce");
+    const blueprintAfterDeduce = transition(recipe, advanced.state, { type: "submit", stepId: "step-deduce" });
+    if (!blueprintAfterDeduce.ok) throw new Error(blueprintAfterDeduce.explanation.what);
+    expect(blueprintAfterDeduce.state.currentStepId).toBe("step-blueprint");
     const brief = buildWorkflowRunBrief({
       id: "test-run", bookId: "test-book", chapterNumber: 1, narratorId: "test-narrator",
-      recipeId: recipe.id, recipe, state: advanced.state, createdAt: 0, updatedAt: 0,
+      recipeId: recipe.id, recipe, state: blueprintAfterDeduce.state, createdAt: 0, updatedAt: 0,
     });
     expect(brief).toContain(`需要遵循的写作技能：${names.join("、")}（用 Skill 工具读取）。`);
   });

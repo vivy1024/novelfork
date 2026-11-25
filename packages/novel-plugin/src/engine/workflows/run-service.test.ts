@@ -64,12 +64,31 @@ const sceneSpec = {
   chapter: 7,
   title: "第七章",
   wordTarget: 3000,
+  protagonistGoal: "萧炎要突围保住黑戒线索",
   scenes: [
     { characters: ["萧炎"], location: "后山", conflict: "被围", mood: "紧张", outcome: "突围", hooks_used: [], hooks_planted: ["黑戒微光"] },
     { characters: ["萧炎", "药老"], location: "山洞", conflict: "伤势", mood: "低沉", outcome: "疗伤", hooks_used: ["黑戒微光"], hooks_planted: [] },
   ],
   constraints: [],
 };
+
+const deduction = {
+  premiseRef: "黑戒是萧炎唯一的底牌且正在发烫",
+  causalChains: [{ premise: "追兵只认气息不认人", consequence: "萧炎必须进山", sceneIdea: "借山势甩掉追兵" }],
+  variants: [
+    { sceneGoal: "突围", skeleton: "premise-derived", premiseTrace: "气息规则逼他进山", rejected: false },
+    { sceneGoal: "正面硬刚", skeleton: "borrowed", borrowedFrom: "常见打脸桥段", premiseTrace: "与本书气息规则无关", rejected: true, rejectReason: "可预判且不发挥机制" },
+  ],
+  survivorPick: "保留进山突围：只有本书的气息规则让这戏成立",
+};
+
+/** 走完演绎工序：交 deduction 候选后进入蓝图。 */
+function submitDeduction(storage: StorageDatabase, revision: number) {
+  return submitWorkflowStepOutput({
+    storage, narratorId: "narrator-1", runRevision: revision, kind: "scene-deduction",
+    payload: { deduction },
+  });
+}
 
 async function startFanqie(storage: StorageDatabase, bookRoot: string): Promise<WorkflowRunRecord> {
   return ok(await startWorkflowRun({
@@ -89,8 +108,18 @@ describe("创作工作流运行：服务端到端", () => {
     expect(run.state.currentStepId).toBe("step-context");
     expect(buildWorkflowRunBrief(run)).toContain("workflow_step");
 
-    // 1. 上下文工序交小结，自动进入蓝图。
+    // 1. 上下文工序交小结，自动进入演绎；演绎交产物后进蓝图。
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "other", payload: { summary: "上下文就绪" } }));
+    expect(run.state.currentStepId).toBe("step-deduce");
+
+    // 演绎不合格（无因果链）被拒，说明缺什么。
+    const badDeduction = submitWorkflowStepOutput({
+      storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "scene-deduction",
+      payload: { deduction: { premiseRef: "x", causalChains: [], variants: [], survivorPick: "" } },
+    });
+    expect(badDeduction.ok).toBe(false);
+    if (!badDeduction.ok) expect(badDeduction.explanation.what).toContain("因果链");
+    run = ok(submitDeduction(storage, run.state.revision));
     expect(run.state.currentStepId).toBe("step-blueprint");
 
     // 2. 蓝图：章号不对被拒，权威源零变化；对了才落成场景。
@@ -116,10 +145,10 @@ describe("创作工作流运行：服务端到端", () => {
     expect(buildWorkflowRunBrief(run)).toContain("第二场冲突没有升级");
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose", payload: { title: "突围", content: "萧炎一路杀出后山。追兵更近了。" } }));
 
-    // 审校通过后等作者确认；作者先打回审校本身（要求逐条列问题），重交后批准。
+    // 审校通过后进入待确认（默认由叙述者把关，简报给出 approve/reject 指引；作者在面板同样可放行）。
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "audit", payload: { passed: true, summary: "可以放行", issues: [] } }));
     expect(run.state.status).toBe("awaiting_approval");
-    expect(buildWorkflowRunBrief(run)).toContain("停止产出");
+    expect(buildWorkflowRunBrief(run)).toContain('action="approve"');
     run = ok(approveWorkflowStep({ storage, runId: run.id, stepId: "step-adversarial-audit", expectedRevision: run.state.revision }));
     expect(run.state.currentStepId).toBe("step-settlement");
     // 作者在审校处放行，等于确认了它审过的那份正文。
@@ -142,6 +171,7 @@ describe("创作工作流运行：服务端到端", () => {
     const detail = getWorkflowRunDetail(storage, run.id)!;
     expect(detail.candidates.map((c) => [c.kind, c.decision])).toEqual([
       ["other", "approved"],
+      ["scene-deduction", "approved"],
       ["scene-spec", "approved"],
       ["prose", "rejected"],
       ["audit", "approved"],
@@ -150,7 +180,7 @@ describe("创作工作流运行：服务端到端", () => {
       ["other", "approved"],
     ]);
     expect(detail.events.some((event) => event.type === "step_auto_returned")).toBe(true);
-    expect(detail.candidates[1]!.committedRef).toBe("narrative_scene:chapter-7:2");
+    expect(detail.candidates[2]!.committedRef).toBe("narrative_scene:chapter-7:2");
     // 事件按 seq 连续递增，可用于增量拉取。
     expect(detail.events.map((e) => e.seq)).toEqual(detail.events.map((_, i) => i + 1));
     expect(getWorkflowRunDetail(storage, run.id, detail.events.length - 1)!.events).toHaveLength(1);
@@ -169,6 +199,7 @@ describe("创作工作流运行：服务端到端", () => {
     const { storage, bookRoot } = await setup();
     let run = await startFanqie(storage, bookRoot);
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "other", payload: { summary: "上下文就绪" } }));
+    run = ok(submitDeduction(storage, run.state.revision));
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "scene-spec", payload: { sceneSpec } }));
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose", payload: { title: "突围", content: "第一版正文。" } }));
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "audit", payload: { passed: false, summary: "重写", issues: [] } }));
@@ -194,7 +225,7 @@ describe("创作工作流运行：服务端到端", () => {
     const preview = compactFinishedWorkflowProseCandidates(storage);
     expect(preview).toMatchObject({ dryRun: true, runs: 1, candidates: { approved: 0, rejected: 1, pending: 0 } });
     expect(preview.bytesAfter).toBeLessThan(preview.bytesBefore);
-    expect(JSON.stringify(getWorkflowRunDetail(storage, run.id)!.candidates[2]!.payload)).toContain("content");
+    expect(JSON.stringify(getWorkflowRunDetail(storage, run.id)!.candidates[3]!.payload)).toContain("content");
     const applied = compactFinishedWorkflowProseCandidates(storage, { dryRun: false });
     expect(applied).toMatchObject({ dryRun: false, candidates: { rejected: 1 } });
     const after = getWorkflowRunDetail(storage, run.id)!.candidates.filter((c) => c.kind === "prose");
@@ -250,6 +281,7 @@ describe("创作工作流运行：服务端到端", () => {
   async function toDraftStep(storage: StorageDatabase, bookRoot: string): Promise<WorkflowRunRecord> {
     let run = await startFanqie(storage, bookRoot);
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "other", payload: { summary: "上下文就绪" } }));
+    run = ok(submitDeduction(storage, run.state.revision));
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "scene-spec", payload: { sceneSpec } }));
     expect(run.state.currentStepId).toBe("step-draft");
     return run;

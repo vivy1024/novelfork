@@ -61,9 +61,13 @@ export {
   type NovelWorkflowRecipe,
   type NovelWorkflowResultStrategy,
   type NovelWorkflowStep,
+  type NovelWorkflowStepApprover,
   type NovelWorkflowStepKind,
   type NovelWorkflowStepOnFailure,
+  type WorkflowAgentRef,
 } from "./workflows/novel-workflows.js";
+export * from "./version-ledger.js";
+export * from "./workflows/workflow-ledger.js";
 export {
   WORKFLOW_RECIPES_RELATIVE_PATH,
   readWorkflowRecipes,
@@ -84,7 +88,9 @@ export * from "./workflows/workflow-team.js";
 export * from "./workflows/book-default-workflow.js";
 export * from "./workflows/draft-write-scope.js";
 export * from "./agents/roster.js";
+export * from "./agents/roster-prompt.js";
 export * from "./agents/custom-subagents.js";
+export * from "./agents/subagent-ledger.js";
 
 // Inline writing modes
 export {

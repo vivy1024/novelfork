@@ -413,12 +413,13 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "workflow.step",
     description:
-      "创作工作流工序执行：action=current（读当前工序简报与运行版本号，无运行时返回 none）| submit（提交当前工序产物 kind+payload，等作者确认时立即停写）| blocker（报告工序受阻 what/why/suggestion）。",
+      "创作工作流执行与控制：current | submit | blocker | pause（暂停改设定）| resume（可带 resetFromStepId）| cancel | retry_step | jump_to | approve / reject。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["workflow.step"]!),
     risk: "draft-write",
     resolveRisk: (input) => {
       const action = normalizedAction(input);
-      return action === "submit" ? "draft-write" : "read";
+      if (action === "current" || action === "blocker") return "read";
+      return "draft-write";
     },
     renderer: "workflow",
     enabledForModes: ALL_SESSION_PERMISSION_MODES,
@@ -427,12 +428,13 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "workflow.manage",
     description:
-      "创作工作流方案管理：action=list（列方案）| get（读方案结构与版本号）| edit（用 ops 指令新建或修改草稿，已发布方案须 copyFrom 另建草稿）| start（在指定章节启动已发布方案）。",
+      "工作流与本书帮手管理（target=recipe|agent）：list / get / versions / diff / create / copy / edit / distill / rollback / label / set_head / set_default / start。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["workflow.manage"]!),
     risk: "draft-write",
     resolveRisk: (input) => {
       const action = normalizedAction(input);
-      return action === "list" || action === "get" ? "read" : "draft-write";
+      if (action === "list" || action === "get" || action === "versions" || action === "diff") return "read";
+      return "draft-write";
     },
     renderer: "workflow",
     enabledForModes: ALL_SESSION_PERMISSION_MODES,

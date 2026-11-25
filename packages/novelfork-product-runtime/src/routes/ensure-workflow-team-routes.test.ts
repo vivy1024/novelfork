@@ -71,8 +71,9 @@ describe("ensure-workflow-team 路由（T5.2 工人建队接口）", () => {
     expect(first.status).toBe(200);
     const firstBody = await first.json() as EnsureTeamBody;
     expect(firstBody.recipeId).toBe("fanqie-xuanhuan-serial");
-    expect(firstBody.members.length).toBe(2);
+    expect(firstBody.members.length).toBe(3);
     const titles = new Set(firstBody.members.map((m) => m.title));
+    expect(titles.has("工作流工人·nf-premise-deducer")).toBe(true);
     expect(titles.has("工作流工人·writer")).toBe(true);
     expect(titles.has("工作流工人·novel-continuity-auditor")).toBe(true);
     expect(firstBody.members.every((m) => m.created)).toBe(true);
@@ -84,7 +85,7 @@ describe("ensure-workflow-team 路由（T5.2 工人建队接口）", () => {
     });
     expect(second.status).toBe(200);
     const secondBody = await second.json() as EnsureTeamBody;
-    expect(secondBody.members.length).toBe(2);
+    expect(secondBody.members.length).toBe(3);
     expect(secondBody.members.every((m) => !m.created)).toBe(true);
     expect(secondBody.members.map((m) => m.narratorId).sort())
       .toEqual(firstBody.members.map((m) => m.narratorId).sort());
@@ -156,7 +157,7 @@ describe("ensure-workflow-team 路由（T5.2 工人建队接口）", () => {
       body: JSON.stringify({}),
     });
     const body = await after.json() as EnsureTeamBody;
-    expect(body.members.length).toBe(2);
+    expect(body.members.length).toBe(3);
   });
 });
 

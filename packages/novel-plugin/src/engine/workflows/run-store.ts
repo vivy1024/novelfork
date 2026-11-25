@@ -29,12 +29,19 @@ import {
   type WorkflowStepStatus,
 } from "./run-state-machine.js";
 
+/** 运行启动时锁定的工作流与子代理版本快照（用于回溯对比与按版本解析）。 */
+export interface WorkflowRunVersionSnapshot {
+  readonly workflowRev: number;
+  readonly stepAgentRevs: Readonly<Record<string, { readonly agentId: string; readonly rev: number }>>;
+}
+
 export interface WorkflowRunRecord {
   readonly id: string;
   readonly bookId: string;
   readonly chapterNumber: number;
   readonly recipeId: string;
   readonly recipe: NovelWorkflowRecipe;
+  readonly versionSnapshot?: WorkflowRunVersionSnapshot;
   readonly narratorId: string;
   readonly state: WorkflowRunState;
   readonly createdAt: number;
@@ -98,7 +105,7 @@ export function ensureWorkflowRunSchema(storage: StorageDatabase): void {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS "idx_workflow_runs_active_narrator"
       ON "workflow_runs" ("narrator_id")
-      WHERE "status" IN ('running', 'awaiting_approval', 'blocked');
+      WHERE "status" IN ('running', 'awaiting_approval', 'paused', 'blocked');
     CREATE INDEX IF NOT EXISTS "idx_workflow_runs_book"
       ON "workflow_runs" ("book_id", "created_at");
     CREATE TABLE IF NOT EXISTS "workflow_run_steps" (
@@ -212,32 +219,41 @@ function isExplanation(value: unknown): value is WorkflowExplanation {
   return typeof record.what === "string" && typeof record.why === "string" && typeof record.action === "string";
 }
 
-/** 冻结的配方快照：图结构原样使用；线性快照（图结构上线前启动的运行）转成等价的链。 */
-function snapshotRecipe(row: RunRow): NovelWorkflowRecipe {
+/** 冻结的配方快照与版本快照（兼容历史纯配方 JSON 与新增的 __versionSnapshot 字段）。 */
+function parseRunSnapshot(row: RunRow): { readonly recipe: NovelWorkflowRecipe; readonly versionSnapshot?: WorkflowRunVersionSnapshot } {
   const parsed = parseJson<Record<string, unknown> | null>(row.recipe_snapshot_json, null);
+  const rawSnap = parsed?.__versionSnapshot;
+  const versionSnapshot =
+    rawSnap && typeof rawSnap === "object" && typeof (rawSnap as { workflowRev?: unknown }).workflowRev === "number"
+      ? (rawSnap as WorkflowRunVersionSnapshot)
+      : undefined;
   if (parsed && Array.isArray(parsed.steps) && parsed.nodes === undefined) {
-    return linearRecipeToGraph(parsed as unknown as LegacyWorkflowRecipe);
+    return { recipe: linearRecipeToGraph(parsed as unknown as LegacyWorkflowRecipe), ...(versionSnapshot ? { versionSnapshot } : {}) };
   }
   if (parsed && Array.isArray(parsed.nodes) && Array.isArray(parsed.edges)) {
-    return parsed as unknown as NovelWorkflowRecipe;
+    const { __versionSnapshot: _ignored, ...rest } = parsed;
+    return { recipe: rest as unknown as NovelWorkflowRecipe, ...(versionSnapshot ? { versionSnapshot } : {}) };
   }
   return {
-    schemaVersion: WORKFLOW_GRAPH_SCHEMA_VERSION,
-    id: row.recipe_id,
-    name: row.recipe_id,
-    commandId: row.recipe_id,
-    description: "",
-    status: "published",
-    revision: 0,
-    nodes: [],
-    edges: [],
-    resultStrategy: "formal-chapter",
-    maxRetries: 0,
+    recipe: {
+      schemaVersion: WORKFLOW_GRAPH_SCHEMA_VERSION,
+      id: row.recipe_id,
+      name: row.recipe_id,
+      commandId: row.recipe_id,
+      description: "",
+      status: "published",
+      revision: 0,
+      nodes: [],
+      edges: [],
+      resultStrategy: "formal-chapter",
+      maxRetries: 0,
+    },
+    ...(versionSnapshot ? { versionSnapshot } : {}),
   };
 }
 
 function toRecord(storage: StorageDatabase, row: RunRow): WorkflowRunRecord {
-  const recipe = snapshotRecipe(row);
+  const { recipe, versionSnapshot } = parseRunSnapshot(row);
   const persisted = new Map(
     storage.sqlite
       .prepare<StepRow>(`SELECT step_id, status, attempt, explanation_json, outcome FROM workflow_run_steps WHERE run_id = ?`)
@@ -272,6 +288,7 @@ function toRecord(storage: StorageDatabase, row: RunRow): WorkflowRunRecord {
     chapterNumber: row.chapter_number,
     recipeId: row.recipe_id,
     recipe,
+    ...(versionSnapshot ? { versionSnapshot } : {}),
     narratorId: row.narrator_id,
     state: {
       status: row.status as WorkflowRunStatus,
@@ -494,6 +511,7 @@ export interface CreateWorkflowRunInput {
   readonly bookId: string;
   readonly chapterNumber: number;
   readonly recipe: NovelWorkflowRecipe;
+  readonly versionSnapshot?: WorkflowRunVersionSnapshot;
   readonly narratorId: string;
   readonly now?: number;
 }
@@ -532,7 +550,11 @@ export function createWorkflowRun(storage: StorageDatabase, input: CreateWorkflo
         input.bookId,
         input.chapterNumber,
         input.recipe.id,
-        JSON.stringify(input.recipe),
+        JSON.stringify(
+          input.versionSnapshot
+            ? { ...input.recipe, __versionSnapshot: input.versionSnapshot }
+            : input.recipe,
+        ),
         input.narratorId,
         initial.state.status,
         initial.state.currentStepId,

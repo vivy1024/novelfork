@@ -1,10 +1,13 @@
 /** 子代理工坊与名册：内置只读名册 + NarraFork 全局子代理导入 + 按书复制新建/编辑自定义子代理（工具白名单受控）。 */
 
 import { useCallback, useEffect, useId, useState } from "react";
-import { Bot, CopyPlus, Download, Globe, Plus, Save, Trash2, X } from "lucide-react";
+import { Bot, CopyPlus, Download, Eye, Globe, Pencil, Plus, Save, Trash2, X } from "lucide-react";
+import { SubagentSideDrawer } from "../writing-workbench/workflow-canvas/SubagentSideDrawer";
+import type { SubagentLedgerClientView } from "./workflow-api";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { NOVEL_SUBAGENT_ROSTER, type NovelSubagentTemplate } from "../../engine/agents/roster.js";
 import { CUSTOM_SUBAGENT_ALLOWED_TOOLS, type CustomSubagentConfig } from "../../engine/agents/custom-subagents-shared.js";
 import {
@@ -19,8 +22,28 @@ import { toolDisplayName } from "./workflow-step-list-model";
 const SUBMITS = "workflow.step";
 const DEFAULT_SAFE_TOOLS = ["chapter.list", "jingwei.read", "memory.read", SUBMITS] as const;
 
+const ALLOWED_TOOL_SET = new Set<string>(CUSTOM_SUBAGENT_ALLOWED_TOOLS);
+
+/** 将 Runtime 全局子代理的线上工具名（下划线）映射回小说目录名（点号）并按安全白名单保留。 */
+function preserveSafeToolsFromGlobal(agent: RuntimeGlobalSubagentItem): string[] {
+  const raw = agent.customTools ?? [];
+  if (raw.length === 0) return [...DEFAULT_SAFE_TOOLS];
+  const mapped: string[] = [];
+  for (const name of raw) {
+    const trimmed = name.trim();
+    if (!trimmed) continue;
+    const dotName = trimmed.includes(".") ? trimmed : trimmed.replace(/_/g, ".");
+    const candidate = ALLOWED_TOOL_SET.has(trimmed) ? trimmed : ALLOWED_TOOL_SET.has(dotName) ? dotName : null;
+    if (candidate && !mapped.includes(candidate)) mapped.push(candidate);
+  }
+  if (!mapped.includes(SUBMITS)) mapped.push(SUBMITS);
+  return mapped.length > 0 ? mapped : [...DEFAULT_SAFE_TOOLS];
+}
+
 export interface WorkflowSubagentRosterProps {
   readonly bookId?: string;
+  /** 可选默认作用域筛选（P7：支持在套路页与书内工作台切换「全部 / 仅本书 / 全局」）。 */
+  readonly initialScope?: "all" | "book" | "global";
 }
 
 interface SubagentDraft {
@@ -33,9 +56,22 @@ interface SubagentDraft {
   readonly tools: readonly string[];
 }
 
-export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) {
+/** 只读详情弹窗展示的统一视图：内置模板 / 本书定制 / Runtime 全局共用一个结构。 */
+interface SubagentDetailView {
+  readonly title: string;
+  readonly sourceLabel: string;
+  readonly description: string;
+  readonly prompt: string;
+  readonly model?: string;
+  readonly tools: readonly string[];
+}
+
+export function WorkflowSubagentRoster({ bookId, initialScope = "all" }: WorkflowSubagentRosterProps) {
   const modelDatalistId = useId();
+  const [scope, setScope] = useState<"all" | "book" | "global">(initialScope);
   const [customList, setCustomList] = useState<readonly CustomSubagentConfig[]>([]);
+  const [ledgerViews, setLedgerViews] = useState<Readonly<Record<string, SubagentLedgerClientView>>>({});
+  const [drawerAgentId, setDrawerAgentId] = useState<string | null>(null);
   const [globalList, setGlobalList] = useState<readonly RuntimeGlobalSubagentItem[]>([]);
   const [runtimeModels, setRuntimeModels] = useState<readonly RuntimeModelOption[]>([]);
   const [loading, setLoading] = useState(false);
@@ -43,6 +79,38 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
   const [draft, setDraft] = useState<SubagentDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [cloningName, setCloningName] = useState<string | null>(null);
+  const [viewing, setViewing] = useState<SubagentDetailView | null>(null);
+
+  const viewBuiltin = (template: NovelSubagentTemplate) => {
+    setViewing({
+      title: template.nameZh,
+      sourceLabel: "内置模板",
+      description: template.description,
+      prompt: template.prompt,
+      ...(template.defaultModel ? { model: template.defaultModel } : {}),
+      tools: template.tools,
+    });
+  };
+  const viewCustom = (agent: CustomSubagentConfig) => {
+    setViewing({
+      title: agent.nameZh,
+      sourceLabel: "本书定制",
+      description: agent.description,
+      prompt: agent.prompt,
+      ...(agent.defaultModel ? { model: agent.defaultModel } : {}),
+      tools: agent.tools,
+    });
+  };
+  const viewGlobal = (agent: RuntimeGlobalSubagentItem) => {
+    setViewing({
+      title: agent.name,
+      sourceLabel: "Runtime 全局",
+      description: agent.description,
+      prompt: agent.prompt ?? "",
+      ...(agent.model ? { model: agent.model } : {}),
+      tools: agent.customTools ?? [],
+    });
+  };
 
   const loadCustom = useCallback(async () => {
     if (!bookId) {
@@ -53,8 +121,14 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
     try {
       const res = await fetch(`/api/books/${encodeURIComponent(bookId)}/subagents`);
       if (!res.ok) return;
-      const body = (await res.json()) as { custom?: readonly CustomSubagentConfig[] };
+      const body = (await res.json()) as {
+        custom?: readonly CustomSubagentConfig[];
+        views?: readonly SubagentLedgerClientView[];
+      };
       setCustomList(Array.isArray(body.custom) ? body.custom : []);
+      if (Array.isArray(body.views)) {
+        setLedgerViews(Object.fromEntries(body.views.map((v) => [v.id, v])));
+      }
     } catch {
       // 只读列表容错，不影响内置展示
     } finally {
@@ -122,6 +196,7 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
     setCloningName(agent.name);
     setError(null);
     try {
+      const preservedTools = preserveSafeToolsFromGlobal(agent);
       const res = await fetch(`/api/books/${encodeURIComponent(bookId)}/subagents`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -130,7 +205,7 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
           description: agent.description || "从 NarraFork 全局自定义子代理克隆导入",
           prompt: agent.prompt ?? "",
           defaultModel: agent.model ?? "",
-          tools: [...DEFAULT_SAFE_TOOLS],
+          tools: preservedTools,
         }),
       });
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -215,9 +290,33 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs text-muted-foreground">
-          工序可以委派给下面这些帮手。它们只读资料、把产物交给工作流，不会直接改正文或设定；需要你确认的工序仍会停下来等你。
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-md border border-border bg-muted/50 p-0.5 text-2xs" role="tablist" aria-label="子代理作用域筛选" data-testid="subagent-scope-switcher">
+            {(
+              [
+                ["all", "全部"],
+                ["book", "本书与出厂"],
+                ["global", "Runtime 全局"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={scope === key}
+                onClick={() => setScope(key)}
+                className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  scope === key ? "bg-card text-primary shadow-2xs" : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            按本书版本账本管理帮手；克隆全局子代理时自动保留白名单内的安全工具。
+          </p>
+        </div>
         {bookId ? (
           <Button type="button" size="xs" variant="outline" className="gap-1" onClick={startBlank} data-testid="create-custom-subagent">
             <Plus className="size-3.5" />
@@ -330,7 +429,7 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
         </div>
       ) : null}
 
-      {bookId && (customList.length > 0 || loading) ? (
+      {scope !== "global" && bookId && (customList.length > 0 || loading) ? (
         <div className="space-y-2" data-testid="custom-subagent-list">
           <div className="text-xs font-semibold text-foreground">本书定制子代理（{customList.length}）</div>
           <ul className="grid gap-2 sm:grid-cols-2">
@@ -343,6 +442,15 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
                     {agent.tools.includes(SUBMITS) ? <Badge variant="outline">交产物</Badge> : <Badge variant="secondary">只给建议</Badge>}
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => viewCustom(agent)}
+                      data-testid={`view-custom-subagent-${agent.id}`}
+                      aria-label={`查看 ${agent.nameZh}`}
+                      className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <Eye className="size-3.5" />
+                    </button>
                     <button type="button" onClick={() => startEditCustom(agent)} className="rounded px-1.5 py-0.5 text-2xs text-primary hover:bg-primary/10">编辑</button>
                     <button type="button" onClick={() => void removeCustom(agent.id)} aria-label={`删除 ${agent.nameZh}`} className="rounded p-1 text-muted-foreground hover:text-destructive">
                       <Trash2 className="size-3" />
@@ -364,7 +472,7 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
         </div>
       ) : null}
 
-      {globalList.length > 0 ? (
+      {scope !== "book" && globalList.length > 0 ? (
         <div className="space-y-2" data-testid="runtime-global-subagent-list">
           <div className="text-xs font-semibold text-foreground">NarraFork 全局自定义子代理（{globalList.length}）</div>
           <ul className="grid gap-2 sm:grid-cols-2">
@@ -376,18 +484,29 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
                     <span className="truncate text-sm font-medium">{agent.name}</span>
                     <Badge variant="secondary">Runtime全局</Badge>
                   </div>
-                  {bookId ? (
+                  <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
-                      disabled={cloningName === agent.name}
-                      onClick={() => void cloneGlobalToBook(agent)}
-                      data-testid={`clone-global-subagent-${agent.name}`}
-                      className="inline-flex shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      onClick={() => viewGlobal(agent)}
+                      data-testid={`view-global-subagent-${agent.name}`}
+                      aria-label={`查看 ${agent.name}`}
+                      className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
                     >
-                      <Download className="size-3" />
-                      克隆到本书工坊
+                      <Eye className="size-3.5" />
                     </button>
-                  ) : null}
+                    {bookId ? (
+                      <button
+                        type="button"
+                        disabled={cloningName === agent.name}
+                        onClick={() => void cloneGlobalToBook(agent)}
+                        data-testid={`clone-global-subagent-${agent.name}`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        <Download className="size-3" />
+                        克隆到本书工坊
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
                 <p className="text-xs text-muted-foreground">{agent.description || "NarraFork 全局自定义子代理"}</p>
                 {agent.model ? (
@@ -399,36 +518,133 @@ export function WorkflowSubagentRoster({ bookId }: WorkflowSubagentRosterProps) 
         </div>
       ) : null}
 
-      <ul className="grid gap-2 sm:grid-cols-2">
-        {NOVEL_SUBAGENT_ROSTER.map((template) => (
-          <li key={template.id} className="space-y-1.5 rounded-lg border bg-card p-3" data-testid={`workflow-subagent-${template.id}`}>
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <Bot className="size-4 shrink-0 text-primary" aria-hidden />
-                <span className="truncate text-sm font-medium">{template.nameZh}</span>
-                {template.tools.includes(SUBMITS) ? <Badge variant="outline">交产物</Badge> : <Badge variant="secondary">只给建议</Badge>}
+      {scope !== "global" ? (
+      <div className="space-y-2">
+        <div className="text-xs font-semibold text-foreground">内置写作帮手（{NOVEL_SUBAGENT_ROSTER.length}，可直接定制并留存版本）</div>
+      <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {NOVEL_SUBAGENT_ROSTER.map((template) => {
+          const view = ledgerViews[template.id];
+          const displayName = view?.current.nameZh ?? template.nameZh;
+          const displayDesc = view?.current.description ?? template.description;
+          const displayTools = view?.current.tools ?? template.tools;
+          return (
+          <li key={template.id} className="flex flex-col justify-between space-y-2 rounded-lg border bg-card p-3" data-testid={`workflow-subagent-${template.id}`}>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Bot className="size-4 shrink-0 text-primary" aria-hidden />
+                  <span className="truncate text-sm font-medium">{displayName}</span>
+                  {view?.customized ? (
+                    <Badge variant="default" className="h-4 px-1 text-2xs tabular-nums">v{view.head}</Badge>
+                  ) : null}
+                  {displayTools.includes(SUBMITS) ? <Badge variant="outline" className="h-4 px-1 text-2xs">交产物</Badge> : null}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => viewBuiltin(template)}
+                    data-testid={`view-subagent-${template.id}`}
+                    aria-label={`查看 ${displayName}`}
+                    className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                    title="查看提示词与工具"
+                  >
+                    <Eye className="size-3.5" />
+                  </button>
+                  {bookId ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setDrawerAgentId(template.id)}
+                        data-testid={`edit-subagent-${template.id}`}
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-2xs text-foreground hover:bg-muted"
+                      >
+                        <Pencil className="size-3" />
+                        定制
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => startCopyFromTemplate(template)}
+                        data-testid={`copy-subagent-${template.id}`}
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                        title="以此为模板新建独立帮手"
+                      >
+                        <CopyPlus className="size-3" />
+                        复制
+                      </button>
+                    </>
+                  ) : null}
+                </div>
               </div>
-              {bookId ? (
-                <button
-                  type="button"
-                  onClick={() => startCopyFromTemplate(template)}
-                  data-testid={`copy-subagent-${template.id}`}
-                  className="inline-flex shrink-0 items-center gap-1 rounded border border-border px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  <CopyPlus className="size-3" />
-                  复制新建
-                </button>
-              ) : null}
+              <p className="line-clamp-2 text-xs text-muted-foreground">{displayDesc}</p>
             </div>
-            <p className="text-xs text-muted-foreground">{template.description}</p>
-            <div className="flex flex-wrap gap-1" aria-label={`${template.nameZh}可用的工具`}>
-              {[...new Set(template.tools.map(toolDisplayName))].map((name) => (
+            <div className="flex flex-wrap gap-1" aria-label={`${displayName}可用的工具`}>
+              {[...new Set(displayTools.map(toolDisplayName))].slice(0, 5).map((name) => (
                 <span key={name} className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">{name}</span>
               ))}
+              {new Set(displayTools.map(toolDisplayName)).size > 5 ? (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">+{new Set(displayTools.map(toolDisplayName)).size - 5}</span>
+              ) : null}
             </div>
           </li>
-        ))}
+          );
+        })}
       </ul>
+      </div>
+      ) : null}
+
+      {bookId ? (
+        <SubagentSideDrawer
+          open={drawerAgentId !== null}
+          apiBase={`/api/books/${encodeURIComponent(bookId)}`}
+          agentId={drawerAgentId}
+          runtimeModels={runtimeModels}
+          onClose={() => setDrawerAgentId(null)}
+          onSaved={() => void loadCustom()}
+        />
+      ) : null}
+
+      <Dialog open={viewing !== null} onOpenChange={(open) => { if (!open) setViewing(null); }}>
+        <DialogContent className="sm:max-w-xl" data-testid="subagent-detail-dialog">
+          {viewing ? (
+            <>
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2 text-base">
+                  <Bot className="size-4 shrink-0 text-primary" aria-hidden />
+                  {viewing.title}
+                </DialogTitle>
+                <DialogDescription className="flex items-center gap-2 text-xs">
+                  <Badge variant="outline" className="text-2xs">{viewing.sourceLabel}</Badge>
+                  {viewing.model ? <span>预设模型：{viewing.model}</span> : null}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="max-h-[60vh] space-y-3 overflow-y-auto pr-1 text-xs">
+                {viewing.description ? (
+                  <div>
+                    <div className="text-2xs font-semibold text-muted-foreground">职责说明</div>
+                    <p className="mt-0.5 whitespace-pre-wrap">{viewing.description}</p>
+                  </div>
+                ) : null}
+                {viewing.prompt ? (
+                  <div>
+                    <div className="text-2xs font-semibold text-muted-foreground">专属提示词</div>
+                    <pre className="mt-0.5 whitespace-pre-wrap rounded-md border bg-muted/40 p-2 font-sans text-2xs leading-relaxed">{viewing.prompt}</pre>
+                  </div>
+                ) : null}
+                {viewing.tools.length > 0 ? (
+                  <div>
+                    <div className="text-2xs font-semibold text-muted-foreground">允许使用的工具</div>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {[...new Set(viewing.tools.map(toolDisplayName))].map((name) => (
+                        <span key={name} className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">{name}</span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            </>
+          ) : null}
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }

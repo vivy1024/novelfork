@@ -174,20 +174,24 @@ interface PendingInlineEdit {
 
 interface AIBubbleMenuProps {
   editor: Editor;
-  bookId: string;
+  bookId?: string;
   chapterNumber?: number;
+  disabled?: boolean;
   onSendToNarrator?: (message: string, request?: SelectionRequest) => Promise<void> | void;
   styleProfileSummary?: string;
 }
 
-function AIBubbleMenu({ editor, bookId, chapterNumber, onSendToNarrator, styleProfileSummary }: AIBubbleMenuProps) {
+function AIBubbleMenu({ editor, bookId, chapterNumber, disabled = false, onSendToNarrator, styleProfileSummary }: AIBubbleMenuProps) {
   const [loading, setLoading] = useState<AiAction | null>(null);
   const [pending, setPending] = useState<PendingInlineEdit | null>(null);
   const [pendingError, setPendingError] = useState<string | null>(null);
   const [handedOff, setHandedOff] = useState<AiAction | null>(null);
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
 
   /** 作者硬约束随叙述者指令注入；读取失败按未注入继续，结果显示处会说明。 */
   const loadCustomConstraints = useCallback(async (): Promise<readonly string[]> => {
+    if (!bookId) return [];
     try {
       return await fetchCustomConstraints(bookId);
     } catch {
@@ -225,7 +229,7 @@ function AIBubbleMenu({ editor, bookId, chapterNumber, onSendToNarrator, stylePr
         setPendingError("当前视图没有可用的叙述者，无法执行该操作。");
         return;
       }
-      if (!chapterNumber) {
+      if (!bookId || !chapterNumber) {
         setPendingError("当前章节缺少章号，无法生成可核对的候选。");
         return;
       }
@@ -260,7 +264,7 @@ function AIBubbleMenu({ editor, bookId, chapterNumber, onSendToNarrator, stylePr
   /** 把规则没动的语义项连同原文一起交给叙述者。 */
   const handOffManualFlags = useCallback(async () => {
     if (!pending || !onSendToNarrator) return;
-    if (!chapterNumber || editor.state.doc.textBetween(pending.from, pending.to, " ") !== pending.sourceText) {
+    if (!bookId || !chapterNumber || editor.state.doc.textBetween(pending.from, pending.to, " ") !== pending.sourceText) {
       setPendingError("选区原文已变化，请重新选择后生成候选。");
       return;
     }
@@ -272,7 +276,17 @@ function AIBubbleMenu({ editor, bookId, chapterNumber, onSendToNarrator, stylePr
   }, [pending, editor, bookId, onSendToNarrator, chapterNumber, styleProfileSummary, loadCustomConstraints]);
 
   return (
-    <BubbleMenu editor={editor} tippyOptions={{ duration: 100 }}>
+    <BubbleMenu
+      editor={editor}
+      tippyOptions={{ duration: 100 }}
+      shouldShow={({ editor: ed, view, element, state, from, to }) => {
+        if (disabledRef.current || !ed.isEditable) return false;
+        const isChildOfMenu = element.contains(document.activeElement);
+        const hasEditorFocus = view.hasFocus() || isChildOfMenu;
+        if (!hasEditorFocus || state.selection.empty) return false;
+        return state.doc.textBetween(from, to).length > 0;
+      }}
+    >
       <div className="max-w-sm rounded-lg border bg-card p-1.5 shadow-lg">
         {pending ? (
           <div className="space-y-1.5">
@@ -507,7 +521,6 @@ function paperStorageGet(key: string, fallback: number): number {
   try { const value = localStorage.getItem(key); const number = value === null ? fallback : Number(value); return Number.isFinite(number) && number >= 0 ? number : fallback; } catch { return fallback; }
 }
 function paperStorageSet(key: string, value: number) { try { localStorage.setItem(key, String(value)); } catch { /* 浏览器禁止持久化时仍可写作。 */ } }
-export function localWritingDate(date = new Date()): string { return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; }
 
 function countWords(text: string, language: LengthLanguage): number {
   return countChapterLength(text, resolveLengthCountingMode(language));
@@ -603,15 +616,6 @@ export function ChapterEditor({
   const [mobileWidth, setMobileWidth] = useState(() => paperStorageGet("novelfork:mobile-width", 0) === 1);
   const [reading, setReading] = useState(false);
   const [liveText, setLiveText] = useState(content);
-  const [writingDay, setWritingDay] = useState(localWritingDate);
-  const goalKey = `novelfork:writing-goal:${bookId ?? "local"}`;
-  const [dailyGoal, setDailyGoal] = useState(() => paperStorageGet(goalKey, 8000));
-  const [todayWritten, setTodayWritten] = useState(() => paperStorageGet(`novelfork:writing-count:${bookId ?? "local"}:${localWritingDate()}`, 0));
-  const bookIdRef = useRef(bookId); bookIdRef.current = bookId;
-  const previousLength = useRef(countWords(content, language));
-  useEffect(() => { setDailyGoal(paperStorageGet(goalKey, 8000)); }, [goalKey]);
-  useEffect(() => { setTodayWritten(paperStorageGet(`novelfork:writing-count:${bookId ?? "local"}:${writingDay}`, 0)); }, [bookId, writingDay]);
-  useEffect(() => { const timer = window.setInterval(() => setWritingDay(localWritingDate()), 30_000); return () => window.clearInterval(timer); }, []);
   const [searchMode, setSearchMode] = useState<"search" | "replace" | null>(null);
   const isExternalUpdate = useRef(false);
   const languageRef = useRef(language);
@@ -730,7 +734,7 @@ export function ChapterEditor({
         "aria-label": ariaLabel,
       },
     },
-    onUpdate: ({ editor: ed, transaction }) => {
+    onUpdate: ({ editor: ed }) => {
       if (isExternalUpdate.current || isLiveWrite) return;
 
       // Update word count and surface content changes immediately so the
@@ -738,11 +742,8 @@ export function ChapterEditor({
       // autosave debounce.
       const markdown = ed.storage.markdown.getMarkdown() as string;
       const length = countWords(markdown, languageRef.current);
-      setWordCount(length); setLiveText(ed.getText());
-      const day = localWritingDate();
-      const key = `novelfork:writing-count:${bookIdRef.current ?? "local"}:${day}`;
-      const total = paperStorageGet(key, 0) + (transaction.getMeta("paper-format") ? 0 : Math.max(0, length - previousLength.current));
-      paperStorageSet(key, total); setTodayWritten(total); setWritingDay(day); previousLength.current = length;
+      setWordCount(length);
+      setLiveText(ed.getText());
       onContentChange?.(markdown);
     },
   });
@@ -780,7 +781,7 @@ export function ChapterEditor({
       editor.commands.setContent(content || "");
       isExternalUpdate.current = false;
       setWordCount(countWords(content, language));
-      previousLength.current = countWords(content, language); setLiveText(editor.getText());
+      setLiveText(editor.getText());
     }
   }, [editor, content, language]);
 
@@ -788,7 +789,7 @@ export function ChapterEditor({
   useEffect(() => {
     if (editor) {
       setWordCount(countWords(content, language));
-      previousLength.current = countWords(content, language); setLiveText(editor.getText());
+      setLiveText(editor.getText());
     }
   }, [editor, content, language]);
 
@@ -1167,16 +1168,21 @@ export function ChapterEditor({
           </div>
         </div>
       ) : null}
-      {/* AI BubbleMenu — 选中文本后出现 */}
-      {!readonly && !reading && bookId && editor && (
+      {/* AI BubbleMenu — 选中文本后出现。
+          BubbleMenuView 构造时会调用 element.remove() 把自身 DOM 移出原父容器交给 tippy 托管，
+          必须用独立的稳定 div 包裹且保持挂载，通过 shouldShow 控制显隐，避免：
+          1) 前方条件条（零 Token 清理条 / 词频透镜）插入时 React 以被移走的节点做 insertBefore 锚点；
+          2) 切换阅读/只读模式卸载 BubbleMenu 时触发 removeChild NotFoundError。 */}
+      <div hidden aria-hidden="true">
         <AIBubbleMenu
           editor={editor}
           bookId={bookId}
           chapterNumber={chapterNumber}
+          disabled={!bookId || readonly || reading}
           onSendToNarrator={onSendToNarrator}
           styleProfileSummary={styleProfileSummary}
         />
-      )}
+      </div>
 
       {/* 叙述者送回的选区改写候选：作者在正文里对照后决定应用或放弃 */}
       {!readonly && selectionCandidate ? (
@@ -1313,16 +1319,26 @@ export function ChapterEditor({
         </div>
       ) : null}
 
-      {showPaperBar && <footer className="shrink-0 border-t border-border text-2xs text-muted-foreground">
-        <div className="flex flex-wrap items-center gap-3 px-4 py-2">
-          <span>{wordCount} {language === "en" ? "words" : "字"}</span><span aria-hidden="true">·</span>
-          <label className="flex items-center gap-1">今日目标 <input aria-label="今日目标字数" type="number" min={1} max={1000000} className="w-16 rounded border border-transparent bg-transparent px-1 text-foreground hover:border-border focus:border-primary focus:outline-none" value={dailyGoal} onChange={(event) => { const value = Number(event.target.value); if (Number.isInteger(value) && value > 0 && value <= 1000000) { setDailyGoal(value); paperStorageSet(goalKey, value); } }} /></label>
-          <span>已码 {todayWritten}</span>{todayWritten >= dailyGoal ? <span className="text-primary">今日已达标</span> : <span>还剩 {dailyGoal - todayWritten}</span>}
-        </div>
-        <div className="flex items-center gap-2 overflow-x-auto border-t border-border/50 px-4 py-1.5" aria-label="本章提及">
-          <span className="shrink-0">本章提及</span>{mentioned.length ? mentioned.map((entity) => <button type="button" key={entity.name} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/5 px-2 py-0.5 text-primary hover:bg-primary/10" onClick={() => locateMention(entity)}><Star className="size-2.5" strokeWidth={1.65} />{entity.entityType === "location" ? "地点" : entity.entityType === "faction" ? "势力" : "角色"} · {entity.name}</button>) : <span className="text-muted-foreground">暂无已登记的提及</span>}
-        </div>
-      </footer>}
+      {showPaperBar && (
+        <footer className="flex shrink-0 items-center gap-3 border-t border-border px-4 py-1.5 text-2xs text-muted-foreground">
+          <span className="shrink-0 tabular-nums">{wordCount} {language === "en" ? "words" : "字"}</span>
+          <span aria-hidden="true" className="shrink-0 text-border">|</span>
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto" aria-label="本章提及">
+            <span className="shrink-0">本章提及</span>
+            {mentioned.length ? mentioned.map((entity) => (
+              <button
+                type="button"
+                key={entity.name}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/5 px-2 py-0.5 text-primary hover:bg-primary/10"
+                onClick={() => locateMention(entity)}
+              >
+                <Star className="size-2.5" strokeWidth={1.65} />
+                {entity.entityType === "location" ? "地点" : entity.entityType === "faction" ? "势力" : "角色"} · {entity.name}
+              </button>
+            )) : <span className="text-muted-foreground">暂无已登记的提及</span>}
+          </div>
+        </footer>
+      )}
     </div>
   );
 }

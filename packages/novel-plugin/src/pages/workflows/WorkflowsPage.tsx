@@ -15,11 +15,19 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { WorkflowGraphRecipe } from "../../engine/workflows/workflow-graph.js";
-import { copyRecipe, uniqueRecipeId } from "../writing-workbench/workflow-canvas/workflow-canvas-model";
-import { bookApiBase, errorExplanation, jsonInit, workflowRequest, type BookDefaultWorkflowView, type Explanation } from "./workflow-api";
+import { blankRecipe, copyRecipe, uniqueRecipeId } from "../writing-workbench/workflow-canvas/workflow-canvas-model";
+import {
+  bookApiBase,
+  errorExplanation,
+  jsonInit,
+  workflowRequest,
+  type BookDefaultWorkflowView,
+  type Explanation,
+  type WorkflowRecipeLedgerClientView,
+} from "./workflow-api";
 import { isBuiltinRecipe, stepListOf } from "./workflow-step-list-model";
 import { WorkflowRunsPanel } from "./WorkflowRunsPanel";
-import { WorkflowStepListEditor } from "./WorkflowStepListEditor";
+import { WorkflowRecipeEditor } from "../writing-workbench/workflow-canvas/WorkflowRecipeEditor";
 import { WorkflowSubagentRoster } from "./WorkflowSubagentRoster";
 
 export interface WorkflowsPageBook {
@@ -87,6 +95,7 @@ function NoBook() {
 function RecipesTab({ bookId }: { bookId: string }) {
   const apiBase = bookApiBase(bookId);
   const [recipes, setRecipes] = useState<readonly WorkflowGraphRecipe[]>([]);
+  const [ledgers, setLedgers] = useState<Readonly<Record<string, WorkflowRecipeLedgerClientView>>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [defaultView, setDefaultView] = useState<BookDefaultWorkflowView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -99,11 +108,12 @@ function RecipesTab({ bookId }: { bookId: string }) {
     setError(null);
     try {
       const [list, current] = await Promise.all([
-        workflowRequest<{ recipes?: WorkflowGraphRecipe[] }>(`${apiBase}/workflow-recipes`),
+        workflowRequest<{ recipes?: WorkflowGraphRecipe[]; ledgers?: Record<string, WorkflowRecipeLedgerClientView> }>(`${apiBase}/workflow-recipes`),
         workflowRequest<BookDefaultWorkflowView>(`${apiBase}/workflow-default`),
       ]);
       const fetched = Array.isArray(list.recipes) ? list.recipes : [];
       setRecipes(fetched);
+      setLedgers(list.ledgers ?? {});
       setDefaultView(current);
       setSelectedId((prev) => (prev && fetched.some((recipe) => recipe.id === prev) ? prev : current.recipeId ?? fetched[0]?.id ?? null));
     } catch (cause) {
@@ -117,9 +127,11 @@ function RecipesTab({ bookId }: { bookId: string }) {
     void load();
   }, [load]);
 
-  const builtin = useMemo(() => recipes.filter(isBuiltinRecipe), [recipes]);
-  const mine = useMemo(() => recipes.filter((recipe) => !isBuiltinRecipe(recipe)), [recipes]);
+  const isBuiltinEntry = (recipe: WorkflowGraphRecipe) => ledgers[recipe.id]?.isBuiltin ?? isBuiltinRecipe(recipe);
+  const builtin = useMemo(() => recipes.filter((r) => isBuiltinEntry(r)), [recipes, ledgers]);
+  const mine = useMemo(() => recipes.filter((r) => !isBuiltinEntry(r)), [recipes, ledgers]);
   const selected = recipes.find((recipe) => recipe.id === selectedId) ?? null;
+  const selectedLedger = selected ? ledgers[selected.id] ?? null : null;
 
   const setDefault = async (recipeId: string | null) => {
     setBusy(true);
@@ -134,9 +146,15 @@ function RecipesTab({ bookId }: { bookId: string }) {
     }
   };
 
-  const handleCopy = (source: WorkflowGraphRecipe) => {
+  const handleCreate = (createMode: "blank" | "copy") => {
     const taken = new Set(recipes.map((recipe) => recipe.id));
-    const created = copyRecipe(source, uniqueRecipeId(`${source.id}-mine`, taken), `${source.name}（我的）`);
+    if (createMode === "copy" && selected) {
+      const created = copyRecipe(selected, uniqueRecipeId(`${selected.id}-mine`, taken), `${selected.name}（我的）`);
+      setRecipes((current) => [...current, created]);
+      setSelectedId(created.id);
+      return;
+    }
+    const created = blankRecipe(uniqueRecipeId("custom-workflow", taken), "新建自定义工作流");
     setRecipes((current) => [...current, created]);
     setSelectedId(created.id);
   };
@@ -195,24 +213,29 @@ function RecipesTab({ bookId }: { bookId: string }) {
       <div className="flex flex-wrap gap-4">
         <nav className="w-full max-w-60 space-y-3" aria-label="方案列表">
           <div className="space-y-1">
-            <h3 className="text-xs font-semibold text-muted-foreground">内置方案 <Badge variant="secondary">只读</Badge></h3>
+            <h3 className="text-xs font-semibold text-muted-foreground">出厂方案 <Badge variant="secondary">直改留版</Badge></h3>
             <ul className="space-y-1" data-testid="workflow-builtin-list">{builtin.map(recipeButton)}</ul>
           </div>
           <div className="space-y-1">
-            <h3 className="text-xs font-semibold text-muted-foreground">我的方案</h3>
-            {mine.length === 0 ? <p className="text-xs text-muted-foreground">还没有。选一个内置方案点「复制为我的方案」开始改。</p> : null}
+            <h3 className="text-xs font-semibold text-muted-foreground">本书自建</h3>
+            {mine.length === 0 ? <p className="text-xs text-muted-foreground">可直接编辑出厂方案，或点击「新建空白 / 复制为新方案」创建独立流程。</p> : null}
             <ul className="space-y-1" data-testid="workflow-mine-list">{mine.map(recipeButton)}</ul>
           </div>
         </nav>
-        {/* 宽屏下工序卡不必铺满：限制编辑区最大宽度，字段与按钮不被拉得过开 */}
-        <div className="min-w-0 max-w-4xl flex-1">
+        {/* 统一无限画布编辑器：套路页与书内写作台完全共享同一套编辑器 */}
+        <div className="min-w-0 flex-1">
           {selected ? (
-            <WorkflowStepListEditor
+            <WorkflowRecipeEditor
+              key={selected.id}
               recipe={selected}
+              ledger={selectedLedger}
               apiBase={apiBase}
-              onSaved={(saved) => {
-                setRecipes((current) => current.map((recipe) => (recipe.id === saved.id ? saved : recipe)));
-                // 默认方案转回草稿后，有效默认会失效：重读一次说明。
+              onSaved={(saved, nextLedger) => {
+                setRecipes((current) => {
+                  const exists = current.some((recipe) => recipe.id === saved.id);
+                  return exists ? current.map((recipe) => (recipe.id === saved.id ? saved : recipe)) : [...current, saved];
+                });
+                if (nextLedger) setLedgers((prev) => ({ ...prev, [saved.id]: nextLedger }));
                 if (defaultView?.storedRecipeId === saved.id) void load();
               }}
               onDeleted={(recipeId) => {
@@ -221,7 +244,13 @@ function RecipesTab({ bookId }: { bookId: string }) {
                 setDirty(false);
                 if (defaultView?.storedRecipeId === recipeId) void load();
               }}
-              onCopy={handleCopy}
+              onCreate={handleCreate}
+              onCopiedNewRecipe={(copied, nextLedger) => {
+                setRecipes((current) => [...current, copied]);
+                setLedgers((prev) => ({ ...prev, [copied.id]: nextLedger }));
+                setSelectedId(copied.id);
+              }}
+              onReload={() => void load()}
               onDirtyChange={setDirty}
             />
           ) : null}

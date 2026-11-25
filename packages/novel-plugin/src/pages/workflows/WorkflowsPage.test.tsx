@@ -68,92 +68,70 @@ function renderPage(defaultRecipeId: string | null = null, recipes: unknown[] = 
   return calls;
 }
 
-describe("工作流页：方案列表", () => {
-  it("内置方案只读（不能改名、没有保存按钮），自己的方案可编辑", async () => {
+describe("工作流页：方案列表（P4 统一无限画布）", () => {
+  it("出厂方案与自建方案共享同一套可编辑无限画布，默认展示悬浮配置面板与底部版本抽屉", async () => {
     renderPage();
     const builtinList = await screen.findByTestId("workflow-builtin-list");
     expect(within(builtinList).getAllByRole("button")).toHaveLength(builtin.length);
     expect(within(screen.getByTestId("workflow-mine-list")).getByText("我的快写流")).toBeTruthy();
 
-    // 默认选中第一个内置方案：只读
-    await waitFor(() => expect(screen.getByTestId("workflow-step-editor")).toBeTruthy());
-    expect(screen.getByText("内置 · 只读")).toBeTruthy();
-    expect(screen.queryByLabelText("方案名称")).toBeNull();
-    expect(screen.queryByRole("button", { name: /保存草稿/ })).toBeNull();
-    expect(screen.getByRole("button", { name: /复制为我的方案/ })).toBeTruthy();
+    // 默认选中第一个出厂方案：直接进入统一无限画布编辑器，不再只读割裂
+    await waitFor(() => expect(screen.getByTestId("workflow-recipe-editor")).toBeTruthy());
+    expect(screen.getByTestId("workflow-floating-inspector")).toBeTruthy();
+    expect(screen.getByLabelText("方案名称")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /复制为新方案/ })).toBeTruthy();
 
+    // 切到自建草稿方案：保留同一套画布编辑器，出现保存草稿按钮
     fireEvent.click(within(screen.getByTestId("workflow-mine-list")).getByRole("button"));
-    await waitFor(() => expect(screen.getByLabelText("方案名称")).toBeTruthy());
+    await waitFor(() => expect((screen.getByLabelText("方案名称") as HTMLInputElement).value).toBe("我的快写流"));
     expect(screen.getByRole("button", { name: /保存草稿/ })).toBeTruthy();
   });
 
-  it("复制内置方案：出现在「我的方案」里标为未保存", async () => {
+  it("复制方案：出现在「本书自建」里标为未保存修改", async () => {
     renderPage();
-    await screen.findByTestId("workflow-step-editor");
-    fireEvent.click(screen.getByRole("button", { name: /复制为我的方案/ }));
+    await screen.findByTestId("workflow-recipe-editor");
+    fireEvent.click(screen.getByRole("button", { name: /复制为新方案/ }));
     await waitFor(() => expect(within(screen.getByTestId("workflow-mine-list")).getByText(`${builtin[0]!.name}（我的）`)).toBeTruthy());
-    expect(screen.getByTestId("workflow-step-editor-dirty")).toBeTruthy();
+    expect(screen.getByTestId("workflow-recipe-dirty")).toBeTruthy();
   });
 
-  it("纵向步骤：按执行顺序列出工序，委派工序显示子代理中文名", async () => {
+  it("画布节点按方案渲染全部工序，新增工序可配置默认 narrator 把关人与帮手", async () => {
     renderPage();
-    const list = await screen.findByTestId("workflow-step-list");
-    const labels = within(list).getAllByText(/./, { selector: "[id$='-title']" }).map((node) => node.textContent);
-    expect(labels[0]).toBe("装配上下文与前置预检");
-    expect(labels.at(-1)).toBe("章后状态与账本结算");
-    expect(within(screen.getByTestId("workflow-step-step-draft")).getByDisplayValue("委派：执笔")).toBeTruthy();
-    // 「谁来做」下拉直接取名册：新增的帮手自动出现
-    const draftStep = screen.getByTestId("workflow-step-step-draft");
-    const options = within(draftStep).getAllByRole("option").map((option) => option.textContent);
-    for (const template of NOVEL_SUBAGENT_ROSTER) expect(options).toContain(`委派：${template.nameZh}`);
-    expect(options).toContain("大纲推演（推演后续几章的大纲，交你确认）");
+    await screen.findByTestId("workflow-recipe-editor");
+    for (const node of builtin[0]!.nodes) {
+      expect(screen.getByTestId(`workflow-node-${node.id}`)).toBeTruthy();
+    }
+    fireEvent.click(within(screen.getByTestId("workflow-mine-list")).getByRole("button"));
+    await waitFor(() => expect((screen.getByLabelText("方案名称") as HTMLInputElement).value).toBe("我的快写流"));
+    fireEvent.click(screen.getByRole("button", { name: "工序" }));
+    fireEvent.change(screen.getByLabelText("由谁执行"), { target: { value: "subagent" } });
+    const inspector = screen.getByTestId("workflow-floating-inspector");
+    const agentSelect = (await within(inspector).findByLabelText("子代理")) as HTMLSelectElement;
+    const options = Array.from(agentSelect.options).map((o) => o.textContent ?? "");
+    for (const template of NOVEL_SUBAGENT_ROSTER) {
+      expect(options.some((text) => text.includes(template.nameZh))).toBe(true);
+    }
   });
 });
 
 describe("工作流页：编辑与校验", () => {
-  it("改坏结构时用作者能懂的话列出问题，并禁用发布", async () => {
-    renderPage();
-    await screen.findByTestId("workflow-mine-list");
-    fireEvent.click(within(screen.getByTestId("workflow-mine-list")).getByRole("button"));
-    await waitFor(() => expect(screen.getByLabelText("方案名称")).toBeTruthy());
-    expect(screen.queryByTestId("workflow-step-editor-issues")).toBeNull();
-
-    // 审校工序的「需要确认」关掉后，它连出的打回线不再合法
-    const audit = screen.getByTestId("workflow-step-step-adversarial-audit");
-    fireEvent.click(within(audit).getByLabelText("做完要我确认"));
-    const issues = await screen.findByTestId("workflow-step-editor-issues");
-    expect(issues.textContent).toContain("不需要作者确认，不能连出打回线");
-    expect(issues.textContent).toContain("建议：");
-    expect((screen.getByRole("button", { name: /检查并发布/ }) as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it("上移工序后保存草稿：带上看到的版本号，并按新顺序重连", async () => {
+  it("改名并保存草稿：带上看到的版本号提交给后端", async () => {
     const calls = renderPage();
     await screen.findByTestId("workflow-mine-list");
     fireEvent.click(within(screen.getByTestId("workflow-mine-list")).getByRole("button"));
-    await waitFor(() => expect(screen.getByLabelText("方案名称")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "上移「生成镜头蓝图」" }));
+    await waitFor(() => expect((screen.getByLabelText("方案名称") as HTMLInputElement).value).toBe("我的快写流"));
+    const nameInput = screen.getByLabelText("方案名称") as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "我的快写流 v2" } });
+    fireEvent.blur(nameInput);
     fireEvent.click(screen.getByRole("button", { name: /保存草稿/ }));
     await waitFor(() => expect(calls.some((call) => call.method === "PUT" && call.url.includes("/workflow-recipes/mine"))).toBe(true));
     const saved = calls.find((call) => call.method === "PUT" && call.url.includes("/workflow-recipes/mine"))!.body as {
       expectedRevision: number;
-      recipe: { status: string; edges: Array<{ kind: string; source: string; target: string }> };
+      recipe: { status: string; name: string };
     };
     expect(saved.expectedRevision).toBe(2);
     expect(saved.recipe.status).toBe("draft");
-    expect(saved.recipe.edges.some((edge) => edge.kind === "next" && edge.source === "start" && edge.target === "step-blueprint")).toBe(true);
-  });
-
-  it("落盘工序的失败策略里没有「跳过」，并说明原因", async () => {
-    renderPage();
-    await screen.findByTestId("workflow-mine-list");
-    fireEvent.click(within(screen.getByTestId("workflow-mine-list")).getByRole("button"));
-    const settle = await screen.findByTestId("workflow-step-step-settlement");
-    const select = within(settle).getByLabelText(/失败时/) as HTMLSelectElement;
-    expect([...select.options].map((option) => option.textContent)).not.toContain("跳过继续");
-    expect(within(settle).getByText(/失败不能跳过/)).toBeTruthy();
-    const context = screen.getByTestId("workflow-step-step-context");
-    expect([...(within(context).getByLabelText(/失败时/) as HTMLSelectElement).options].map((o) => o.textContent)).toContain("跳过继续");
+    expect(saved.recipe.name).toBe("我的快写流 v2");
   });
 });
 

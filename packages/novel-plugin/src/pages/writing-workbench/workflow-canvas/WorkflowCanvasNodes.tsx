@@ -130,7 +130,7 @@ function JoinNodeView(props: NodeProps<WorkflowCanvasNode>) {
 }
 
 function StepNodeView(props: NodeProps<WorkflowCanvasNode>) {
-  const { node, issues, run, canReject } = props.data;
+  const { node, issues, run, canReject, agentLabel } = props.data;
   if (node.type !== "step") return null;
   const needsDecision = node.kind === "approval-gate" || node.requiresApproval === true;
   const dimmed = !node.enabled || run?.status === "bypassed" || run?.status === "skipped";
@@ -151,7 +151,7 @@ function StepNodeView(props: NodeProps<WorkflowCanvasNode>) {
       </div>
       <div className="flex flex-wrap items-center gap-1 px-2.5 pb-2 pt-1 text-2xs text-muted-foreground">
         <span>{STEP_KIND_LABEL[node.kind] ?? node.kind}</span>
-        {node.executionMode === "subagent" && node.agentId ? <span>· 子代理 {node.agentId}</span> : null}
+        {node.executionMode === "subagent" && node.agentId ? <span>· {agentLabel ?? node.agentId}</span> : null}
         {!node.enabled ? <span>· 已停用</span> : null}
         {node.outcomes?.length ? (
           <span className="flex flex-wrap gap-0.5">
@@ -217,7 +217,8 @@ function WorkflowEdgeView(props: EdgeProps<WorkflowCanvasEdge>) {
 
   const showParticles = !isDim && !hasIssue && (runState === "active" || runState === "taken" || isFocus);
   const particleDur = runState === "active" ? "1.35s" : "2.4s";
-  const label = isReject ? "打回" : edge?.outcome;
+  const targetLabel = props.data?.targetLabel;
+  const label = isReject ? (targetLabel ? `打回 → ${targetLabel}` : "打回") : edge?.outcome;
 
   return (
     <>

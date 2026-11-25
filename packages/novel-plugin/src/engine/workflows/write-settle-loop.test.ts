@@ -48,6 +48,10 @@ function run(recipe: NovelWorkflowRecipe) {
 
 function advanceToDraft(r: ReturnType<typeof run>) {
   r.apply({ type: "submit", stepId: "step-context" });
+  // 有演绎工序的方案要先把 scene-deduction 交掉才轮到蓝图。
+  if (r.state.steps.some((step) => step.stepId === "step-deduce" && step.enabled)) {
+    r.apply({ type: "submit", stepId: "step-deduce" });
+  }
   r.apply({ type: "submit", stepId: "step-blueprint" });
   expect(r.status("step-draft")).toBe("running");
 }

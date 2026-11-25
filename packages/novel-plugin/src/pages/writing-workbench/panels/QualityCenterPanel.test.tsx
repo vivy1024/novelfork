@@ -73,8 +73,13 @@ describe("QualityCenterPanel 质量中心（F2 收敛）", () => {
     expect(screen.queryByTestId("quality-center-style")).toBeNull();
   });
 
-  it("tab 具备 aria-selected 状态供无障碍与测试定位", () => {
+  it("tab 具备 aria-selected 状态且不落入 Button default 实心主色主题覆盖", () => {
     render(<QualityCenterPanel {...props} />);
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs).toHaveLength(3);
+    for (const tab of tabs) {
+      expect(tab.getAttribute("data-variant")).not.toBe("default");
+    }
     const trendTab = screen.getByRole("tab", { name: /趋势/ });
     expect(trendTab.getAttribute("aria-selected")).toBe("true");
     fireEvent.click(screen.getByRole("tab", { name: /指标/ }));

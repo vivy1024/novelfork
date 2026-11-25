@@ -68,22 +68,34 @@ describe("工作流方案工具（叙述者侧）", () => {
   it("用编辑指令从空白建一份草稿：标为叙述者所建，结构完整，给模型的结构里没有画布位置", async () => {
     const created = await manage({ action: "edit", name: "快写流", recipeId: "quick", ops: buildOps });
     expect(created.ok).toBe(true);
-    expect(created.summary).toContain("确认发布");
     expect(created.data!.recipe).toMatchObject({ id: "quick", status: "draft", revision: 1, createdBy: "narrator", issues: [] });
     expect(created.data!.recipe).not.toHaveProperty("layout");
 
-    const onDisk = JSON.parse(await readFile(join(testDir, WORKFLOW_RECIPES_RELATIVE_PATH), "utf8")) as Array<{ id: string }>;
-    expect(onDisk.map((recipe) => recipe.id)).toContain("quick");
+    const onDisk = JSON.parse(await readFile(join(testDir, "story", "workflows", "quick.json"), "utf8")) as { id: string; head: number };
+    expect(onDisk.id).toBe("quick");
+    expect(onDisk.head).toBe(1);
 
     const fetched = await manage({ action: "get", recipeId: "quick" });
     expect(fetched.data!.recipe.edges.filter((edge: { kind: string }) => edge.kind === "reject")).toHaveLength(1);
   });
 
-  it("已发布的方案不能直接改，要用 copyFrom 另建草稿", async () => {
-    const denied = await manage({ action: "edit", recipeId: "fanqie-xuanhuan-serial", ops: [{ op: "set_meta", patch: { name: "乱改" } }] });
-    expect(denied).toMatchObject({ ok: false, error: "recipe-published" });
-    expect(denied.summary).toContain("copyFrom");
+  it("P3 一等公民：叙述者可直接改内置方案自动出新版，也可回退到出厂版，也可 copyFrom 另建草稿", async () => {
+    const edited = await manage({
+      action: "edit",
+      recipeId: "fanqie-xuanhuan-serial",
+      note: "调整方案名",
+      ops: [{ op: "set_meta", patch: { name: "番茄玄幻·叙述者增强版" } }],
+    });
+    expect(edited.ok).toBe(true);
+    expect(edited.data!.rev).toBe(1);
+    expect(edited.data!.recipe).toMatchObject({ id: "fanqie-xuanhuan-serial", name: "番茄玄幻·叙述者增强版", status: "published" });
 
+    // 回退到 rev 0（出厂版）→ 生成 rev 2
+    const rolled = await manage({ action: "rollback", recipeId: "fanqie-xuanhuan-serial", targetRev: 0, note: "恢复出厂" });
+    expect(rolled.ok).toBe(true);
+    expect(rolled.data!.rev).toBe(2);
+
+    // copyFrom 另建草稿仍照常工作
     const copied = await manage({
       action: "edit",
       copyFrom: "fanqie-xuanhuan-serial",
@@ -91,9 +103,58 @@ describe("工作流方案工具（叙述者侧）", () => {
     });
     expect(copied.ok).toBe(true);
     expect(copied.data!.recipe).toMatchObject({ id: "fanqie-xuanhuan-serial-draft", status: "draft", createdBy: "narrator" });
-    // 改到一半断开了流程：草稿照存，结构问题如实返回，发布前要修好。
     expect(copied.data!.recipe.issues.map((issue: { code: string }) => issue.code)).toEqual(expect.arrayContaining(["step-dangling", "step-unreached"]));
     expect(copied.summary).toContain("结构问题");
+  });
+
+  it("P3 一等公民：target=agent 可列出、编辑出厂 nf-writer 出新版（必填 note）、diff 与回退", async () => {
+    const listRes = await manage({ target: "agent", action: "list" });
+    expect(listRes.ok).toBe(true);
+    expect((listRes.data!.agents as Array<{ id: string }>).some((a) => a.id === "nf-writer")).toBe(true);
+
+    // 叙述者修改帮手缺 note 被拒
+    const noNote = await manage({ target: "agent", action: "edit", agentId: "nf-writer", patch: { prompt: "新提示词" } });
+    expect(noNote).toMatchObject({ ok: false, error: "note-required" });
+
+    const editRes = await manage({
+      target: "agent",
+      action: "edit",
+      agentId: "nf-writer",
+      note: "强化短句与动作描写",
+      patch: { prompt: "每段不超过三句，情绪全落动作。" },
+    });
+    expect(editRes.ok).toBe(true);
+    expect(editRes.data!.rev).toBe(1);
+
+    const diffRes = await manage({ target: "agent", action: "diff", agentId: "nf-writer", fromRev: 0, toRev: 1 });
+    expect(diffRes.ok).toBe(true);
+    expect((diffRes.data!.diff as { promptChanged: boolean }).promptChanged).toBe(true);
+
+    const backRes = await manage({ target: "agent", action: "rollback", agentId: "nf-writer", targetRev: 0 });
+    expect(backRes.ok).toBe(true);
+    expect(backRes.data!.rev).toBe(2);
+  });
+
+  it("P3 一等公民：distill 从会话沉淀出可运行草稿，workflow.step 支持 pause/resume+stale 重核与 narrator 把关确认", async () => {
+    const distilled = await manage({ action: "distill", name: "日更沉淀流", note: "按刚才手工写章流程沉淀" });
+    expect(distilled.ok).toBe(true);
+    expect(distilled.data!.recipe.issues).toEqual([]);
+
+    // 启动运行并测试 pause → resume（带 resetFromStepId）
+    const started = await manage({ action: "start", recipeId: "fanqie-xuanhuan-serial", chapterNumber: 5 });
+    expect(started.ok).toBe(true);
+
+    const { executeWorkflowRunTool } = await import("./workflow-run-tools.js");
+    const stepCall = (input: Record<string, unknown>) =>
+      executeWorkflowRunTool("workflow_step", input, binding, { sessionId: "narrator-1" } as never);
+
+    const paused = await stepCall({ action: "pause", reason: "临时补全配角设定" });
+    expect(paused?.ok).toBe(true);
+    expect((paused?.data as { runStatus?: string })?.runStatus).toBe("paused");
+
+    const resumed = await stepCall({ action: "resume", resetFromStepId: "step-context", note: "已补配角设定，重核上下文" });
+    expect(resumed?.ok).toBe(true);
+    expect((resumed?.data as { runStatus?: string })?.runStatus).toBe("running");
   });
 
   it("一批指令里有一条不合法：整批不生效、不落盘，并指出第几条", async () => {
@@ -127,6 +188,81 @@ describe("工作流方案工具（叙述者侧）", () => {
   it("未知动作被拒并列出可用动作", async () => {
     const invalid = await manage({ action: "publish" });
     expect(invalid).toMatchObject({ ok: false, error: "invalid-action" });
-    expect(invalid.summary).toContain("list | get | edit | start");
+    expect(invalid.summary).toContain("list | get");
+  });
+
+  it("workflow.manage schema 与 pickStepFields 对齐：step 节点不声明 description，并暴露完整高级字段", async () => {
+    const { NOVEL_TOOL_SCHEMAS } = await import("../tool-schemas.js");
+    const opsSchema = (NOVEL_TOOL_SCHEMAS["workflow.manage"]!.properties as Record<string, any>).ops.items.properties;
+    const nodeProps = opsSchema.node.properties as Record<string, unknown>;
+    const patchProps = opsSchema.patch.properties as Record<string, unknown>;
+
+    expect(nodeProps).not.toHaveProperty("description");
+    for (const key of [
+      "kind",
+      "enabled",
+      "executionMode",
+      "agentId",
+      "agentRef",
+      "customPrompt",
+      "tools",
+      "skills",
+      "knowledgeScope",
+      "modelOverride",
+      "thinkingEffort",
+      "parallelSubagents",
+      "requiresApproval",
+      "approver",
+      "onFailure",
+      "outcomes",
+      "maxAutoReturns",
+      "artifactPort",
+    ]) {
+      expect(nodeProps, `add_node.node 应声明 ${key}`).toHaveProperty(key);
+      expect(patchProps, `update_node.patch 应声明 ${key}`).toHaveProperty(key);
+    }
+
+    // 用高级字段从零新建并发布，整批一次通过
+    const created = await manage({
+      action: "create",
+      name: "高级编排流",
+      recipeId: "advanced-flow",
+      status: "published",
+      ops: [
+        {
+          op: "add_node",
+          node: {
+            type: "step",
+            id: "draft",
+            label: "帮手执笔",
+            kind: "writer-generate",
+            executionMode: "subagent",
+            agentRef: { id: "nf-writer", pin: 0 },
+            customPrompt: "强冲突开篇，段短节奏快。",
+            skills: ["nf-write-chapter"],
+            thinkingEffort: "medium",
+            requiresApproval: true,
+            approver: "narrator",
+            onFailure: "retry",
+          },
+        },
+        {
+          op: "add_node",
+          node: {
+            type: "step",
+            id: "audit",
+            label: "三路并行审校",
+            kind: "adversarial-audit",
+            parallelSubagents: [{ name: "continuity", roleLabel: "连续性审校" }],
+            maxAutoReturns: 2,
+          },
+        },
+        { op: "connect", source: "start", target: "draft" },
+        { op: "connect", source: "draft", target: "audit" },
+        { op: "connect", source: "audit", target: "end" },
+      ],
+    });
+    expect(created.ok).toBe(true);
+    expect(created.data!.recipe).toMatchObject({ id: "advanced-flow", status: "published", issues: [] });
   });
 });

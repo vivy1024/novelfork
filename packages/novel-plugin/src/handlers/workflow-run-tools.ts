@@ -13,7 +13,8 @@ import { getStorageDatabase } from "@vivy1024/novelfork-core";
 import type { RuntimeToolResult, ToolExecutionContext } from "@vivy1024/novelfork-core/plugins";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
-import { rosterTemplatesForStep } from "../engine/agents/roster.js";
+import { delegableTemplatesForStep, isNovelSubagentTemplateId, subagentTemplateNameZh } from "../engine/agents/roster.js";
+import { readCustomSubagents } from "../engine/agents/custom-subagents.js";
 import {
   CHAPTERS_DIRECTORY,
   chapterRelativePath,
@@ -28,8 +29,15 @@ import type { ChapterLengthRule } from "./chapter-length-check.js";
 import { buildDelegatedStepBrief, buildWorkflowRunBrief } from "../engine/workflows/run-brief.js";
 import { checkWorkflowDraftFilePath } from "../engine/workflows/draft-write-scope.js";
 import {
+  approveWorkflowStep,
+  cancelWorkflowRun,
   getApprovedProse,
+  jumpWorkflowStep,
+  pauseWorkflowRun,
+  rejectWorkflowStep,
   reportWorkflowBlocker,
+  resumeWorkflowRun,
+  retryWorkflowStep,
   submitWorkflowStepOutput,
 } from "../engine/workflows/run-service.js";
 import {
@@ -52,6 +60,7 @@ export const WORKFLOW_RUN_TOOL_NAMES = [
 const CARD_RUN_STATUS: Record<WorkflowRunStatus, string> = {
   running: "running",
   awaiting_approval: "approval-pending",
+  paused: "paused",
   blocked: "failed",
   done: "completed",
   cancelled: "stopped",
@@ -214,11 +223,30 @@ export function toWorkflowToolView(storage: StorageDatabase, run: WorkflowRunRec
   };
 }
 
-/** 运行里当前进行中、且期望由该模板完成的工序。 */
+/**
+ * 运行里当前进行中、且期望由该模板完成的工序。
+ * 名册模板之外，工序显式指定了 agentId 的（本书定制帮手、Runtime 全局子代理）同样认得出，
+ * 由 delegableTemplatesForStep 统一收口（内置 general/explore/plan/review 不算委派模板）。
+ */
 export function delegatedStepIdsFor(run: WorkflowRunRecord, template: string): string[] {
   return runningSteps(run.state)
-    .filter((step) => rosterTemplatesForStep(step).includes(template))
+    .filter((step) => delegableTemplatesForStep(step).includes(template))
     .map((step) => step.stepId);
+}
+
+/** 委派简报的显示名：名册模板取名册 nameZh；本书定制帮手用工坊里的 nameZh，找不到回退模板 id。 */
+async function delegatedTemplateDisplayName(binding: TrustedRuntimeBookBinding, template: string): Promise<string | undefined> {
+  const rosterName = subagentTemplateNameZh(template);
+  if (rosterName) return rosterName;
+  if (!isNovelSubagentTemplateId(template)) {
+    try {
+      const custom = await readCustomSubagents(binding.root);
+      return custom.find((agent) => agent.id === template)?.nameZh;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 const CANDIDATE_TEXT_LIMIT = 60_000;
@@ -251,6 +279,7 @@ export function toDelegatedWorkflowView(
   template: string,
   allowedStepIds: readonly string[],
   targetChapterPath?: string,
+  displayName?: string,
 ): Record<string, unknown> {
   const steps = run.state.steps.filter((step) => allowedStepIds.includes(step.stepId));
   return {
@@ -260,6 +289,8 @@ export function toDelegatedWorkflowView(
     chapterNumber: run.chapterNumber,
     ...(targetChapterPath ? { targetChapterPath } : {}),
     template,
+    // 显示名：本书定制帮手带工坊 nameZh，名册模板与全局名回退为模板 id。
+    templateName: displayName ?? template,
     assignedSteps: steps.map((step) => ({
       stepId: step.stepId,
       label: step.label,
@@ -267,9 +298,13 @@ export function toDelegatedWorkflowView(
       ...(step.outcomes.length > 0 ? { outcomes: step.outcomes } : {}),
       ...(step.note ? { note: step.note } : {}),
     })),
-    brief: buildDelegatedStepBrief(run, template, allowedStepIds, targetChapterPath ? { targetChapterPath } : undefined),
+    brief: buildDelegatedStepBrief(run, template, allowedStepIds, {
+      ...(targetChapterPath ? { targetChapterPath } : {}),
+      ...(displayName ? { displayName } : {}),
+    }),
     upstream: {
       sceneSpec: candidateMaterial(getLatestApprovedCandidate(storage, run.id, "scene-spec")),
+      deduction: candidateMaterial(getLatestApprovedCandidate(storage, run.id, "scene-deduction")),
       prose: candidateMaterial(getLatestCandidateOfKind(storage, run.id, "prose")),
       audit: candidateMaterial(getLatestCandidateOfKind(storage, run.id, "audit")),
       // 并行审校（如精修一章）：每道审校工序各取最近一份，返修要逐份落实。
@@ -288,12 +323,13 @@ function fromStoreDelegated(
   fallback: WorkflowRunRecord,
   template: string,
   candidateId: string | undefined,
+  displayName?: string,
 ): RuntimeToolResult {
   if (!result.ok) {
     const { what, why, action } = result.explanation;
     return fail(result.code, `${what}。${why}。${action}。`, {
       explanation: result.explanation,
-      ...toDelegatedWorkflowView(storage, fallback, template, delegatedStepIdsFor(fallback, template)),
+      ...toDelegatedWorkflowView(storage, fallback, template, delegatedStepIdsFor(fallback, template), undefined, displayName),
     });
   }
   const next = result.data;
@@ -361,6 +397,9 @@ function nextStepSummary(run: WorkflowRunRecord): string {
   return `进行中的工序：${running.map((step) => `「${step.label}」`).join("、")}，按返回的 brief 继续。`;
 }
 
+const LEADER_CONTROL_ACTIONS = new Set(["pause", "resume", "cancel", "retry_step", "jump_to", "approve", "reject"]);
+const ALL_STEP_ACTIONS = new Set(["current", "submit", "blocker", ...LEADER_CONTROL_ACTIONS]);
+
 export async function executeWorkflowRunTool(
   toolName: string,
   input: Readonly<Record<string, unknown>>,
@@ -371,8 +410,11 @@ export async function executeWorkflowRunTool(
   if (wire !== "workflow_step") return null;
 
   const stepAction = typeof input.action === "string" ? input.action.trim().toLowerCase() : "current";
-  if (stepAction !== "current" && stepAction !== "submit" && stepAction !== "blocker") {
-    return fail("invalid-action", `未知的 workflow.step action：${String(input.action ?? "")}。支持 current | submit | blocker。`);
+  if (!ALL_STEP_ACTIONS.has(stepAction)) {
+    return fail(
+      "invalid-action",
+      `未知的 workflow.step action：${String(input.action ?? "")}。支持 current | submit | blocker | pause | resume | cancel | retry_step | jump_to | approve | reject。`,
+    );
   }
 
   const sessionId = resolveNarratorId(context);
@@ -380,12 +422,16 @@ export async function executeWorkflowRunTool(
     return fail("missing-session", "缺少宿主注入的会话标识，无法定位工作流运行。");
   }
   // 委派子代理（宿主按自己的记录解析，不来自模型输入）：运行属于它的领导者，
-  // 且它只能操作当前与自己模板对应的工序。
+  // 且它只能操作当前与自己模板对应的工序，不能执行领导者控制动作（pause/resume/cancel/jump_to/approve/reject）。
   const delegation = context.delegatedBy;
+  if (delegation && LEADER_CONTROL_ACTIONS.has(stepAction)) {
+    return fail("leader-only-action", `子代理不能执行 ${stepAction}，请汇报给领导者决定。`);
+  }
   const narratorId = delegation?.narratorId ?? sessionId;
   const storage = getStorageDatabase();
   const run = activeRunFor(storage, binding, narratorId);
   const allowedStepIds = delegation && run ? delegatedStepIdsFor(run, delegation.template) : undefined;
+  const displayName = delegation ? await delegatedTemplateDisplayName(binding, delegation.template) : undefined;
 
   if (stepAction === "current") {
     if (!run) {
@@ -398,7 +444,7 @@ export async function executeWorkflowRunTool(
         summary: allowedStepIds && allowedStepIds.length > 0
           ? `第 ${run.chapterNumber} 章 · 分给你的工序：${allowedStepIds.join("、")}`
           : `第 ${run.chapterNumber} 章 · 现在没有分给你的工序`,
-        data: toDelegatedWorkflowView(storage, run, delegation.template, allowedStepIds ?? [], targetChapterPath),
+        data: toDelegatedWorkflowView(storage, run, delegation.template, allowedStepIds ?? [], targetChapterPath, displayName),
       };
     }
     return {
@@ -409,8 +455,93 @@ export async function executeWorkflowRunTool(
   }
 
   if (!run) {
-    return fail("no-active-run", "当前没有进行中的创作工作流。工作流由作者在「写作 › 工作流」启动；没有运行时按作者的普通指令继续。");
+    return fail("no-active-run", "当前没有进行中的创作工作流。可以用 workflow_manage(action=\"start\") 启动，或按作者普通指令继续。");
   }
+
+  // 领导者控制动作：支持显式传 runRevision，也允许省略时使用当前 run.state.revision（减少机械摩擦）。
+  if (LEADER_CONTROL_ACTIONS.has(stepAction)) {
+    const expectedRevision = typeof input.runRevision === "number" && Number.isInteger(input.runRevision)
+      ? input.runRevision
+      : run.state.revision;
+    if (stepAction === "pause") {
+      const res = pauseWorkflowRun({
+        storage,
+        runId: run.id,
+        expectedRevision,
+        ...(typeof input.reason === "string" ? { reason: input.reason } : {}),
+      });
+      return fromStore(storage, res, () => "工作流已暂停：你现在可以自由修改设定、大纲或正文，完成后调用 workflow_step(action=\"resume\") 恢复。", run);
+    }
+    if (stepAction === "resume") {
+      const res = resumeWorkflowRun({
+        storage,
+        runId: run.id,
+        expectedRevision,
+        ...(typeof input.resetFromStepId === "string" && input.resetFromStepId.trim() ? { resetFromStepId: input.resetFromStepId.trim() } : {}),
+        ...(typeof input.note === "string" && input.note.trim() ? { note: input.note.trim() } : {}),
+      });
+      return fromStore(storage, res, (next) => `工作流已恢复：${nextStepSummary(next)}`, run);
+    }
+    if (stepAction === "cancel") {
+      const res = cancelWorkflowRun({ storage, runId: run.id, expectedRevision });
+      return fromStore(storage, res, () => "工作流已取消。", run);
+    }
+    if (stepAction === "retry_step") {
+      const stepId = typeof input.stepId === "string" && input.stepId.trim() ? input.stepId.trim() : undefined;
+      const res = retryWorkflowStep({ storage, runId: run.id, expectedRevision, ...(stepId ? { stepId } : {}) });
+      return fromStore(storage, res, (next) => `已重试受阻工序：${nextStepSummary(next)}`, run);
+    }
+    if (stepAction === "jump_to") {
+      const stepId = typeof input.stepId === "string" && input.stepId.trim() ? input.stepId.trim() : "";
+      if (!stepId) return fail("step-id-required", "jump_to 必须传入目标 stepId。");
+      const res = jumpWorkflowStep({
+        storage,
+        runId: run.id,
+        expectedRevision,
+        stepId,
+        ...(typeof input.note === "string" && input.note.trim() ? { note: input.note.trim() } : {}),
+      });
+      return fromStore(storage, res, (next) => `已跳转到工序「${stepId}」，旧下游产物已标为过期：${nextStepSummary(next)}`, run);
+    }
+    if (stepAction === "approve" || stepAction === "reject") {
+      const awaitingSteps = run.state.steps.filter((s) => s.status === "awaiting_approval");
+      const stepId = typeof input.stepId === "string" && input.stepId.trim()
+        ? input.stepId.trim()
+        : awaitingSteps.length === 1 ? awaitingSteps[0]!.stepId : "";
+      if (!stepId) return fail("step-id-required", `${stepAction} 需要指明待确认工序的 stepId。`);
+      const targetStep = run.state.steps.find((s) => s.stepId === stepId);
+      if (targetStep && targetStep.approver === "author") {
+        return fail(
+          "author-approval-required",
+          `工序「${targetStep.label}」配置了由作者本人把关（approver="author"），叙述者不能代为批准或打回。请用 AskUserQuestion 询问作者，或提示作者在工作流面板确认。`,
+        );
+      }
+      if (stepAction === "approve") {
+        const res = approveWorkflowStep({
+          storage,
+          runId: run.id,
+          expectedRevision,
+          stepId,
+          actor: "narrator",
+          ...(typeof input.note === "string" ? { note: input.note } : {}),
+        });
+        return fromStore(storage, res, (next) => `已确认放行「${targetStep?.label ?? stepId}」：${nextStepSummary(next)}`, run);
+      }
+      const note = typeof input.note === "string" && input.note.trim()
+        ? input.note.trim()
+        : typeof input.reason === "string" ? input.reason.trim() : "";
+      const res = rejectWorkflowStep({
+        storage,
+        runId: run.id,
+        expectedRevision,
+        stepId,
+        note,
+        actor: "narrator",
+      });
+      return fromStore(storage, res, (next) => `已打回「${targetStep?.label ?? stepId}」重做：${nextStepSummary(next)}`, run);
+    }
+  }
+
   const runRevision = typeof input.runRevision === "number" ? input.runRevision : Number.NaN;
   if (!Number.isInteger(runRevision)) {
     return fail("run-revision-required", "必须传入 runRevision（取自工序简报或 workflow_step action=current）。", toWorkflowToolView(storage, run));
@@ -447,7 +578,7 @@ export async function executeWorkflowRunTool(
       ...(allowedStepIds ? { allowedStepIds } : {}),
       capture,
     });
-    if (delegation) return fromStoreDelegated(storage, result, run, delegation.template, capture.candidateId);
+    if (delegation) return fromStoreDelegated(storage, result, run, delegation.template, capture.candidateId, displayName);
     const view = fromStore(storage, result, nextStepSummary, run);
     return result.ok && capture.candidateId
       ? { ...view, data: { ...(view.data as Record<string, unknown>), candidateId: capture.candidateId } }
@@ -471,7 +602,7 @@ export async function executeWorkflowRunTool(
         action: blockerAction,
       },
     });
-    return fromStoreDelegated(storage, result, run, delegation.template, undefined);
+    return fromStoreDelegated(storage, result, run, delegation.template, undefined, displayName);
   }
 
   const result = reportWorkflowBlocker({

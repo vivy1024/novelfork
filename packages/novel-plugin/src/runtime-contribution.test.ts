@@ -125,6 +125,7 @@ const chapterSceneSpec = {
   chapter: 2,
   title: "守卫测试",
   wordTarget: 3000,
+  protagonistGoal: "主角要通过写作守卫的验证",
   scenes: [{
     characters: ["主角"],
     location: "测试地点",

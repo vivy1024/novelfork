@@ -32,7 +32,7 @@ export interface InlineWorkflowRunBarProps {
   readonly showLauncherWhenIdle?: boolean;
 }
 
-type RunStatus = "running" | "awaiting_approval" | "blocked" | "done" | "cancelled";
+type RunStatus = "running" | "awaiting_approval" | "paused" | "blocked" | "done" | "cancelled";
 type StepStatus = "pending" | "running" | "awaiting_approval" | "done" | "skipped" | "bypassed" | "failed";
 
 interface Explanation {
@@ -84,12 +84,13 @@ interface RunDetailView {
   readonly candidates: readonly CandidateView[];
 }
 
-const ACTIVE_STATUSES: readonly RunStatus[] = ["running", "awaiting_approval", "blocked"];
+const ACTIVE_STATUSES: readonly RunStatus[] = ["running", "awaiting_approval", "paused", "blocked"];
 const POLL_INTERVAL_MS = 3000;
 
 const RUN_STATUS_BADGE: Record<RunStatus, { label: string; cls: string }> = {
   running: { label: "执行中", cls: "border-primary/40 bg-primary/10 text-primary" },
-  awaiting_approval: { label: "待你确认", cls: "border-warning/50 bg-warning/12 text-warning" },
+  awaiting_approval: { label: "待确认", cls: "border-warning/50 bg-warning/12 text-warning" },
+  paused: { label: "已暂停", cls: "border-info/50 bg-info/10 text-info" },
   blocked: { label: "工序受阻", cls: "border-destructive/45 bg-destructive/10 text-destructive" },
   done: { label: "已完成", cls: "border-success/40 bg-success/10 text-success" },
   cancelled: { label: "已取消", cls: "border-border bg-muted text-muted-foreground" },

@@ -1,4 +1,7 @@
-/** 工作流页用到的接口：方案、本书默认、运行。错误统一带作者能看懂的三段说明（服务端给什么就显示什么）。 */
+/** 工作流页用到的接口：方案版本账本、子代理版本账本、本书默认、运行。错误统一带三段说明。 */
+
+import type { WorkflowGraphRecipe } from "../../engine/workflows/workflow-graph.js";
+import type { SubagentDefinitionBody } from "../../engine/agents/subagent-ledger.js";
 
 export interface Explanation {
   readonly what: string;
@@ -44,4 +47,38 @@ export interface BookDefaultWorkflowView {
   readonly recipeId: string | null;
   readonly recipeName: string | null;
   readonly notice?: Explanation;
+}
+
+export interface LedgerVersionSummary {
+  readonly rev: number;
+  readonly parentRev: number | null;
+  readonly label?: string;
+  readonly createdAt: string;
+  readonly createdBy: "builtin" | "author" | "narrator";
+  readonly narratorId?: string;
+  readonly note: string;
+  readonly sealed: boolean;
+  readonly basedOnBuiltinHash?: string;
+}
+
+export interface WorkflowRecipeLedgerClientView {
+  readonly id: string;
+  readonly isBuiltin: boolean;
+  readonly customized: boolean;
+  readonly head: number;
+  readonly ledgerRevision: number;
+  readonly current: WorkflowGraphRecipe;
+  readonly versions: readonly LedgerVersionSummary[];
+  readonly builtinUpdated: boolean;
+}
+
+export interface SubagentLedgerClientView {
+  readonly id: string;
+  readonly isBuiltin: boolean;
+  readonly customized: boolean;
+  readonly head: number;
+  readonly ledgerRevision: number;
+  readonly current: SubagentDefinitionBody;
+  readonly versions: readonly LedgerVersionSummary[];
+  readonly builtinUpdated: boolean;
 }

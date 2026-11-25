@@ -34,11 +34,13 @@ export interface WorkflowTimelinePanelProps {
   narratorId?: string;
   /** 启动后给叙述者发一句开工提示（工序简报本身由系统注入，不走这里）。 */
   onSendToNarrator?: (message: string) => Promise<void> | void;
+  /** 作为 BookWorkflowStudio 的「运行工作日志」标签页嵌入时，隐藏重复的画布编辑器与冗余引导，保持界面清爽。 */
+  hideEmbeddedEditor?: boolean;
 }
 
 // ─── 接口数据形状（与 routes/workflow-runs.ts 的序列化一致） ─────────────────
 
-type RunStatus = "running" | "awaiting_approval" | "blocked" | "done" | "cancelled";
+type RunStatus = "running" | "awaiting_approval" | "paused" | "blocked" | "done" | "cancelled";
 type StepStatus = "pending" | "running" | "awaiting_approval" | "done" | "skipped" | "bypassed" | "failed";
 
 interface Explanation {
@@ -107,6 +109,10 @@ interface RunDetailView {
 
 const EVENT_TYPE_LABEL: Record<string, string> = {
   run_started: "启动运行",
+  run_paused: "暂停运行",
+  run_resumed: "恢复运行",
+  candidates_marked_stale: "旧候选标过期",
+  step_jumped: "跳转工序",
   step_started: "开始工序",
   step_submitted: "提交产物",
   step_approved: "批准放行",
@@ -134,7 +140,8 @@ const ACTIVE_STATUSES: readonly RunStatus[] = ["running", "awaiting_approval", "
 
 const RUN_STATUS_LABEL: Record<RunStatus, string> = {
   running: "执行中",
-  awaiting_approval: "等待你确认",
+  awaiting_approval: "待确认",
+  paused: "已暂停",
   blocked: "受阻",
   done: "已完成",
   cancelled: "已取消",
@@ -339,8 +346,10 @@ export function WorkflowTimelinePanel({
   currentChapter = 1,
   narratorId,
   onSendToNarrator,
+  hideEmbeddedEditor = false,
 }: WorkflowTimelinePanelProps) {
   const [recipes, setRecipes] = useState<readonly NovelWorkflowRecipe[]>([]);
+  const [builtinIds, setBuiltinIds] = useState<ReadonlySet<string>>(new Set());
   const [activeRecipeId, setActiveRecipeId] = useState("");
   const [bookDefaultId, setBookDefaultId] = useState<string | null>(null);
   const [chapterInput, setChapterInput] = useState(String(currentChapter));
@@ -380,9 +389,18 @@ export function WorkflowTimelinePanel({
     try {
       const res = await fetch(`${base}/workflow-recipes`, { signal });
       if (!res.ok) throw new Error(`加载工作流配置失败: HTTP ${res.status}`);
-      const data = (await res.json()) as { recipes?: readonly NovelWorkflowRecipe[] };
+      const data = (await res.json()) as {
+        recipes?: readonly NovelWorkflowRecipe[];
+        ledgers?: Readonly<Record<string, { isBuiltin?: boolean }>>;
+      };
       if (signal?.aborted) return;
       const fetched = Array.isArray(data.recipes) ? data.recipes : [];
+      const nextBuiltinIds = new Set<string>(
+        Object.entries(data.ledgers ?? {})
+          .filter(([, v]) => v?.isBuiltin)
+          .map(([id]) => id),
+      );
+      setBuiltinIds(nextBuiltinIds);
       // 本书默认工作流：没有手动选过时默认选它（可在下拉框里临时换）。读不到就按列表第一个。
       const defaultId = await fetch(`${base}/workflow-default`, { signal })
         .then((r) => (r.ok ? r.json() : null))
@@ -449,8 +467,9 @@ export function WorkflowTimelinePanel({
   const runIsActive = Boolean(activeRunId);
   const chapterNumber = Number(chapterInput);
   const chapterValid = Number.isInteger(chapterNumber) && chapterNumber >= 1;
-  // 只有已发布的方案能运行（发布时已保证结构完整）；第 0 版是还没保存的新方案。
-  const canRunSelected = selectedRecipe?.status === "published" && selectedRecipe.revision > 0;
+  // 出厂方案在账本里未改时 revision 为 0，同样已发布可直接运行；仅本地新建未保存草稿（非内置且 revision=0）不能运行。
+  const isUnsavedDraft = (r: NovelWorkflowRecipe | undefined) => Boolean(r && r.revision === 0 && !builtinIds.has(r.id));
+  const canRunSelected = selectedRecipe?.status === "published" && !isUnsavedDraft(selectedRecipe);
 
   // 运行叠加：本次运行所用方案的快照结构 + 各工序状态。
   const runGraph = detail?.graph;
@@ -606,7 +625,7 @@ export function WorkflowTimelinePanel({
             ) : (
               recipes.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {r.name} ({stepNodes(r).filter((s) => s.enabled).length} 道工序){r.id === bookDefaultId ? " · 本书默认" : ""}{r.status === "draft" ? " · 草稿" : ""}{r.revision === 0 ? " · 未保存" : ""}
+                  {r.name} ({stepNodes(r).filter((s) => s.enabled).length} 道工序){r.id === bookDefaultId ? " · 本书默认" : ""}{r.status === "draft" ? " · 草稿" : ""}{isUnsavedDraft(r) ? " · 未保存" : ""}
                 </option>
               ))
             )}
@@ -633,14 +652,15 @@ export function WorkflowTimelinePanel({
           >
             <RefreshCw className={`size-3.5 ${isLoading ? "animate-spin" : ""}`} />
           </button>
+          {!hideEmbeddedEditor ? (
           <button
             type="button"
             onClick={() => void handleEnsureTeam()}
-            disabled={busy || isLoading || !selectedRecipe || editorDirty || (selectedRecipe?.revision ?? 0) === 0}
+            disabled={busy || isLoading || !selectedRecipe || editorDirty || isUnsavedDraft(selectedRecipe)}
             title={
               editorDirty
                 ? "画布上有未保存的修改，先保存或放弃再组建"
-                : (selectedRecipe && (selectedRecipe.revision ?? 0) === 0)
+                : isUnsavedDraft(selectedRecipe)
                   ? "方案还没保存（第 0 版），先保存再组建团队"
                   : "为当前方案准备负责委派工序的工人"
             }
@@ -650,6 +670,7 @@ export function WorkflowTimelinePanel({
             <Users className="size-3.5" />
             组建工人团队
           </button>
+          ) : null}
           <button
             type="button"
             onClick={() => void handleStart()}
@@ -663,7 +684,7 @@ export function WorkflowTimelinePanel({
         </div>
       </div>
 
-      {teamPlugin.status === "inactive" || teamPlugin.status === "installing" ? (
+      {!hideEmbeddedEditor && (teamPlugin.status === "inactive" || teamPlugin.status === "installing") ? (
         <div className="flex items-center gap-3 rounded-lg border border-info/60 bg-info/10 p-3 text-xs text-info" data-testid="workflow-team-plugin-banner">
           <Users className="size-4 shrink-0" />
           <span className="flex-1">
@@ -885,7 +906,7 @@ export function WorkflowTimelinePanel({
         </section>
       ) : null}
 
-      {selectedRecipe && !runIsActive ? (
+      {!hideEmbeddedEditor && selectedRecipe && !runIsActive ? (
         <section className="space-y-2">
           <button
             type="button"
@@ -912,14 +933,22 @@ export function WorkflowTimelinePanel({
       ) : null}
 
       {recent.length > 0 ? (
-        <section className="space-y-1" data-testid="workflow-recent-runs">
+        <section className="space-y-1.5" data-testid="workflow-recent-runs">
           <div className="text-xs font-semibold text-muted-foreground">最近的运行</div>
           {recent.map((run) => (
-            <div key={run.id} className="flex items-center justify-between rounded border px-2 py-1 text-xs">
+            <div key={run.id} className="flex items-center justify-between rounded-lg border bg-card px-3 py-2 text-xs">
               <span>第 {run.chapterNumber} 章 · {run.recipeName}</span>
               <span className="text-muted-foreground">{RUN_STATUS_LABEL[run.status]}</span>
             </div>
           ))}
+        </section>
+      ) : hideEmbeddedEditor && !runIsActive ? (
+        <section className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed bg-card/50 py-14 text-center">
+          <Workflow className="size-8 text-muted-foreground/40" />
+          <p className="text-sm font-medium text-foreground">当前没有运行中的工作流</p>
+          <p className="max-w-sm text-xs text-muted-foreground">
+            选好上方方案与章号后点击「启动工作流」，或直接在写作对话里让叙述者按流程开写；启动后这里会实时展示工序进度、产物审阅与执行日志。
+          </p>
         </section>
       ) : null}
     </div>

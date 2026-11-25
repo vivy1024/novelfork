@@ -100,16 +100,16 @@ describe("工作流工具（叙述者侧）", () => {
       runRevision: 0,
       status: "running",
       currentStepId: "step-context",
-      totalStepCount: 5,
+      totalStepCount: 6,
     });
-    expect(String(first.data!.brief)).toContain("当前工序（共 5 道）");
+    expect(String(first.data!.brief)).toContain("当前工序（共 6 道）");
     expect(String(first.data!.brief)).toContain("▶ 工序 1：装配上下文与前置预检");
 
     const submitted = await submit({ runRevision: 0, kind: "other", payload: { summary: "上下文就绪" } });
     expect(submitted.ok).toBe(true);
-    expect(submitted.summary).toContain("生成镜头蓝图");
-    expect(submitted.data).toMatchObject({ runRevision: 1, currentStepId: "step-blueprint" });
-    expect(String(submitted.data!.brief)).toContain('kind="scene-spec"');
+    expect(submitted.summary).toContain("前提演绎与戏源判定");
+    expect(submitted.data).toMatchObject({ runRevision: 1, currentStepId: "step-deduce" });
+    expect(String(submitted.data!.brief)).toContain('kind="scene-deduction"');
   });
 
   it("版本过期时拒绝并附上最新视图，模型可据此重新对齐", async () => {
@@ -166,15 +166,28 @@ describe("工作流工具（内置子代理侧）", () => {
     chapter: 3,
     title: "第三章",
     wordTarget: 2000,
+    protagonistGoal: "林舟要保住这批货",
     scenes: [{ characters: ["林舟"], location: "旧码头", conflict: "交货被截", mood: "紧", outcome: "货丢了", hooks_used: [], hooks_planted: [] }],
     constraints: [],
+  };
+
+  const deduction = {
+    premiseRef: "林舟的货只认暗号不认人",
+    causalChains: [{ premise: "截货者拿到了暗号", consequence: "林舟必须当场辨认", sceneIdea: "暗号对不上即翻脸" }],
+    variants: [
+      { sceneGoal: "交货", skeleton: "premise-derived", premiseTrace: "暗号机制决定这戏只能这么打", rejected: false },
+      { sceneGoal: "绕路", skeleton: "borrowed", borrowedFrom: "常规逃避桥段", premiseTrace: "无关", rejected: true, rejectReason: "可预判" },
+    ],
+    survivorPick: "保住暗号对峙：机制在场",
   };
 
   async function toDraft() {
     let run = await startRun();
     await submit({ runRevision: run.state.revision, kind: "other", payload: { summary: "ok" } });
     const step1 = await current();
-    await submit({ runRevision: step1.data!.runRevision, kind: "scene-spec", payload: { sceneSpec } });
+    await submit({ runRevision: step1.data!.runRevision, kind: "scene-deduction", payload: { deduction } });
+    const step2 = await current();
+    await submit({ runRevision: step2.data!.runRevision, kind: "scene-spec", payload: { sceneSpec } });
     run = (await import("../engine/workflows/run-store.js")).getActiveWorkflowRunForNarrator(storage, "narrator-1")!;
     expect(run.state.currentStepId).toBe("step-draft");
     return run;

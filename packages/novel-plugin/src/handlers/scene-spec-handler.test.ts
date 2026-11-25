@@ -8,6 +8,7 @@ const spec = (chapter: number, title: string, beatBudget: unknown) => ({
   chapter,
   title,
   wordTarget: 3000,
+  protagonistGoal: "林舟要查清账本去向并保住线索",
   beatBudget,
   scenes: [{
     characters: ["林舟"],
@@ -183,6 +184,7 @@ describe("scene.spec deterministic contract", () => {
           chapter: 6,
           title: "当堂核账",
           wordTarget: 3000,
+          protagonistGoal: "林舟要当众坐实刘管事贪墨以保住自己",
           engineRole: "payoff",
           contractCheck: { agencyOwner: "林舟", payoffOwner: "林舟" },
           scenes: [
@@ -215,8 +217,9 @@ describe("scene.spec deterministic contract", () => {
         { action: "林舟亮出朱砂暗记", reactions: "刘管事脸色惨白失手打翻茶盏；执事长老眼神转冷下令封账" },
       ]);
       expect(s0.forbid).toEqual(["严禁提前暴露黑市买家真名"]);
-      expect(highDensityRes.data.sceneSpec.constraints).toContain("【作者指定信息增量锚点】灵田年折旧率上限 12%");
-      expect(highDensityRes.data.sceneSpec.constraints).toContain("【场景1禁区】严禁提前暴露黑市买家真名");
+      expect(highDensityRes.data.sceneSpec.gateConstraints).toContain("【作者指定信息增量锚点】灵田年折旧率上限 12%");
+      expect(highDensityRes.data.sceneSpec.gateConstraints).toContain("【场景1禁区】严禁提前暴露黑市买家真名");
+      expect(highDensityRes.data.sceneSpec.constraints).toHaveLength(0); // 验收项与意图约束分流
       // 已有 microBeats / infoPayloads 时不再弹低密度提示
       expect(highDensityRes.summary).not.toContain("密度提示：");
       // 作者显式勾选的机制卡即使处于 needs-review 也优先置顶召回
@@ -249,6 +252,7 @@ describe("scene.spec deterministic contract", () => {
         chapter: 7,
         title: "火焚旧账",
         wordTarget: 3000,
+        protagonistGoal: "林舟要抢在证据焚毁前保住折旧底册",
         scenes: [
           {
             characters: ["林舟", "刘管事"],
@@ -263,6 +267,8 @@ describe("scene.spec deterministic contract", () => {
             expectationGap: { expectation: "趁夜悄然抄完账目脱身", reality: "刘管事早已在库内点火并反锁库门" },
             entryPoint: "跳过翻墙进院过场，直接从火苗舔上账册封皮的瞬间切入",
             infoMode: "irony",
+            readerEffect: "读者看见主角被迫公开亮出底牌",
+            premiseFit: { source: "premise", trace: "折旧规则逼主角保住底册" },
             microBeats: ["火起封门", "抢出半页封皮", "破窗脱身"],
           },
         ],
@@ -289,6 +295,7 @@ describe("scene.spec deterministic contract", () => {
         chapter: 8,
         title: "买刀",
         wordTarget: 3000,
+        protagonistGoal: "林舟要挑一把趁手的柴刀",
         scenes: [
           {
             characters: ["林舟", "铁匠"],
@@ -308,12 +315,53 @@ describe("scene.spec deterministic contract", () => {
     });
     expect(flat.ok).toBe(true);
     if (!flat.ok) return;
-    expect(flat.data.craftFindings?.map((f) => f.code)).toEqual([
-      "non-event-value-turn",
-      "flat-expectation-gap",
-    ]);
+    const codes = flat.data.craftFindings?.map((f) => f.code) ?? [];
+    expect(codes).toContain("non-event-value-turn");
+    expect(codes).toContain("flat-expectation-gap");
+    // 单场不算「多数借骨」，但没写读者感受目标要提醒
+    expect(codes).toContain("missing-reader-effect");
     expect(flat.summary).toContain("非事件场");
     expect(flat.summary).toContain("鸿沟");
+  });
+
+  it("protagonistGoal 缺省被拒；premiseFit borrowed 缺来源被丢弃；验收项进 gateConstraints 而非 constraints", async () => {
+    // 缺 protagonistGoal → scene-spec-invalid
+    const noGoal = await handleSceneSpec({
+      bookId: "book-1",
+      chapterNumber: 9,
+      userDirectives: "林舟去账房",
+      skipContextGate: true,
+      sceneSpec: { ...spec(9, "账房", []), protagonistGoal: "" },
+    });
+    expect(noGoal.ok).toBe(false);
+    if (!noGoal.ok) expect(noGoal.summary).toContain("protagonistGoal");
+
+    // premiseFit borrowed 不写来源 → 标注丢弃并触发戏源告警；验收项进 gateConstraints
+    const res = await handleSceneSpec({
+      bookId: "book-1",
+      chapterNumber: 9,
+      userDirectives: "林舟去账房核对折旧账",
+      skipContextGate: true,
+      infoAnchors: ["折旧率上限"],
+      sceneSpec: {
+        ...spec(9, "账房", []),
+        scenes: [
+          { ...spec(9, "账房", []).scenes[0]!, premiseFit: { source: "borrowed", trace: "借侦探小说查账桥段" }, readerEffect: "读者看清主角在账房里找什么" },
+          { ...spec(9, "账房", []).scenes[0]!, premiseFit: { source: "premise", trace: "折旧规则逼主角对账" }, readerEffect: "读者看见规则压人" },
+        ],
+      },
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const scenes = res.data.sceneSpec.scenes;
+    expect(scenes[0]!.premiseFit).toBeUndefined(); // borrowed 缺 borrowedFrom → 丢弃
+    expect(scenes[1]!.premiseFit?.source).toBe("premise");
+    expect(res.data.sceneSpec.gateConstraints).toContain("【作者指定信息增量锚点】折旧率上限");
+    expect(res.data.sceneSpec.constraints).toHaveLength(0);
+    expect(res.data.planMarkdown).toContain("主角本章目标");
+    expect(res.data.planMarkdown).toContain("读者感受");
+    expect(res.data.planMarkdown).toContain("戏源");
+    expect(res.data.planMarkdown).toContain("出口验收项");
   });
 
   it("beatBudget 透传拍级 emotion 并在 planMarkdown 的节奏预算中渲染情绪触发与反应", async () => {

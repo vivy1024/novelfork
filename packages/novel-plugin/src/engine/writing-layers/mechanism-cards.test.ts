@@ -163,6 +163,7 @@ describe("改造目标 3：中观可迁移机制卡（抽取、专名残留守�
         chapter: 1,
         title: "功法推演",
         wordTarget: 3000,
+        protagonistGoal: "林渊要为功法死局找出破局配伍",
         scenes: [{
           characters: ["林渊"],
           location: "藏书阁",

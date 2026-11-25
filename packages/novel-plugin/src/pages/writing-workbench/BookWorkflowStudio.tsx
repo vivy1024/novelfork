@@ -1,24 +1,21 @@
 /**
- * 书内一级「工作流无限画布 & 实时运行日志 & 自定义子代理工坊」三合一工作台（对齐 GenUI v6 蓝图）。
+ * 书内一级「工作流无限画布 & 实时运行日志 & 写作帮手工坊」三合一工作台（P4 统一版本账本版）。
  *
- * 1. 「无限画布编排」：左侧内置/我的方案列表 + 默认工作流一键切换；右侧基于 @xyflow/react 的点阵无限画布，
- *    内置方案可点阵预览并一键「复制为我的方案」后自由拖放节点、连线、在右侧属性面板直选内置与自定义子代理；
- * 2. 「运行工作日志 (实时)」：实时监控本书各章工作流运行拓扑、步骤状态流、事件时间轴日志与产物放行/打回；
- * 3. 「自定义子代理工坊」：按书复制内置子代理或从零新建专属子代理（受 ROSTER_FORBIDDEN_TOOLS 安全白名单保护）。
+ * 1. 「无限画布编排」：出厂方案与本书新建方案共用同一套可编辑无限画布——
+ *    直接点选任意方案即可拖改与保存（写时复制落本书版本 v1+，不换 id 不重建不失焦，随时在底部版本抽屉回退到出厂版）；
+ *    支持按方案 + 空白新建 + 从当前写作会话沉淀工作流。
+ * 2. 「运行工作日志 (实时)」：实时监控本书各章工作流运行拓扑、步骤状态流、暂停/恢复与产物放行/打回。
+ * 3. 「写作帮手工坊」：按本书子代理版本账本统一管理出厂帮手与自定义帮手。
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, Bot, CopyPlus, FilePlus2, ScrollText, Star, Workflow } from "lucide-react";
+import { AlertCircle, Bot, ScrollText, Sparkles, Star, Workflow } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import {
-  checkWorkflowGraph,
-  type WorkflowGraphRecipe,
-} from "../../engine/workflows/workflow-graph.js";
+import type { WorkflowGraphRecipe } from "../../engine/workflows/workflow-graph.js";
 import { blankRecipe, copyRecipe, uniqueRecipeId } from "./workflow-canvas/workflow-canvas-model";
-import { WorkflowCanvas } from "./workflow-canvas/WorkflowCanvas";
 import { WorkflowRecipeEditor } from "./workflow-canvas/WorkflowRecipeEditor";
 import { WorkflowTimelinePanel } from "./WorkflowTimelinePanel";
 import { WorkflowSubagentRoster } from "../workflows/WorkflowSubagentRoster";
@@ -29,6 +26,7 @@ import {
   workflowRequest,
   type BookDefaultWorkflowView,
   type Explanation,
+  type WorkflowRecipeLedgerClientView,
 } from "../workflows/workflow-api";
 import { isBuiltinRecipe, stepListOf } from "../workflows/workflow-step-list-model";
 
@@ -57,6 +55,7 @@ export function BookWorkflowStudio({
   const apiBase = bookApiBase(bookId);
 
   const [recipes, setRecipes] = useState<readonly WorkflowGraphRecipe[]>([]);
+  const [ledgers, setLedgers] = useState<Readonly<Record<string, WorkflowRecipeLedgerClientView>>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [defaultView, setDefaultView] = useState<BookDefaultWorkflowView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -69,11 +68,15 @@ export function BookWorkflowStudio({
     setError(null);
     try {
       const [list, current] = await Promise.all([
-        workflowRequest<{ recipes?: WorkflowGraphRecipe[] }>(`${apiBase}/workflow-recipes`),
+        workflowRequest<{
+          recipes?: WorkflowGraphRecipe[];
+          ledgers?: Record<string, WorkflowRecipeLedgerClientView>;
+        }>(`${apiBase}/workflow-recipes`),
         workflowRequest<BookDefaultWorkflowView>(`${apiBase}/workflow-default`),
       ]);
       const fetched = Array.isArray(list.recipes) ? list.recipes : [];
       setRecipes(fetched);
+      setLedgers(list.ledgers ?? {});
       setDefaultView(current);
       setSelectedId((prev) =>
         prev && fetched.some((r) => r.id === prev) ? prev : current.recipeId ?? fetched[0]?.id ?? null,
@@ -89,9 +92,13 @@ export function BookWorkflowStudio({
     void load();
   }, [load]);
 
-  const builtin = useMemo(() => recipes.filter(isBuiltinRecipe), [recipes]);
-  const mine = useMemo(() => recipes.filter((r) => !isBuiltinRecipe(r)), [recipes]);
+  const isBuiltinEntry = (recipe: WorkflowGraphRecipe) =>
+    ledgers[recipe.id]?.isBuiltin ?? isBuiltinRecipe(recipe);
+
+  const builtin = useMemo(() => recipes.filter((r) => isBuiltinEntry(r)), [recipes, ledgers]);
+  const mine = useMemo(() => recipes.filter((r) => !isBuiltinEntry(r)), [recipes, ledgers]);
   const selected = recipes.find((r) => r.id === selectedId) ?? recipes[0] ?? null;
+  const selectedLedger = selected ? ledgers[selected.id] ?? null : null;
 
   const handleSetDefault = async (recipeId: string | null) => {
     setBusy(true);
@@ -121,12 +128,23 @@ export function BookWorkflowStudio({
     setDirty(true);
   };
 
-  const handleSavedRecipe = (saved: WorkflowGraphRecipe) => {
+  const handleSavedRecipe = (saved: WorkflowGraphRecipe, nextLedger?: WorkflowRecipeLedgerClientView) => {
     setRecipes((prev) => {
       const exists = prev.some((r) => r.id === saved.id);
       return exists ? prev.map((r) => (r.id === saved.id ? saved : r)) : [...prev, saved];
     });
+    if (nextLedger) {
+      setLedgers((prev) => ({ ...prev, [saved.id]: nextLedger }));
+    }
     setSelectedId(saved.id);
+    setDirty(false);
+    if (defaultView?.storedRecipeId === saved.id) void load();
+  };
+
+  const handleCopiedNewRecipe = (copied: WorkflowGraphRecipe, nextLedger: WorkflowRecipeLedgerClientView) => {
+    setRecipes((prev) => [...prev, copied]);
+    setLedgers((prev) => ({ ...prev, [copied.id]: nextLedger }));
+    setSelectedId(copied.id);
     setDirty(false);
   };
 
@@ -136,21 +154,64 @@ export function BookWorkflowStudio({
       setSelectedId(next[0]?.id ?? null);
       return next;
     });
+    setLedgers((prev) => {
+      const copy = { ...prev };
+      delete copy[recipeId];
+      return copy;
+    });
     setDirty(false);
   };
 
-  const selectedIsBuiltin = selected ? isBuiltinRecipe(selected) : false;
-  const selectedIssues = useMemo(() => (selected ? checkWorkflowGraph(selected) : []), [selected]);
+  const handleDistillFromSession = () => {
+    if (!onSendToNarrator) return;
+    void onSendToNarrator(
+      "请总结我们刚才在这个会话里实际采用的写章步骤、调用的工具、技能和写作帮手，调用 workflow_manage(action=\"distill\", name=\"...\", steps=[...]) 沉淀为一份可复用工作流草稿。",
+    );
+    onBackToWrite?.();
+  };
+
+  const renderRecipeItem = (recipe: WorkflowGraphRecipe) => {
+    const active = recipe.id === selected?.id;
+    const isDef = defaultView?.recipeId === recipe.id;
+    const view = ledgers[recipe.id];
+    return (
+      <button
+        key={recipe.id}
+        type="button"
+        disabled={dirty && !active}
+        onClick={() => setSelectedId(recipe.id)}
+        className={cn(
+          "w-full rounded-md border p-2 text-left text-xs transition-colors disabled:opacity-50",
+          active ? "border-primary bg-card font-semibold text-primary shadow-2xs" : "border-border/60 hover:bg-card",
+        )}
+      >
+        <div className="flex items-center justify-between gap-1">
+          <span className="truncate">{recipe.name}</span>
+          <span className="flex shrink-0 items-center gap-1">
+            {view?.customized ? (
+              <span className="rounded bg-primary/10 px-1 text-[10px] font-medium text-primary tabular-nums">
+                v{view.head}
+              </span>
+            ) : null}
+            {isDef ? <Star className="size-3 fill-current text-warning" /> : null}
+          </span>
+        </div>
+        <div className="mt-0.5 text-2xs text-muted-foreground">
+          {stepListOf(recipe).steps.length} 道工序 · {recipe.status === "draft" ? "草稿" : "已发布"}
+          {view?.isBuiltin && view.customized ? " · 已改" : ""}
+        </div>
+      </button>
+    );
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background" data-testid="book-workflow-studio">
-      {/* 顶栏：与 GenUI v6 工作流画布顶栏对齐 */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/80 px-4 py-2">
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5">
             <Workflow className="size-4 text-primary" />
             <h2 className="text-sm font-bold text-foreground">
-              工作流无限画布 & 子代理工坊{bookTitle ? ` · 《${bookTitle}》` : ""}
+              工作流无限画布 & 写作帮手{bookTitle ? ` · 《${bookTitle}》` : ""}
             </h2>
           </div>
 
@@ -199,23 +260,37 @@ export function BookWorkflowStudio({
               )}
             >
               <Bot className="size-3.5" />
-              <span>自定义子代理工坊</span>
+              <span>写作帮手工坊</span>
             </button>
           </div>
         </div>
 
-        {onBackToWrite ? (
-          <Button type="button" size="xs" variant="outline" onClick={onBackToWrite} data-testid="wf-back-to-write">
-            回码字台
-          </Button>
-        ) : null}
+        <div className="flex items-center gap-1.5">
+          {onSendToNarrator ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={handleDistillFromSession}
+              data-testid="wf-distill-from-session"
+              className="gap-1"
+              title="让主叙述者把最近会话的写章套路直接沉淀成一份新工作流草稿"
+            >
+              <Sparkles className="size-3.5 text-primary" />
+              从会话沉淀
+            </Button>
+          ) : null}
+          {onBackToWrite ? (
+            <Button type="button" size="xs" variant="outline" onClick={onBackToWrite} data-testid="wf-back-to-write">
+              回码字台
+            </Button>
+          ) : null}
+        </div>
       </header>
 
-      {/* 主体区 */}
       <div className="min-h-0 flex-1 overflow-hidden">
         {mode === "canvas" ? (
           <div className="flex h-full min-h-0">
-            {/* 左列：方案列表 + 本书默认工作流设置 */}
             <aside className="flex w-56 shrink-0 flex-col border-r border-border bg-card/50">
               <div className="space-y-1.5 border-b border-border p-2.5 text-2xs">
                 <div className="flex items-center gap-1 font-semibold text-foreground">
@@ -227,7 +302,7 @@ export function BookWorkflowStudio({
                     ? defaultView.recipeName
                     : "未设置（写章时按需选）"}
                 </div>
-                {selected && selected.status === "published" && selected.revision > 0 && defaultView?.recipeId !== selected.id ? (
+                {selected && selected.status === "published" && (selectedLedger?.isBuiltin || selected.revision > 0) && defaultView?.recipeId !== selected.id ? (
                   <Button
                     type="button"
                     size="xs"
@@ -254,82 +329,27 @@ export function BookWorkflowStudio({
 
               <div className="flex items-center justify-between px-2.5 pt-2 pb-1">
                 <span className="text-2xs font-bold text-muted-foreground">工作流方案</span>
-                <button
-                  type="button"
-                  disabled={dirty}
-                  onClick={() => handleCreateRecipe("blank")}
-                  className="inline-flex items-center gap-0.5 text-2xs font-semibold text-primary hover:underline disabled:opacity-50"
-                >
-                  <FilePlus2 className="size-3" />
-                  <span>新建</span>
-                </button>
               </div>
 
               <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-2 pb-3">
                 {mine.length > 0 ? (
                   <div className="space-y-1">
-                    <div className="px-1 text-2xs font-semibold text-primary">我的定制画布 ({mine.length})</div>
-                    {mine.map((recipe) => {
-                      const active = recipe.id === selected?.id;
-                      const isDef = defaultView?.recipeId === recipe.id;
-                      return (
-                        <button
-                          key={recipe.id}
-                          type="button"
-                          disabled={dirty && !active}
-                          onClick={() => setSelectedId(recipe.id)}
-                          className={cn(
-                            "w-full rounded-md border p-2 text-left text-xs transition-colors disabled:opacity-50",
-                            active ? "border-primary bg-card font-semibold text-primary shadow-2xs" : "border-border/60 hover:bg-card",
-                          )}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="truncate">{recipe.name}</span>
-                            {isDef ? <Star className="size-3 shrink-0 fill-current text-warning" /> : null}
-                          </div>
-                          <div className="mt-0.5 text-2xs text-muted-foreground">
-                            {stepListOf(recipe).steps.length} 道工序 · {recipe.status === "draft" ? "草稿" : "已发布"}
-                          </div>
-                        </button>
-                      );
-                    })}
+                    <div className="px-1 text-2xs font-semibold text-primary">本书自建方案 ({mine.length})</div>
+                    {mine.map(renderRecipeItem)}
                   </div>
                 ) : null}
 
                 <div className="space-y-1">
                   <div className="flex items-center justify-between px-1 text-2xs font-semibold text-muted-foreground">
-                    <span>内置方案模板</span>
-                    <Badge variant="secondary" className="h-4 px-1 text-2xs">可复制改图</Badge>
+                    <span>出厂方案基线</span>
+                    <Badge variant="secondary" className="h-4 px-1 text-2xs">直改留版</Badge>
                   </div>
-                  {builtin.map((recipe) => {
-                    const active = recipe.id === selected?.id;
-                    const isDef = defaultView?.recipeId === recipe.id;
-                    return (
-                      <button
-                        key={recipe.id}
-                        type="button"
-                        disabled={dirty && !active}
-                        onClick={() => setSelectedId(recipe.id)}
-                        className={cn(
-                          "w-full rounded-md border p-2 text-left text-xs transition-colors disabled:opacity-50",
-                          active ? "border-primary bg-card font-semibold text-primary shadow-2xs" : "border-border/60 hover:bg-card",
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="truncate">{recipe.name}</span>
-                          {isDef ? <Star className="size-3 shrink-0 fill-current text-warning" /> : null}
-                        </div>
-                        <div className="mt-0.5 text-2xs text-muted-foreground">
-                          {stepListOf(recipe).steps.length} 道工序 · 已发布
-                        </div>
-                      </button>
-                    );
-                  })}
+                  {builtin.map(renderRecipeItem)}
                 </div>
               </div>
             </aside>
 
-            {/* 右侧主画布区：我的方案直接可拖放编辑；内置方案点阵画布预览 + 一键复制为可编辑画布 */}
+            {/* 唯一统一无限画布：所有方案（含出厂基线）直接可编辑，不再 key={id:rev} 销毁重建 */}
             <div className="flex min-w-0 flex-1 flex-col p-3">
               {error ? (
                 <div role="alert" className="mb-2 flex items-center justify-between rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
@@ -346,61 +366,21 @@ export function BookWorkflowStudio({
                   正在载入工作流无限画布…
                 </div>
               ) : selected ? (
-                selectedIsBuiltin ? (
-                  <div className="flex h-full min-h-0 flex-col gap-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-bold text-foreground">{selected.name}</span>
-                          <Badge variant="outline" className="text-2xs">内置模板 · 点阵画布预览</Badge>
-                        </div>
-                        <p className="truncate text-2xs text-muted-foreground">{selected.description}</p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          onClick={() => setMode("agents")}
-                        >
-                          配置自定义子代理
-                        </Button>
-                        <Button
-                          type="button"
-                          size="xs"
-                          onClick={() => handleCreateRecipe("copy", selected)}
-                          data-testid="wf-copy-to-editable-canvas"
-                          className="gap-1"
-                        >
-                          <CopyPlus className="size-3.5" />
-                          <span>复制为可编辑无限画布</span>
-                        </Button>
-                      </div>
-                    </div>
-                    <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-border bg-[var(--nf-paper,var(--card))]">
-                      <WorkflowCanvas
-                        key={selected.id}
-                        recipe={selected}
-                        issues={selectedIssues}
-                        editable={false}
-                        className="h-full min-h-[420px]"
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="min-h-0 flex-1 overflow-y-auto">
-                    <WorkflowRecipeEditor
-                      key={`${selected.id}:${selected.revision}`}
-                      recipe={selected}
-                      apiBase={apiBase}
-                      onSaved={handleSavedRecipe}
-                      onDeleted={handleDeletedRecipe}
-                      onCreate={(m) => handleCreateRecipe(m)}
-                      onReload={() => void load()}
-                      onDirtyChange={setDirty}
-                    />
-                  </div>
-                )
+                <div className="min-h-0 flex-1 overflow-hidden">
+                  <WorkflowRecipeEditor
+                    key={selected.id}
+                    recipe={selected}
+                    ledger={selectedLedger}
+                    apiBase={apiBase}
+                    defaultInspectorOpen={false}
+                    onSaved={handleSavedRecipe}
+                    onDeleted={handleDeletedRecipe}
+                    onCreate={(m) => handleCreateRecipe(m)}
+                    onCopiedNewRecipe={handleCopiedNewRecipe}
+                    onReload={() => void load()}
+                    onDirtyChange={setDirty}
+                  />
+                </div>
               ) : null}
             </div>
           </div>
@@ -409,6 +389,7 @@ export function BookWorkflowStudio({
             <WorkflowTimelinePanel
               bookId={bookId}
               currentChapter={currentChapter}
+              hideEmbeddedEditor
               {...(narratorId ? { narratorId } : {})}
               {...(onSendToNarrator ? { onSendToNarrator } : {})}
             />

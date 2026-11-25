@@ -31,7 +31,7 @@ export const BOOK_ARCHIVE_MODULES: readonly BookArchiveModuleMeta[] = [
   { id: "chapters", label: "正文", description: "章节正文与索引、候选稿与草稿、写作日志、章节审计、状态增量，以及 story/ 下的其他故事文件与快照" },
   { id: "jingwei", label: "经纬", description: "经纬分类、条目、修订历史、条目关系与依赖、推进记录、因果链、拆书待审条目" },
   { id: "narrative", label: "叙事记忆", description: "叙事事实与事件、结算证据与台账、角色内核、实体与关系、场景、剧情线与挂载、结构评分" },
-  { id: "workflow", label: "工作流", description: "本书的工作流方案（story/workflow_recipes.json）" },
+  { id: "workflow", label: "工作流", description: "本书的工作流方案与子代理版本账本（story/workflows/、story/subagents/ 及兼容旧文件）" },
   { id: "style", label: "文风", description: "文风预设、旧文风档案、文风指南、文风蒸馏任务与文风金库（AI 原稿）" },
   { id: "skills", label: "技能", description: "书级写作技能（.novelfork/skills/）" },
   { id: "references", label: "参考来源", description: "文风蒸馏的来源正文快照、拆书草稿与作者素材记录" },
@@ -242,7 +242,14 @@ export function classifyBookFile(relativePath: string): BookFileClass {
     return { kind: "excluded", explanation: "story/memory.db 是旧版派生索引，按需重建，不随作品迁移。" };
   }
   if (first === "chapters") return { kind: "module", module: "chapters" };
-  if (relativePath === "story/workflow_recipes.json") return { kind: "module", module: "workflow" };
+  if (
+    relativePath === "story/workflow_recipes.json" ||
+    relativePath === "story/custom_subagents.json" ||
+    relativePath.startsWith("story/workflows/") ||
+    relativePath.startsWith("story/subagents/")
+  ) {
+    return { kind: "module", module: "workflow" };
+  }
   if (relativePath.startsWith("story/style-distillations/")) {
     return last.endsWith(".source.json") ? { kind: "module", module: "references" } : { kind: "module", module: "style" };
   }

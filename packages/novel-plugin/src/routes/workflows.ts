@@ -2,19 +2,33 @@ import { Hono } from "hono";
 
 import {
   checkWorkflowGraph,
+  copySubagentInLedger,
+  copyWorkflowRecipeInLedger,
   createCustomSubagent,
   deleteCustomSubagent,
+  deleteSubagentLedger,
   deleteWorkflowRecipe,
+  getSubagentView,
+  getWorkflowRecipeView,
+  labelSubagentVersion,
+  labelWorkflowRecipeVersion,
+  listSubagentViews,
+  listWorkflowRecipeViews,
   NOVEL_SUBAGENT_ROSTER,
   readBookDefaultWorkflow,
   readCustomSubagents,
-  readWorkflowRecipes,
-  setBookDefaultWorkflow,
-  saveWorkflowRecipe,
+  rollbackSubagentLedger,
+  rollbackWorkflowRecipeLedger,
+  saveSubagentToLedger,
+  saveWorkflowRecipeToLedger,
   saveWorkflowRecipes,
-  updateCustomSubagent,
+  setBookDefaultWorkflow,
+  setSubagentHead,
+  setWorkflowRecipeHead,
   WorkflowStoreError,
   type NovelWorkflowRecipe,
+  type SubagentLedgerView,
+  type WorkflowRecipeLedgerView,
 } from "../engine/index.js";
 import { BookConfigUnreadableError } from "../engine/book-config/book-config-lock.js";
 import type { RouterContext } from "./context.js";
@@ -28,7 +42,6 @@ function sanitizeBookId(bookId: string | undefined): string {
   if (!trimmed || trimmed === "." || trimmed === "..") {
     throw new WorkflowStoreError("Invalid bookId", "INVALID_BOOK_ID", 400);
   }
-  // 防止路径穿越
   if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
     throw new WorkflowStoreError("Invalid bookId path traversal", "INVALID_BOOK_ID", 400);
   }
@@ -40,8 +53,21 @@ function issuesByRecipe(recipes: readonly NovelWorkflowRecipe[]) {
   return Object.fromEntries(recipes.map((recipe) => [recipe.id, checkWorkflowGraph(recipe)]));
 }
 
+function ledgersById<T extends { readonly id: string }>(views: readonly T[]) {
+  return Object.fromEntries(views.map((view) => [view.id, view]));
+}
+
 function storeErrorBody(error: WorkflowStoreError) {
   return { error: error.message, code: error.code, ...(error.explanation ? { explanation: error.explanation } : {}) };
+}
+
+function parseOptionalInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    if (Number.isInteger(parsed)) return parsed;
+  }
+  return undefined;
 }
 
 export function createWorkflowsRouter(
@@ -52,14 +78,18 @@ export function createWorkflowsRouter(
   const resolveBookRoot =
     options.resolveBookRoot ?? ((bookId: string) => ctx.state.bookDir(bookId));
 
+  // ─── 工作流方案（版本账本） ──────────────────────────────────────────────────
+
   app.get("/api/books/:bookId/workflow-recipes", async (c) => {
     try {
       const bookId = sanitizeBookId(c.req.param("bookId"));
       const bookRoot = resolveBookRoot(bookId);
-      const recipes = await readWorkflowRecipes(bookRoot);
+      const views: WorkflowRecipeLedgerView[] = await listWorkflowRecipeViews(bookRoot);
+      const recipes = views.map((view) => view.current);
       return c.json({
         bookId,
         recipes,
+        ledgers: ledgersById(views),
         issues: issuesByRecipe(recipes),
       });
     } catch (error) {
@@ -110,7 +140,35 @@ export function createWorkflowsRouter(
     }
   });
 
-  // 单个方案：画布保存 / 发布 / 删除。expectedRevision 与磁盘不一致返回 409。
+  // 复制任意工作流方案的指定版本（含出厂 rev 0）为新方案
+  app.post("/api/books/:bookId/workflow-recipes/copy", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      const fromId = typeof body?.fromId === "string" ? body.fromId.trim() : "";
+      const newId = typeof body?.newId === "string" ? body.newId.trim() : "";
+      if (!fromId || !newId) {
+        return c.json({ error: "fromId and newId are required", code: "INVALID_COPY_INPUT" }, 400);
+      }
+      const fromRev = parseOptionalInt(body?.fromRev);
+      const view = await copyWorkflowRecipeInLedger(bookRoot, {
+        fromId,
+        ...(fromRev !== undefined ? { fromRev } : {}),
+        newId,
+        ...(typeof body?.name === "string" ? { name: body.name } : {}),
+        ...(typeof body?.note === "string" ? { note: body.note } : {}),
+      });
+      return c.json({ ok: true, bookId, recipe: view.current, ledger: view, issues: checkWorkflowGraph(view.current) }, 201);
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error), code: "COPY_WORKFLOW_FAILED" }, 500);
+    }
+  });
+
+  // 单个方案：写时复制保存 / 发布（内置方案首次修改直接落账本 rev 1，不换 id）。
   app.put("/api/books/:bookId/workflow-recipes/:recipeId", async (c) => {
     try {
       const bookId = sanitizeBookId(c.req.param("bookId"));
@@ -122,21 +180,137 @@ export function createWorkflowsRouter(
       } catch {
         return c.json({ error: "Invalid JSON body", code: "INVALID_JSON" }, 400);
       }
-      const { recipe, expectedRevision } = (body ?? {}) as { recipe?: unknown; expectedRevision?: unknown };
+      const { recipe, expectedRevision, note, label, createNewVersion } = (body ?? {}) as {
+        recipe?: unknown;
+        expectedRevision?: unknown;
+        note?: unknown;
+        label?: unknown;
+        createNewVersion?: unknown;
+      };
       if (typeof recipe !== "object" || recipe === null || (recipe as { id?: unknown }).id !== recipeId) {
         return c.json({ error: "recipe.id must match the URL", code: "RECIPE_ID_MISMATCH" }, 400);
       }
       if (typeof expectedRevision !== "number" || !Number.isInteger(expectedRevision)) {
         return c.json({ error: "expectedRevision is required", code: "REVISION_REQUIRED" }, 400);
       }
-      const saved = await saveWorkflowRecipe(bookRoot, recipe, { expectedRevision });
-      return c.json({ ok: true, bookId, recipe: saved, issues: checkWorkflowGraph(saved) });
+      const saved = await saveWorkflowRecipeToLedger(bookRoot, recipe, {
+        expectedRevision,
+        ...(typeof note === "string" ? { note } : {}),
+        ...(typeof label === "string" ? { label } : {}),
+        ...(createNewVersion === true ? { createNewVersion: true } : {}),
+      });
+      return c.json({
+        ok: true,
+        bookId,
+        recipe: saved.view.current,
+        ledger: saved.view,
+        rev: saved.rev,
+        createdNewVersion: saved.createdNewVersion,
+        issues: checkWorkflowGraph(saved.view.current),
+      });
     } catch (error) {
       if (error instanceof WorkflowStoreError) {
         return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
       }
       const message = error instanceof Error ? error.message : String(error);
       return c.json({ error: message, code: "SAVE_WORKFLOW_FAILED" }, 500);
+    }
+  });
+
+  // 查看工作流方案的版本树或指定版本快照（?rev=N，rev=0 表示出厂版）
+  app.get("/api/books/:bookId/workflow-recipes/:recipeId/versions", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const rev = parseOptionalInt(c.req.query("rev"));
+      const found = await getWorkflowRecipeView(bookRoot, c.req.param("recipeId"), rev);
+      if (!found) {
+        return c.json({ error: "Workflow recipe or version not found", code: "recipe-not-found" }, 404);
+      }
+      return c.json({
+        ok: true,
+        bookId,
+        ledger: found.view,
+        rev: found.rev,
+        recipe: found.body,
+      });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 500);
+    }
+  });
+
+  // 回退工作流方案到指定版本（以旧版为底开新版，保留历史）
+  app.post("/api/books/:bookId/workflow-recipes/:recipeId/rollback", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      const targetRev = parseOptionalInt(body?.targetRev);
+      if (targetRev === undefined || targetRev < 0) {
+        return c.json({ error: "targetRev must be a non-negative integer", code: "INVALID_REV" }, 400);
+      }
+      const expectedRevision = parseOptionalInt(body?.expectedRevision);
+      const rolled = await rollbackWorkflowRecipeLedger(bookRoot, c.req.param("recipeId"), targetRev, {
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        ...(typeof body?.note === "string" ? { note: body.note } : {}),
+      });
+      return c.json({
+        ok: true,
+        bookId,
+        recipe: rolled.view.current,
+        ledger: rolled.view,
+        rev: rolled.rev,
+        issues: checkWorkflowGraph(rolled.view.current),
+      });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 500);
+    }
+  });
+
+  // 切换工作流方案默认生效版本（head）
+  app.post("/api/books/:bookId/workflow-recipes/:recipeId/head", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      const rev = parseOptionalInt(body?.rev);
+      if (rev === undefined || rev < 1) {
+        return c.json({ error: "rev must be a positive integer", code: "INVALID_REV" }, 400);
+      }
+      const view = await setWorkflowRecipeHead(bookRoot, c.req.param("recipeId"), rev);
+      return c.json({ ok: true, bookId, recipe: view.current, ledger: view, issues: checkWorkflowGraph(view.current) });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 500);
+    }
+  });
+
+  // 给工作流版本打里程碑标签或清空
+  app.post("/api/books/:bookId/workflow-recipes/:recipeId/label", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      const rev = parseOptionalInt(body?.rev);
+      if (rev === undefined || rev < 1) {
+        return c.json({ error: "rev must be a positive integer", code: "INVALID_REV" }, 400);
+      }
+      const label = typeof body?.label === "string" ? body.label : null;
+      const view = await labelWorkflowRecipeVersion(bookRoot, c.req.param("recipeId"), rev, label);
+      return c.json({ ok: true, bookId, recipe: view.current, ledger: view });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 500);
     }
   });
 
@@ -159,7 +333,8 @@ export function createWorkflowsRouter(
     }
   });
 
-  // 本书默认工作流：写作台启动「写下一章」时默认选它。记在 book.json，只能设成已发布的方案。
+  // ─── 本书默认工作流 ──────────────────────────────────────────────────────────
+
   app.get("/api/books/:bookId/workflow-default", async (c) => {
     try {
       const bookId = sanitizeBookId(c.req.param("bookId"));
@@ -195,12 +370,21 @@ export function createWorkflowsRouter(
     }
   });
 
-  // 按书自定义子代理工坊：读取内置+自定义列表、复制新建、更新与删除。
+  // ─── 按书子代理工坊（版本账本） ───────────────────────────────────────────────
+
   app.get("/api/books/:bookId/subagents", async (c) => {
     try {
       const bookId = sanitizeBookId(c.req.param("bookId"));
-      const custom = await readCustomSubagents(resolveBookRoot(bookId));
-      return c.json({ ok: true, bookId, builtin: NOVEL_SUBAGENT_ROSTER, custom });
+      const bookRoot = resolveBookRoot(bookId);
+      const views: SubagentLedgerView[] = await listSubagentViews(bookRoot);
+      const custom = await readCustomSubagents(bookRoot);
+      return c.json({
+        ok: true,
+        bookId,
+        builtin: NOVEL_SUBAGENT_ROSTER,
+        custom,
+        ledgers: ledgersById(views),
+      });
     } catch (error) {
       if (error instanceof WorkflowStoreError) {
         return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
@@ -224,7 +408,8 @@ export function createWorkflowsRouter(
         ...(typeof body?.defaultModel === "string" ? { defaultModel: body.defaultModel } : {}),
         ...(typeof body?.basedOn === "string" ? { basedOn: body.basedOn } : {}),
       });
-      return c.json({ ok: true, subagent }, 201);
+      const found = await getSubagentView(resolveBookRoot(bookId), subagent.id);
+      return c.json({ ok: true, subagent, ...(found ? { ledger: found.view } : {}) }, 201);
     } catch (error) {
       if (error instanceof WorkflowStoreError) {
         return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
@@ -233,25 +418,159 @@ export function createWorkflowsRouter(
     }
   });
 
+  // 复制子代理（支持从出厂/本书指定版本，或从 Runtime 全局子代理快照复制并保留白名单工具）
+  app.post("/api/books/:bookId/subagents/copy", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body) return c.json({ error: "Invalid JSON body" }, 400);
+      const fromRev = parseOptionalInt(body.fromRev);
+      const rawSnap = body.sourceSnapshot;
+      const sourceSnapshot =
+        rawSnap && typeof rawSnap === "object" && !Array.isArray(rawSnap)
+          ? {
+              id: String((rawSnap as Record<string, unknown>).id ?? ""),
+              nameZh: String((rawSnap as Record<string, unknown>).nameZh ?? (rawSnap as Record<string, unknown>).name ?? ""),
+              ...(typeof (rawSnap as Record<string, unknown>).description === "string"
+                ? { description: (rawSnap as Record<string, unknown>).description as string }
+                : {}),
+              ...(Array.isArray((rawSnap as Record<string, unknown>).tools)
+                ? { tools: ((rawSnap as Record<string, unknown>).tools as unknown[]).filter((t): t is string => typeof t === "string") }
+                : {}),
+              ...(typeof (rawSnap as Record<string, unknown>).prompt === "string"
+                ? { prompt: (rawSnap as Record<string, unknown>).prompt as string }
+                : {}),
+              ...(typeof (rawSnap as Record<string, unknown>).defaultModel === "string"
+                ? { defaultModel: (rawSnap as Record<string, unknown>).defaultModel as string }
+                : {}),
+              ...(((rawSnap as Record<string, unknown>).scope === "external" ? { scope: "external" as const } : { scope: "global" as const })),
+            }
+          : undefined;
+      const view = await copySubagentInLedger(bookRoot, {
+        ...(typeof body.fromId === "string" ? { fromId: body.fromId } : {}),
+        ...(fromRev !== undefined ? { fromRev } : {}),
+        ...(sourceSnapshot ? { sourceSnapshot } : {}),
+        ...(typeof body.newId === "string" ? { newId: body.newId } : {}),
+        ...(typeof body.nameZh === "string" ? { nameZh: body.nameZh } : {}),
+        ...(typeof body.note === "string" ? { note: body.note } : {}),
+      });
+      return c.json({
+        ok: true,
+        subagent: { ...view.current, updatedAt: view.updatedAt },
+        ledger: view,
+      }, 201);
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
+    }
+  });
+
+  // 编辑任意子代理（含出厂 nf-* 首次直接覆写成 rev 1）
   app.put("/api/books/:bookId/subagents/:subagentId", async (c) => {
     try {
       const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
       const subagentId = c.req.param("subagentId");
       const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
       if (!body) return c.json({ error: "Invalid JSON body" }, 400);
-      const updated = await updateCustomSubagent(resolveBookRoot(bookId), subagentId, {
-        ...(typeof body.nameZh === "string" ? { nameZh: body.nameZh } : {}),
-        ...(typeof body.description === "string" ? { description: body.description } : {}),
-        ...(Array.isArray(body.tools) ? { tools: body.tools.filter((t): t is string => typeof t === "string") } : {}),
-        ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
-        ...(typeof body.defaultModel === "string" ? { defaultModel: body.defaultModel } : {}),
+      const existing = await getSubagentView(bookRoot, subagentId);
+      if (!existing) return c.json({ error: "找不到该子代理" }, 404);
+      const prev = existing.body;
+      const nextName = typeof body.nameZh === "string" ? body.nameZh.trim() : prev.nameZh;
+      if (!nextName) return c.json({ error: "子代理名称不能为空" }, 400);
+      const expectedRevision = parseOptionalInt(body.expectedRevision);
+      const saved = await saveSubagentToLedger(
+        bookRoot,
+        {
+          ...prev,
+          id: subagentId,
+          nameZh: nextName,
+          description: typeof body.description === "string" ? body.description : prev.description,
+          tools: Array.isArray(body.tools) ? body.tools.filter((t): t is string => typeof t === "string") : prev.tools,
+          prompt: typeof body.prompt === "string" ? body.prompt : prev.prompt,
+          ...(body.defaultModel !== undefined
+            ? (typeof body.defaultModel === "string" && body.defaultModel.trim() ? { defaultModel: body.defaultModel.trim() } : {})
+            : (prev.defaultModel ? { defaultModel: prev.defaultModel } : {})),
+        },
+        {
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+          ...(typeof body.note === "string" ? { note: body.note } : {}),
+          ...(typeof body.label === "string" ? { label: body.label } : {}),
+          ...(body.createNewVersion === true ? { createNewVersion: true } : {}),
+        },
+      );
+      return c.json({
+        ok: true,
+        subagent: { ...saved.view.current, updatedAt: saved.view.updatedAt },
+        ledger: saved.view,
+        rev: saved.rev,
+        createdNewVersion: saved.createdNewVersion,
       });
-      if (!updated) return c.json({ error: "找不到该自定义子代理" }, 404);
-      return c.json({ ok: true, subagent: updated });
     } catch (error) {
       if (error instanceof WorkflowStoreError) {
         return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
       }
+      const message = error instanceof Error ? error.message : String(error);
+      return c.json({ error: message }, message.includes("版本冲突") ? 409 : 400);
+    }
+  });
+
+  // 查看子代理版本树或指定版本快照（?rev=N，0 表示出厂版）
+  app.get("/api/books/:bookId/subagents/:subagentId/versions", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const rev = parseOptionalInt(c.req.query("rev"));
+      const found = await getSubagentView(resolveBookRoot(bookId), c.req.param("subagentId"), rev);
+      if (!found) return c.json({ error: "找不到该子代理或指定版本" }, 404);
+      return c.json({ ok: true, bookId, ledger: found.view, rev: found.rev, subagent: found.body });
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
+    }
+  });
+
+  app.post("/api/books/:bookId/subagents/:subagentId/rollback", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      const targetRev = parseOptionalInt(body?.targetRev);
+      if (targetRev === undefined || targetRev < 0) {
+        return c.json({ error: "targetRev must be a non-negative integer" }, 400);
+      }
+      const expectedRevision = parseOptionalInt(body?.expectedRevision);
+      const rolled = await rollbackSubagentLedger(resolveBookRoot(bookId), c.req.param("subagentId"), targetRev, {
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        ...(typeof body?.note === "string" ? { note: body.note } : {}),
+      });
+      return c.json({ ok: true, subagent: { ...rolled.view.current, updatedAt: rolled.view.updatedAt }, ledger: rolled.view, rev: rolled.rev });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return c.json({ error: message }, message.includes("版本冲突") ? 409 : 400);
+    }
+  });
+
+  app.post("/api/books/:bookId/subagents/:subagentId/head", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      const rev = parseOptionalInt(body?.rev);
+      if (rev === undefined || rev < 1) return c.json({ error: "rev must be a positive integer" }, 400);
+      const view = await setSubagentHead(resolveBookRoot(bookId), c.req.param("subagentId"), rev);
+      return c.json({ ok: true, subagent: { ...view.current, updatedAt: view.updatedAt }, ledger: view });
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
+    }
+  });
+
+  app.post("/api/books/:bookId/subagents/:subagentId/label", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      const rev = parseOptionalInt(body?.rev);
+      if (rev === undefined || rev < 1) return c.json({ error: "rev must be a positive integer" }, 400);
+      const label = typeof body?.label === "string" ? body.label : null;
+      const view = await labelSubagentVersion(resolveBookRoot(bookId), c.req.param("subagentId"), rev, label);
+      return c.json({ ok: true, subagent: { ...view.current, updatedAt: view.updatedAt }, ledger: view });
+    } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
   });
@@ -259,9 +578,9 @@ export function createWorkflowsRouter(
   app.delete("/api/books/:bookId/subagents/:subagentId", async (c) => {
     try {
       const bookId = sanitizeBookId(c.req.param("bookId"));
-      const deleted = await deleteCustomSubagent(resolveBookRoot(bookId), c.req.param("subagentId"));
-      if (!deleted) return c.json({ error: "找不到该自定义子代理" }, 404);
-      return c.json({ ok: true });
+      const result = await deleteSubagentLedger(resolveBookRoot(bookId), c.req.param("subagentId"));
+      if (!result.deleted) return c.json({ error: "找不到该自定义子代理" }, 404);
+      return c.json({ ok: true, restoredBuiltin: result.restoredBuiltin });
     } catch (error) {
       if (error instanceof WorkflowStoreError) {
         return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
@@ -270,6 +589,8 @@ export function createWorkflowsRouter(
     }
   });
 
+  // 保持兼容导入不告警
+  void deleteCustomSubagent;
+
   return app;
 }
-

@@ -14,7 +14,7 @@
  * 前端审批与模型提交会并发打同一个运行，拒绝理由必须能直接给作者看。
  */
 
-import type { NovelWorkflowStepKind } from "./novel-workflows.js";
+import type { NovelWorkflowStepApprover, NovelWorkflowStepKind } from "./novel-workflows.js";
 import {
   checkWorkflowGraph,
   forwardDescendants,
@@ -27,15 +27,15 @@ import {
   type WorkflowStepNode,
 } from "./workflow-graph.js";
 
-export type WorkflowRunStatus = "running" | "awaiting_approval" | "blocked" | "done" | "cancelled";
+export type WorkflowRunStatus = "running" | "awaiting_approval" | "paused" | "blocked" | "done" | "cancelled";
 /** bypassed：所在分支没被选中，这道工序不会执行。skipped：执行路径上被跳过，流程照常往下走。 */
 export type WorkflowStepStatus = "pending" | "running" | "awaiting_approval" | "done" | "skipped" | "bypassed" | "failed";
 export type WorkflowExecutorKind = "narrator" | "subagent" | "domain-tool" | "manual-gate";
 /** outline：后续若干章的大纲调整候选，只留在候选表供作者确认，不写卷纲。 */
-export type WorkflowCandidateKind = "scene-spec" | "prose" | "audit" | "outline" | "other";
+export type WorkflowCandidateKind = "scene-spec" | "prose" | "audit" | "outline" | "scene-deduction" | "other";
 
-export const WORKFLOW_CANDIDATE_KINDS: readonly WorkflowCandidateKind[] = ["scene-spec", "prose", "audit", "outline", "other"];
-export const ACTIVE_WORKFLOW_RUN_STATUSES: readonly WorkflowRunStatus[] = ["running", "awaiting_approval", "blocked"];
+export const WORKFLOW_CANDIDATE_KINDS: readonly WorkflowCandidateKind[] = ["scene-spec", "prose", "audit", "outline", "scene-deduction", "other"];
+export const ACTIVE_WORKFLOW_RUN_STATUSES: readonly WorkflowRunStatus[] = ["running", "awaiting_approval", "paused", "blocked"];
 
 export interface WorkflowExplanation {
   readonly what: string;
@@ -55,6 +55,8 @@ export interface WorkflowStepState {
   readonly executorKind: WorkflowExecutorKind;
   readonly agentId?: string;
   readonly requiresApproval: boolean;
+  /** 确认节点把关人：默认 narrator（节点可设为 author 或 auto）。 */
+  readonly approver: NovelWorkflowStepApprover;
   readonly onFailure: "stop" | "skip" | "retry";
   readonly enabled: boolean;
   /** 这道工序允许调用的写类小说工具（读类恒允许，不在此列）。 */
@@ -91,11 +93,14 @@ export interface WorkflowRunState {
 
 export type WorkflowRunAction =
   | { readonly type: "submit"; readonly stepId: string; readonly outcome?: string; readonly audit?: WorkflowAuditVerdict }
-  | { readonly type: "approve"; readonly stepId: string }
-  | { readonly type: "reject"; readonly stepId: string; readonly note: WorkflowExplanation }
+  | { readonly type: "approve"; readonly stepId: string; readonly actor?: "author" | "narrator" }
+  | { readonly type: "reject"; readonly stepId: string; readonly note: WorkflowExplanation; readonly actor?: "author" | "narrator" }
   | { readonly type: "block"; readonly stepId: string; readonly explanation: WorkflowExplanation }
   | { readonly type: "retry"; readonly stepId?: string }
   | { readonly type: "skip"; readonly stepId?: string }
+  | { readonly type: "pause"; readonly reason?: string }
+  | { readonly type: "resume"; readonly resetFromStepId?: string; readonly note?: WorkflowExplanation }
+  | { readonly type: "jump_to"; readonly stepId: string; readonly note?: WorkflowExplanation }
   | { readonly type: "cancel" };
 
 export interface WorkflowRunEventDraft {
@@ -112,6 +117,8 @@ export function expectedOutputFor(kind: NovelWorkflowStepKind): WorkflowCandidat
   switch (kind) {
     case "guided-plan":
       return "scene-spec";
+    case "deduce-scene":
+      return "scene-deduction";
     case "writer-generate":
       return "prose";
     case "audit":
@@ -187,6 +194,7 @@ export function buildStepTemplates(recipe: WorkflowGraphRecipe): WorkflowStepSta
       const tools = [...(step.tools ?? [])];
       // 落盘工序「失败时跳过」一律按停止处理（含旧书磁盘里存着 skip 的方案与库里进行中的运行）。
       const onFailure = step.onFailure === "skip" && writesChapter({ tools }) ? "stop" : step.onFailure ?? "stop";
+      const resolvedAgentId = step.agentRef?.id ?? step.agentId;
       return {
         stepId: step.id,
         ordinal: index + 1,
@@ -196,9 +204,10 @@ export function buildStepTemplates(recipe: WorkflowGraphRecipe): WorkflowStepSta
         attempt: 0,
         maxAttempts,
         executorKind: executorKindFor(step),
-        ...(step.agentId ? { agentId: step.agentId } : {}),
+        ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
         requiresApproval: requiresAuthorDecision(step)
           || (step.kind === "writer-generate" && !hasDownstreamReviewGate(recipe, step.id)),
+        approver: step.approver ?? "narrator",
         onFailure,
         enabled: step.enabled,
         tools,
@@ -413,6 +422,69 @@ export function transition(recipe: WorkflowGraphRecipe, state: WorkflowRunState,
     return { ok: true, state: { status: "cancelled", currentStepId: state.currentStepId, revision, steps }, events };
   }
 
+  if (action.type === "pause") {
+    if (state.status === "paused") {
+      return reject("already-paused", "运行已经处于暂停状态", "暂停状态下叙述者已可自由操作，无需重复暂停", "操作完成后调用 workflow_step(action=\"resume\") 恢复");
+    }
+    events.push({ type: "run_paused", payload: { stepId: state.currentStepId, ...(action.reason ? { reason: action.reason } : {}) } });
+    return { ok: true, state: { status: "paused", currentStepId: state.currentStepId, revision, steps }, events };
+  }
+
+  if (action.type === "resume") {
+    if (state.status !== "paused") {
+      return reject("not-paused", `运行当前不是暂停状态（当前：${state.status}）`, "只有暂停中的运行才能恢复", "无需恢复");
+    }
+    if (action.resetFromStepId) {
+      const target = steps.find((step) => step.stepId === action.resetFromStepId);
+      if (!target) {
+        return reject("unknown-step", `工作流里没有工序「${action.resetFromStepId}」`, "重核起点必须是当前方案里的工序", "检查 stepId 后重试");
+      }
+      resetFrom(
+        recipe,
+        steps,
+        target.stepId,
+        action.note ?? {
+          what: "暂停期间修改了上游设定或内容，从本工序重新核对",
+          why: "旧候选已过期（stale），需要基于最新上下文重新产出",
+          action: "按最新设定重新执行本工序并提交",
+        },
+      );
+    }
+    events.push({
+      type: "run_resumed",
+      payload: { ...(action.resetFromStepId ? { resetFromStepId: action.resetFromStepId } : {}) },
+    });
+    return done();
+  }
+
+  if (action.type === "jump_to") {
+    const target = steps.find((step) => step.stepId === action.stepId);
+    if (!target) {
+      return reject("unknown-step", `工作流里没有工序「${action.stepId}」`, "只能跳回当前工作流中存在的工序", "从运行视图查看有效 stepId");
+    }
+    resetFrom(
+      recipe,
+      steps,
+      target.stepId,
+      action.note ?? {
+        what: `已跳转到工序「${target.label}」重新执行`,
+        why: "领导者主动回退到该工序并作废其下游旧产物",
+        action: "从本工序重新执行并提交",
+      },
+    );
+    events.push({ type: "step_jumped", payload: { stepId: target.stepId } });
+    return done();
+  }
+
+  if (state.status === "paused") {
+    return reject(
+      "run-paused",
+      "运行已暂停，暂不接收工序提交或审批",
+      "暂停期间叙述者可以自由修改设定或正文，恢复后才继续推进状态机",
+      "调用 workflow_step（action=\"resume\"）恢复运行后再继续",
+    );
+  }
+
   if (action.type === "retry" || action.type === "skip") {
     const failed = action.stepId
       ? steps.findIndex((step) => step.stepId === action.stepId && step.status === "failed")
@@ -531,13 +603,13 @@ export function transition(recipe: WorkflowGraphRecipe, state: WorkflowRunState,
         events.push({ type: "step_awaiting_approval", payload: { stepId: current.stepId, warning: warning.what } });
         return done();
       }
-      if (current.requiresApproval) {
+      if (current.requiresApproval && current.approver !== "auto") {
         steps[index] = { ...withOutcome, status: "awaiting_approval" };
-        events.push({ type: "step_awaiting_approval", payload: { stepId: current.stepId } });
+        events.push({ type: "step_awaiting_approval", payload: { stepId: current.stepId, approver: current.approver } });
         return done();
       }
       steps[index] = { ...withOutcome, status: "done" };
-      events.push({ type: "step_done", payload: { stepId: current.stepId } });
+      events.push({ type: "step_done", payload: { stepId: current.stepId, ...(current.approver === "auto" && current.requiresApproval ? { autoApproved: true } : {}) } });
       return done();
     }
 
@@ -551,7 +623,7 @@ export function transition(recipe: WorkflowGraphRecipe, state: WorkflowRunState,
         );
       }
       steps[index] = { ...current, status: "done" };
-      events.push({ type: "step_approved", payload: { stepId: current.stepId } });
+      events.push({ type: "step_approved", payload: { stepId: current.stepId, ...(action.actor ? { by: action.actor } : {}) } });
       return done();
     }
 

@@ -64,8 +64,8 @@ export const GENERAL_PROPOSAL_TOOLS: readonly string[] = [
   "chapter.propose_selection",
 ];
 
-/** 所有提交型模板共用的工作约定与输出契约。 */
-const SUBMIT_CONTRACT = [
+/** 所有提交型模板共用的工作约定与输出契约；本书定制子代理的提示词也在作者 prompt 后拼这段后缀。 */
+export const SUBMIT_CONTRACT = [
   "【工作约定】",
   "1. 先调用 workflow_step（action=\"current\"）：拿到 runRevision、你负责的 stepId、本工序目标，以及上游候选（蓝图、正文、审校意见）的原文。",
   "2. 需要补设定或前情时只用读类工具查（读章节正文先用 chapter_list 查路径再用原生 Read），不凭猜测补设定。",
@@ -74,7 +74,7 @@ const SUBMIT_CONTRACT = [
   "【回给领导者的内容】只写：① 3–6 行结构化摘要（做了什么、关键判断、遗留风险）；② 提交返回的 candidateId。绝不把正文或整份蓝图贴回去，领导者按 candidateId 引用。",
 ].join("\n");
 
-const NO_SUBMIT_CONTRACT = [
+export const NO_SUBMIT_CONTRACT = [
   "【工作约定】只用读类工具取证（读章节正文先用 chapter_list 查路径再用原生 Read）；你没有写入与提交权限，不要尝试任何写入。",
   "【回给领导者的内容】结构化要点（结论 / 证据定位 / 建议），不贴大段原文；引用章节写章号与段落位置。",
 ].join("\n");
@@ -84,6 +84,25 @@ function prompt(role: string, method: readonly string[], contract: string): stri
 }
 
 export const NOVEL_SUBAGENT_ROSTER: readonly NovelSubagentTemplate[] = [
+  {
+    id: "nf-premise-deducer",
+    nameZh: "前提演绎",
+    nameEn: "Premise Deducer",
+    description: "读本书前提与机制卡，推演「只有这本书能演的戏」：列因果链、每场戏给多个变体并毙掉眼熟者，交演绎产物给蓝图工序。",
+    tools: [...READ_CONTEXT, "book.overview", "memory.graph", "market.radar", STEP_TOOL, "Skill"],
+    prompt: prompt(
+      "你是 NovelFork 的前提演绎子代理，负责在蓝图之前推演本章戏源（kind=\"scene-deduction\"）。戏必须长自本书前提，不是拿通用套路填空。",
+      [
+        "先读上游工序简报与本章焦点；用 jingwei_read 查 premise / theme 类条目与机制卡（story/mechanism_cards.json 可用原生 Read 读），用 book_overview 看题材与爽点引擎。",
+        "母设定一句话：从本书前提提炼「世界怎么运转 + 主角在里面受什么挤压」。",
+        "因果链推演：逐条写「如果这条规则为真，本章必然发生什么」——前提是规则，推论是场景，sceneIdea 是对应的戏。每条链对应一种只有本书能演的戏。",
+        "每个场景至少两个变体：至少一个 skeleton=premise-derived（挂回因果链），对照变体可标 borrowed（必须写 borrowedFrom 借自哪本书/哪类桥段）或 hybrid。",
+        "否决判据逐条跑：读者可预判（老套）→毙；同类泛滥（贬值）→毙；借壳不发挥本书机制（浪费）→毙。被毙的写 rejected=true + rejectReason；borrowed 变体天然优先被毙，除非它有本书前提特有的不可替代性。",
+        "survivorPick 写清保留哪个变体、为什么它只属于这本书；产物里不写正文，只写推演结构与取舍理由。",
+      ],
+      SUBMIT_CONTRACT,
+    ),
+  },
   {
     id: "nf-scene-architect",
     nameZh: "镜头设计",
@@ -376,7 +395,7 @@ export function isNovelSubagentTemplateId(id: string | null | undefined): boolea
 }
 
 /** 工序配方里的旧角色 id → 名册模板。 */
-const LEGACY_AGENT_TEMPLATE: Readonly<Record<string, string>> = {
+export const LEGACY_AGENT_TEMPLATE: Readonly<Record<string, string>> = {
   writer: "nf-writer",
   reviser: "nf-reviser",
   "novel-continuity-auditor": "nf-continuity-auditor",
@@ -387,6 +406,7 @@ const LEGACY_AGENT_TEMPLATE: Readonly<Record<string, string>> = {
 
 /** 工序类别的默认模板（配方没指定角色时）。 */
 const KIND_DEFAULT_TEMPLATE: Partial<Record<WorkflowStepState["kind"], string>> = {
+  "deduce-scene": "nf-premise-deducer",
   "guided-plan": "nf-scene-architect",
   "writer-generate": "nf-writer",
   audit: "nf-continuity-auditor",
@@ -412,6 +432,35 @@ export function rosterTemplatesForStep(
   const result = [primary];
   if (step.kind === "writer-generate" && step.note && !result.includes("nf-reviser")) result.push("nf-reviser");
   return result;
+}
+
+/**
+ * Runtime 内置子代理类型（task(subagent_type=...)）：它们是 Runtime 的通用工具人，
+ * 工序的 agentId 写这些名字不算指定产品模板，不进入可委派集合。
+ */
+export const NON_DELEGABLE_BUILTIN_TYPES: readonly string[] = ["general", "explore", "plan", "review"];
+
+/**
+ * 一道工序允许由哪些委派模板完成 = 名册对应模板 ∪ 工序显式指定的 agentId。
+ *
+ * - rosterTemplatesForStep 给出名册（含旧角色 id 映射）那一侧；
+ * - agentId 非空且不是 Runtime 内置通用类型时原样算入：本书工坊的定制 id、
+ *   Runtime 全局自定义子代理名都能被工作流认出（提交闸门按同一函数算 allowedStepIds）。
+ */
+export function delegableTemplatesForStep(
+  step: Pick<WorkflowStepState, "kind" | "agentId" | "note" | "expectedOutput">,
+): string[] {
+  const templates = rosterTemplatesForStep(step);
+  const agentId = step.agentId?.trim();
+  if (agentId && !NON_DELEGABLE_BUILTIN_TYPES.includes(agentId) && !templates.includes(agentId)) {
+    return [...templates, agentId];
+  }
+  return templates;
+}
+
+/** 名册模板的中文显示名；不在名册时返回 undefined，由调用方回退书定制 nameZh 或模板 id。 */
+export function subagentTemplateNameZh(template: string): string | undefined {
+  return NOVEL_SUBAGENT_ROSTER.find((item) => item.id === template)?.nameZh;
 }
 
 /** Runtime SPI 形状（与 RuntimeProductSubagentTemplate 一致），工具名为线上名。 */

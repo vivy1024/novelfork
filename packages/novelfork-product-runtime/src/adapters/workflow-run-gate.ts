@@ -18,14 +18,16 @@ import {
 	buildContextIndexCard,
 	buildDelegatedStepBrief,
 	buildWorkflowRunBrief,
-	rosterTemplatesForStep,
+	delegableTemplatesForStep,
 	findApprovedProseMismatch,
 	getActiveWorkflowRunForNarrator,
 	isNovelSubagentTemplateId,
 	listActiveWorkflowRunsForBook,
 	loadWritingInjectionPreserve,
+	readCustomSubagents,
 	renderWritingInjectionPreserve,
 	runningSteps,
+	subagentTemplateNameZh,
 	WORKFLOW_WORKER_TRAIT,
 	workflowTeamIdForBook,
 	type WorkflowExplanation,
@@ -255,12 +257,16 @@ export interface WorkflowDelegationSeams {
 }
 
 /**
- * 内置子代理委派判定：叙述者是本书运行领导者派出的子代理、且由名册模板创建时，
+ * 委派判定：叙述者是本书运行领导者派出的子代理、且模板可承接当前运行里的工序时，
  * 返回交给工作流工具的委派身份（工具据此只放行与模板对应的当前工序）。
  *
- * 其它情况一律 null——包括模板不在名册里、父叙述者不是本书运行的领导者、
+ * 可委派集合 = 名册模板 ∪ 进行中工序显式指定的 agentId（本书工坊定制 id、Runtime 全局
+ * 自定义子代理名都算；Runtime 内置 general/explore/plan/review 不算——那是通用工具人，
+ * 认成委派模板反而会把提交闸门交到它手上）。名册模板即使当前没有进行中工序也认得出
+ * （稍后工序轮到它时简报与放行照常生效），定制名必须出现在进行中工序的 agentId 上。
+ *
+ * 其它情况一律 null——包括模板不属于可委派集合、父叙述者不是本书运行的领导者、
  * 读不出运行。null 时子代理仍按工人闸门处理（写类全拦，只能汇报）。
- * 当前工序是否真的分给它，由工作流工具在提交时按模板判定；这里只认身份。
  */
 export async function resolveWorkflowDelegation(
 	narratorId: string,
@@ -269,7 +275,7 @@ export async function resolveWorkflowDelegation(
 ): Promise<{ readonly narratorId: string; readonly template: string; readonly run: WorkflowRunRecord } | null> {
 	if (!bookId) return null;
 	const delegation = await (seams.readDelegation ?? readSubagentDelegation)(narratorId);
-	if (!delegation || !isNovelSubagentTemplateId(delegation.template)) return null;
+	if (!delegation) return null;
 	let run: WorkflowRunRecord | null;
 	try {
 		run = seams.activeRunForNarrator
@@ -279,6 +285,8 @@ export async function resolveWorkflowDelegation(
 		return null;
 	}
 	if (!run || run.bookId !== bookId) return null;
+	const delegable = new Set(runningSteps(run.state).flatMap((step) => delegableTemplatesForStep(step)));
+	if (!isNovelSubagentTemplateId(delegation.template) && !delegable.has(delegation.template)) return null;
 	return { narratorId: delegation.parentNarratorId, template: delegation.template, run };
 }
 
@@ -318,6 +326,8 @@ export function isToolVisibleDuringRun(
 	risk: Risk,
 ): boolean {
 	if (isWorkflowTool(canonicalName) || risk === "read") return true;
+	// 领导者主动暂停运行后自由操作，不再隐藏写入工具。
+	if (run.state.status === "paused") return true;
 	if (run.state.status === "blocked") return false;
 	return directSteps(run).some((step) => step.tools.includes(canonicalName));
 }
@@ -330,21 +340,23 @@ export function explainWorkflowDenial(
 	input: Readonly<Record<string, unknown>>,
 ): WorkflowExplanation | null {
 	if (isWorkflowTool(canonicalName) || risk === "read") return null;
+	// 领导者主动暂停期间允许自由写入设定/正文，恢复时再对受影响候选做 stale 重核。
+	if (run.state.status === "paused") return null;
 	if (run.state.status === "blocked") {
 		const failed = run.state.steps.find((step) => step.status === "failed");
 		return {
-			what: `${canonicalName} 被拦下：${failed ? `「${failed.label}」` : "工序"}受阻，等待作者处理`,
-			why: "受阻期间继续写入会绕过作者对阻塞的决定",
-			action: "等作者选择重试、跳过或取消",
+			what: `${canonicalName} 被拦下：${failed ? `「${failed.label}」` : "工序"}受阻，等待处理`,
+			why: "受阻期间直接写入会绕过阻塞处理",
+			action: "调用 workflow_step（action=\"retry_step\" / \"pause\" / \"cancel\"）或等作者处理；如需先改设定再恢复，先 pause 再 resume",
 		};
 	}
 	const running = runningSteps(run.state);
 	if (running.length === 0) {
 		const awaiting = run.state.steps.filter((step) => step.status === "awaiting_approval").map((step) => `「${step.label}」`);
 		return {
-			what: `${canonicalName} 被拦下：${awaiting.join("、") || "工序"}正在等作者确认`,
-			why: "确认之前写入，会让作者审的内容与写进书里的对不上",
-			action: "停止产出，等作者在「写作 › 工作流」确认或打回",
+			what: `${canonicalName} 被拦下：${awaiting.join("、") || "工序"}正在等待确认`,
+			why: "确认之前写入，会让待审的内容与写进书里的对不上",
+			action: "先完成确认/打回；若必须先修改设定或前情，请先调用 workflow_step（action=\"pause\"）暂停运行，改完再 resume",
 		};
 	}
 	const direct = directSteps(run);
@@ -353,7 +365,7 @@ export function explainWorkflowDenial(
 		return {
 			what: `${canonicalName} 被拦下：「${step.label}」要求委派子代理完成`,
 			why: "方案把这道工序交给了指定子代理，由你直接写入等于跳过了它",
-			action: `优先用团队编排：team_status 看编排后用 team_dispatch 派给「工作流工人·」工人；没有团队工具时改用 task(general) 委派通用子代理（能力降级），拿到结果后用 workflow_step（action="submit"）提交`,
+			action: `按简报委派对应子代理执行；若需临时接管或先改设定，可先调用 workflow_step（action="pause"）暂停运行，改完再 resume`,
 		};
 	}
 	if (!direct.some((step) => step.tools.includes(canonicalName))) {
@@ -362,7 +374,7 @@ export function explainWorkflowDenial(
 		return {
 			what: `${canonicalName} 被拦下：${labels}不允许这个写入工具`,
 			why: `进行中的工序只能用 ${allowed.length > 0 ? allowed.join("、") : "（无写入工具）"}；工序产物应通过 workflow_step（action="submit"）提交`,
-			action: "改用允许的工具，或把产物提交给工作流",
+			action: "改用允许的工具或提交产物；若需越出本工序临时修改设定，可先调用 workflow_step（action=\"pause\"）暂停运行，改完再 resume",
 		};
 	}
 	try {
@@ -416,12 +428,39 @@ export function buildWorkflowWorkerBrief(run: WorkflowRunRecord): string {
 
 export const WORKFLOW_DELEGATED_PROMPT_EXTENSION_ID = WORKFLOW_BRIEF_EXTENSION_ID;
 
-/** 内置子代理的工序简报（只讲当前分给该模板的工序）。 */
-export function workflowDelegatedExtension(run: WorkflowRunRecord, template: string): { id: string; content: string } {
+/**
+ * 本书工坊定制帮手的显示名（工坊 nameZh）。名册模板不用——简报沿用模板 id；
+ * 每次解析都重读工坊名单，不缓存书级配置，作者改完立刻生效。
+ */
+export async function resolveDelegatedTemplateName(
+	bookRoot: string | undefined,
+	template: string,
+): Promise<string | undefined> {
+	// 名册模板直接取名册 nameZh；本书工坊定制 id 每次重读工坊名单（不缓存书级配置，
+	// 作者在工坊改名立刻生效）；Runtime 全局名与找不到的模板返回 undefined，调用方回退 id。
+	if (isNovelSubagentTemplateId(template)) return subagentTemplateNameZh(template);
+	if (!bookRoot) return undefined;
+	try {
+		const customs = await readCustomSubagents(bookRoot);
+		return customs.find((agent) => agent.id === template)?.nameZh;
+	} catch {
+		return undefined;
+	}
+}
+
+/** 委派子代理的工序简报（只讲当前分给该模板的工序；非名册模板用工坊显示名）。 */
+export function workflowDelegatedExtension(
+	run: WorkflowRunRecord,
+	template: string,
+	displayName?: string,
+): { id: string; content: string } {
 	const stepIds = runningSteps(run.state)
-		.filter((step) => rosterTemplatesForStep(step).includes(template))
+		.filter((step) => delegableTemplatesForStep(step).includes(template))
 		.map((step) => step.stepId);
-	return { id: WORKFLOW_DELEGATED_PROMPT_EXTENSION_ID, content: buildDelegatedStepBrief(run, template, stepIds) };
+	return {
+		id: WORKFLOW_DELEGATED_PROMPT_EXTENSION_ID,
+		content: buildDelegatedStepBrief(run, template, stepIds, displayName ? { displayName } : undefined),
+	};
 }
 
 /** 工人侧的简报扩展；不是工人时由调用方跳过。 */

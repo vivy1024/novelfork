@@ -26,6 +26,8 @@ export interface RuntimeGlobalSubagentItem {
   readonly description: string;
   readonly prompt?: string;
   readonly model?: string;
+  readonly toolAccess?: string;
+  readonly customTools?: readonly string[];
 }
 
 export interface RuntimeSkillOption {
@@ -226,18 +228,27 @@ export function parseRuntimeGlobalSubagentsResponse(payload: unknown): RuntimeGl
   const out: RuntimeGlobalSubagentItem[] = [];
   for (const raw of list) {
     const rec = asRecord(raw);
-    if (!rec || rec.enabled === false) continue;
+    // 产品内置的 nf-* 模板已由本书「写作帮手」中文账本统一管理，不重复列为 Runtime 全局自定义子代理。
+    if (!rec || rec.enabled === false || rec.source === "product") continue;
     const name = asNonEmptyString(rec.name) || asNonEmptyString(rec.id);
     if (!name || seen.has(name)) continue;
     seen.add(name);
     const description = asNonEmptyString(rec.description) || asNonEmptyString(rec.summary);
     const prompt = asNonEmptyString(rec.prompt) || asNonEmptyString(rec.systemPrompt);
     const model = asNonEmptyString(rec.model) || asNonEmptyString(rec.defaultModel);
+    const toolAccess = asNonEmptyString(rec.toolAccess);
+    const customTools = Array.isArray(rec.customTools)
+      ? (rec.customTools as unknown[]).filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      : Array.isArray(rec.tools)
+        ? (rec.tools as unknown[]).filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        : undefined;
     out.push({
       name,
       description,
       ...(prompt ? { prompt } : {}),
       ...(model ? { model } : {}),
+      ...(toolAccess ? { toolAccess } : {}),
+      ...(customTools && customTools.length > 0 ? { customTools } : {}),
     });
   }
   return out;

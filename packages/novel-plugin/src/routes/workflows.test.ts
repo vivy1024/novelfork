@@ -95,24 +95,23 @@ describe("createWorkflowsRouter & workflow-store", () => {
     });
     expect(putRes.status).toBe(200);
 
-    // 检查磁盘文件
+    // 检查磁盘账本文件
     const rawFile = await readFile(
-      join(bookDir, "story", "workflow_recipes.json"),
+      join(bookDir, "story", "workflows", "custom-suspense-recipe.json"),
       "utf8",
     );
     expect(rawFile).toContain("custom-suspense-recipe");
     expect(rawFile).toContain("my-custom-planner");
     expect(rawFile).toContain("detective-subagent");
 
-    // 再次 GET 确认读出的是新落盘的内容
+    // 再次 GET 确认读出的是新落盘的内容（同时保留出厂预设）
     const getRes = await router.request("/api/books/book-1/workflow-recipes");
     expect(getRes.status).toBe(200);
-    // 旧的线性写法写进来会被转成等价的图：起点 → 工序… → 终点，自定义字段原样保留在工序节点上。
-    const body = (await getRes.json()) as { recipes: Array<{ name: string; schemaVersion: number; nodes: Array<Record<string, unknown>> }> };
-    expect(body.recipes).toHaveLength(1);
-    expect(body.recipes[0]!.name).toBe("反转悬疑流");
-    expect(body.recipes[0]!.schemaVersion).toBe(2);
-    const firstStep = body.recipes[0]!.nodes.find((node) => node.type === "step") as { agentId?: string; parallelSubagents?: Array<{ name: string }> };
+    const body = (await getRes.json()) as { recipes: Array<{ id: string; name: string; schemaVersion: number; nodes: Array<Record<string, unknown>> }> };
+    const savedCustom = body.recipes.find((r) => r.id === "custom-suspense-recipe")!;
+    expect(savedCustom.name).toBe("反转悬疑流");
+    expect(savedCustom.schemaVersion).toBe(2);
+    const firstStep = savedCustom.nodes.find((node) => node.type === "step") as { agentId?: string; parallelSubagents?: Array<{ name: string }> };
     expect(firstStep.agentId).toBe("my-custom-planner");
     expect(firstStep.parallelSubagents?.[0]?.name).toBe("detective-subagent");
   });
@@ -244,14 +243,14 @@ describe("createWorkflowsRouter & workflow-store", () => {
     ];
 
     await saveWorkflowRecipes(bookDir, initialRecipes);
+    // 原子写入验证：合法落盘后，非法写入报错不损旧账本
     const readBack1 = await readWorkflowRecipes(bookDir);
-    expect(readBack1[0].id).toBe("initial-recipe");
+    expect(readBack1.some((r) => r.id === "initial-recipe")).toBe(true);
 
-    // 尝试保存非法配置（校验在写临时文件前阻断，或者写临时文件校验阻断），原文件绝不被改写
     const badRecipes = [
       {
         id: "bad",
-        name: "", // 非法空名称
+        name: "",
         commandId: "/bad",
         description: "",
         steps: [],
@@ -267,8 +266,8 @@ describe("createWorkflowsRouter & workflow-store", () => {
 
     // 原文件内容完好无损
     const readBack2 = await readWorkflowRecipes(bookDir);
-    expect(readBack2).toHaveLength(1);
-    expect(readBack2[0].id).toBe("initial-recipe");
+    expect(readBack2.some((r) => r.id === "initial-recipe")).toBe(true);
+    expect(readBack2.some((r) => r.id === "bad")).toBe(false);
   });
 
   it("不同书籍目录完全隔离，互不干扰", async () => {
@@ -304,17 +303,18 @@ describe("createWorkflowsRouter & workflow-store", () => {
       body: JSON.stringify({ recipes: book1Recipe }),
     });
 
-    // 书籍 2 尚未配置，应该返回默认内置流
+    // 书籍 2 尚未配置，不应看到书籍 1 的专属流
     const res2 = await router.request("/api/books/book-2/workflow-recipes");
     expect(res2.status).toBe(200);
-    const body2 = (await res2.json()) as { recipes: typeof NOVEL_BUILTIN_WORKFLOWS };
-    expect(body2.recipes[0].id).toBe("fanqie-xuanhuan-serial");
+    const body2 = (await res2.json()) as { recipes: Array<{ id: string }> };
+    expect(body2.recipes[0]!.id).toBe("fanqie-xuanhuan-serial");
+    expect(body2.recipes.some((r) => r.id === "b1-recipe")).toBe(false);
 
-    // 书籍 1 返回自己专属保存的流
+    // 书籍 1 包含自己专属保存的流
     const res1 = await router.request("/api/books/book-1/workflow-recipes");
     expect(res1.status).toBe(200);
-    const body1 = (await res1.json()) as { recipes: typeof book1Recipe };
-    expect(body1.recipes[0].id).toBe("b1-recipe");
+    const body1 = (await res1.json()) as { recipes: Array<{ id: string }> };
+    expect(body1.recipes.some((r) => r.id === "b1-recipe")).toBe(true);
   });
 
   it("拒绝包含路径穿越的非法 bookId", async () => {
@@ -333,7 +333,7 @@ describe("createWorkflowsRouter & workflow-store", () => {
     expect(putBad.status).toBe(400);
   });
 
-  it("按书管理自定义子代理（复制新建/更新/删除）并拦截受禁写入工具", async () => {
+  it("按书管理子代理账本（新建/编辑/版本树/复制/删除）并永久拦截写权威源与终端工具", async () => {
     const dir = await tempDir("novel-subagent-");
     const router = createWorkflowsRouter({} as never, { resolveBookRoot: () => dir });
 
@@ -343,7 +343,7 @@ describe("createWorkflowsRouter & workflow-store", () => {
       body: JSON.stringify({
         nameZh: "节奏审校（定制）",
         description: "专盯前十章节奏",
-        tools: ["Read", "chapter.list", "workflow.step", "chapter.commit", "jingwei.write", "Write"],
+        tools: ["Read", "chapter.list", "workflow.step", "chapter.commit", "jingwei.write", "Bash", "Agent"],
         basedOn: "nf-reader-critic",
         defaultModel: "4sapi-2:deepseek-v4.1-flash",
       }),
@@ -355,36 +355,49 @@ describe("createWorkflowsRouter & workflow-store", () => {
 
     const listRes = await router.request("http://localhost/api/books/book-1/subagents");
     expect(listRes.status).toBe(200);
-    const listBody = (await listRes.json()) as { custom: { id: string; nameZh: string }[]; builtin: unknown[] };
+    const listBody = (await listRes.json()) as { custom: { id: string; nameZh: string }[]; builtin: unknown[]; ledgers: Record<string, unknown> };
     expect(listBody.builtin.length).toBeGreaterThan(0);
     expect(listBody.custom.some((s) => s.id === created.subagent.id && s.nameZh === "节奏审校（定制）")).toBe(true);
+    expect(listBody.ledgers[created.subagent.id]).toBeTruthy();
+
+    // 直接编辑出厂 nf-writer → rev 1，保留 Write/Edit（运行时由工序能力等级+草稿审计兜底）
+    const editBuiltin = await router.request("http://localhost/api/books/book-1/subagents/nf-writer", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "定制执笔提示词", tools: ["Read", "Write", "Edit", "workflow.step", "chapter.commit"] }),
+    });
+    expect(editBuiltin.status).toBe(200);
+    const editedBody = (await editBuiltin.json()) as { rev: number; subagent: { tools: string[] } };
+    expect(editedBody.rev).toBe(1);
+    expect(editedBody.subagent.tools).toEqual(["Read", "Write", "Edit", "workflow.step"]);
+
+    // 从 Runtime 全局子代理复制保留白名单工具
+    const copyRes = await router.request("http://localhost/api/books/book-1/subagents/copy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sourceSnapshot: {
+          id: "global-analyzer",
+          nameZh: "全局分析员",
+          tools: ["Read", "memory.graph", "chapter.blueprint", "Bash"],
+          prompt: "分析剧情",
+          scope: "global",
+        },
+      }),
+    });
+    expect(copyRes.status).toBe(201);
+    const copied = (await copyRes.json()) as { subagent: { tools: string[] } };
+    expect(copied.subagent.tools).toEqual(["Read", "memory.graph", "chapter.blueprint"]);
 
     const delRes = await router.request(`http://localhost/api/books/book-1/subagents/${created.subagent.id}`, { method: "DELETE" });
     expect(delRes.status).toBe(200);
   });
 
-  it("原生 Write / Edit 只属于内置执笔 / 返修：自定义子代理即使复制自执笔也挑不到", async () => {
-    expect(CUSTOM_SUBAGENT_ALLOWED_TOOLS).not.toContain("Write");
-    expect(CUSTOM_SUBAGENT_ALLOWED_TOOLS).not.toContain("Edit");
-    const dir = await tempDir("novel-subagent-writer-");
-    const router = createWorkflowsRouter({} as never, { resolveBookRoot: () => dir });
-    const createRes = await router.request("http://localhost/api/books/book-1/subagents", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nameZh: "执笔（定制）", tools: ["Read", "Write", "Edit", "workflow.step"], basedOn: "nf-writer" }),
-    });
-    expect(createRes.status).toBe(201);
-    const created = (await createRes.json()) as { subagent: { id: string; tools: string[] } };
-    expect(created.subagent.tools).toEqual(["Read", "workflow.step"]);
-
-    const patchRes = await router.request(`http://localhost/api/books/book-1/subagents/${created.subagent.id}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tools: ["Edit", "chapter.list"] }),
-    });
-    expect(patchRes.status).toBe(200);
-    const patched = (await patchRes.json()) as { subagent: { tools: string[] } };
-    expect(patched.subagent.tools).toEqual(["chapter.list"]);
+  it("子代理白名单允许原生 Write/Edit（由运行时工序能力控制），永久剔除写权威源与终端工具", () => {
+    expect(CUSTOM_SUBAGENT_ALLOWED_TOOLS).toContain("Write");
+    expect(CUSTOM_SUBAGENT_ALLOWED_TOOLS).toContain("Edit");
+    expect(CUSTOM_SUBAGENT_ALLOWED_TOOLS).not.toContain("chapter.commit");
+    expect(CUSTOM_SUBAGENT_ALLOWED_TOOLS).not.toContain("jingwei.write");
+    expect(CUSTOM_SUBAGENT_ALLOWED_TOOLS).not.toContain("Bash");
   });
 });
-

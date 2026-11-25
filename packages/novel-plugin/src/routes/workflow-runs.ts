@@ -14,7 +14,10 @@ import {
   approveWorkflowStep,
   cancelWorkflowRun,
   getWorkflowRunDetail,
+  jumpWorkflowStep,
+  pauseWorkflowRun,
   rejectWorkflowStep,
+  resumeWorkflowRun,
   retryWorkflowStep,
   skipWorkflowStep,
   startWorkflowRun,
@@ -160,11 +163,13 @@ export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOption
       }), 400);
     }
     if (!(await options.authorizeNarrator(c, bookId, narratorId))) return narratorNotFound(c);
+    const recipeRev = typeof body.recipeRev === "number" && Number.isInteger(body.recipeRev) ? body.recipeRev : undefined;
     const result = await startWorkflowRun({
       storage: storage(),
       bookId,
       bookRoot: options.resolveBookRoot(bookId),
       recipeId,
+      ...(recipeRev !== undefined ? { recipeRev } : {}),
       chapterNumber,
       narratorId,
     });
@@ -221,11 +226,62 @@ export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOption
       const body = await readJson(c);
       const expectedRevision = expectedRevisionOf(body);
       if (expectedRevision === null) return missingRevision(c);
-      // 并行时有多道工序可能同时受阻：重试 / 跳过要指明是哪一道。
       const stepId = typeof body.stepId === "string" && body.stepId.trim() ? body.stepId.trim() : undefined;
       return respond(c, handler({ storage: storage(), runId: run.id, expectedRevision, ...(stepId ? { stepId } : {}) }));
     });
   }
+
+  app.post("/api/books/:bookId/workflow-runs/:runId/pause", async (c) => {
+    const run = runOfBook(c);
+    if (!run) return notFound(c);
+    const body = await readJson(c);
+    const expectedRevision = expectedRevisionOf(body);
+    if (expectedRevision === null) return missingRevision(c);
+    return respond(c, pauseWorkflowRun({
+      storage: storage(),
+      runId: run.id,
+      expectedRevision,
+      ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
+    }));
+  });
+
+  app.post("/api/books/:bookId/workflow-runs/:runId/resume", async (c) => {
+    const run = runOfBook(c);
+    if (!run) return notFound(c);
+    const body = await readJson(c);
+    const expectedRevision = expectedRevisionOf(body);
+    if (expectedRevision === null) return missingRevision(c);
+    return respond(c, resumeWorkflowRun({
+      storage: storage(),
+      runId: run.id,
+      expectedRevision,
+      ...(typeof body.resetFromStepId === "string" && body.resetFromStepId.trim() ? { resetFromStepId: body.resetFromStepId.trim() } : {}),
+      ...(typeof body.note === "string" && body.note.trim() ? { note: body.note.trim() } : {}),
+    }));
+  });
+
+  app.post("/api/books/:bookId/workflow-runs/:runId/jump", async (c) => {
+    const run = runOfBook(c);
+    if (!run) return notFound(c);
+    const body = await readJson(c);
+    const expectedRevision = expectedRevisionOf(body);
+    if (expectedRevision === null) return missingRevision(c);
+    const stepId = typeof body.stepId === "string" ? body.stepId.trim() : "";
+    if (!stepId) {
+      return c.json(errorBody("step-id-required", {
+        what: "缺少目标 stepId",
+        why: "跳转必须指明要跳到哪道工序",
+        action: "传入目标工序的 stepId 后重试",
+      }), 400);
+    }
+    return respond(c, jumpWorkflowStep({
+      storage: storage(),
+      runId: run.id,
+      expectedRevision,
+      stepId,
+      ...(typeof body.note === "string" && body.note.trim() ? { note: body.note.trim() } : {}),
+    }));
+  });
 
   return app;
 }

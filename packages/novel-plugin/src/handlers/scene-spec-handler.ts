@@ -51,6 +51,18 @@ export interface SceneSpecContractCheck {
   payoffOwner?: string;
 }
 
+/**
+ * 戏源标注：这场戏是从本书前提推演出来的，还是借了别的书的骨架。
+ * premise = 挂回本书前提/因果链；mechanism = 从机制卡来；borrowed = 借骨（必须注明借自哪里）。
+ */
+export interface ScenePremiseFit {
+  readonly source: "premise" | "mechanism" | "borrowed";
+  /** 一句话写清这场戏从哪条前提/机制/桥段长出来。 */
+  readonly trace: string;
+  /** source=borrowed 时必填：借自哪本书/哪类桥段。 */
+  readonly borrowedFrom?: string;
+}
+
 export interface SceneSpecScene {
   characters: string[];
   location: string;
@@ -77,13 +89,17 @@ export interface SceneSpecScene {
   reactionPairs?: SceneReactionPair[];
   /** 本场禁区谓词（严禁提前泄露的底牌、禁止角色失真行为）。 */
   forbid?: string[];
+  /** 读者读完本场应有什么感受/认知变化（一句话；防「戏演完了读者无动于衷」）。 */
+  readerEffect?: string;
+  /** 戏源标注：本场戏从本书前提/机制卡长出，还是借骨；borrowed 必须写明来源。 */
+  premiseFit?: ScenePremiseFit;
   /** 规划留白；可省略。 */
   gaps?: SceneGap[];
 }
 
 export interface SceneCraftFinding {
   readonly sceneIndex: number;
-  readonly code: "non-event-value-turn" | "flat-expectation-gap" | "missing-drama-turn";
+  readonly code: "non-event-value-turn" | "flat-expectation-gap" | "missing-drama-turn" | "borrowed-skeleton-majority" | "missing-reader-effect";
   readonly message: string;
 }
 
@@ -95,13 +111,21 @@ export interface SceneSpec {
   engineRole?: SceneSpecEngineRole;
   /** 主角因果权与结算权归属自检。 */
   contractCheck?: SceneSpecContractCheck;
+  /** 主角本章的主动目标（一句话）：他想要什么、怎么争取。硬必填——答不出这句就没有戏。 */
+  protagonistGoal: string;
   /**
    * 情节点字数预算。让章内节奏可核对：密点展开、疏点带过，
    * 总和落在 [wordTarget, wordTarget×1.1]。为空时退化为只有总字数约束。
    */
   beatBudget?: BeatBudgetItem[];
   scenes: SceneSpecScene[];
+  /** 叙述者/作者意图级约束（写正文时逐条兑现）。 */
   constraints: string[];
+  /**
+   * 出口验收项（Writing Skills 硬性条目、作者指定信息锚点、场景禁区谓词）：
+   * 写正文时不逐条兑现，落盘前由合规通道逐条校验。与 constraints 分开渲染，防意图约束被验收清单淹没。
+   */
+  gateConstraints?: string[];
 }
 
 export interface SceneSpecInput {
@@ -230,7 +254,38 @@ export function inspectSceneCraftFindings(scenes: readonly SceneSpecScene[]): Sc
       }
     }
   }
+  // 章级戏源告警：多数场景既未挂回前提也未标机制卡 → 戏多半是借来的骨架
+  const traced = scenes.filter((scene) => scene.premiseFit && scene.premiseFit.source !== "borrowed").length;
+  if (scenes.length >= 2 && traced === 0) {
+    findings.push({
+      sceneIndex: 0,
+      code: "borrowed-skeleton-majority",
+      message: "本章没有任何一场戏标注戏源（premiseFit）。请为每场写清它从哪条前提/机制卡长出，或注明借骨来源——否则蓝图只是通用套路填空。",
+    });
+  }
+  const missingReaderEffect = scenes.filter((scene) => !scene.readerEffect?.trim()).length;
+  if (missingReaderEffect > 0) {
+    findings.push({
+      sceneIndex: 0,
+      code: "missing-reader-effect",
+      message: `有 ${missingReaderEffect} 场没写读者感受目标（readerEffect）。每场戏演完后读者应多知道一件事或多一分情绪；没写这句的场容易沦为过场。`,
+    });
+  }
   return findings;
+}
+
+function parsePremiseFit(value: unknown): ScenePremiseFit | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const rec = value as Record<string, unknown>;
+  const source = typeof rec.source === "string" && ["premise", "mechanism", "borrowed"].includes(rec.source)
+    ? (rec.source as ScenePremiseFit["source"])
+    : undefined;
+  const trace = typeof rec.trace === "string" ? rec.trace.trim() : "";
+  if (!source || !trace) return undefined;
+  const borrowedFrom = typeof rec.borrowedFrom === "string" && rec.borrowedFrom.trim() ? rec.borrowedFrom.trim() : undefined;
+  // borrowed 骨架必须注明来源；缺来源按非法标注丢弃（宁可没标注也不留假标注）
+  if (source === "borrowed" && !borrowedFrom) return undefined;
+  return { source, trace, ...(borrowedFrom ? { borrowedFrom } : {}) };
 }
 
 function parseOptionalStringList(value: unknown): string[] {
@@ -281,10 +336,13 @@ function parseSceneSpecFromLLM(raw: string, chapterNumber: number, wordTarget: n
       ? (parsed.engineRole as SceneSpecEngineRole)
       : undefined;
     const contractCheck = parseContractCheck(parsed.contractCheck);
+    const protagonistGoal = typeof parsed.protagonistGoal === "string" ? parsed.protagonistGoal.trim() : "";
+    if (!protagonistGoal) return null; // 主角答不出本章目标 = 没有戏，蓝图不合格
     return {
       chapter: parsed.chapter ?? chapterNumber,
       title: parsed.title ?? `第${chapterNumber}章`,
       wordTarget: parsed.wordTarget ?? wordTarget,
+      protagonistGoal,
       ...(engineRole ? { engineRole } : {}),
       ...(contractCheck ? { contractCheck } : {}),
       ...(beatBudget.length > 0 ? { beatBudget } : {}),
@@ -303,6 +361,8 @@ function parseSceneSpecFromLLM(raw: string, chapterNumber: number, wordTarget: n
         const infoMode = typeof s.infoMode === "string" && VALID_INFO_MODES.has(s.infoMode as SceneInfoMode)
           ? (s.infoMode as SceneInfoMode)
           : undefined;
+        const readerEffect = typeof s.readerEffect === "string" && s.readerEffect.trim() ? s.readerEffect.trim() : undefined;
+        const premiseFit = parsePremiseFit(s.premiseFit);
         return {
           characters: Array.isArray(s.characters) ? s.characters : ["主角"],
           location: s.location ?? "待定",
@@ -320,10 +380,13 @@ function parseSceneSpecFromLLM(raw: string, chapterNumber: number, wordTarget: n
           ...(infoPayloads.length > 0 ? { infoPayloads } : {}),
           ...(reactionPairs.length > 0 ? { reactionPairs } : {}),
           ...(forbid.length > 0 ? { forbid } : {}),
+          ...(readerEffect ? { readerEffect } : {}),
+          ...(premiseFit ? { premiseFit } : {}),
           ...(gaps.length > 0 ? { gaps } : {}),
         };
       }),
       constraints: Array.isArray(parsed.constraints) ? parsed.constraints : [],
+      ...(parseOptionalStringList(parsed.gateConstraints).length > 0 ? { gateConstraints: parseOptionalStringList(parsed.gateConstraints) } : {}),
     };
   } catch {
     return null;
@@ -519,7 +582,7 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
       error: input.sceneSpec === undefined ? "scene-spec-required" : "scene-spec-invalid",
       summary: input.sceneSpec === undefined
         ? "scene.spec 必须由当前 Runtime Agent 显式提交 sceneSpec 蓝图；工具不会在内部调用模型生成。"
-        : "sceneSpec 蓝图结构无效，请补齐 chapter/title/wordTarget/scenes/constraints 及每个场景的 characters/location/conflict/outcome。",
+        : "sceneSpec 蓝图结构无效，请补齐 chapter/title/wordTarget/scenes/constraints 及每个场景的 characters/location/conflict/outcome。注意 protagonistGoal（主角本章主动目标）为必填——答不出这句就没有戏。",
     };
   }
 
@@ -562,36 +625,34 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
       writingSkillConstraints = EMPTY_WRITING_SKILL_CONSTRAINT_DIGEST;
     }
   }
+  /*
+   * Writing Skills 的**硬性条目**进蓝图 gateConstraints，技能正文不进。
+   *
+   * 这样做的理由：出口按 checks 硬拦成品，如果生成阶段完全不知道这些条目，
+   * 违规只能等到整章被打回。注入的是结构化规则（与出口同源），不是技能全文——
+   * 全文由 Runtime 的 Skill 机制交给 agent 自主选择读取，管线不代为注入上下文。
+   * gateConstraints 与叙述者意图 constraints 分开：前者是落盘前的验收清单，
+   * 写正文时不逐条兑现（避免验收项倒过来支配叙事），后者是要逐条兑现的意图。
+   */
+  const gateConstraints = [...(sceneSpec.gateConstraints ?? [])];
+  const appendGate = (lines: readonly string[]) => {
+    const existing = new Set(gateConstraints);
+    gateConstraints.push(...lines.filter((line) => !existing.has(line)));
+  };
   const constraintLines = toSceneSpecConstraintLines(writingSkillConstraints);
-  if (constraintLines.length > 0) {
-    const existing = new Set(sceneSpec.constraints);
-    sceneSpec.constraints = [
-      ...sceneSpec.constraints,
-      ...constraintLines.filter((line) => !existing.has(line)),
-    ];
-  }
+  if (constraintLines.length > 0) appendGate(constraintLines);
 
   const infoAnchors = parseOptionalStringList(input.infoAnchors);
   if (infoAnchors.length > 0) {
-    const existing = new Set(sceneSpec.constraints);
-    const anchorLines = infoAnchors.map((item) => `【作者指定信息增量锚点】${item}`);
-    sceneSpec.constraints = [
-      ...sceneSpec.constraints,
-      ...anchorLines.filter((line) => !existing.has(line)),
-    ];
+    appendGate(infoAnchors.map((item) => `【作者指定信息增量锚点】${item}`));
   }
 
-  // 场景级 forbid 禁区谓词同步收口进 constraints，保证 pipeline 写前与硬约束通道一眼可见
+  // 场景级 forbid 禁区谓词同步收口进验收项，保证 pipeline 写前与硬约束通道一眼可见
   const sceneForbidLines = sceneSpec.scenes.flatMap((scene, index) =>
     (scene.forbid ?? []).map((rule) => `【场景${index + 1}禁区】${rule}`),
   );
-  if (sceneForbidLines.length > 0) {
-    const existing = new Set(sceneSpec.constraints);
-    sceneSpec.constraints = [
-      ...sceneSpec.constraints,
-      ...sceneForbidLines.filter((line) => !existing.has(line)),
-    ];
-  }
+  if (sceneForbidLines.length > 0) appendGate(sceneForbidLines);
+  sceneSpec.gateConstraints = gateConstraints;
 
   const source = "Runtime Agent 显式提交";
   // 调用方显式给的预算优先于 LLM 自拟，避免作者定好的节奏被覆盖。
@@ -710,6 +771,7 @@ export function formatBlueprintForPlanApproval(
     `# 第 ${chapterNumber} 章写作蓝图 · ${spec.title}`,
     "",
     `- **目标字数**：${wordTarget} 字（共 ${spec.scenes.length} 场）`,
+    `- **主角本章目标**：${spec.protagonistGoal}`,
     ...(spec.engineRole ? [`- **章级引擎职责**：${spec.engineRole}`] : []),
     ...(spec.contractCheck?.agencyOwner || spec.contractCheck?.payoffOwner
       ? [`- **驱动与回报归属**：推动者=${spec.contractCheck.agencyOwner ?? "—"} / 兑现者=${spec.contractCheck.payoffOwner ?? "—"}`]
@@ -740,14 +802,23 @@ export function formatBlueprintForPlanApproval(
       lines.push(`- **价值翻转**：${scene.valueTurn.from} → ${scene.valueTurn.to}`);
     }
     lines.push(`- **情绪弧与结果**：${scene.mood} ｜ 结果：${scene.outcome}`);
+    if (scene.readerEffect) lines.push(`- **读者感受**：${scene.readerEffect}`);
+    if (scene.premiseFit) {
+      const tag = scene.premiseFit.source === "premise" ? "本书前提" : scene.premiseFit.source === "mechanism" ? "机制卡" : `借骨自 ${scene.premiseFit.borrowedFrom ?? "?"}`;
+      lines.push(`- **戏源**：${tag} — ${scene.premiseFit.trace}`);
+    }
     if (scene.hooks_used.length > 0) lines.push(`- **回收/推进伏笔**：${scene.hooks_used.join("；")}`);
     if (scene.hooks_planted.length > 0) lines.push(`- **新埋伏笔**：${scene.hooks_planted.join("；")}`);
     if (scene.forbid && scene.forbid.length > 0) lines.push(`- **禁区**：${scene.forbid.join("；")}`);
   });
 
   if (spec.constraints.length > 0) {
-    lines.push("", "## 本章硬约束");
+    lines.push("", "## 本章意图约束（写正文逐条兑现）");
     for (const item of spec.constraints) lines.push(`- ${item}`);
+  }
+  if (spec.gateConstraints && spec.gateConstraints.length > 0) {
+    lines.push("", "## 出口验收项（写正文时不逐条兑现，落盘前由合规通道校验）");
+    for (const item of spec.gateConstraints) lines.push(`- ${item}`);
   }
   if (craftFindings && craftFindings.length > 0) {
     lines.push("", "## 戏剧结构提醒");

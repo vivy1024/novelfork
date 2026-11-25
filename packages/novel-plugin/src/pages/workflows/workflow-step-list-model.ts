@@ -18,8 +18,8 @@ import {
 } from "../../engine/workflows/workflow-graph.js";
 import type { NovelWorkflowStepKind, NovelWorkflowStepOnFailure } from "../../engine/workflows/novel-workflows.js";
 import { NOVEL_BUILTIN_WORKFLOWS } from "../../engine/workflows/novel-workflows.js";
-import { CHAPTER_WRITE_TOOLS, expectedOutputFor, MAX_AUDIT_AUTO_RETURNS } from "../../engine/workflows/run-state-machine.js";
-import { isNovelSubagentTemplateId, NOVEL_SUBAGENT_ROSTER, rosterTemplatesForStep } from "../../engine/agents/roster.js";
+import { CHAPTER_WRITE_TOOLS, MAX_AUDIT_AUTO_RETURNS } from "../../engine/workflows/run-state-machine.js";
+import { LEGACY_AGENT_TEMPLATE, NOVEL_SUBAGENT_ROSTER } from "../../engine/agents/roster.js";
 import { getNovelToolRoutine } from "../../handlers/tool-routines.js";
 
 export const BUILTIN_RECIPE_IDS: ReadonlySet<string> = new Set(NOVEL_BUILTIN_WORKFLOWS.map((recipe) => recipe.id));
@@ -30,6 +30,7 @@ export function isBuiltinRecipe(recipe: Pick<WorkflowGraphRecipe, "id">): boolea
 
 export const STEP_KIND_OPTIONS: ReadonlyArray<{ value: NovelWorkflowStepKind; label: string; hint: string }> = [
   { value: "context-load", label: "读取上下文", hint: "开工前读全书状态、设定与前情" },
+  { value: "deduce-scene", label: "前提演绎", hint: "从本书前提推演本章戏源，毙掉眼熟变体" },
   { value: "guided-plan", label: "镜头蓝图", hint: "拟本章的场景、冲突与结果" },
   { value: "writer-generate", label: "写正文", hint: "按蓝图写出本章完整正文" },
   { value: "audit", label: "审校", hint: "检查正文，给出通过与否和问题清单" },
@@ -51,25 +52,48 @@ export const FAILURE_OPTIONS: ReadonlyArray<{ value: NovelWorkflowStepOnFailure;
   { value: "skip", label: "跳过继续" },
 ];
 
-/** 执行者选项：领导者（本书叙述者）自己做，或委派给某个内置子代理。 */
+/** 执行者选项：领导者（本书叙述者）自己做，或委派给某个子代理。 */
 export const LEADER_EXECUTOR = "";
 
-export function executorOptions(): ReadonlyArray<{ value: string; label: string }> {
-  return [
-    { value: LEADER_EXECUTOR, label: "叙述者自己做" },
-    ...NOVEL_SUBAGENT_ROSTER.map((template) => ({ value: template.id, label: `委派：${template.nameZh}` })),
-  ];
+export interface ExtraExecutorOption {
+  readonly value: string;
+  readonly label: string;
 }
 
-/** 工序当前的执行者：委派时取对应子代理（旧角色名按名册映射），否则是叙述者自己。 */
+/**
+ * 执行者下拉项：内置名册在前，extra 追加本书定制子代理与 Runtime 全局子代理（id 去重，内置先赢）。
+ */
+export function executorOptions(extra: readonly ExtraExecutorOption[] = []): ReadonlyArray<{ value: string; label: string }> {
+  const seen = new Set<string>([LEADER_EXECUTOR]);
+  const options = [{ value: LEADER_EXECUTOR, label: "叙述者自己做" }];
+  for (const template of NOVEL_SUBAGENT_ROSTER) {
+    if (seen.has(template.id)) continue;
+    seen.add(template.id);
+    options.push({ value: template.id, label: `委派：${template.nameZh}` });
+  }
+  for (const item of extra) {
+    if (!item.value || seen.has(item.value)) continue;
+    seen.add(item.value);
+    options.push({ value: item.value, label: item.label });
+  }
+  return options;
+}
+
+/** 工序当前的执行者：委派时返回子代理 id（内置名册、本书定制或 Runtime 全局均可），否则是叙述者自己。 */
 export function executorOf(step: WorkflowStepNode): string {
   if (step.executionMode !== "subagent") return LEADER_EXECUTOR;
-  const [template] = rosterTemplatesForStep({ kind: step.kind, agentId: step.agentId, expectedOutput: expectedOutputFor(step.kind) });
-  return template && isNovelSubagentTemplateId(template) ? template : LEADER_EXECUTOR;
+  const id = step.agentId ?? "";
+  if (!id) return LEADER_EXECUTOR;
+  // 旧配方里的旧角色 id（如 "writer"）按名册别名归一成 nf-*，下拉才能选中对应项。
+  return LEGACY_AGENT_TEMPLATE[id] ?? id;
 }
 
-export function subagentNameZh(id: string): string {
-  return NOVEL_SUBAGENT_ROSTER.find((template) => template.id === id)?.nameZh ?? "子代理";
+/** 子代理中文名：先查内置名册，再查调用方给的书定制/全局名单，都没有就显示 id 本身（不再吞成「子代理」）。 */
+export function subagentNameZh(id: string, extras?: Readonly<Record<string, string>> | ReadonlyMap<string, string>): string {
+  const builtin = NOVEL_SUBAGENT_ROSTER.find((template) => template.id === id)?.nameZh;
+  if (builtin) return builtin;
+  const extra = extras instanceof Map ? extras.get(id) : (extras as Readonly<Record<string, string>> | undefined)?.[id];
+  return extra ?? id;
 }
 
 /** 工具的中文名：小说工具取套路名，Runtime 自带的技能工具单独命名。 */

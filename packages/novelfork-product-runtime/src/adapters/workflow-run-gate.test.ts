@@ -14,6 +14,7 @@ import {
 	getActiveWorkflowRunForNarrator,
 	saveWorkflowRecipes,
 	startWorkflowRun,
+	submitWorkflowStepOutput,
 	insertRetrievalLog,
 	preserveLatestWritingInjection,
 	workflowTeamIdForBook,
@@ -31,6 +32,7 @@ import {
 	isWorkflowWorkerByTrait,
 	lookupActiveWorkflowRun,
 	isDelegatedRunTool,
+	resolveDelegatedTemplateName,
 	resolveWorkerWorkflowGate,
 	resolveWorkflowDelegation,
 	workflowDelegatedExtension,
@@ -180,7 +182,8 @@ describe("创作工作流对叙述者的约束", () => {
 		expect(parse(submitted.output)).toMatchObject({ ok: true, data: { runStatus: "awaiting_approval" } });
 
 		const waiting = await adapter.execute("chapter_commit", { chapterNumber: 1, content: APPROVED_PROSE }, "narrator-a");
-		expect(String(parse(waiting.output).summary)).toContain("等作者确认");
+		expect(String(parse(waiting.output).summary)).toContain("等待确认");
+		expect(String(parse(waiting.output).summary)).toContain("pause");
 		expect(await adapter.resolveToolNames("narrator-a")).not.toContain("chapter_commit");
 
 		const storage = getStorageDatabase();
@@ -534,6 +537,83 @@ describe("工作流工人闸门（修 A：工人不得直写权威源）", () =>
 		for (const tool of ["chapter.propose_revision", "lore.propose_update"]) {
 			expect(explainWorkerWorkflowDenial(started.data, tool, "draft-write")).not.toBeNull();
 		}
+	});
+
+	test("本书定制子代理与 Runtime 全局名：工序 agentId 指了才认，内置 general 不认", async () => {
+		await saveWorkflowRecipes(bookRoot, [{
+			id: "custom-gate",
+			name: "定制委派门禁",
+			commandId: "/novel:custom-gate",
+			description: "测试用",
+			steps: [
+				{ id: "critique", kind: "custom-tool", label: "定制审校", enabled: true, executionMode: "subagent", agentId: "my-custom" },
+				{ id: "polish", kind: "custom-tool", label: "全局润色", enabled: true, executionMode: "subagent", agentId: "runtime-helper" },
+				{ id: "chore", kind: "custom-tool", label: "打杂", enabled: true, executionMode: "subagent", agentId: "general" },
+			],
+			resultStrategy: "formal-chapter",
+			requireFinalApproval: false,
+			maxRetries: 0,
+		}]);
+		const started = await startWorkflowRun({
+			storage: getStorageDatabase(), bookId: "book-a", bookRoot, recipeId: "custom-gate", chapterNumber: 2, narratorId: "leader-a",
+		});
+		if (!started.ok) throw new Error(started.explanation.what);
+		const run = started.data;
+		const seams = (template: string) => ({
+			readDelegation: async () => ({ parentNarratorId: "leader-a", template }),
+		});
+		// 工序 agentId 是本书定制 id：派出的同名子代理认得出委派身份
+		const delegated = await resolveWorkflowDelegation("sub-custom", "book-a", seams("my-custom"));
+		expect(delegated).toMatchObject({ narratorId: "leader-a", template: "my-custom", run: { id: run.id } });
+		// Runtime 全局自定义名（不是名册模板）同样认得出——先提交工序一推进，轮到 polish 才在可委派集合
+		const storage = getStorageDatabase();
+		const submitted = submitWorkflowStepOutput({
+			storage, narratorId: "leader-a", runRevision: run.state.revision,
+			kind: "other", payload: { summary: "审完，改了两处对白" }, stepId: "critique",
+		});
+		expect(submitted.ok).toBe(true);
+		expect(await resolveWorkflowDelegation("sub-global", "book-a", seams("runtime-helper"))).not.toBeNull();
+		// 名册模板（没有对应进行中工序的也认）保留原行为
+		expect(await resolveWorkflowDelegation("sub-1", "book-a", seams("nf-writer"))).toMatchObject({ template: "nf-writer" });
+		// 内置通用类型即使写进 agentId 也不认——那是通用工具人，不能拿到提交闸门
+		expect(await resolveWorkflowDelegation("sub-2", "book-a", seams("general"))).toBeNull();
+		// 没写进任何工序 agentId 的陌生名不认
+		expect(await resolveWorkflowDelegation("sub-3", "book-a", seams("never-assigned"))).toBeNull();
+	});
+
+	test("定制帮手的委派简报：讲分给它的工序，显示名用工坊 nameZh", async () => {
+		await saveWorkflowRecipes(bookRoot, [{
+			id: "custom-gate",
+			name: "定制委派门禁",
+			commandId: "/novel:custom-gate",
+			description: "测试用",
+			steps: [
+				{ id: "critique", kind: "custom-tool", label: "定制审校", enabled: true, executionMode: "subagent", agentId: "my-custom" },
+			],
+			resultStrategy: "formal-chapter",
+			requireFinalApproval: false,
+			maxRetries: 0,
+		}]);
+		await mkdir(join(bookRoot, "story"), { recursive: true });
+		await writeFile(join(bookRoot, "story", "custom_subagents.json"), JSON.stringify({
+			schemaVersion: 1,
+			subagents: [{ id: "my-custom", nameZh: "毒舌审校", description: "挑刺", tools: ["Read"], prompt: "", updatedAt: 1 }],
+		}), "utf8");
+		const started = await startWorkflowRun({
+			storage: getStorageDatabase(), bookId: "book-a", bookRoot, recipeId: "custom-gate", chapterNumber: 2, narratorId: "leader-a",
+		});
+		if (!started.ok) throw new Error(started.explanation.what);
+		const name = await resolveDelegatedTemplateName(bookRoot, "my-custom");
+		expect(name).toBe("毒舌审校");
+		const brief = workflowDelegatedExtension(started.data, "my-custom", name).content;
+		expect(brief).toContain("毒舌审校");
+		expect(brief).toContain('stepId="critique"');
+		// 工坊里没有的模板名回退为模板 id，不带工坊名
+		const fallback = workflowDelegatedExtension(started.data, "my-custom").content;
+		expect(fallback).toContain("子代理 my-custom");
+		expect(await resolveDelegatedTemplateName(bookRoot, "ghost")).toBeUndefined();
+		// 名册模板显示名来自名册
+		expect(await resolveDelegatedTemplateName(bookRoot, "nf-writer")).toBe("执笔");
 	});
 
 	test("工人标记按 traits 认人（改名也认得出），字符串/数组两种存储都能读", () => {

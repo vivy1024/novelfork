@@ -37,6 +37,7 @@ import {
   type StepListResult,
 } from "./workflow-step-list-model";
 import { errorExplanation, jsonInit, workflowRequest, type Explanation } from "./workflow-api";
+import type { ExtraExecutorOption } from "./workflow-step-list-model";
 
 export interface WorkflowStepListEditorProps {
   /** 磁盘上的版本；revision 为 0 表示还没保存的新方案。 */
@@ -47,6 +48,8 @@ export interface WorkflowStepListEditorProps {
   readonly onDeleted: (recipeId: string) => void;
   readonly onCopy: (source: WorkflowGraphRecipe) => void;
   readonly onDirtyChange?: (dirty: boolean) => void;
+  /** 内置名册之外的执行者：本书定制子代理与 Runtime 全局子代理。 */
+  readonly extraExecutors?: readonly ExtraExecutorOption[];
 }
 
 const selectClass = "h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-60";
@@ -63,7 +66,7 @@ function ExplanationBox({ note, tone = "warn", testId }: { note: Explanation; to
   );
 }
 
-export function WorkflowStepListEditor({ recipe, apiBase, onSaved, onDeleted, onCopy, onDirtyChange }: WorkflowStepListEditorProps) {
+export function WorkflowStepListEditor({ recipe, apiBase, onSaved, onDeleted, onCopy, onDirtyChange, extraExecutors = [] }: WorkflowStepListEditorProps) {
   const builtin = isBuiltinRecipe(recipe);
   const [working, setWorking] = useState(recipe);
   const [dirty, setDirty] = useState(recipe.revision === 0);
@@ -85,7 +88,7 @@ export function WorkflowStepListEditor({ recipe, apiBase, onSaved, onDeleted, on
   const issues = useMemo(() => checkWorkflowGraph(working), [working]);
   const { steps, linear } = useMemo(() => stepListOf(working), [working]);
   const editable = !builtin;
-  const executors = useMemo(() => executorOptions(), []);
+  const executors = useMemo(() => executorOptions(extraExecutors), [extraExecutors]);
 
   const commit = (result: StepListResult) => {
     if (!result.ok) {

@@ -10,7 +10,7 @@
 import type { WorkflowRunRecord } from "./run-store.js";
 import { hasDownstreamProseStep, runningSteps, type WorkflowCandidateKind, type WorkflowStepState } from "./run-state-machine.js";
 import { workflowTeamIdForBook } from "./workflow-team.js";
-import { rosterTemplatesForStep } from "../agents/roster.js";
+import { isNovelSubagentTemplateId, rosterTemplatesForStep } from "../agents/roster.js";
 import type { WorkflowStepNode } from "./workflow-graph.js";
 
 export function toWireToolName(name: string): string {
@@ -22,21 +22,25 @@ const KIND_LABEL: Record<WorkflowCandidateKind, string> = {
   prose: "正文",
   audit: "审查结论",
   outline: "大纲候选",
+  "scene-deduction": "演绎产物",
   other: "工序小结",
 };
 
 const PAYLOAD_SHAPE: Record<WorkflowCandidateKind, string> = {
   "scene-spec":
-    '{ "sceneSpec": { "chapter": 章号, "title": "标题", "wordTarget": 字数, "scenes": [{ "characters": [], "location": "", "conflict": "", "mood": "", "outcome": "", "hooks_used": [], "hooks_planted": [] }], "constraints": [] } }',
+    '{ "sceneSpec": { "chapter": 章号, "title": "标题", "wordTarget": 字数, "protagonistGoal": "主角本章主动目标（必填）", "scenes": [{ "characters": [], "location": "", "conflict": "", "mood": "", "outcome": "", "readerEffect": "读者感受变化", "premiseFit": { "source": "premise|mechanism|borrowed", "trace": "戏从哪条前提来" }, "hooks_used": [], "hooks_planted": [] }], "constraints": [] } }',
   prose: '{ "title": "章节标题", "filePath": "chapters/卷XX/XXXX_标题.md" }（先用原生 Write/Edit 写盘，或传 "content"）',
   audit: '{ "passed": true 或 false, "summary": "结论", "issues": [{ "severity": "error | warning | info", "description": "问题与定位" }] }',
   outline:
     '{ "summary": "调整思路", "fromChapter": 起始章号, "chapters": [{ "chapter": 章号, "title": "暂定标题", "goal": "本章目标", "conflict": "冲突", "hooks": ["埋设或回收的伏笔"] }], "risks": ["与卷纲或设定的冲突"] }',
+  "scene-deduction":
+    '{ "deduction": { "premiseRef": "本书前提/母设定一句话", "causalChains": [{ "premise": "设定规则", "consequence": "必然推论", "sceneIdea": "对应的戏" }], "variants": [{ "sceneGoal": "", "skeleton": "premise-derived|borrowed|hybrid", "premiseTrace": "这场戏挂到哪条前提", "rejected": false }], "survivorPick": "保留哪个变体、为什么" } }',
   other: '{ "summary": "本工序做了什么、结果如何" }',
 };
 
 const DEFAULT_GOAL: Partial<Record<WorkflowStepState["kind"], string>> = {
   "context-load": "读取本章所需上下文（驾驶舱、预检、记忆、设定），确认可以开写；缺关键输入就报告阻塞。",
+  "deduce-scene": "读本书前提与机制卡，推演「如果这些设定为真，本章必然发生什么」：列因果链、每场戏至少两个变体（至少一个从前提长出）、按可预判/贬值/不发挥机制毙掉眼熟变体，交演绎产物给蓝图工序。",
   "guided-plan": "由你本人拟出本章镜头蓝图（场景、冲突、情绪、结果、伏笔），作为正文的骨架。",
   "writer-generate": "按已确认的蓝图写出本章完整正文。",
   audit: "审查本章正文的连续性、叙事与文本问题，给出结论与可定位的问题清单。",
@@ -151,10 +155,15 @@ export function buildDelegatedStepBrief(
   run: WorkflowRunRecord,
   template: string,
   allowedStepIds: readonly string[],
-  options?: { readonly targetChapterPath?: string },
+  options?: { readonly targetChapterPath?: string; readonly displayName?: string },
 ): string {
+  // 名册模板也优先显示中文名（「执笔」比「nf-writer」好认）；本书定制帮手与
+  // Runtime 全局子代理用调用方解析出的显示名（工坊 nameZh），找不到回退 id。
+  const who = isNovelSubagentTemplateId(template)
+    ? `内置子代理 ${options?.displayName ?? template}`
+    : `子代理 ${options?.displayName ?? template}`;
   const lines = [
-    `【创作工作流 · 你是内置子代理 ${template}】`,
+    `【创作工作流 · 你是${who}】`,
     `运行 ${run.id}（版本 ${run.state.revision}）｜第 ${run.chapterNumber} 章｜方案「${run.recipe.name}」`,
   ];
   if (options?.targetChapterPath) {
@@ -187,11 +196,17 @@ export function buildWorkflowRunBrief(run: WorkflowRunRecord): string | null {
   if (status === "done" || status === "cancelled") return null;
   const lines = header(run);
 
+  if (status === "paused") {
+    lines.push("状态：已暂停——领导者当前可以自由调用写入工具修改设定、大纲或正文（子代理与工人仍受约束）。");
+    lines.push("修改完成后调用 workflow_step（action=\"resume\"，若改了上游依赖可带 resetFromStepId 让对应工序与下游重新核对）。");
+    return lines.join("\n");
+  }
+
   if (status === "blocked") {
     const failed = run.state.steps.find((step) => step.status === "failed");
     lines.push(`状态：受阻——${failed ? `工序「${failed.label}」` : ""}${failed?.note?.what ?? "工序失败"}。`);
     if (failed?.note) lines.push(`原因：${failed.note.why}`);
-    lines.push("等待作者在「工作流」页选择重试、跳过或取消；期间不要调用写入工具，也不要提交其他工序。");
+    lines.push("等待处理受阻工序（领导者可调用 workflow_step action=\"retry_step\" / \"pause\" / \"cancel\"，或由作者在「工作流」页操作）。");
     return lines.join("\n");
   }
 
@@ -199,17 +214,25 @@ export function buildWorkflowRunBrief(run: WorkflowRunRecord): string | null {
   const awaiting = run.state.steps.filter((step) => step.status === "awaiting_approval");
   if (running.length === 0) {
     if (awaiting.length === 0) {
-      lines.push("运行没有进行中的工序，状态异常。请调用 workflow_step（action=\"blocker\"）说明情况，等待作者处理。");
+      lines.push("运行没有进行中的工序，状态异常。请调用 workflow_step（action=\"blocker\"）说明情况。");
       return lines.join("\n");
     }
+    const narratorOwned = awaiting.filter((step) => step.approver === "narrator");
+    const authorOwned = awaiting.filter((step) => step.approver !== "narrator");
     for (const step of awaiting) {
+      const ownerLabel = step.approver === "narrator" ? "由你（叙述者）审阅确认" : "等待作者在「写作 › 工作流」确认（或用 AskUserQuestion 代问作者）";
       lines.push(
         step.executorKind === "manual-gate"
-          ? `「${step.label}」：人工门禁，等待作者在「写作 › 工作流」放行。`
-          : `「${step.label}」：${step.expectedOutput ? KIND_LABEL[step.expectedOutput] : "产物"}已提交，等待作者在「写作 › 工作流」确认。`,
+          ? `「${step.label}」：门禁节点，${ownerLabel}。`
+          : `「${step.label}」：${step.expectedOutput ? KIND_LABEL[step.expectedOutput] : "产物"}已提交，${ownerLabel}。`,
       );
     }
-    lines.push("现在停止产出，不要调用任何写入工具；作者确认或打回后会在下一轮告诉你结果。");
+    if (narratorOwned.length > 0) {
+      lines.push("你可以直接调用 workflow_step（action=\"approve\" 或 \"reject\"，带 runRevision 与 stepId）放行或打回由你把关的工序。");
+    }
+    if (authorOwned.length > 0 && narratorOwned.length === 0) {
+      lines.push("现在停止产出，等待作者确认；如需临时改设定，可先 workflow_step（action=\"pause\"）暂停运行。");
+    }
     return lines.join("\n");
   }
 

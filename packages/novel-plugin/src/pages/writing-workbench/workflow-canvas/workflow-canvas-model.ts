@@ -28,6 +28,7 @@ import {
 
 export const STEP_KIND_LABEL: Record<NovelWorkflowStepKind, string> = {
   "context-load": "读取上下文",
+  "deduce-scene": "前提演绎",
   "guided-plan": "镜头蓝图",
   "approval-gate": "人工门禁",
   "writer-generate": "起草正文",
@@ -57,6 +58,8 @@ export interface WorkflowCanvasNodeData {
   readonly issues: readonly WorkflowGraphIssue[];
   /** 工序能否被作者打回：能的话画出「打回」连接点。 */
   readonly canReject: boolean;
+  /** 委派的执行者可读名（内置名册中文名 / 书定制 nameZh / 全局名；没有就用 id）。 */
+  readonly agentLabel?: string;
   readonly run?: CanvasRunStep;
   readonly editable: boolean;
 }
@@ -67,6 +70,8 @@ export interface WorkflowCanvasEdgeData {
   [key: string]: unknown;
   readonly edge: WorkflowGraphEdge;
   readonly issues: readonly WorkflowGraphIssue[];
+  /** 打回线落点工序的可读名（显示「打回 → xxx」）。 */
+  readonly targetLabel?: string;
   /** 运行叠加：active = 下游工序正在运行或待确认，taken = 已被走过，dead = 因分支未选中而作废。 */
   readonly runState?: "active" | "taken" | "dead";
   /** 当前是否有选中的关联节点（聚光灯联动高亮）。 */
@@ -97,7 +102,13 @@ export function positionsOf(recipe: WorkflowGraphShape): Record<string, Workflow
 export function toCanvasNodes(
   recipe: WorkflowGraphShape,
   issues: readonly WorkflowGraphIssue[],
-  options: { readonly editable: boolean; readonly runSteps?: readonly CanvasRunStep[]; readonly selectedId?: string | null },
+  options: {
+    readonly editable: boolean;
+    readonly runSteps?: readonly CanvasRunStep[];
+    readonly selectedId?: string | null;
+    /** 执行者 id → 可读名（内置名册、书定制、全局子代理）。 */
+    readonly agentLabels?: ReadonlyMap<string, string>;
+  },
 ): WorkflowCanvasNode[] {
   const positions = positionsOf(recipe);
   return recipe.nodes.map((node) => ({
@@ -113,6 +124,9 @@ export function toCanvasNodes(
       issues: issues.filter((issue) => issue.nodeId === node.id),
       canReject: node.type === "step" && requiresAuthorDecision(node),
       editable: options.editable,
+      ...(node.type === "step" && node.agentId
+        ? { agentLabel: options.agentLabels?.get(node.agentId) ?? node.agentId }
+        : {}),
       ...(options.runSteps ? { run: options.runSteps.find((step) => step.stepId === node.id) } : {}),
     },
   }));
@@ -137,6 +151,7 @@ export function toCanvasEdges(
   options: { readonly runSteps?: readonly CanvasRunStep[]; readonly selectedId?: string | null; readonly editable: boolean },
 ): WorkflowCanvasEdge[] {
   const typeOf = new Map(recipe.nodes.map((node) => [node.id, node.type]));
+  const labelOf = new Map(recipe.nodes.map((node) => [node.id, node.label]));
   const hasSelectedNode = Boolean(options.selectedId && typeOf.has(options.selectedId));
   return recipe.edges.map((edge) => {
     const runState = edgeRunState(edge, options.runSteps);
@@ -160,6 +175,7 @@ export function toCanvasEdges(
       data: {
         edge,
         issues: issues.filter((issue) => issue.edgeId === edge.id),
+        ...(isReject ? { targetLabel: labelOf.get(edge.target) ?? edge.target } : {}),
         ...(runState ? { runState } : {}),
         ...(spotlight ? { spotlight } : {}),
       },

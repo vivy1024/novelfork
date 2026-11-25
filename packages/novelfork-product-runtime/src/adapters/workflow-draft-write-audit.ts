@@ -22,7 +22,6 @@ import {
 	explainOutOfScopeNativeWrites,
 	listWorkflowRunEvents,
 	NATIVE_FILE_WRITE_TOOLS,
-	ROSTER_DRAFT_WRITER_TEMPLATE_IDS,
 	workflowDraftRoundStart,
 	type WorkflowExplanation,
 	type WorkflowNativeWriteViolation,
@@ -123,14 +122,14 @@ function isAtOrAfter(createdAt: string | null, sinceMs: number): boolean {
 }
 
 async function defaultListDraftWriterChildren(leaderNarratorId: string): Promise<readonly string[]> {
-	if (ROSTER_DRAFT_WRITER_TEMPLATE_IDS.length === 0) return [];
+	// P2：原生 Write/Edit 按工序能力放行给所有被分到写正文工序的帮手（含改过的出厂帮手与本书自定义帮手），
+	// 因此审计覆盖领导者派出的全部子代理，不再只查静态 ROSTER_DRAFT_WRITER_TEMPLATE_IDS。
 	const rows = await runtimeDb
 		.select({ id: narrators.id })
 		.from(narrators)
 		.where(and(
 			eq(narrators.parentNarratorId, leaderNarratorId),
 			eq(narrators.type, "subagent"),
-			inArray(narrators.subagentType, [...ROSTER_DRAFT_WRITER_TEMPLATE_IDS]),
 		))
 		.orderBy(desc(narrators.createdAt))
 		.limit(MAX_CHILDREN);

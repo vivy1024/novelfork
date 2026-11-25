@@ -4,9 +4,12 @@ import { NOVEL_RUNTIME_CONTRIBUTION } from "../../runtime-contribution";
 import { NOVEL_RUNTIME_TOOL_CATALOG } from "../../handlers/tool-registry";
 import { buildStepTemplates } from "../workflows/run-state-machine";
 import { NOVEL_BUILTIN_WORKFLOWS } from "../workflows/novel-workflows";
+import { buildBookCustomSubagentTemplate } from "./custom-subagents";
 import {
+  delegableTemplatesForStep,
   GENERAL_PROPOSAL_TOOLS,
   listNovelSubagentTemplateContributions,
+  NON_DELEGABLE_BUILTIN_TYPES,
   NOVEL_SUBAGENT_ROSTER,
   ROSTER_DRAFT_WRITE_TOOLS,
   ROSTER_DRAFT_WRITER_TEMPLATE_IDS,
@@ -22,7 +25,7 @@ describe("内置子代理名册", () => {
     expect([...ROSTER_DRAFT_WRITER_TEMPLATE_IDS].sort()).toEqual(["nf-reviser", "nf-writer"]);
   });
 
-  it("15 个模板齐全（写、改、审、读者、市场、文风、大纲、短剧分镜、有声配音、通用），id 带产品命名空间且不重复", () => {
+  it("16 个模板齐全（演绎、写、改、审、读者、市场、文风、大纲、短剧分镜、有声配音、通用），id 带产品命名空间且不重复", () => {
     expect(NOVEL_SUBAGENT_ROSTER.map((t) => t.id).sort()).toEqual([
       "nf-assistant",
       "nf-audiobook-director",
@@ -32,6 +35,7 @@ describe("内置子代理名册", () => {
       "nf-market-analyst",
       "nf-outline-planner",
       "nf-pacing-auditor",
+      "nf-premise-deducer",
       "nf-reader-critic",
       "nf-reviser",
       "nf-scene-architect",
@@ -95,7 +99,7 @@ describe("内置子代理名册", () => {
     const canSubmit = (id: string) => NOVEL_SUBAGENT_ROSTER.find((t) => t.id === id)!.tools.includes("workflow.step");
     for (const id of [
       "nf-scene-architect", "nf-writer", "nf-reviser", "nf-continuity-auditor", "nf-pacing-auditor", "nf-deai-auditor",
-      "nf-reader-critic", "nf-style-keeper", "nf-market-analyst", "nf-outline-planner",
+      "nf-reader-critic", "nf-style-keeper", "nf-market-analyst", "nf-outline-planner", "nf-premise-deducer",
       "nf-script-director", "nf-audiobook-director", "nf-general",
     ]) {
       expect(canSubmit(id), id).toBe(true);
@@ -145,6 +149,7 @@ describe("工序 → 模板", () => {
     expect(rosterTemplatesForStep({ ...steps.get("step-draft")!, note: { what: "x", why: "y", action: "z" } })).toEqual(["nf-writer", "nf-reviser"]);
     expect(rosterTemplatesForStep(steps.get("step-adversarial-audit")!)).toEqual(["nf-continuity-auditor"]);
     expect(rosterTemplatesForStep(steps.get("step-blueprint")!)).toEqual(["nf-scene-architect"]);
+    expect(rosterTemplatesForStep(steps.get("step-deduce")!)).toEqual(["nf-premise-deducer"]);
     const zhihuAudit = buildStepTemplates(zhihu!).find((step) => step.stepId === "step-audit")!;
     expect(rosterTemplatesForStep(zhihuAudit)).toEqual(["nf-deai-auditor"]);
     // 上下文与落盘工序不分给子代理
@@ -164,5 +169,68 @@ describe("工序 → 模板", () => {
     const forecastSteps = new Map(buildStepTemplates(forecast).map((step) => [step.stepId, step]));
     expect(rosterTemplatesForStep(forecastSteps.get("step-market")!)).toEqual(["nf-market-analyst"]);
     expect(rosterTemplatesForStep(forecastSteps.get("step-outline")!)).toEqual(["nf-outline-planner"]);
+  });
+});
+
+describe("delegableTemplatesForStep：名册之外的委派识别", () => {
+  it("本书定制子代理 id 与 Runtime 全局自定义名都能命中；内置 general/explore/plan/review 不算委派模板", () => {
+    // 名册对不上的类别（custom-tool）+ 定制 agentId：agentId 进入可委派集合
+    expect(delegableTemplatesForStep({ kind: "custom-tool", expectedOutput: "other", agentId: "my-custom" })).toEqual(["my-custom"]);
+    expect(delegableTemplatesForStep({ kind: "custom-tool", expectedOutput: "other", agentId: "my-global-helper" })).toEqual(["my-global-helper"]);
+    // 同一类别 agentId 写成 Runtime 内置通用类型：不可委派
+    for (const builtin of NON_DELEGABLE_BUILTIN_TYPES) {
+      expect(delegableTemplatesForStep({ kind: "custom-tool", expectedOutput: "other", agentId: builtin })).toEqual([]);
+    }
+    expect(NON_DELEGABLE_BUILTIN_TYPES).toEqual(["general", "explore", "plan", "review"]);
+  });
+
+  it("名册命中时定制 agentId 一并并入（并集）：定制帮手与默认模板都允许承接该工序", () => {
+    expect(delegableTemplatesForStep({ kind: "writer-generate", expectedOutput: "prose", agentId: "my-writer" })).toEqual(["nf-writer", "my-writer"]);
+    // agentId 本身就是名册成员时不重复
+    expect(delegableTemplatesForStep({ kind: "audit", expectedOutput: "audit", agentId: "nf-deai-auditor" })).toEqual(["nf-deai-auditor"]);
+    // agentId 为空时退化名册结果
+    expect(delegableTemplatesForStep({ kind: "outline-plan", expectedOutput: "outline" })).toEqual(["nf-outline-planner"]);
+    // 工序不要求产物时名册为空；agentId 仍可单独委派
+    expect(delegableTemplatesForStep({ kind: "approval-gate", expectedOutput: null, agentId: "my-gate-helper" })).toEqual(["my-gate-helper"]);
+    expect(delegableTemplatesForStep({ kind: "approval-gate", expectedOutput: null, agentId: "general" })).toEqual([]);
+  });
+});
+
+describe("buildBookCustomSubagentTemplate：本书定制帮手投影为 Runtime 模板", () => {
+  const config = {
+    id: "my-critic",
+    nameZh: "毒舌审校",
+    description: "专挑对白的毛病",
+    tools: ["Read", "chapter.list", "workflow.step", "chapter.commit", "Write", "my_skill_x"],
+    prompt: "  你说话要尖一点，但每条意见都要给原句定位。 ",
+    defaultModel: "4sapi-2:deepseek-v4.1-flash",
+    updatedAt: 1,
+  } as const;
+
+  it("目录名转线上名（含下划线的直传），禁表工具一律过滤，prompt 拼名册同款交付契约", () => {
+    const template = buildBookCustomSubagentTemplate({ ...config });
+    expect(template.id).toBe("my-critic");
+    expect(template.nameZh).toBe("毒舌审校");
+    expect(template.nameEn).toBe("毒舌审校");
+    expect(template.defaultModel).toBe("4sapi-2:deepseek-v4.1-flash");
+    expect(template.tools).toEqual(["Read", "chapter_list", "workflow_step", "my_skill_x"]);
+    expect(template.prompt).toContain("你说话要尖一点");
+    expect(template.prompt).toContain("workflow_step");
+    expect(template.prompt).toContain("candidateId");
+    for (const tool of template.tools) expect(tool).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+  });
+
+  it("空 prompt / 空 description / 无默认模型时给出可展示的兜底", () => {
+    const template = buildBookCustomSubagentTemplate({
+      id: "bare",
+      nameZh: "裸配置",
+      description: "",
+      tools: ["Read"],
+      prompt: "",
+      updatedAt: 1,
+    });
+    expect(template.prompt).toContain("workflow_step");
+    expect(template.description).toContain("裸配置");
+    expect(template.defaultModel).toBeUndefined();
   });
 });

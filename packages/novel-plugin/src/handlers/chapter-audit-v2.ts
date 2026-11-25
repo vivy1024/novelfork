@@ -6,11 +6,9 @@
  * - H7: POV violation（角色知道视角外信息）
  *
  * 软约束检查：
- * - S1: 字数范围
- * - S2: AI 味评分
- * - S3: 伏笔超期
- * - S4: 角色弧线
- * - S5: 节奏模式
+ * - S1-S5: 字数范围 / AI 味评分 / 伏笔超期 / 角色弧线 / 节奏模式
+ * - S10-S12: 连续性相关软告警
+ * - S13-S17: 文本计量（段长失衡 / 对白流单薄 / 感叹号滥用 / 形容词连击 / 主角名开头重复）
  */
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
@@ -253,6 +251,80 @@ function checkSoftConstraints(content: string, input: AuditV2Input): AuditV2Viol
           }
         }
       }
+    }
+  }
+
+  // ─── 文本计量（千幻冰云「基础七点」+ 画面感分段；确定性，全部 soft）───────────
+  const paragraphs = content.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const bodyParas = paragraphs.filter((p) => !/^["“「『‘]/.test(p)); // 排除段首引号对白段
+
+  // S13: 段落过长（手机端 ≈4 行即沉重，300 字是硬上限）
+  const longParas = paragraphs
+    .map((p, i) => ({ i: i + 1, len: p.replace(/\s+/g, "").length }))
+    .filter((p) => p.len > 300);
+  if (longParas.length > 0) {
+    violations.push({
+      ruleId: "S13",
+      severity: "soft",
+      description: `${longParas.length} 个段落超过 300 字（最长第 ${longParas[0]!.i} 段 ${longParas[0]!.len} 字）。手机屏上 ≈4 行的段是视觉墙，读者扫读会直接跳段。`,
+      suggestion: "把长段在动作/情绪转折处拆开，一段只承载一个画面或一个念头。",
+    });
+  }
+
+  // S14: 对白流（段首引号占比过高 = 全是台词没画面）
+  const dialogueParas = paragraphs.filter((p) => /^["“「『‘]/.test(p)).length;
+  const dialogueRatio = paragraphs.length > 0 ? dialogueParas / paragraphs.length : 0;
+  if (paragraphs.length >= 8 && dialogueRatio > 0.5) {
+    violations.push({
+      ruleId: "S14",
+      severity: "soft",
+      description: `段首引号占比 ${Math.round(dialogueRatio * 100)}%（${dialogueParas}/${paragraphs.length} 段）超过 50%。全台词流的章缺画面感，像剧本不像小说。`,
+      suggestion: "在对白间穿插动作、微表情与环境反应；连续三段对白后必有非台词段。",
+    });
+  }
+
+  // S15: 咆哮体（感叹号密度）
+  const exclamations = (content.match(/！|!/g) ?? []).length;
+  const exclPerK = wordCount > 0 ? exclamations / (wordCount / 1000) : 0;
+  if (wordCount >= 800 && exclPerK > 10) {
+    violations.push({
+      ruleId: "S15",
+      severity: "soft",
+      description: `感叹号密度 ${Math.round(exclPerK * 10) / 10}/千字（共 ${exclamations} 个）。感叹号是情绪的通货膨胀，越多越不值钱。`,
+      suggestion: "把感叹号留给真正的高潮句；日常对白与叙述改用句号，让情绪靠动作和对白自身发力。",
+    });
+  }
+
+  // S16: 形容词连击（外貌/景物描写连续修饰词堆叠）
+  const adjChain = /(的[\u4e00-\u9fff]{1,4}){3,}/g;
+  const adjHits: number[] = [];
+  paragraphs.forEach((p, i) => {
+    const hits = p.match(adjChain) ?? [];
+    for (const h of hits) if ((h.match(/的/g) ?? []).length >= 3) adjHits.push(i + 1);
+  });
+  if (adjHits.length > 0) {
+    violations.push({
+      ruleId: "S16",
+      severity: "soft",
+      description: `第 ${[...new Set(adjHits)].slice(0, 5).join("、")} 段出现「的…的…的」三连修饰（形容词连击）。`,
+      suggestion: "外貌与景物描写删到一两个能打的特征；用具体物件与动词替代修饰词堆叠。",
+    });
+  }
+
+  // S17: 每段都以主角名开头（视角钉死、句式单调）
+  const protagonist = input.povCharacter?.trim()
+    || input.sceneSpec?.scenes?.[0]?.characters?.[0]?.trim()
+    || "";
+  if (protagonist && bodyParas.length >= 5) {
+    const leadWithName = bodyParas.filter((p) => p.startsWith(protagonist)).length;
+    const ratio = leadWithName / bodyParas.length;
+    if (ratio > 0.5) {
+      violations.push({
+        ruleId: "S17",
+        severity: "soft",
+        description: `${Math.round(ratio * 100)}% 的叙述段以「${protagonist}」开头（${leadWithName}/${bodyParas.length}）。每段都点名主角读起来像台账，视角也被钉死。`,
+        suggestion: "让环境、物件、他人动作轮流当段首主语；主角名只在第一次出场与视角易混时点名。",
+      });
     }
   }
 

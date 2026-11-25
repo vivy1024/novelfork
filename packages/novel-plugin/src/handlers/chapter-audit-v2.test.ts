@@ -113,3 +113,58 @@ describe("chapter-audit-v2 S6 章内重复段落", () => {
     expect(result.softViolations.some((v) => v.ruleId === "S12" && v.description.includes("沈追眼底闪过"))).toBe(true);
   });
 });
+
+describe("chapter-audit-v2 文本计量 S13-S17", () => {
+  it("S13 拦下超过 300 字的长段", () => {
+    const long = "他走进去。".repeat(70); // ~350 字一段
+    const content = `${long}\n\n她转身离开。`;
+    const result = handleChapterAuditV2({ bookId: "t", chapterNumber: 1, content });
+    const hit = result.softViolations.find((v) => v.ruleId === "S13");
+    expect(hit).toBeDefined();
+    expect(hit!.description).toContain("300 字");
+  });
+
+  it("S14 拦下段首引号占比过半的对白流", () => {
+    const paras = Array.from({ length: 10 }, (_, i) =>
+      i % 2 === 0 ? `「第${i}句台词，说完就走。」` : `他走到门口看了一眼。`);
+    // 5/10 = 50% 边界不触发；改成 6/10
+    paras[1] = "「又一句台词。」";
+    const result = handleChapterAuditV2({ bookId: "t", chapterNumber: 1, content: paras.join("\n\n") });
+    expect(result.softViolations.some((v) => v.ruleId === "S14")).toBe(true);
+  });
+
+  it("S14 不拦正常交替的章", () => {
+    const paras = Array.from({ length: 10 }, (_, i) =>
+      i % 3 === 0 ? `「一句台词。」` : `他推开门走进屋里，看见桌上的账本。`);
+    const result = handleChapterAuditV2({ bookId: "t", chapterNumber: 1, content: paras.join("\n\n") });
+    expect(result.softViolations.some((v) => v.ruleId === "S14")).toBe(false);
+  });
+
+  it("S15 拦下感叹号密度超标的咆哮体", () => {
+    const filler = Array.from({ length: 60 }, () => "他推开门走进屋里看了看桌上的东西。").join("\n\n");
+    const content = `${Array.from({ length: 30 }, () => "他大喊一声！").join("\n\n")}\n\n${filler}`;
+    const result = handleChapterAuditV2({ bookId: "t", chapterNumber: 1, content });
+    expect(result.softViolations.some((v) => v.ruleId === "S15")).toBe(true);
+  });
+
+  it("S16 拦下形容词连击", () => {
+    const content = `那是一座古老的破败的阴森的庙宇。\n\n她缓步走进去。`;
+    const result = handleChapterAuditV2({ bookId: "t", chapterNumber: 1, content });
+    expect(result.softViolations.some((v) => v.ruleId === "S16")).toBe(true);
+  });
+
+  it("S17 拦下每段都以主角名开头的台账式叙事", () => {
+    const paras = Array.from({ length: 8 }, () => "薛行之翻开账本看了一眼。");
+    const result = handleChapterAuditV2({ bookId: "t", chapterNumber: 1, content: paras.join("\n\n"), povCharacter: "薛行之" });
+    expect(result.softViolations.some((v) => v.ruleId === "S17")).toBe(true);
+  });
+
+  it("干净正文不触发 S13-S17", () => {
+    const paras = Array.from({ length: 8 }, (_, i) =>
+      i % 3 === 0 ? `「一句。」` : `门外传来脚步声，桌上的灯晃了一下，他按住了账本的页角。`);
+    const result = handleChapterAuditV2({ bookId: "t", chapterNumber: 1, content: paras.join("\n\n"), povCharacter: "薛行之" });
+    for (const rule of ["S13", "S14", "S15", "S16", "S17"]) {
+      expect(result.softViolations.some((v) => v.ruleId === rule), rule).toBe(false);
+    }
+  });
+});

@@ -16,7 +16,6 @@
 import { useState } from "react";
 import { BarChart3, Gauge, Stethoscope, type LucideIcon } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 import { QualityPanel } from "./QualityPanel";
@@ -62,7 +61,7 @@ export function QualityCenterPanel({ bookId, currentChapter, onJumpToChapter, on
           const Icon = tab.icon;
           const active = activeTab === tab.id;
           return (
-            <Button
+            <button
               key={tab.id}
               type="button"
               role="tab"
@@ -70,12 +69,15 @@ export function QualityCenterPanel({ bookId, currentChapter, onJumpToChapter, on
               title={tab.description}
               onClick={() => setActiveTab(tab.id)}
               className={cn(
-                "h-7 gap-1 rounded px-2 text-xs transition-colors",
-                active ? "bg-primary/10 font-medium text-primary" : "text-muted-foreground hover:text-foreground",
+                "inline-flex h-7 items-center gap-1.5 rounded-[var(--nf-control-radius,var(--radius-md))] px-2.5 text-xs transition-colors",
+                active
+                  ? "bg-primary/12 font-medium text-primary"
+                  : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
               )}
             >
-              <Icon className="size-3" /> {tab.label}
-            </Button>
+              <Icon className="size-3.5 shrink-0" />
+              <span>{tab.label}</span>
+            </button>
           );
         })}
       </nav>

@@ -1,7 +1,16 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+import { getStorageDatabase } from "@vivy1024/novelfork-core";
 import { NOVEL_RUNTIME_CONTRIBUTION } from "@vivy1024/novelfork-novel-plugin";
-import { listNovelSubagentTemplateContributions } from "@vivy1024/novelfork-novel-plugin/engine";
+import {
+	buildSubagentTemplateFromDefinition,
+	getActiveWorkflowRunForNarrator,
+	getSubagentView,
+	listActiveWorkflowRunsForBook,
+	listNovelSubagentTemplateContributions,
+	runningSteps,
+	type WorkflowRunRecord,
+} from "@vivy1024/novelfork-novel-plugin/engine";
 import type { Context, Hono, Next } from "hono";
 import {
 	AppError,
@@ -10,6 +19,9 @@ import {
 	narrators,
 	projects,
 	type RuntimeProductIntegration,
+	type RuntimeProductNarratorAdapter,
+	type RuntimeProductSubagentTemplate,
+	type RuntimeResolveContext,
 } from "@vivy1024/narrafork-runtime-bridge";
 import { eq } from "@vivy1024/narrafork-runtime-bridge/runtime-db";
 import { getNovelForkProductDatabase } from "./db/database";
@@ -118,6 +130,128 @@ async function resolveNovelForkTrustedPromptRoot(narratorId: string): Promise<st
 	}
 	return bookRoot;
 }
+
+/** 哪些工序能力等级允许子代理拿到受控原生 Write/Edit（只写本章草稿，由草稿写盘审计兜底）。 */
+function stepAllowsDraftWrite(kind: string): boolean {
+	return kind === "writer-generate";
+}
+
+/**
+ * 在当前活动运行里查找请求委派的子代理对应的工序能力与锁定版本：
+ * - 若有运行中的工序把 agentId/agentRef 指向该子代理（或工序 kind=writer-generate 委派了它）：
+ *   1) 按运行快照 `versionSnapshot.stepAgentRevs` 或工序 `agentRef.pin` 锁定版本号；
+ *   2) 仅当该进行中工序允许写草稿（writer-generate）时开启 `allowDraftWrite: true`。
+ * - 非运行状态或非写正文工序：`allowDraftWrite` 一律为 `false`（绝不给非写工序暴露 Write/Edit）。
+ */
+function inspectActiveRunForSubagent(
+	parentNarratorId: string,
+	bookId: string | undefined,
+	agentName: string,
+): { readonly allowDraftWrite: boolean; readonly pinnedRev?: number } {
+	try {
+		const storage = getStorageDatabase();
+		let run: WorkflowRunRecord | null = getActiveWorkflowRunForNarrator(storage, parentNarratorId);
+		if (!run && bookId) {
+			run = listActiveWorkflowRunsForBook(storage, bookId, 1)[0] ?? null;
+		}
+		if (!run) return { allowDraftWrite: false };
+		const activeSteps = runningSteps(run.state);
+		let allowDraftWrite = false;
+		let pinnedRev: number | undefined;
+		for (const step of activeSteps) {
+			const recipeStep = run.recipe.nodes.find((n) => n.type === "step" && n.id === step.stepId);
+			const stepAgentId =
+				(recipeStep && recipeStep.type === "step" ? recipeStep.agentRef?.id ?? recipeStep.agentId : undefined) ??
+				step.agentId;
+			const snapEntry = run.versionSnapshot?.stepAgentRevs?.[step.stepId];
+			const matches =
+				stepAgentId === agentName ||
+				snapEntry?.agentId === agentName ||
+				(step.kind === "writer-generate" && (agentName === "nf-writer" || agentName === "nf-reviser"));
+			if (!matches) continue;
+			if (stepAllowsDraftWrite(step.kind)) {
+				allowDraftWrite = true;
+			}
+			if (snapEntry && snapEntry.agentId === agentName) {
+				pinnedRev = snapEntry.rev;
+			} else if (recipeStep && recipeStep.type === "step" && recipeStep.agentRef?.id === agentName && recipeStep.agentRef.pin !== undefined) {
+				pinnedRev = recipeStep.agentRef.pin;
+			}
+		}
+		return { allowDraftWrite, ...(pinnedRev !== undefined ? { pinnedRev } : {}) };
+	} catch {
+		return { allowDraftWrite: false };
+	}
+}
+
+/**
+ * 本书子代理账本 → Runtime 模板投影（Runtime SPI：resolveSubagentTemplate）。
+ *
+ * 解析顺序由 Runtime fork 保证：书内账本覆写优先于静态名册模板（Runtime 内置 explore/plan/general/review 仍最高）。
+ * - 命中书内自定义子代理或被本书覆写过的出厂 nf-* 子代理：按运行锁定的 rev（或当前 head）投影返回；
+ * - 未被本书覆写的纯出厂 nf-* 子代理（rev 0）：在有运行中的写正文工序时也按当前工序能力等级投影
+ *   （非写工序剥离 Write/Edit，写工序保留 Write/Edit），若不命中账本且非出厂名则返回 null 交给 Runtime 全局。
+ */
+export async function resolveNovelBookSubagentTemplate(
+	resolve: (narratorId: string) => Promise<RuntimeResolveContext | null>,
+	parentNarratorId: string,
+	name: string,
+	options: {
+		readonly inspectRun?: (
+			parentNarratorId: string,
+			bookId: string | undefined,
+			agentName: string,
+		) => { readonly allowDraftWrite: boolean; readonly pinnedRev?: number };
+	} = {},
+): Promise<RuntimeProductSubagentTemplate | null> {
+	try {
+		const resolved = await resolve(parentNarratorId);
+		const binding = resolved?.resourceBindings["novel.book"];
+		const bookRoot =
+			binding && typeof binding === "object" && typeof binding.root === "string" && binding.root.trim()
+				? binding.root
+				: null;
+		const bookId =
+			binding && typeof binding === "object" && typeof binding.bookId === "string" && binding.bookId.trim()
+				? binding.bookId
+				: undefined;
+		if (!bookRoot) return null;
+
+		const runInfo = (options.inspectRun ?? inspectActiveRunForSubagent)(parentNarratorId, bookId, name);
+		const found = await getSubagentView(bookRoot, name, runInfo.pinnedRev);
+		if (!found) return null;
+		// 纯出厂（未覆写、rev 0）且当前不在需要动态收放 Write/Edit 的场景下，仍可返回统一投影，
+		// 保证非写工序剥离 Write/Edit、写正文工序保留 Write/Edit。
+		return buildSubagentTemplateFromDefinition(found.body, {
+			allowDraftWrite: runInfo.allowDraftWrite,
+		});
+	} catch {
+		// 绑定解析或账本读取失败都不该把委派路径打死：按「没有这个模板」处理。
+		return null;
+	}
+}
+
+/** 注册给 Runtime 的叙述者适配器；带 Runtime 新 SPI（书定制子代理模板投影）的宽类型。 */
+type NovelNarratorAdapter = RuntimeProductNarratorAdapter & {
+	readonly resolveSubagentTemplate?: (input: {
+		readonly parentNarratorId: string;
+		readonly name: string;
+	}) => Promise<RuntimeProductSubagentTemplate | null>;
+};
+
+const novelNarratorAdapter: NovelNarratorAdapter = {
+	resolve: (narratorId) => novelRuntimeAdapter.resolve(narratorId),
+	resolveContribution: (narratorId) => novelRuntimeAdapter.resolveContribution(narratorId),
+	resolveToolNames: (narratorId) => novelRuntimeAdapter.resolveToolNames(narratorId),
+	resolveTrustedPromptRoot: resolveNovelForkTrustedPromptRoot,
+	toolDefinitions: () => novelRuntimeAdapter.toolDefinitions(),
+	// 只做可见性：会话启用哪些小说工具由 NarraFork 的「可选工具」套路（toolRoutines）、/load 与持久化加载决定。
+	isToolAllowed: isNovelProductToolAllowed,
+	getToolPermissionPolicy: getNovelRuntimeToolPermissionPolicy,
+	toolRoutines: getNovelRuntimeToolRoutines,
+	resolveSubagentTemplate: ({ parentNarratorId, name }) =>
+		resolveNovelBookSubagentTemplate((id) => novelRuntimeAdapter.resolve(id), parentNarratorId, name),
+};
 
 function actorFromContext(c: Context): ProductActor {
 	const user = c.get("user") as { sub: string; role: "admin" | "user" };
@@ -235,17 +369,7 @@ export const novelForkProductIntegration: RuntimeProductIntegration = {
 	// 内置子代理名册（只读模板，工具名为线上名）。不认识这个字段的旧版 Runtime 直接忽略它，
 	// 此时简报里的 Agent(subagent_type="nf-…") 会因模板不存在而退回只读，领导者按简报改为自己完成。
 	subagentTemplates: listNovelSubagentTemplateContributions,
-	narrator: {
-		resolve: (narratorId) => novelRuntimeAdapter.resolve(narratorId),
-		resolveContribution: (narratorId) => novelRuntimeAdapter.resolveContribution(narratorId),
-		resolveToolNames: (narratorId) => novelRuntimeAdapter.resolveToolNames(narratorId),
-		resolveTrustedPromptRoot: resolveNovelForkTrustedPromptRoot,
-		toolDefinitions: () => novelRuntimeAdapter.toolDefinitions(),
-		// 只做可见性：会话启用哪些小说工具由 NarraFork 的「可选工具」套路（toolRoutines）、/load 与持久化加载决定。
-		isToolAllowed: isNovelProductToolAllowed,
-		getToolPermissionPolicy: getNovelRuntimeToolPermissionPolicy,
-		toolRoutines: getNovelRuntimeToolRoutines,
-	},
+	narrator: novelNarratorAdapter,
 	canAccessNarratorState: ({ userId, narratorId }) =>
 		canAccessBoundNarratorFromUserId(userId, narratorId),
 	canAccessPermission: ({ userId, requestId }) =>

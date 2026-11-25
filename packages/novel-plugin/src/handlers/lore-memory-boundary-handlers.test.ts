@@ -529,6 +529,7 @@ describe("lore-memory-boundary handlers", () => {
         chapter: 9,
         title: "小瓶秘密",
         wordTarget: 3000,
+        protagonistGoal: "韩立要查清小瓶的秘密",
         scenes: [{
           characters: ["韩立"],
           location: "密室",

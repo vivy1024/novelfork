@@ -251,7 +251,8 @@ describe("工作流方案编辑器", () => {
     fireEvent.change(parallelName, { target: { value: "action-choreographer" } });
     fireEvent.blur(parallelName);
 
-    // 3. 权威写入工具胶囊点选与输入框双向同步
+    // 3. 展开高级层后，权威写入工具胶囊点选与输入框双向同步
+    fireEvent.click(screen.getByRole("button", { name: /工具、技能与分支/ }));
     const commitChip = screen.getByRole("button", { name: /写章入库 · chapter\.commit/ });
     fireEvent.click(commitChip);
     expect((screen.getByLabelText("可用的写入工具") as HTMLInputElement).value).toContain("chapter.commit");

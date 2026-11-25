@@ -16,7 +16,7 @@ import {
   type WorkflowGraphRecipe,
   type WorkflowStepNode,
 } from "../../../engine/workflows/workflow-graph.js";
-import { NOVEL_SUBAGENT_ROSTER } from "../../../engine/agents/roster.js";
+import { LEGACY_AGENT_TEMPLATE, NOVEL_SUBAGENT_ROSTER } from "../../../engine/agents/roster.js";
 import {
   AUTHORITATIVE_WRITABLE_NOVEL_TOOLS,
   type RuntimeModelOption,
@@ -45,6 +45,8 @@ export interface WorkflowInspectorProps {
   readonly runtimeModels?: readonly RuntimeModelOption[];
   readonly availableSkills?: readonly RuntimeSkillOption[];
   readonly writableTools?: readonly WritableNovelToolOption[];
+  /** 在画布内侧滑编辑当前帮手（P4）。 */
+  readonly onEditSubagent?: (agentId: string) => void;
 }
 
 const fieldClass = "w-full rounded border bg-background px-2 py-1 text-xs text-foreground outline-none focus:border-primary disabled:opacity-60";
@@ -144,6 +146,12 @@ const EXECUTION_MODE_LABEL = {
   "tool-only": "只调用工具",
 } as const;
 
+const APPROVER_LABEL = {
+  narrator: "叙述者把关（默认，减少打断）",
+  author: "作者亲自把关（停下等你确认）",
+  auto: "自动放行（提交即进入下一步）",
+} as const;
+
 const FAILURE_LABEL = { stop: "停下等作者处理", retry: "自动重试", skip: "跳过继续" } as const;
 
 const RESULT_STRATEGY_LABEL = {
@@ -218,11 +226,7 @@ function ParallelSubagentsEditor({
           添加并行角色
         </button>
       </div>
-      {items.length === 0 ? (
-        <p className="text-2xs text-muted-foreground">
-          未配置时由上方单个子代理独立完成；添加多个角色可在同一工序内并行派发并汇总。
-        </p>
-      ) : (
+      {items.length === 0 ? null : (
         <ul className="space-y-2">
           {items.map((item, idx) => (
             <li key={`${idx}-${item.name}`} className="space-y-1.5 rounded border border-border bg-card p-2">
@@ -321,6 +325,7 @@ function StepFields({
   runtimeModels = [],
   availableSkills = [],
   writableTools = AUTHORITATIVE_WRITABLE_NOVEL_TOOLS,
+  onEditSubagent,
 }: {
   step: WorkflowStepNode;
   editable: boolean;
@@ -329,10 +334,13 @@ function StepFields({
   runtimeModels?: readonly RuntimeModelOption[];
   availableSkills?: readonly RuntimeSkillOption[];
   writableTools?: readonly WritableNovelToolOption[];
+  onEditSubagent?: (agentId: string) => void;
 }) {
   const modelDatalistId = useId();
   const [showAllTools, setShowAllTools] = useState(false);
   const [skillQuery, setSkillQuery] = useState("");
+  const [showControlLayer, setShowControlLayer] = useState(true);
+  const [showAdvancedLayer, setShowAdvancedLayer] = useState(false);
 
   const update = (patch: Record<string, unknown>) => onOps([{ op: "update_node", id: step.id, patch }]);
   const listPatch = (key: "tools" | "skills" | "outcomes", text: string) => {
@@ -371,7 +379,8 @@ function StepFields({
     () => [...builtinOptions, ...bookCustomOptions, ...runtimeGlobalOptions],
     [builtinOptions, bookCustomOptions, runtimeGlobalOptions],
   );
-  const currentAgentKnown = !step.agentId || allSubagentOptions.some((opt) => opt.id === step.agentId);
+  const normalizedAgentId = step.agentId ? (LEGACY_AGENT_TEMPLATE[step.agentId] ?? step.agentId) : "";
+  const currentAgentKnown = !normalizedAgentId || allSubagentOptions.some((opt) => opt.id === normalizedAgentId);
 
   const selectedTools = step.tools ?? [];
   const selectedToolSet = new Set(selectedTools);
@@ -436,22 +445,52 @@ function StepFields({
           ))}
         </select>
       </label>
-      <div className="flex flex-wrap gap-3 text-xs">
-        <label className="flex items-center gap-1">
-          <input type="checkbox" aria-label="启用" checked={step.enabled} disabled={!editable} onChange={(event) => update({ enabled: event.target.checked })} />
-          启用
-        </label>
-        <label className="flex items-center gap-1" title="需要确认的工序提交后会停下来等作者批准或打回">
-          <input
-            type="checkbox"
-            aria-label="需要作者确认"
-            checked={step.kind === "approval-gate" || step.requiresApproval === true}
-            disabled={!editable || step.kind === "approval-gate"}
-            onChange={(event) => update({ requiresApproval: event.target.checked ? true : null })}
-          />
-          需要作者确认
-        </label>
+      <div className="border-t border-border/60 pt-2">
+        <button
+          type="button"
+          onClick={() => setShowControlLayer((v) => !v)}
+          className="flex w-full items-center justify-between text-2xs font-semibold text-muted-foreground hover:text-foreground"
+        >
+          <span>流转与把关</span>
+          {showControlLayer ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
+        </button>
       </div>
+      {showControlLayer ? (
+        <>
+          <div className="flex flex-wrap gap-3 text-xs">
+            <label className="flex items-center gap-1">
+              <input type="checkbox" aria-label="启用" checked={step.enabled} disabled={!editable} onChange={(event) => update({ enabled: event.target.checked })} />
+              启用
+            </label>
+            <label className="flex items-center gap-1" title="需要确认的工序提交后会进入把关环节（默认叙述者把关，可在下方改为作者亲自把关）">
+              <input
+                type="checkbox"
+                aria-label="需要确认"
+                checked={step.kind === "approval-gate" || step.requiresApproval === true}
+                disabled={!editable || step.kind === "approval-gate"}
+                onChange={(event) => update({ requiresApproval: event.target.checked ? true : null })}
+              />
+              需要确认
+            </label>
+          </div>
+          {(step.kind === "approval-gate" || step.requiresApproval === true) ? (
+            <label className={labelClass}>
+              把关人
+              <select
+                aria-label="把关人"
+                value={step.approver ?? "narrator"}
+                disabled={!editable}
+                onChange={(event) => update({ approver: event.target.value })}
+                className={fieldClass}
+              >
+                {Object.entries(APPROVER_LABEL).map(([value, text]) => (
+                  <option key={value} value={value}>{text}</option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+        </>
+      ) : null}
       <label className={labelClass}>
         由谁执行
         <select
@@ -469,13 +508,28 @@ function StepFields({
 
       {step.executionMode === "subagent" ? (
         <>
-          <label className={labelClass}>
-            子代理
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-2xs text-muted-foreground">子代理</span>
+              {normalizedAgentId && onEditSubagent ? (
+                <button
+                  type="button"
+                  onClick={() => onEditSubagent(normalizedAgentId)}
+                  data-testid="inspector-edit-subagent"
+                  className="text-2xs font-medium text-primary hover:underline"
+                >
+                  编辑帮手 →
+                </button>
+              ) : null}
+            </div>
             <select
               aria-label="子代理"
-              value={step.agentId ?? ""}
+              value={normalizedAgentId}
               disabled={!editable}
-              onChange={(event) => update({ agentId: event.target.value.trim() || null })}
+              onChange={(event) => {
+                const nextId = event.target.value.trim() || null;
+                update({ agentId: nextId, agentRef: nextId ? { id: nextId } : null });
+              }}
               className={fieldClass}
             >
               <option value="">自动匹配（按工序类型）</option>
@@ -508,7 +562,28 @@ function StepFields({
                 <option value={step.agentId}>{step.agentId}（自定义标识）</option>
               ) : null}
             </select>
-          </label>
+            {step.agentId ? (
+              <div className="flex items-center justify-between gap-2 text-2xs text-muted-foreground">
+                <span>版本引用策略</span>
+                <select
+                  aria-label="帮手版本策略"
+                  value={typeof step.agentRef?.pin === "number" ? String(step.agentRef.pin) : "latest"}
+                  disabled={!editable}
+                  onChange={(event) => {
+                    const v = event.target.value;
+                    update({ agentRef: v === "latest" ? { id: step.agentId! } : { id: step.agentId!, pin: Number(v) } });
+                  }}
+                  className="rounded border bg-background px-1.5 py-0.5 text-2xs text-foreground"
+                >
+                  <option value="latest">跟随最新版 (head)</option>
+                  <option value="0">锁定出厂版 (v0)</option>
+                  {typeof step.agentRef?.pin === "number" && step.agentRef.pin > 0 ? (
+                    <option value={String(step.agentRef.pin)}>锁定 v{step.agentRef.pin}</option>
+                  ) : null}
+                </select>
+              </div>
+            ) : null}
+          </div>
           <ParallelSubagentsEditor
             items={step.parallelSubagents ?? []}
             editable={editable}
@@ -552,6 +627,19 @@ function StepFields({
         </div>
       ) : null}
 
+      <div className="border-t border-border/60 pt-2">
+        <button
+          type="button"
+          onClick={() => setShowAdvancedLayer((v) => !v)}
+          className="flex w-full items-center justify-between text-2xs font-semibold text-muted-foreground hover:text-foreground"
+        >
+          <span>工具、技能与分支（高级）</span>
+          {showAdvancedLayer ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
+        </button>
+      </div>
+
+      {showAdvancedLayer ? (
+        <>
       <label className={labelClass}>
         按结果分支（逗号分隔；留空表示不分支）
         <CommitInput
@@ -692,6 +780,8 @@ function StepFields({
           ))}
         </select>
       </label>
+        </>
+      ) : null}
 
       <div className="space-y-1">
         <div className="flex flex-wrap items-center justify-between gap-1">
@@ -753,6 +843,7 @@ export function WorkflowInspector({
   runtimeModels,
   availableSkills,
   writableTools,
+  onEditSubagent,
 }: WorkflowInspectorProps) {
   const node = selection?.kind === "node" ? recipe.nodes.find((candidate) => candidate.id === selection.id) : undefined;
   const edge = selection?.kind === "edge" ? recipe.edges.find((candidate) => candidate.id === selection.id) : undefined;
@@ -792,6 +883,7 @@ export function WorkflowInspector({
             runtimeModels={runtimeModels}
             availableSkills={availableSkills}
             writableTools={writableTools}
+            {...(onEditSubagent ? { onEditSubagent } : {})}
           />
         ) : null}
         {node.type === "join" ? <p className="text-xs text-muted-foreground">汇合节点等所有入线都走完（或因分支未选中而作废）后才继续。</p> : null}

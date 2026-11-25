@@ -113,7 +113,7 @@ describe("委派工序简报", () => {
     const created = createRunState(recipe);
     if (!created.ok) throw new Error(created.explanation.what);
     let state = created.state;
-    for (const stepId of ["step-context", "step-blueprint"]) {
+    for (const stepId of ["step-context", "step-deduce", "step-blueprint"]) {
       const advanced = transition(recipe, state, { type: "submit", stepId });
       if (!advanced.ok) throw new Error(`${stepId}: ${advanced.explanation.what}`);
       state = advanced.state;

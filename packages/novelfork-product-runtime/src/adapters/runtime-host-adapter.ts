@@ -29,6 +29,10 @@ import {
 	getNovelToolPermissionPolicy,
 	listNovelToolRoutines,
 } from "@vivy1024/novelfork-novel-plugin";
+import {
+	buildAvailableSubagentsPrompt,
+	SUBAGENT_ROSTER_EXTENSION_ID,
+} from "@vivy1024/novelfork-novel-plugin/engine";
 import { z } from "zod/v4";
 import {
 	contextIndexCardExtension,
@@ -41,6 +45,7 @@ import {
 	lookupActiveWorkflowRun,
 	resolveWorkerWorkflowGate,
 	resolveWorkflowDelegation,
+	resolveDelegatedTemplateName,
 	isDelegatedRunTool,
 	workflowDelegatedExtension,
 	workflowPromptExtension,
@@ -437,8 +442,11 @@ export class NovelRuntimeHostAdapter {
 		// 领导者派出的内置子代理：简报只讲分给它的工序（它可以提交那道工序的产物），
 		// 不用工人简报——后者叫它别提交，与内置子代理的职责相反。
 		const delegation = controllingRun ? await resolveWorkflowDelegation(narratorId, bookId) : null;
+		const delegatedDisplayName = delegation
+			? await resolveDelegatedTemplateName(boundBookRoot(context), delegation.template)
+			: undefined;
 		const workflowExtension = delegation
-			? workflowDelegatedExtension(delegation.run, delegation.template)
+			? workflowDelegatedExtension(delegation.run, delegation.template, delegatedDisplayName)
 			: controllingRun
 				? workflowWorkerExtension(controllingRun)
 				: run
@@ -447,7 +455,16 @@ export class NovelRuntimeHostAdapter {
 		// 资料索引卡（T4.7）：会话压缩折叠历史时它随本趟重建，模型随时可以按卡重取原文。
 		const indexCardExtension = contextIndexCardExtension(bookId);
 		// 写作注入保留件（T4.7 尾巴）：最近一次写作注入的原文快照同通道重建，压缩后案头仍有原件。
-		const preserveExtension = await writingInjectionPreserveExtension(boundBookRoot(context), bookId);
+		const bookRoot = boundBookRoot(context);
+		const preserveExtension = await writingInjectionPreserveExtension(bookRoot, bookId);
+		// 可用写作帮手动态名册（P3）：只对领导者/主叙述者注入（子代理/工人不能再委派，不注入）。
+		const subagentRosterPrompt =
+			!controllingRun && !delegation && bookRoot
+				? await buildAvailableSubagentsPrompt(bookRoot).catch(() => null)
+				: null;
+		const subagentRosterExtension = subagentRosterPrompt
+			? { id: SUBAGENT_ROSTER_EXTENSION_ID, content: this.toModelFacingText(subagentRosterPrompt) }
+			: null;
 		const visibleTools = controllingRun
 			? resolved.tools.filter((tool) => (delegation !== null && isDelegatedRunTool(tool.definition.name)) || isToolVisibleForWorker(
 				workerGate,
@@ -466,6 +483,7 @@ export class NovelRuntimeHostAdapter {
 		// /^[A-Za-z0-9_-]{1,64}$/, so the product boundary must expose wire names
 		// here rather than letting dotted catalog names disappear at the last step.
 		const appendedExtensions = [
+			...(subagentRosterExtension ? [subagentRosterExtension] : []),
 			...(indexCardExtension ? [{ ...indexCardExtension, content: this.toModelFacingText(indexCardExtension.content) }] : []),
 			...(preserveExtension ? [{ ...preserveExtension, content: this.toModelFacingText(preserveExtension.content) }] : []),
 			...(workflowExtension ? [{ ...workflowExtension, content: this.toModelFacingText(workflowExtension.content) }] : []),

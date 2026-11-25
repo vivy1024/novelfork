@@ -14,7 +14,7 @@ import { OutlineCandidatePreview } from "./OutlineCandidatePreview";
 import { subagentNameZh, writesChapter } from "./workflow-step-list-model";
 import { errorExplanation, jsonInit, workflowRequest, type Explanation } from "./workflow-api";
 
-export type RunStatus = "running" | "awaiting_approval" | "blocked" | "done" | "cancelled";
+export type RunStatus = "running" | "awaiting_approval" | "paused" | "blocked" | "done" | "cancelled";
 type StepStatus = "pending" | "running" | "awaiting_approval" | "done" | "skipped" | "bypassed" | "failed";
 
 export interface RunSummary {
@@ -42,7 +42,7 @@ interface RunStep {
 interface Candidate {
   readonly id: string;
   readonly stepId: string;
-  readonly kind: "scene-spec" | "prose" | "audit" | "outline" | "other";
+  readonly kind: "scene-spec" | "prose" | "audit" | "outline" | "scene-deduction" | "other";
   readonly payload: unknown;
   readonly validation: unknown;
   readonly decision: "pending" | "approved" | "rejected";
@@ -57,7 +57,8 @@ interface RunDetail {
 
 export const RUN_STATUS_LABEL: Record<RunStatus, string> = {
   running: "进行中",
-  awaiting_approval: "等你确认",
+  awaiting_approval: "待确认",
+  paused: "已暂停",
   blocked: "卡住了",
   done: "已完成",
   cancelled: "已取消",
@@ -73,7 +74,7 @@ const STEP_STATUS_LABEL: Record<StepStatus, string> = {
   failed: "卡住了",
 };
 
-const ACTIVE: readonly RunStatus[] = ["running", "awaiting_approval", "blocked"];
+const ACTIVE: readonly RunStatus[] = ["running", "awaiting_approval", "paused", "blocked"];
 const POLL_MS = 2500;
 
 function record(value: unknown): Record<string, unknown> {
@@ -131,6 +132,35 @@ function CandidatePreview({ candidate }: { candidate: Candidate }) {
     );
   }
   if (candidate.kind === "outline") return <OutlineCandidatePreview payload={payload} />;
+  if (candidate.kind === "scene-deduction") {
+    const deduction = record(payload.deduction);
+    const chains = Array.isArray(deduction.causalChains) ? deduction.causalChains.map(record) : [];
+    const variants = Array.isArray(deduction.variants) ? deduction.variants.map(record) : [];
+    return (
+      <div className="space-y-2 text-xs">
+        {typeof deduction.premiseRef === "string" ? <div className="text-muted-foreground">前提：{deduction.premiseRef}</div> : null}
+        {chains.length > 0 ? (
+          <ol className="list-decimal space-y-0.5 pl-4">
+            {chains.map((chain, i) => (
+              <li key={i}>{String(chain.premise ?? "")} → {String(chain.consequence ?? "")}{typeof chain.sceneIdea === "string" ? `（戏：${chain.sceneIdea}）` : ""}</li>
+            ))}
+          </ol>
+        ) : null}
+        {variants.length > 0 ? (
+          <ul className="space-y-1">
+            {variants.map((v, i) => (
+              <li key={i} className={`rounded border bg-background p-2 ${v.rejected === true ? "opacity-60" : ""}`}>
+                {String(v.sceneGoal ?? "")} · {String(v.skeleton ?? "")}
+                {typeof v.premiseTrace === "string" ? ` — ${v.premiseTrace}` : ""}
+                {v.rejected === true && typeof v.rejectReason === "string" ? <div className="text-destructive">毙：{v.rejectReason}</div> : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {typeof deduction.survivorPick === "string" ? <div className="text-success">保留：{deduction.survivorPick}</div> : null}
+      </div>
+    );
+  }
   if (candidate.kind === "scene-spec") {
     const scenes = Array.isArray(record(payload.sceneSpec).scenes) ? (record(payload.sceneSpec).scenes as unknown[]).map(record) : [];
     return (

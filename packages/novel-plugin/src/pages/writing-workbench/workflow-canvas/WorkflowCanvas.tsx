@@ -44,6 +44,8 @@ export interface WorkflowCanvasProps {
   readonly issues: readonly WorkflowGraphIssue[];
   readonly editable: boolean;
   readonly runSteps?: readonly CanvasRunStep[];
+  /** 执行者 id → 可读名；不传时节点上只显示 id。 */
+  readonly agentLabels?: ReadonlyMap<string, string>;
   readonly selection?: CanvasSelection;
   readonly onSelect?: (selection: CanvasSelection) => void;
   readonly onOps?: (ops: WorkflowGraphOp[]) => void;
@@ -93,6 +95,7 @@ export function WorkflowCanvas({
   issues,
   editable,
   runSteps,
+  agentLabels,
   selection = null,
   onSelect,
   onOps,
@@ -103,8 +106,8 @@ export function WorkflowCanvas({
   const colorMode = useColorScheme();
   const selectedId = selection?.id ?? null;
   const derivedNodes = useMemo(
-    () => toCanvasNodes(recipe, issues, { editable, runSteps, selectedId }),
-    [recipe, issues, editable, runSteps, selectedId],
+    () => toCanvasNodes(recipe, issues, { editable, runSteps, selectedId, agentLabels }),
+    [recipe, issues, editable, runSteps, selectedId, agentLabels],
   );
   const derivedEdges = useMemo(
     () => toCanvasEdges(recipe, issues, { editable, runSteps, selectedId }).map((edge) => ({ ...edge, ...defaultEdgeOptions })),

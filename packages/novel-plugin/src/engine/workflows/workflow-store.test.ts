@@ -13,6 +13,7 @@ import {
   WORKFLOW_RECIPES_RELATIVE_PATH,
   WorkflowStoreError,
 } from "./workflow-store.js";
+import { LEGACY_WORKFLOW_RECIPES_BACKUP, workflowLedgerPath } from "./workflow-ledger.js";
 
 let bookRoot = "";
 
@@ -58,8 +59,8 @@ async function expectStoreError(promise: Promise<unknown>, code: string, status:
   return error as WorkflowStoreError;
 }
 
-describe("workflow-store：图结构方案的读写", () => {
-  it("旧的线性方案文件读取时在内存里转成图，不回写磁盘", async () => {
+describe("workflow-store：图结构方案与账本读写", () => {
+  it("旧的线性方案文件读取时自动迁移到账本并留 .migrated.bak", async () => {
     await mkdir(join(bookRoot, "story"), { recursive: true });
     const legacy = JSON.stringify([{
       id: "old",
@@ -74,25 +75,27 @@ describe("workflow-store：图结构方案的读写", () => {
     await writeFile(filePath(), legacy, "utf8");
 
     const recipes = await readWorkflowRecipes(bookRoot);
-    expect(recipes[0]).toMatchObject({ schemaVersion: 2, status: "published", revision: 1 });
-    expect(recipes[0]!.nodes.map((node) => node.id)).toEqual(["start", "a", "end"]);
-    expect(await readFile(filePath(), "utf8")).toBe(legacy);
+    const oldRecipe = recipes.find((r) => r.id === "old")!;
+    expect(oldRecipe).toMatchObject({ schemaVersion: 2, status: "published", revision: 1 });
+    expect(oldRecipe.nodes.map((node) => node.id)).toEqual(["start", "a", "end"]);
+    expect(await readFile(join(bookRoot, LEGACY_WORKFLOW_RECIPES_BACKUP), "utf8")).toBe(legacy);
   });
 
-  it("新建方案：以内置方案为底写出完整列表，revision 从 1 开始", async () => {
+  it("新建方案：写盘到独立账本，revision 从 1 开始，同时保留出厂预设", async () => {
     const saved = await saveWorkflowRecipe(bookRoot, draft(), { expectedRevision: 0 });
     expect(saved.revision).toBe(1);
     const recipes = await readWorkflowRecipes(bookRoot);
     expect(recipes.map((recipe) => recipe.id)).toEqual(expect.arrayContaining([FANQIE_XUANHUAN_SERIAL_RECIPE.id, "my-flow"]));
   });
 
-  it("按旧版本保存返回 409 与三段式说明，磁盘不变", async () => {
+  it("按旧版本保存返回 409 与三段式说明，账本磁盘不变", async () => {
     await saveWorkflowRecipe(bookRoot, draft(), { expectedRevision: 0 });
     await saveWorkflowRecipe(bookRoot, draft({ name: "改名" }), { expectedRevision: 1 });
-    const before = await readFile(filePath(), "utf8");
+    const ledgerFile = workflowLedgerPath(bookRoot, "my-flow");
+    const before = await readFile(ledgerFile, "utf8");
     const error = await expectStoreError(saveWorkflowRecipe(bookRoot, draft({ name: "过期的修改" }), { expectedRevision: 1 }), "revision-conflict", 409);
     expect(error.explanation?.action).toContain("重新读取");
-    expect(await readFile(filePath(), "utf8")).toBe(before);
+    expect(await readFile(ledgerFile, "utf8")).toBe(before);
   });
 
   it("结构有问题的方案可以存草稿，但不能发布", async () => {
@@ -107,7 +110,7 @@ describe("workflow-store：图结构方案的读写", () => {
     expect(error.explanation?.action).toContain("草稿");
   });
 
-  it("T5.2 兼容视图：同 id 旧配方缺 executionMode 时按内置定义补齐（磁盘不动）", async () => {
+  it("迁移兼容：未改过的旧内置副本缺 executionMode 时不落盘，直接读最新出厂版", async () => {
     const legacy = JSON.parse(JSON.stringify(FANQIE_XUANHUAN_SERIAL_RECIPE)) as WorkflowGraphRecipe;
     legacy.nodes = legacy.nodes.map((node) => {
       if (node.type !== "step") return node;
@@ -125,13 +128,12 @@ describe("workflow-store：图结构方案的读写", () => {
       .map((node) => node.id)
       .sort();
     expect(subagentStepIds.length).toBeGreaterThanOrEqual(2);
-
-    // 磁盘上的文件没有被视图合并改动：只有作者显式保存时才固化新值。
-    const raw = JSON.parse(await readFile(filePath(), "utf8")) as WorkflowGraphRecipe[];
+    // 旧文件保留为 .migrated.bak，原内容不动
+    const raw = JSON.parse(await readFile(join(bookRoot, LEGACY_WORKFLOW_RECIPES_BACKUP), "utf8")) as WorkflowGraphRecipe[];
     expect(raw[0]!.nodes.filter((node) => node.type === "step" && node.executionMode).length).toBe(0);
   });
 
-  it("T5.2 兼容视图：配方自己已声明 executionMode 时不被内置覆盖", async () => {
+  it("迁移兼容：作者显式改过 executionMode 的内置方案迁移为本书账本，不被出厂覆盖", async () => {
     const custom = JSON.parse(JSON.stringify(FANQIE_XUANHUAN_SERIAL_RECIPE)) as WorkflowGraphRecipe;
     custom.nodes = custom.nodes.map((node) => {
       if (node.type !== "step") return node;
@@ -146,21 +148,23 @@ describe("workflow-store：图结构方案的读写", () => {
       .toBe(read!.nodes.filter((node) => node.type === "step").length);
   });
 
-  it("T5.2 兼容视图：自定义配方不带委派标记时不受影响", async () => {
+  it("自定义配方不带委派标记时不受影响", async () => {
     await saveWorkflowRecipe(bookRoot, draft(), { expectedRevision: 0 });
     const recipes = await readWorkflowRecipes(bookRoot);
     const custom = recipes.find((recipe) => recipe.id === "my-flow");
     expect(custom!.nodes.every((node) => node.type !== "step" || !node.executionMode)).toBe(true);
   });
 
-  it("删除要核对版本；最后一个方案不能删", async () => {
+  it("删除要核对版本；纯出厂内置方案不能删除", async () => {
     await saveWorkflowRecipe(bookRoot, draft(), { expectedRevision: 0 });
     await expectStoreError(deleteWorkflowRecipe(bookRoot, "my-flow", { expectedRevision: 0 }), "revision-conflict", 409);
     await deleteWorkflowRecipe(bookRoot, "my-flow", { expectedRevision: 1 });
     expect((await readWorkflowRecipes(bookRoot)).some((recipe) => recipe.id === "my-flow")).toBe(false);
 
-    await mkdir(join(bookRoot, "story"), { recursive: true });
-    await writeFile(filePath(), JSON.stringify([draft({ status: "published", revision: 3 })]), "utf8");
-    await expectStoreError(deleteWorkflowRecipe(bookRoot, "my-flow", { expectedRevision: 3 }), "last-recipe", 400);
+    await expectStoreError(
+      deleteWorkflowRecipe(bookRoot, FANQIE_XUANHUAN_SERIAL_RECIPE.id, { expectedRevision: 0 }),
+      "builtin-cannot-delete",
+      400,
+    );
   });
 });

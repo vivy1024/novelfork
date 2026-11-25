@@ -78,6 +78,22 @@ export interface WorkflowNodePosition {
   readonly y: number;
 }
 
+/** 运行作用域（本阶段实现 book，预留 workspace 供下一阶段商业剧本/视频使用）。 */
+export type WorkflowRunScope = "book" | "workspace";
+
+/** 运行方式：按工序自动推进，或先出计划确认再跑。 */
+export type WorkflowExecutionPolicy = "auto" | "plan-then-run";
+
+/** 运行参数表字段定义（预留扩展到商业任务参数）。 */
+export interface WorkflowInputField {
+  readonly name: string;
+  readonly label: string;
+  readonly type: "string" | "number" | "boolean" | "chapter" | "chapter-range";
+  readonly required?: boolean;
+  readonly defaultValue?: string | number | boolean;
+  readonly description?: string;
+}
+
 export interface WorkflowGraphRecipe {
   readonly schemaVersion: typeof WORKFLOW_GRAPH_SCHEMA_VERSION;
   readonly id: string;
@@ -86,10 +102,16 @@ export interface WorkflowGraphRecipe {
   readonly description: string;
   readonly genre?: string;
   readonly status: WorkflowRecipeStatus;
-  /** 每次保存 + 1，用于乐观并发：画布与叙述者同时改同一个工作流时后到者收到冲突。 */
+  /** 账本乐观并发修订号（写盘递增），与语义版本 rev 配合使用。 */
   readonly revision: number;
-  /** 谁建的草稿：叙述者建的草稿要作者在画布上确认发布。 */
-  readonly createdBy?: "author" | "narrator";
+  /** 谁建的或最近改的。 */
+  readonly createdBy?: "author" | "narrator" | "evolution";
+  /** 运行作用域（默认 book；预留 workspace）。 */
+  readonly scope?: WorkflowRunScope;
+  /** 执行方式（默认 auto）。 */
+  readonly executionPolicy?: WorkflowExecutionPolicy;
+  /** 运行参数表（默认章号/本章一句指示/目标字数，可自定义扩展）。 */
+  readonly inputSchema?: readonly WorkflowInputField[];
   readonly nodes: readonly WorkflowGraphNode[];
   readonly edges: readonly WorkflowGraphEdge[];
   readonly resultStrategy: NovelWorkflowResultStrategy;
@@ -398,14 +420,14 @@ export type WorkflowGraphOp =
   | { readonly op: "remove_node"; readonly id: string }
   | { readonly op: "connect"; readonly source: string; readonly target: string; readonly kind?: WorkflowEdgeKind; readonly outcome?: string; readonly id?: string }
   | { readonly op: "disconnect"; readonly id?: string; readonly source?: string; readonly target?: string }
-  | { readonly op: "set_meta"; readonly patch: Partial<Pick<WorkflowGraphRecipe, "name" | "description" | "genre" | "resultStrategy" | "maxRetries" | "commandId">> };
+  | { readonly op: "set_meta"; readonly patch: Partial<Pick<WorkflowGraphRecipe, "name" | "description" | "genre" | "resultStrategy" | "maxRetries" | "commandId" | "scope" | "executionPolicy" | "inputSchema">> };
 
 export type WorkflowOpsResult =
   | { readonly ok: true; readonly recipe: WorkflowGraphRecipe; readonly issues: WorkflowGraphIssue[] }
   | { readonly ok: false; readonly failedIndex: number; readonly explanation: WorkflowExplanationText };
 
 const STEP_KINDS: readonly NovelWorkflowStepKind[] = [
-  "context-load", "guided-plan", "approval-gate", "writer-generate", "adversarial-audit", "audit", "outline-plan", "post-settlement", "canvas-open", "custom-tool",
+  "context-load", "deduce-scene", "guided-plan", "approval-gate", "writer-generate", "adversarial-audit", "audit", "outline-plan", "post-settlement", "canvas-open", "custom-tool",
 ];
 const NODE_TYPES: readonly WorkflowNodeType[] = ["start", "end", "step", "join"];
 /** update_node 不允许改的字段：id 与类型决定了节点身份，改它们应删掉重建。 */
@@ -552,17 +574,23 @@ type PickResult =
 
 const EXECUTION_MODES: readonly NovelWorkflowExecutionMode[] = ["subagent", "autonomous", "tool-only"];
 const FAILURE_ACTIONS: readonly NovelWorkflowStepOnFailure[] = ["stop", "skip", "retry"];
+const APPROVERS = ["author", "narrator", "auto"] as const;
 
 /** 从补丁里取出工序可改字段并校验类型；未知字段报错，避免模型以为改了其实没改。 */
 function pickStepFields(raw: Record<string, unknown>): PickResult {
   const value: Record<string, unknown> = {};
   const fail = (what: string, action: string): PickResult => ({ ok: false, what, why: "工序字段类型不对会让运行时读错配置", action });
   const known = new Set([
-    "id", "type", "label", "kind", "enabled", "executionMode", "agentId", "modelOverride", "tools", "skills",
-    "customPrompt", "parallelSubagents", "requiresApproval", "onFailure", "outcomes", "maxAutoReturns",
+    "id", "type", "label", "kind", "enabled", "executionMode", "agentId", "agentRef", "modelOverride", "thinkingEffort", "tools", "skills",
+    "knowledgeScope", "artifactPort", "customPrompt", "parallelSubagents", "requiresApproval", "approver", "onFailure", "outcomes", "maxAutoReturns",
   ]);
   for (const [key, field] of Object.entries(raw)) {
-    if (!known.has(key)) return fail(`工序没有字段「${key}」`, `可改字段：${[...known].filter((k) => k !== "id" && k !== "type").join("、")}`);
+    if (!known.has(key)) {
+      if (key === "description") {
+        return fail("工序没有字段「description」", "工序的目标与说明请改填 customPrompt");
+      }
+      return fail(`工序没有字段「${key}」`, `可改字段：${[...known].filter((k) => k !== "id" && k !== "type").join("、")}`);
+    }
     if (key === "id" || key === "type" || key === "label" || key === "kind") continue;
     if (field === null || field === undefined) {
       value[key] = undefined;
@@ -576,9 +604,26 @@ function pickStepFields(raw: Record<string, unknown>): PickResult {
         break;
       case "agentId":
       case "modelOverride":
+      case "thinkingEffort":
+      case "artifactPort":
       case "customPrompt":
         if (typeof field !== "string") return fail(`${key} 必须是字符串`, `给 ${key} 一段文字`);
         value[key] = key === "customPrompt" ? field : field.trim();
+        break;
+      case "agentRef": {
+        if (!field || typeof field !== "object" || Array.isArray(field)) return fail("agentRef 必须是对象", "传 { id, pin? }");
+        const rec = field as Record<string, unknown>;
+        const refId = typeof rec.id === "string" ? rec.id.trim() : "";
+        if (!refId) return fail("agentRef.id 不能为空", "传要引用的子代理 id");
+        if (rec.pin !== undefined && rec.pin !== null && (typeof rec.pin !== "number" || !Number.isInteger(rec.pin) || rec.pin < 0)) {
+          return fail("agentRef.pin 必须是非负整数", "不锁版本就省略 pin，锁版本传版本号");
+        }
+        value[key] = typeof rec.pin === "number" ? { id: refId, pin: rec.pin } : { id: refId };
+        break;
+      }
+      case "approver":
+        if (!APPROVERS.includes(field as (typeof APPROVERS)[number])) return fail(`approver「${String(field)}」不合法`, `用 ${APPROVERS.join(" / ")} 之一`);
+        value[key] = field;
         break;
       case "maxAutoReturns":
         if (typeof field !== "number" || !Number.isInteger(field) || field < 0 || field > 5) return fail("maxAutoReturns 必须是 0–5 的整数", "给 maxAutoReturns 一个 0–5 的整数");
@@ -594,6 +639,7 @@ function pickStepFields(raw: Record<string, unknown>): PickResult {
         break;
       case "tools":
       case "skills":
+      case "knowledgeScope":
       case "outcomes": {
         if (!Array.isArray(field) || field.some((item) => typeof item !== "string" || !item.trim())) return fail(`${key} 必须是非空字符串数组`, `给 ${key} 一个字符串列表`);
         value[key] = field.map((item: string) => item.trim());

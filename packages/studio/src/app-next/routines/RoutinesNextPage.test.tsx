@@ -21,6 +21,9 @@ vi.mock("@vivy1024/novelfork-novel-plugin/pages/workflows", () => ({
   WorkflowsPage: (props: { selectedBookId: string | null }) => <div data-testid="workflows-page-mock" data-book={props.selectedBookId ?? ""} />,
 }));
 
+import { CUSTOM_SUBAGENT_ALLOWED_TOOLS } from "../../../../novel-plugin/src/engine/agents/custom-subagents-shared";
+import { NOVEL_READY_RUNTIME_TOOL_NAMES } from "@vivy1024/novelfork-novel-plugin/handlers";
+import { NOVELFORK_SUBAGENT_TOOLS } from "./novelfork-routines-extension";
 import { RoutinesNextPage, type RoutinesNextPageProps } from "./RoutinesNextPage";
 
 beforeEach(() => {
@@ -112,5 +115,22 @@ describe("套路页：工作流分区", () => {
     expect(screen.getByRole("button", { name: "工作流" }).getAttribute("aria-current")).toBe("page");
     fireEvent.click(screen.getByRole("button", { name: "通用套路" }));
     expect(onNavigate).toHaveBeenCalledWith({ kind: "routines", path: "/routines" });
+  });
+});
+
+describe("套路页扩展：NOVELFORK_SUBAGENT_TOOLS 与现行 25 工具对齐", () => {
+  it("每一项都是现行 ready 小说工具的线上注册名，不含已下线工具或写权威源/破坏性工具", () => {
+    const readyWireNames = new Set(NOVEL_READY_RUNTIME_TOOL_NAMES.map((name) => name.replace(/\./g, "_")));
+    for (const tool of NOVELFORK_SUBAGENT_TOOLS) {
+      expect(readyWireNames.has(tool), `${tool} 不是现行小说工具的线上注册名`).toBe(true);
+    }
+    // Read / Skill / Write / Edit 属于 Runtime 通用内置工具，不由小说插件侧重复贡献
+    const RUNTIME_BUILTIN_TOOLS = new Set(["Read", "Skill", "Write", "Edit"]);
+    const allowedWireNames = new Set(
+      CUSTOM_SUBAGENT_ALLOWED_TOOLS
+        .filter((tool) => !RUNTIME_BUILTIN_TOOLS.has(tool))
+        .map((tool) => tool.replace(/\./g, "_")),
+    );
+    expect([...NOVELFORK_SUBAGENT_TOOLS].sort()).toEqual([...allowedWireNames].sort());
   });
 });

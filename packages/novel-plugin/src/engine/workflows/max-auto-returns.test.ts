@@ -27,6 +27,7 @@ function drive(recipe: NovelWorkflowRecipe) {
   };
   const status = (id: string) => state.steps.find((step) => step.stepId === id)!.status;
   apply({ type: "submit", stepId: "step-context" });
+  apply({ type: "submit", stepId: "step-deduce" });
   apply({ type: "submit", stepId: "step-blueprint" });
   return { apply, status, get state() { return state; } };
 }

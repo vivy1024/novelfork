@@ -43,6 +43,9 @@ import {
   type WorkflowStoreResult,
 } from "./run-store.js";
 import { readWorkflowRecipes } from "./workflow-store.js";
+import { getWorkflowRecipeView, sealWorkflowRecipeVersion } from "./workflow-ledger.js";
+import { sealSubagentVersion } from "../agents/subagent-ledger.js";
+import { stepNodes } from "./workflow-graph.js";
 
 const MAX_PROSE_CHARS = 200_000;
 const MAX_SUMMARY_CHARS = 20_000;
@@ -89,14 +92,31 @@ export interface StartWorkflowRunInput {
   readonly bookId: string;
   readonly bookRoot: string;
   readonly recipeId: string;
+  /** 可选指定版本号（省略使用当前 head）。 */
+  readonly recipeRev?: number;
   readonly chapterNumber: number;
   /** 已由调用方校验属于本书的叙述者。 */
   readonly narratorId: string;
 }
 
 export async function startWorkflowRun(input: StartWorkflowRunInput): Promise<WorkflowServiceResult<WorkflowRunRecord>> {
-  const recipes = await readWorkflowRecipes(input.bookRoot);
-  const recipe = recipes.find((candidate) => candidate.id === input.recipeId || candidate.commandId === input.recipeId);
+  let recipe: Awaited<ReturnType<typeof readWorkflowRecipes>>[number] | undefined;
+  let resolvedRecipeRev = 0;
+
+  if (input.recipeRev !== undefined) {
+    const found = await getWorkflowRecipeView(input.bookRoot, input.recipeId, input.recipeRev);
+    if (found) {
+      recipe = found.body;
+      resolvedRecipeRev = found.rev;
+    }
+  } else {
+    const recipes = await readWorkflowRecipes(input.bookRoot);
+    recipe = recipes.find((candidate) => candidate.id === input.recipeId || candidate.commandId === input.recipeId);
+    if (recipe) {
+      const found = await getWorkflowRecipeView(input.bookRoot, recipe.id);
+      resolvedRecipeRev = found?.rev ?? 0;
+    }
+  }
   if (!recipe) {
     return { ok: false, code: "recipe-not-found", status: 404, explanation: {
       what: `找不到工作流方案「${input.recipeId}」`,
@@ -113,11 +133,27 @@ export async function startWorkflowRun(input: StartWorkflowRunInput): Promise<Wo
       action: "在「写作 › 工作流」的画布上检查并发布它",
     } };
   }
+
+  // 运行封存：记录本次运行实际使用的工作流版本与各工序子代理版本，并封存对应账本版本（下一次编辑自动开 rev+1）。
+  const sealedRecipeRev = await sealWorkflowRecipeVersion(input.bookRoot, recipe.id, resolvedRecipeRev || undefined).catch(() => resolvedRecipeRev);
+  const stepAgentRevs: Record<string, { readonly agentId: string; readonly rev: number }> = {};
+  for (const step of stepNodes(recipe)) {
+    const agentId = step.agentRef?.id ?? step.agentId;
+    if (!agentId) continue;
+    const pinnedRev = step.agentRef?.pin;
+    const sealedAgentRev = await sealSubagentVersion(input.bookRoot, agentId, pinnedRev).catch(() => pinnedRev ?? 0);
+    stepAgentRevs[step.id] = { agentId, rev: sealedAgentRev };
+  }
+
   return createWorkflowRun(input.storage, {
     bookId: input.bookId,
     chapterNumber: input.chapterNumber,
     recipe,
     narratorId: input.narratorId,
+    versionSnapshot: {
+      workflowRev: sealedRecipeRev,
+      stepAgentRevs,
+    },
   });
 }
 
@@ -158,7 +194,7 @@ export function validateWorkflowCandidate(
         return { ok: false, explanation: {
           what: "镜头蓝图结构不合格",
           why: "sceneSpec 缺失，或 scenes 为空——没有场景就没有可落盘的蓝图",
-          action: "提交 { sceneSpec: { chapter, title, wordTarget, scenes: [...至少一个场景], constraints } }",
+          action: "提交 { sceneSpec: { chapter, title, wordTarget, protagonistGoal: \"主角本章主动目标\"（必填，答不出这句就没有戏）, scenes: [...至少一个场景], constraints } }",
         } };
       }
       if (spec.chapter !== context.chapterNumber) {
@@ -229,6 +265,51 @@ export function validateWorkflowCandidate(
         value: {
           payload: { passed: body.passed, summary: body.summary.trim().slice(0, MAX_SUMMARY_CHARS), issues },
           validation: { issueCount: issues.length, errorCount: errors },
+        },
+      };
+    }
+    case "scene-deduction": {
+      const deduction = record(body.deduction);
+      if (!deduction) {
+        return { ok: false, explanation: {
+          what: "演绎产物结构不合格",
+          why: "deduction 字段缺失——蓝图工序要靠因果链与变体取舍写戏，缺了它就退回凭套路填空",
+          action: "提交 { deduction: { premiseRef, causalChains: [...], variants: [...], survivorPick } }",
+        } };
+      }
+      const premiseRef = typeof deduction.premiseRef === "string" ? deduction.premiseRef.trim() : "";
+      const chains = Array.isArray(deduction.causalChains)
+        ? deduction.causalChains.map(record).filter((item): item is Record<string, unknown> =>
+            item !== null && typeof item.premise === "string" && item.premise.trim().length > 0 && typeof item.consequence === "string" && item.consequence.trim().length > 0)
+        : [];
+      const variants = Array.isArray(deduction.variants)
+        ? deduction.variants.map(record).filter((item): item is Record<string, unknown> =>
+            item !== null && typeof item.sceneGoal === "string" && item.sceneGoal.trim().length > 0
+            && typeof item.skeleton === "string" && ["premise-derived", "borrowed", "hybrid"].includes(item.skeleton)
+            && typeof item.premiseTrace === "string" && item.premiseTrace.trim().length > 0)
+        : [];
+      const survivorPick = typeof deduction.survivorPick === "string" ? deduction.survivorPick.trim() : "";
+      const survivors = variants.filter((v) => v.rejected !== true);
+      if (!premiseRef || chains.length === 0 || variants.length < 2 || survivors.length === 0 || !survivorPick) {
+        return { ok: false, explanation: {
+          what: `演绎不合格：${!premiseRef ? "缺 premiseRef；" : ""}${chains.length === 0 ? "无因果链（premise+consequence）；" : ""}${variants.length < 2 ? "变体不足 2 个；" : ""}${survivors.length === 0 ? "所有变体都被否决；" : ""}${!survivorPick ? "缺 survivorPick 理由" : ""}`,
+          why: "演绎工序的意义是让戏从本书前提长出来并对照毙掉眼熟变体——缺这些字段就没有可交给蓝图的材料",
+          action: "每个变体带 sceneGoal、skeleton（premise-derived|borrowed|hybrid）、premiseTrace；borrowed 补 borrowedFrom；被毙的写 rejectReason；至少留一个未否决变体并写 survivorPick",
+        } };
+      }
+      const borrowedMissingSource = variants.filter((v) => v.skeleton === "borrowed" && (typeof v.borrowedFrom !== "string" || !v.borrowedFrom.trim()));
+      if (borrowedMissingSource.length > 0) {
+        return { ok: false, explanation: {
+          what: `${borrowedMissingSource.length} 个借骨变体没写骨架来源`,
+          why: "borrowed 变体必须注明借自哪本书/哪类桥段，否则无法判断是不是换皮不换骨",
+          action: "给每个 skeleton=borrowed 的变体补 borrowedFrom 字段",
+        } };
+      }
+      return {
+        ok: true,
+        value: {
+          payload: { deduction: { premiseRef: premiseRef.slice(0, MAX_SUMMARY_CHARS), causalChains: chains, variants, survivorPick: survivorPick.slice(0, MAX_SUMMARY_CHARS) } },
+          validation: { chainCount: chains.length, variantCount: variants.length, survivorCount: survivors.length },
         },
       };
     }
@@ -495,13 +576,13 @@ export interface AuthorActionInput {
   readonly expectedRevision: number;
 }
 
-export function approveWorkflowStep(input: AuthorActionInput & { readonly stepId: string; readonly note?: string }): WorkflowServiceResult<WorkflowRunRecord> {
+export function approveWorkflowStep(input: AuthorActionInput & { readonly stepId: string; readonly note?: string; readonly actor?: "author" | "narrator" }): WorkflowServiceResult<WorkflowRunRecord> {
   const run = getWorkflowRun(input.storage, input.runId);
   const candidate = run ? getLatestCandidate(input.storage, run.id, input.stepId) : null;
-  return applyWorkflowAction(input.storage, input.runId, input.expectedRevision, { type: "approve", stepId: input.stepId }, {
+  return applyWorkflowAction(input.storage, input.runId, input.expectedRevision, { type: "approve", stepId: input.stepId, ...(input.actor ? { actor: input.actor } : {}) }, {
     beforeCommit: ({ run: current }) => {
       const step = stepOf(current.state, input.stepId);
-      // 作者在审校 / 门禁工序放行，等于认可了它审过的那份正文：一并批准，落盘工序才能引用它。
+      // 在审校 / 门禁工序放行，等于认可了它审过的那份正文：一并批准，落盘工序才能引用它。
       if (step && REVIEW_STEP_KINDS.has(step.kind)) {
         decidePendingProse(input.storage, current.id, "approved", input.note);
       }
@@ -518,7 +599,7 @@ export function approveWorkflowStep(input: AuthorActionInput & { readonly stepId
 }
 
 export function rejectWorkflowStep(
-  input: AuthorActionInput & { readonly stepId: string; readonly note: string; readonly selection?: unknown },
+  input: AuthorActionInput & { readonly stepId: string; readonly note: string; readonly selection?: unknown; readonly actor?: "author" | "narrator" },
 ): WorkflowServiceResult<WorkflowRunRecord> {
   const note = input.note.trim();
   if (!note) {
@@ -533,10 +614,12 @@ export function rejectWorkflowStep(
   const selectionText = record(input.selection) && typeof (input.selection as Record<string, unknown>).text === "string"
     ? `（针对：「${String((input.selection as Record<string, unknown>).text).slice(0, 200)}」）`
     : "";
+  const who = input.actor === "narrator" ? "叙述者" : "作者";
   return applyWorkflowAction(input.storage, input.runId, input.expectedRevision, {
     type: "reject",
     stepId: input.stepId,
-    note: { what: "作者打回了本工序的产物", why: `${note}${selectionText}`, action: "按意见修改后重新提交" },
+    ...(input.actor ? { actor: input.actor } : {}),
+    note: { what: `${who}打回了本工序的产物`, why: `${note}${selectionText}`, action: "按意见修改后重新提交" },
   }, {
     beforeCommit: ({ run: current, next }) => {
       // 打回让写正文的工序重做时，旧正文作废（不会再被当成待确认的版本）。
@@ -575,6 +658,114 @@ export function skipWorkflowStep(input: AuthorActionInput & { readonly stepId?: 
 
 export function cancelWorkflowRun(input: AuthorActionInput): WorkflowServiceResult<WorkflowRunRecord> {
   return applyWorkflowAction(input.storage, input.runId, input.expectedRevision, { type: "cancel" });
+}
+
+export function pauseWorkflowRun(
+  input: AuthorActionInput & { readonly reason?: string },
+): WorkflowServiceResult<WorkflowRunRecord> {
+  return applyWorkflowAction(input.storage, input.runId, input.expectedRevision, {
+    type: "pause",
+    ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+  });
+}
+
+/**
+ * 恢复暂停中的运行。若暂停期间改动了设定或上游依赖并指定了 `resetFromStepId`，
+ * 则把从该工序起的下游旧候选标为 rejected（备注 stale）并重置该工序及下游重跑。
+ */
+export function resumeWorkflowRun(
+  input: AuthorActionInput & { readonly resetFromStepId?: string; readonly note?: string },
+): WorkflowServiceResult<WorkflowRunRecord> {
+  const resetFromStepId = input.resetFromStepId?.trim() || undefined;
+  const noteText = input.note?.trim();
+  return applyWorkflowAction(
+    input.storage,
+    input.runId,
+    input.expectedRevision,
+    {
+      type: "resume",
+      ...(resetFromStepId ? { resetFromStepId } : {}),
+      ...(noteText
+        ? {
+            note: {
+              what: "暂停期间上游依赖有变动，重新核对本工序",
+              why: noteText,
+              action: "按最新设定与上下文重做并提交",
+            },
+          }
+        : {}),
+    },
+    {
+      beforeCommit: ({ run: current, next }) => {
+        if (!resetFromStepId) return;
+        const candidates = listWorkflowRunCandidates(input.storage, current.id);
+        const resetStepIds = new Set(
+          next.steps
+            .filter((step) => {
+              const prev = stepOf(current.state, step.stepId);
+              return prev && prev.status !== "pending" && (step.status === "pending" || step.status === "running");
+            })
+            .map((step) => step.stepId),
+        );
+        for (const candidate of candidates) {
+          if (!resetStepIds.has(candidate.stepId) || candidate.decision === "rejected") continue;
+          decideWorkflowCandidate(input.storage, {
+            candidateId: candidate.id,
+            decision: "rejected",
+            note: `stale: ${noteText || "暂停期间上游设定或依赖已变更"}`,
+          });
+        }
+      },
+      extraEvents: resetFromStepId
+        ? [{ type: "candidates_marked_stale", payload: { resetFromStepId, ...(noteText ? { note: noteText } : {}) } }]
+        : [],
+    },
+  );
+}
+
+export function jumpWorkflowStep(
+  input: AuthorActionInput & { readonly stepId: string; readonly note?: string },
+): WorkflowServiceResult<WorkflowRunRecord> {
+  const noteText = input.note?.trim();
+  return applyWorkflowAction(
+    input.storage,
+    input.runId,
+    input.expectedRevision,
+    {
+      type: "jump_to",
+      stepId: input.stepId,
+      ...(noteText
+        ? {
+            note: {
+              what: `跳转到工序「${input.stepId}」重做`,
+              why: noteText,
+              action: "重新执行并提交",
+            },
+          }
+        : {}),
+    },
+    {
+      beforeCommit: ({ run: current, next }) => {
+        const candidates = listWorkflowRunCandidates(input.storage, current.id);
+        const resetStepIds = new Set(
+          next.steps
+            .filter((step) => {
+              const prev = stepOf(current.state, step.stepId);
+              return prev && prev.status !== "pending" && (step.status === "pending" || step.status === "running");
+            })
+            .map((step) => step.stepId),
+        );
+        for (const candidate of candidates) {
+          if (!resetStepIds.has(candidate.stepId) || candidate.decision === "rejected") continue;
+          decideWorkflowCandidate(input.storage, {
+            candidateId: candidate.id,
+            decision: "rejected",
+            note: `stale: ${noteText || `跳转回工序 ${input.stepId}`}`,
+          });
+        }
+      },
+    },
+  );
 }
 
 // ─── 视图 ────────────────────────────────────────────────────────────────────

@@ -1046,10 +1046,11 @@ async function executePipelineWriteUnlocked(
     });
 
     // Build structured RuleStack（此前传字符串 + as any，Writer 访问 .activeOverrides 会出错）
+    // hard = 意图约束 + 出口验收项（gateConstraints）：审校/返修照这份逐条核对。
     const ruleStack: RuleStack = {
       layers: [{ id: "scene-constraints", name: "Scene Constraints", precedence: 0, scope: "local" }],
       sections: {
-        hard: sceneSpec.constraints ?? [],
+        hard: [...(sceneSpec.constraints ?? []), ...(sceneSpec.gateConstraints ?? [])],
         soft: [],
         diagnostic: [],
       },

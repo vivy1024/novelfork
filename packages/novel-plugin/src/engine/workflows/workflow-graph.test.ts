@@ -217,11 +217,18 @@ describe("applyWorkflowOps", () => {
     expect(node.enabled).toBe(true);
   });
 
-  it("未知字段直接报错，而不是悄悄忽略", () => {
+  it("未知字段直接报错，而不是悄悄忽略；传 description 明确指向 customPrompt", () => {
     const base = recipe([start, step("a"), end], [{ source: "start", target: "a" }, { source: "a", target: "end" }]);
     const result = applyWorkflowOps(base, [{ op: "update_node", id: "a", patch: { prompt: "写得好一点" } }]);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.explanation.what).toContain("prompt");
+
+    const descResult = applyWorkflowOps(base, [{ op: "add_node", node: { type: "step", label: "起草", kind: "writer-generate", description: "说明" } as never }]);
+    expect(descResult.ok).toBe(false);
+    if (!descResult.ok) {
+      expect(descResult.explanation.what).toContain("description");
+      expect(descResult.explanation.action).toContain("customPrompt");
+    }
   });
 });
 

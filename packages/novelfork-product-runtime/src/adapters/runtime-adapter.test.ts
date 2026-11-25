@@ -148,8 +148,9 @@ describe("NovelRuntimeAdapter", () => {
 
 		expect(await adapter.resolveToolNames("narrator-a")).toEqual(READY_TOOL_NAMES);
 		const extensions = await adapter.promptExtensions("narrator-a");
-		expect(extensions).toHaveLength(1);
+		expect(extensions).toHaveLength(2);
 		expect(extensions[0]).toContain("NovelFork 小说创作运行时");
+		expect(extensions[1]).toContain("可用写作帮手");
 		expect(extensions[0]).toContain("jingwei_write");
 		expect(extensions[0]).not.toContain("jingwei.write");
 
@@ -186,6 +187,7 @@ describe("NovelRuntimeAdapter", () => {
 				chapter: 2,
 				title: "山门试炼",
 				wordTarget: 3000,
+				protagonistGoal: "通过外门试炼拿到内门资格",
 				scenes: [{ characters: ["主角"], location: "山门", conflict: "阻拦", outcome: "过关" }],
 				constraints: [],
 			},
@@ -256,7 +258,7 @@ describe("NovelRuntimeAdapter", () => {
 
 		const first = await adapter.resolveContribution("narrator-a");
 		const ids = first?.promptExtensions.map((extension) => extension.id) ?? [];
-		expect(ids).toEqual(["novelfork-novel.core", "novelfork.writing-injection"]);
+		expect(ids).toEqual(["novelfork-novel.core", "novelfork.subagent-roster", "novelfork.writing-injection"]);
 		// id 只用 Runtime 段名允许的字符，避免被改写成别的段名。
 		for (const id of ids) expect(id).toMatch(/^[A-Za-z0-9._-]+$/u);
 
@@ -290,7 +292,7 @@ RUNTIME_WRITING_SKILL_MARKER
 		// 项目目录里的文件不得悄悄进入 system prompt 污染每一轮上下文。
 		const extensions = await adapter.promptExtensions("narrator-skill");
 		expect(extensions.some((extension) => extension.includes("RUNTIME_WRITING_SKILL_MARKER"))).toBe(false);
-		expect(extensions).toHaveLength(1);
+		expect(extensions).toHaveLength(2);
 	});
 
 	test("validates the Runtime Agent scene blueprint without an internal model call", async () => {
@@ -306,6 +308,7 @@ RUNTIME_WRITING_SKILL_MARKER
 					chapter: 2,
 					title: "山门试炼",
 					wordTarget: 3000,
+					protagonistGoal: "在外门试炼中脱颖而出",
 					beatBudget: [
 						{ summary: "进入山门", density: "normal", words: 900 },
 						{ summary: "守门人阻拦", density: "dense", words: 1200 },
@@ -575,6 +578,7 @@ RUNTIME_WRITING_SKILL_MARKER
 			chapter: 2,
 			title: "雨夜",
 			wordTarget: 2000,
+			protagonistGoal: "把货平安送出码头",
 			scenes: [{ characters: ["林舟"], location: "旧码头", conflict: "交货被截", outcome: "货丢了" }],
 			constraints: [],
 		};

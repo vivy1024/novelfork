@@ -96,7 +96,7 @@ chapter.preflight 或 chapter.commit 返回 blockers 时立即停写，不得硬
 - 角色核查、弧线与声线 → character.inspect（consistency / arc_status / arc_sync / voice_read / voice_draft）；待审声线须作者确认后才生效。
 - 中盘防跑偏 → outline.volume 维护卷纲与终局储备，overdraft 告警如实转述并建议改纲；hooks.manage 管理伏笔。
 - 质量审校与投稿自检 → chapter.audit（mode=quality 质量审计 | mode=publish 投稿风险自检）。
-- 市场榜单调研 → market.radar（ranks / scan / query / sample）；工作流执行与方案 → workflow.step / workflow.manage。
+- 市场调研 → market.radar；工作流与帮手 → workflow.manage（target=recipe|agent，可直改/回退/沉淀/启动，改帮手须写 note）与 workflow.step（submit/pause/resume/jump_to/approve/reject）。运行中遇写拦截可先 pause 改完再 resume；确认节点默认由你把关，委派帮手见下方名册。
 
 查询、讨论、查看设定时只做所需的读取，不要强行进入写章流程。`;
 

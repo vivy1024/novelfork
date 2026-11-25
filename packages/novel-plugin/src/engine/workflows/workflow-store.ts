@@ -1,7 +1,4 @@
-import { mkdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-
-import { writeFileAtomic } from "../writing-resource/atomic-write.js";
+import { join } from "node:path";
 
 import {
   NOVEL_BUILTIN_WORKFLOWS,
@@ -10,25 +7,36 @@ import {
   type NovelWorkflowRecipe,
   type NovelWorkflowResultStrategy,
   type NovelWorkflowStep,
+  type NovelWorkflowStepApprover,
   type NovelWorkflowStepKind,
   type NovelWorkflowStepOnFailure,
+  type WorkflowAgentRef,
 } from "./novel-workflows.js";
 import {
   checkWorkflowGraph,
   linearRecipeToGraph,
   WORKFLOW_GRAPH_SCHEMA_VERSION,
+  type WorkflowExecutionPolicy,
   type WorkflowExplanationText,
   type WorkflowGraphEdge,
   type WorkflowGraphNode,
   type WorkflowGraphRecipe,
+  type WorkflowInputField,
   type WorkflowNodePosition,
+  type WorkflowRunScope,
   type WorkflowStepNode,
 } from "./workflow-graph.js";
+import {
+  deleteWorkflowRecipeLedger,
+  listWorkflowRecipeViews,
+  saveWorkflowRecipeToLedger,
+} from "./workflow-ledger.js";
 
 export const WORKFLOW_RECIPES_RELATIVE_PATH = join("story", "workflow_recipes.json");
 
 const ALLOWED_STEP_KINDS = new Set<NovelWorkflowStepKind>([
   "context-load",
+  "deduce-scene",
   "guided-plan",
   "approval-gate",
   "writer-generate",
@@ -191,9 +199,36 @@ function validateStep(
   }
 
   const agentId = typeof raw.agentId === "string" ? raw.agentId.trim() : undefined;
+  let agentRef: WorkflowAgentRef | undefined;
+  if (raw.agentRef !== undefined) {
+    if (!isPlainObject(raw.agentRef) || typeof raw.agentRef.id !== "string" || !raw.agentRef.id.trim()) {
+      throw new WorkflowStoreError(`Recipe #${recipeIndex + 1} step "${id}" agentRef must have a non-empty id`);
+    }
+    const pin = raw.agentRef.pin;
+    if (pin !== undefined && (typeof pin !== "number" || !Number.isInteger(pin) || pin < 0)) {
+      throw new WorkflowStoreError(`Recipe #${recipeIndex + 1} step "${id}" agentRef.pin must be a non-negative integer`);
+    }
+    agentRef = { id: raw.agentRef.id.trim(), ...(typeof pin === "number" ? { pin } : {}) };
+  }
   const modelOverride = typeof raw.modelOverride === "string" ? raw.modelOverride.trim() : undefined;
+  const thinkingEffort = typeof raw.thinkingEffort === "string" && raw.thinkingEffort.trim() ? raw.thinkingEffort.trim() : undefined;
+  const artifactPort = typeof raw.artifactPort === "string" && raw.artifactPort.trim() ? raw.artifactPort.trim() : undefined;
   const customPrompt = typeof raw.customPrompt === "string" ? raw.customPrompt : undefined;
   const requiresApproval = typeof raw.requiresApproval === "boolean" ? raw.requiresApproval : undefined;
+  let approver: NovelWorkflowStepApprover | undefined;
+  if (raw.approver !== undefined) {
+    if (raw.approver !== "author" && raw.approver !== "narrator" && raw.approver !== "auto") {
+      throw new WorkflowStoreError(`Recipe #${recipeIndex + 1} step "${id}" has invalid approver: "${String(raw.approver)}"`);
+    }
+    approver = raw.approver;
+  }
+  let knowledgeScope: string[] | undefined;
+  if (raw.knowledgeScope !== undefined) {
+    if (!Array.isArray(raw.knowledgeScope) || raw.knowledgeScope.some((item) => typeof item !== "string" || !item.trim())) {
+      throw new WorkflowStoreError(`Recipe #${recipeIndex + 1} step "${id}" knowledgeScope must be an array of non-empty strings`);
+    }
+    knowledgeScope = raw.knowledgeScope.map((item: string) => item.trim());
+  }
 
   let onFailure: NovelWorkflowStepOnFailure | undefined;
   if (raw.onFailure !== undefined) {
@@ -279,12 +314,17 @@ function validateStep(
     ...(maxAutoReturns !== undefined ? { maxAutoReturns } : {}),
     ...(executionMode !== undefined ? { executionMode } : {}),
     ...(agentId !== undefined ? { agentId } : {}),
+    ...(agentRef !== undefined ? { agentRef } : {}),
     ...(modelOverride !== undefined ? { modelOverride } : {}),
+    ...(thinkingEffort !== undefined ? { thinkingEffort } : {}),
     ...(tools !== undefined ? { tools } : {}),
     ...(skills !== undefined ? { skills } : {}),
+    ...(knowledgeScope !== undefined ? { knowledgeScope } : {}),
+    ...(artifactPort !== undefined ? { artifactPort } : {}),
     ...(customPrompt !== undefined ? { customPrompt } : {}),
     ...(parallelSubagents !== undefined ? { parallelSubagents } : {}),
     ...(requiresApproval !== undefined ? { requiresApproval } : {}),
+    ...(approver !== undefined ? { approver } : {}),
     ...(onFailure !== undefined ? { onFailure } : {}),
   };
 }
@@ -403,7 +443,32 @@ function normalizeGraphRecipe(item: Record<string, unknown>, index: number, id: 
   const seenEdges = new Set<string>();
   const edges = item.edges.map((edge, edgeIndex) => validateEdge(edge, index, edgeIndex, seenEdges));
   const genre = typeof item.genre === "string" ? item.genre.trim() : undefined;
-  const createdBy = item.createdBy === "author" || item.createdBy === "narrator" ? item.createdBy : undefined;
+  const createdBy =
+    item.createdBy === "author" || item.createdBy === "narrator" || item.createdBy === "evolution"
+      ? item.createdBy
+      : undefined;
+  const scope: WorkflowRunScope | undefined =
+    item.scope === "book" || item.scope === "workspace" ? item.scope : undefined;
+  const executionPolicy: WorkflowExecutionPolicy | undefined =
+    item.executionPolicy === "auto" || item.executionPolicy === "plan-then-run" ? item.executionPolicy : undefined;
+  let inputSchema: WorkflowInputField[] | undefined;
+  if (Array.isArray(item.inputSchema)) {
+    inputSchema = item.inputSchema
+      .filter((entry): entry is Record<string, unknown> => isPlainObject(entry) && typeof entry.name === "string" && entry.name.trim().length > 0)
+      .map((entry) => ({
+        name: (entry.name as string).trim(),
+        label: typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : (entry.name as string).trim(),
+        type:
+          entry.type === "number" || entry.type === "boolean" || entry.type === "chapter" || entry.type === "chapter-range"
+            ? entry.type
+            : "string",
+        ...(typeof entry.required === "boolean" ? { required: entry.required } : {}),
+        ...(typeof entry.defaultValue === "string" || typeof entry.defaultValue === "number" || typeof entry.defaultValue === "boolean"
+          ? { defaultValue: entry.defaultValue }
+          : {}),
+        ...(typeof entry.description === "string" && entry.description.trim() ? { description: entry.description.trim() } : {}),
+      }));
+  }
   const layout = validateLayout(item.layout);
   const recipe: WorkflowGraphRecipe = {
     schemaVersion: WORKFLOW_GRAPH_SCHEMA_VERSION,
@@ -415,6 +480,9 @@ function normalizeGraphRecipe(item: Record<string, unknown>, index: number, id: 
     status: status as WorkflowGraphRecipe["status"],
     revision,
     ...(createdBy !== undefined ? { createdBy } : {}),
+    ...(scope !== undefined ? { scope } : {}),
+    ...(executionPolicy !== undefined ? { executionPolicy } : {}),
+    ...(inputSchema !== undefined ? { inputSchema } : {}),
     nodes,
     edges,
     ...validateResultAndRetries(item, id),
@@ -460,165 +528,89 @@ export function validateWorkflowRecipes(raw: unknown): NovelWorkflowRecipe[] {
   });
 }
 
-async function tryReadFile(path: string): Promise<string | null> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (error) {
-    if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      (error as { code?: string }).code === "ENOENT"
-    ) {
-      return null;
-    }
-    throw error;
-  }
-}
-
 /**
- * 读取指定作品的工作流方案列表。
- * - 缺文件（ENOENT）：正常回退到内置权威预设，绝不返回空；
- * - 空文件或坏文件（非合法 JSON 或结构损坏）：必须报错抛出 WorkflowStoreError，绝不静默覆盖真实数据。
+ * 读取指定作品的工作流方案列表（单一权威源：story/workflows/<id>.json 账本 + 出厂预设）。
+ * - 首次遇到旧文件 story/workflow_recipes.json 时自动无损迁移并留 .migrated.bak；
+ * - 坏文件直接抛出 WorkflowStoreError，绝不静默覆盖真实数据。
  */
 export async function readWorkflowRecipes(
   bookRoot: string,
 ): Promise<readonly NovelWorkflowRecipe[]> {
-  const filePath = join(bookRoot, WORKFLOW_RECIPES_RELATIVE_PATH);
-  const raw = await tryReadFile(filePath);
-  if (raw === null) {
-    // 缺文件：新作品未单独配置，回退到内置权威预设
-    return NOVEL_BUILTIN_WORKFLOWS;
-  }
-
-  if (!raw.trim()) {
-    throw new WorkflowStoreError(
-      `Workflow recipes file at "${filePath}" is empty or corrupted`,
-      "CORRUPTED_WORKFLOW_FILE",
-    );
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    throw new WorkflowStoreError(
-      `Workflow recipes file at "${filePath}" contains invalid JSON: ${(err as Error).message}`,
-      "CORRUPTED_WORKFLOW_FILE",
-    );
-  }
-
-  return validateWorkflowRecipes(parsed).map((recipe) => mergeBuiltinLegacyView(recipe));
+  const views = await listWorkflowRecipeViews(bookRoot);
+  return views.map((view) => view.current);
 }
 
 /**
- * 内置兼容视图（T5.2）：磁盘里同 id 的内置配方若缺少后来才出现的字段
- * （目前是委派标记 executionMode；T5.2 之前的存量配方全都缺），读取时按
- * 内置权威定义的对应字段补齐——只改「返回视图」，磁盘内容不动，作者下次
- * 保存才固化新值。自定义字段与节点一律不动；同 id 且同 stepId 才合并。
- */
-function mergeBuiltinLegacyView(recipe: NovelWorkflowRecipe): NovelWorkflowRecipe {
-  const builtin = NOVEL_BUILTIN_WORKFLOWS.find((item) => item.id === recipe.id);
-  if (!builtin) return recipe;
-  const builtinSteps = new Map(builtin.nodes.filter((node) => node.type === "step").map((node) => [node.id, node]));
-  let changed = false;
-  const nodes = recipe.nodes.map((node) => {
-    if (node.type !== "step") return node;
-    const ref = builtinSteps.get(node.id);
-    if (!ref) return node;
-    if (node.executionMode || !ref.executionMode) return node;
-    changed = true;
-    return { ...node, executionMode: ref.executionMode };
-  });
-  return changed ? { ...recipe, nodes } : recipe;
-}
-
-async function writeRecipesFile(bookRoot: string, recipes: readonly NovelWorkflowRecipe[]): Promise<void> {
-  const filePath = join(bookRoot, WORKFLOW_RECIPES_RELATIVE_PATH);
-  const dir = dirname(filePath);
-  await mkdir(dir, { recursive: true });
-
-  const content = JSON.stringify(recipes, null, 2);
-  // 原子写（fsync + rename，Windows 瞬时占用自动重试）：写坏时不覆盖原文件。
-  await writeFileAtomic(filePath, `${content}\n`);
-}
-
-/**
- * 保存工作流方案列表到作品目录（story/workflow_recipes.json）。
- * 必须使用原子写入模式（写临时文件 + rename），写坏时不覆盖原文件。
- * 旧格式的输入会被转成图结构写回。
+ * 批量保存工作流方案列表（兼容既有调用方）：逐条写入账本目录，清理未在列表中的自定义账本。
  */
 export async function saveWorkflowRecipes(
   bookRoot: string,
   recipes: readonly unknown[],
 ): Promise<readonly NovelWorkflowRecipe[]> {
   const validated = validateWorkflowRecipes(recipes);
-  await writeRecipesFile(bookRoot, validated);
-  return validated;
+  const incomingIds = new Set(validated.map((r) => r.id));
+  const existingViews = await listWorkflowRecipeViews(bookRoot);
+  for (const view of existingViews) {
+    if (!view.isBuiltin && !incomingIds.has(view.id)) {
+      await deleteWorkflowRecipeLedger(bookRoot, view.id);
+    }
+  }
+  const saved: NovelWorkflowRecipe[] = [];
+  for (const recipe of validated) {
+    const result = await saveWorkflowRecipeToLedger(bookRoot, recipe, {
+      createdBy: recipe.createdBy ?? "author",
+    });
+    saved.push(result.view.current);
+  }
+  return saved;
 }
 
 export interface SaveWorkflowRecipeOptions {
-  /** 调用方看到的版本；与磁盘上的不一致时拒绝（新建传 0）。 */
+  /** 调用方看到的修订号（ledgerRevision）；与账本不一致时返回 409（新建或首次改出厂版传 0）。 */
   readonly expectedRevision: number;
+  readonly createdBy?: "author" | "narrator" | "evolution";
+  readonly narratorId?: string;
+  readonly note?: string;
+  readonly label?: string;
+  readonly createNewVersion?: boolean;
 }
 
 /**
- * 保存单个方案：新建或覆盖同 id 的方案，revision 在磁盘版本上 + 1。
- * expectedRevision 与磁盘不一致说明别人（作者或叙述者）刚改过，返回 409，调用方应重读后再改。
- * 作品目录还没有方案文件时，以内置方案为底写出完整列表。
+ * 保存单个方案到版本账本：
+ * - 出厂方案首次修改自动落账本 rev 1（id 不变、不派生副本）；
+ * - expectedRevision 与账本 ledgerRevision 不一致返回 409。
  */
 export async function saveWorkflowRecipe(
   bookRoot: string,
   raw: unknown,
   options: SaveWorkflowRecipeOptions,
 ): Promise<NovelWorkflowRecipe> {
-  const [incoming] = validateWorkflowRecipes([raw]);
-  const current = await readWorkflowRecipes(bookRoot);
-  const existing = current.find((recipe) => recipe.id === incoming!.id);
-  const onDisk = existing?.revision ?? 0;
-  if (options.expectedRevision !== onDisk) {
-    throw explained("revision-conflict", 409, {
-      what: existing
-        ? `「${existing.name}」已被更新（你看到的是第 ${options.expectedRevision} 版，现在是第 ${onDisk} 版）`
-        : `方案「${incoming!.id}」不存在，无法按第 ${options.expectedRevision} 版保存`,
-      why: "作者在画布上的修改和叙述者的修改可能同时发生，按旧版本保存会覆盖对方刚做的改动",
-      action: "重新读取方案后再修改",
-    });
-  }
-  const saved: NovelWorkflowRecipe = { ...incoming!, revision: onDisk + 1 };
-  const next = existing ? current.map((recipe) => (recipe.id === saved.id ? saved : recipe)) : [...current, saved];
-  await writeRecipesFile(bookRoot, next);
-  return saved;
+  const result = await saveWorkflowRecipeToLedger(bookRoot, raw, {
+    expectedRevision: options.expectedRevision,
+    ...(options.createdBy ? { createdBy: options.createdBy } : {}),
+    ...(options.narratorId ? { narratorId: options.narratorId } : {}),
+    ...(options.note !== undefined ? { note: options.note } : {}),
+    ...(options.label !== undefined ? { label: options.label } : {}),
+    ...(options.createNewVersion ? { createNewVersion: true } : {}),
+  });
+  return result.view.current;
 }
 
-/** 删除单个方案；expectedRevision 规则同保存。至少要留一个方案。 */
+/** 删除单个方案账本（自定义删除，内置恢复出厂态）；expectedRevision 规则同保存。 */
 export async function deleteWorkflowRecipe(
   bookRoot: string,
   recipeId: string,
   options: SaveWorkflowRecipeOptions,
 ): Promise<void> {
-  const current = await readWorkflowRecipes(bookRoot);
-  const existing = current.find((recipe) => recipe.id === recipeId);
-  if (!existing) {
-    throw explained("recipe-not-found", 404, {
-      what: `找不到工作流方案「${recipeId}」`,
-      why: "方案可能已被删除",
-      action: "刷新后重试",
-    });
-  }
-  if (options.expectedRevision !== existing.revision) {
-    throw explained("revision-conflict", 409, {
-      what: `「${existing.name}」已被更新（你看到的是第 ${options.expectedRevision} 版，现在是第 ${existing.revision} 版）`,
-      why: "删除前需要确认你看到的是最新内容",
-      action: "重新读取方案后再决定是否删除",
-    });
-  }
-  if (current.length === 1) {
+  const views = await listWorkflowRecipeViews(bookRoot);
+  if (views.length <= 1) {
     throw explained("last-recipe", 400, {
       what: "这是最后一个工作流方案",
       why: "作品至少要保留一个方案，「工作流」页才能启动运行",
       action: "先新建一个方案，再删除这个",
     });
   }
-  await writeRecipesFile(bookRoot, current.filter((recipe) => recipe.id !== recipeId));
+  await deleteWorkflowRecipeLedger(bookRoot, recipeId, {
+    expectedRevision: options.expectedRevision,
+  });
 }

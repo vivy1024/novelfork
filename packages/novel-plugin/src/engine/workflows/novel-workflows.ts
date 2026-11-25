@@ -43,6 +43,7 @@ function builtinRecipe(legacy: LegacyWorkflowRecipe): WorkflowGraphRecipe {
 
 export type NovelWorkflowStepKind =
   | "context-load"
+  | "deduce-scene"
   | "guided-plan"
   | "approval-gate"
   | "writer-generate"
@@ -67,6 +68,14 @@ export interface NovelParallelSubagentConfig {
   readonly prompt?: string;
 }
 
+export type NovelWorkflowStepApprover = "author" | "narrator" | "auto";
+
+/** 工序节点对子代理的版本引用：不设 pin 跟随 head，设 pin 锁定到该版本号。 */
+export interface WorkflowAgentRef {
+  readonly id: string;
+  readonly pin?: number;
+}
+
 export interface NovelWorkflowStep {
   readonly id: string;
   readonly kind: NovelWorkflowStepKind;
@@ -74,13 +83,23 @@ export interface NovelWorkflowStep {
   readonly enabled: boolean;
   readonly executionMode?: NovelWorkflowExecutionMode;
   readonly agentId?: string;
+  /** 版本化子代理引用（与 agentId 兼容，优先取 agentRef.id）。 */
+  readonly agentRef?: WorkflowAgentRef;
   readonly modelOverride?: string;
+  /** 本步覆盖的思考强度（如 low / medium / high）。 */
+  readonly thinkingEffort?: string;
   readonly tools?: readonly string[];
   /** Runtime Skill 工具按 SKILL.md 的 name 精确查找，不接受 catalog id / slug。 */
   readonly skills?: readonly string[];
+  /** 本步允许取用的经纬分类或叙事记忆通道范围（空/省略表示按工序默认）。 */
+  readonly knowledgeScope?: readonly string[];
+  /** 产物端口类型（预留供下一阶段商业剧本/视频媒体产物扩展）。 */
+  readonly artifactPort?: string;
   readonly customPrompt?: string;
   readonly parallelSubagents?: readonly NovelParallelSubagentConfig[];
   readonly requiresApproval?: boolean;
+  /** 确认节点把关人：默认 narrator（可按节点切为 author 或 auto）。 */
+  readonly approver?: NovelWorkflowStepApprover;
   readonly onFailure?: NovelWorkflowStepOnFailure;
   /** 审校工序：不通过时沿打回线自动打回的最大轮数（0–5），缺省 MAX_AUDIT_AUTO_RETURNS。 */
   readonly maxAutoReturns?: number;
@@ -108,12 +127,24 @@ export const FANQIE_XUANHUAN_SERIAL_RECIPE: NovelWorkflowRecipe = builtinRecipe(
       onFailure: "stop",
     },
     {
+      id: "step-deduce",
+      kind: "deduce-scene",
+      label: "前提演绎与戏源判定",
+      enabled: true,
+      agentId: "nf-premise-deducer",
+      executionMode: "subagent",
+      skills: ["前提演绎与戏源判定"],
+      tools: ["jingwei.read", "book.overview"],
+      onFailure: "stop",
+    },
+    {
       id: "step-blueprint",
       kind: "guided-plan",
       label: "生成镜头蓝图",
       enabled: true,
       tools: ["chapter.blueprint"],
       skills: ["爽点密度与分级", "强化章末钩子"],
+      customPrompt: "读上游演绎候选（deduction）：优先采用 survivorPick 指定的戏源；protagonistGoal 必填；每场标 premiseFit（戏源标注）与 readerEffect（读者感受目标）。",
       requiresApproval: false,
       onFailure: "stop",
     },
@@ -173,12 +204,24 @@ export const ZHIHU_SHORT_STORY_RECIPE: NovelWorkflowRecipe = builtinRecipe({
       onFailure: "stop",
     },
     {
+      id: "step-deduce",
+      kind: "deduce-scene",
+      label: "前提演绎与戏源判定",
+      enabled: true,
+      agentId: "nf-premise-deducer",
+      executionMode: "subagent",
+      skills: ["前提演绎与戏源判定"],
+      tools: ["jingwei.read", "book.overview"],
+      onFailure: "stop",
+    },
+    {
       id: "step-blueprint",
       kind: "guided-plan",
       label: "构建情绪高压镜头蓝图",
       enabled: true,
       tools: ["chapter.blueprint"],
       skills: ["冲突与悬念分工"],
+      customPrompt: "读上游演绎候选（deduction）：优先采用 survivorPick 指定的戏源；protagonistGoal 必填；每场标 premiseFit（戏源标注）与 readerEffect（读者感受目标）。",
       onFailure: "stop",
     },
     {
@@ -234,11 +277,23 @@ export const TRADITIONAL_XIANXIA_RECIPE: NovelWorkflowRecipe = builtinRecipe({
       onFailure: "stop",
     },
     {
+      id: "step-deduce",
+      kind: "deduce-scene",
+      label: "前提演绎与戏源判定",
+      enabled: true,
+      agentId: "nf-premise-deducer",
+      executionMode: "subagent",
+      skills: ["前提演绎与戏源判定"],
+      tools: ["jingwei.read", "book.overview"],
+      onFailure: "stop",
+    },
+    {
       id: "step-blueprint",
       kind: "guided-plan",
       label: "生成严谨因果镜头蓝图",
       enabled: true,
       tools: ["chapter.blueprint"],
+      customPrompt: "读上游演绎候选（deduction）：优先采用 survivorPick 指定的戏源；protagonistGoal 必填；每场标 premiseFit（戏源标注）与 readerEffect（读者感受目标）。",
       onFailure: "stop",
     },
     {

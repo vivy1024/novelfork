@@ -361,7 +361,7 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		// 运行详情带上所用方案的快照结构，画布据此叠加各工序状态。
 		expect(detail.graph.nodes.map((node) => node.id)).toEqual(expect.arrayContaining(["start", "step-context", "end"]));
 		expect(detail.graph.edges.length).toBeGreaterThan(0);
-		expect(detail.brief).toContain("当前工序（共 5 道）");
+		expect(detail.brief).toContain("当前工序（共 6 道）");
 		const runPath = `/${encodeURIComponent(detail.run.id)}`;
 
 		const listed = await app.request(`/api/books/${bookId}/workflow-runs?narratorId=${encodeURIComponent(bookNarratorId)}`);
