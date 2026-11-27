@@ -31,7 +31,12 @@ export const WRITING_INJECTION_PRESERVE_FILE = "writing-injection-preserved.json
  * 24000（config.ts 的口径迁移：旧 8000 ≈ 新 24000），此前写死的 8000 没跟着迁，导致默认预算内的
  * 完整注入也被判超限、只剩头部。
  */
-export const WRITING_INJECTION_PRESERVE_MAX_TOKENS = DEFAULT_NARRATIVE_MEMORY_CONFIG.retrieval.maxTokens;
+/**
+ * 保留件随每趟对话重建进系统提示，上限收紧到 4000 估算 token：
+ * 既能让会话压缩后保留核心上下文，又避免每轮把 12 KB+ 的巨型历史快照重复灌进 system prompt。
+ * 超过上限时只注入紧凑头部与按通道重取指引，不做静默裁剪。
+ */
+export const WRITING_INJECTION_PRESERVE_MAX_TOKENS = Math.min(4000, DEFAULT_NARRATIVE_MEMORY_CONFIG.retrieval.maxTokens);
 
 type SectionKey = keyof NarrativeContextPackage["sections"];
 

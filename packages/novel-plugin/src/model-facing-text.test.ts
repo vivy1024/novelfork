@@ -16,11 +16,11 @@ import { NOVEL_RUNTIME_SYSTEM_PROMPT } from "./runtime-contribution.js";
 import { NOVEL_TOOL_SCHEMAS } from "./tool-schemas.js";
 
 /**
- * 25 工具重构后实测：系统提示 3426、工具说明合计 3505（chapter.commit 396 最长），各留 5% 余量。
- * 2026-11-22 内置叙述者提示（instructions.session，约 420 字）不再存库注入，其中两句并入本系统提示，
- * 并补了文风蒸馏后台化用法：系统提示实测 3629（每轮总注入反而减少），按同一 5% 余量重定。
+ * 25 工具重构后工具说明预算 3681。
+ * 2026-11-24 系统提示升级为「7 本写作典籍融通的职业写手内功总纲 + 精简产品协作协议」，
+ * 让主叙述者在不启用任何外部写作技能时依然具备完整一线网文写作功力，系统提示预算调至 6800。
  */
-const MAX_SYSTEM_PROMPT_CHARS = 3810;
+const MAX_SYSTEM_PROMPT_CHARS = 6800;
 const MAX_TOOL_DESCRIPTION_CHARS = 3681;
 const MAX_SINGLE_TOOL_DESCRIPTION_CHARS = 900;
 const MAX_PREFLIGHT_DESCRIPTION_CHARS = 265;

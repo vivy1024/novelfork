@@ -216,14 +216,47 @@ export async function handleMemoryRead(input: MemoryReadInput): Promise<ToolResu
       preserveWarnings.push(`写作注入保留件写盘失败（${cause instanceof Error ? cause.message : String(cause)}）；本次召回正常，但会话压缩后需按资料索引卡重取原文。`);
     }
   }
+  // 彻底消灭 275 KB 重复序列化截爆：
+  // 此前 data 里同时把 result 整包塞进 package、又拆出 sections / cards（每张卡还带 content/normal/summary/brief 四份文本）
+  // 与 diagnostics/writeProfile，把同一批内容复制了 4-8 遍。
+  // 现在改为单源扁平输出：① markdown（按固定顺序拼好的干净人模共读文本）；② 精简 cards（只留渲染与前端 MemoryReadCard 必需的轻量字段，不再重复四档原文）；③ diagnostics / writeProfile / warnings / trimReasons。
+  const sectionEntries = Object.entries(result.sections)
+    .filter(([, text]) => typeof text === "string" && text.trim().length > 0);
+  const compactSections = Object.fromEntries(sectionEntries);
+  const markdown = sectionEntries.map(([, text]) => text).join("\n\n");
+  const compactCards = result.cards.map((card) => ({
+    id: card.id,
+    sourceType: card.sourceType,
+    sourceId: card.sourceId,
+    channel: card.channel,
+    title: card.title,
+    brief: card.brief,
+    reason: card.reason,
+    estimatedTokens: card.estimatedTokens,
+    // 卡片正文已完整包含在 markdown / sections 里，前端折叠查看时按合理上限截取，避免 JSON 二次膨胀。
+    content: card.content.length > 600 ? `${card.content.slice(0, 600)}…` : card.content,
+  }));
+  const compactDiagnostics = {
+    totalMs: result.diagnostics.totalMs,
+    totalEstimatedTokens: result.diagnostics.totalEstimatedTokens,
+    channelStats: result.diagnostics.channelStats.map((stat) => ({
+      channel: stat.channel,
+      status: stat.status,
+      returnedCount: stat.returnedCount,
+      estimatedTokens: stat.estimatedTokens,
+    })),
+    injectedTokensByChannel: result.diagnostics.injectedTokensByChannel,
+    droppedCardIds: result.diagnostics.droppedCardIds,
+    warnings: result.diagnostics.warnings,
+  };
   return {
     ok: true,
     summary: `已召回动态叙事记忆：${result.cards.length} 张 ContextCard，约 ${result.diagnostics.totalEstimatedTokens} tokens。${profileSummary}`,
     data: {
-      package: result,
-      diagnostics: result.diagnostics,
-      sections: result.sections,
-      cards: result.cards,
+      markdown,
+      sections: compactSections,
+      cards: compactCards,
+      diagnostics: compactDiagnostics,
       warnings: [...result.diagnostics.warnings, ...preserveWarnings],
       writeProfile: result.writeProfile,
       trimReasons: result.diagnostics.trimReasons ?? [],

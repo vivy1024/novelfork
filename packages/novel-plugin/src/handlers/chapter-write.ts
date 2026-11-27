@@ -5,7 +5,6 @@ import { join } from "node:path";
 import {
   buildLengthSpec,
   countChapterLength,
-  isOutsideHardRange,
   StateManager,
   type LengthSpec,
   type StorageDatabase,
@@ -150,17 +149,9 @@ async function validateCompleteChapterWrite(
   input: ChapterWriteInput,
   options: TrustedChapterWriteOptions,
   length: ChapterLengthData,
-  spec: LengthSpec,
+  _spec: LengthSpec,
 ): Promise<ChapterWriteResult | WritingSkillViolation[]> {
   if (options.purpose === "revision") return [];
-  if (isOutsideHardRange(length.actual, spec)) {
-    return {
-      ok: false,
-      error: "chapter-length-out-of-range",
-      summary: `第 ${input.chapterNumber} 章长度为 ${length.actual}${length.countingMode === "en_words" ? " words" : "字"}，不在本书目标 ${length.target}${length.countingMode === "en_words" ? " words" : "字"} 的硬范围 ${length.hardMin}-${length.hardMax} 内；正文和章节索引均未修改。`,
-      data: { length },
-    };
-  }
 
   const compliance = await handleWritingSkillsCheckCompliance(
     { bookId: input.bookId, chapterNumber: input.chapterNumber, content: input.content },

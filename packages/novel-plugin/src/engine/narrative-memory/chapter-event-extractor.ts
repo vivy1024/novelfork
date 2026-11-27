@@ -150,7 +150,7 @@ function unpackExtractorPayload(payload: unknown): ParsedChapterExtraction {
   return toParsedExtraction(payload);
 }
 
-/** 受控状态谓词在 prompt 里的写法：一属性一个词，附一句取值说明。 */
+/** 受控状态谓词在 prompt 里的写法：只记录跨章持续生效的状态，不记一次性瞬时情绪或微表情。 */
 const CANONICAL_STATE_PREDICATE_PROMPT = [
   "所在（地点）",
   "境界（修为 / 等级）",
@@ -158,17 +158,17 @@ const CANONICAL_STATE_PREDICATE_PROMPT = [
   "去向",
   "所属（门派 / 势力 / 阵营）",
   "身份（职位 / 头衔）",
-  "伤势",
-  "情绪",
-  "持有（object 写物品；失去写 失去）",
+  "伤势（跨章未愈的持久伤病）",
+  "持有（关键物品 / 证据 / 资产；失去写 失去）",
+  "已知（掌握的关键秘密或情报）",
   "与某人的关系（谓词写「与X的关系」）",
   "对某人的态度（谓词写「对X的态度」）",
 ].join("、");
 
 const EXTRACTOR_SYSTEM_PROMPT = [
-  "你是网文小说叙事记忆结算器。只从用户提供的正式章节正文中抽取动态叙事变化。",
+  "你是网文小说叙事记忆结算器。只从用户提供的正式章节正文中抽取「跨章持续生效的净变化」，严禁事无巨细记流水账。",
   "返回严格 JSON 对象，不要输出解释。字段：",
-  "1. events：数组。每项字段 eventType, subject, predicate, object, evidenceText, confidence, source, causedBy。",
+  "1. events：数组（每章精选最重要的 ≤8 条净变化，宁缺毋滥）。每项字段 eventType, subject, predicate, object, evidenceText, confidence, source, causedBy。",
   "2. mentionedEntities：字符串数组。本章出场的全部实体（人物/地点/势力/物品），含未发生状态变化的配角。这一项要全量，与增量事件无关。",
   "3. timeAnchors：数组，本章正文里的故事内时间说法（没有就给空数组）。每项字段 kind, expression, evidenceText, confidence，按 kind 补充：",
   "   absolute=历法时间（「天元三年春」「腊月初八」），补 calendar: { era?, year?, season?(春/夏/秋/冬), month?, day? }，只填正文写明的部分；",
@@ -177,6 +177,8 @@ const EXTRACTOR_SYSTEM_PROMPT = [
   "   deadline=约定在未来某时发生的事（「三日后决战」「下月十五开榜」），补 offsetDays（距本章此刻还有几天）与 event（约定的事，几个字）；",
   "   age=人物年龄（「十六岁的韩立」），补 subject（人名，优先用官方实体名单）与 age（数字）。",
   "   expression 写正文里的时间说法原样；evidenceText 必须是正文原文短摘录。回忆、梦境、他人转述里的时间不算，不要输出。按正文先后排列。",
+  "【严禁抽取的低价值噪音】以下内容一律不要输出进 events：① 瞬间情绪、微表情、语气波动（如「震惊」「面无血色」「愤怒」「冷笑」）；② 不改变持久状态的一次性动作/打斗回合（如「扑救」「挥手」「瞪眼」）；③ 静态世界观/背景/人物履历复述（这些属于经纬，不是本章新变化）；④ 与当前台账一致、本章未改变的状态。",
+  "【只抽跨章净变化】只记录写下一章必须知道的事实：位置移动、持久伤势/境界/身份/所属变更、获得或失去关键物品/证据/债务、公开关系或立场实质转变、人物新得知的重要秘密、伏笔的新埋/推进/触发/回收、以及章末留给下一章必须立刻承接的突发危局或承诺。",
   "eventType 只能是 character_state_changed, relationship_changed, location_changed, hook_planted, hook_progressed, hook_triggered, hook_resolved, world_fact_introduced, timeline_advanced。",
   "evidenceText 必须是章节正文中的原文短摘录，source 固定为 settle。没有证据就不要输出该事件。",
   "causedBy 是可选字符串数组：只填本章或台账里真正导致本事件的前驱。可用同批 events 的 0 起始序号、subject，或 subject|predicate。对不上就省略，禁止猜测。",

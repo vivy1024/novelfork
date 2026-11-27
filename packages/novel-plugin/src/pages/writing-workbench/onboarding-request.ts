@@ -55,12 +55,12 @@ export function buildOnboardingRequestMessage(payload: OnboardingRequestPayload 
   lines.push(
     "",
     "请按顺序执行：",
-    `1. 调用 ${toWireToolName("skills.manage")}（action=recommend）拿完整推荐清单，用你的结论告诉我当前已启用哪些（启用状态只能由我在写作台「技能文风 › 写作技能」里看，你无法读取或修改它）。`,
-    "2. 用 AskUserQuestion 让我确认要启用哪些（推荐项默认勾选，我可以增删）；确认后把清单写成一句话，让我去写作台「技能文风 › 写作技能」按清单勾选——不要试图自己落库。",
+    `1. 调用 ${toWireToolName("skills.manage")}（action=recommend）与 action=list（scope=enabled）对照查看推荐清单和已启用状态。`,
+    `2. 用 AskUserQuestion 让我确认要启用哪些写作技能（推荐项默认勾选，我可以增删）；我确认后直接调用 ${toWireToolName("skills.manage")}（action=enable）替我启用到本书。`,
     `3. 再用 AskUserQuestion 就以下方面追问我，每次一组、问完等我回答：${FOLLOW_UP_TOPICS.map((topic, index) => `\n   ${index + 1}) ${topic}`).join("")}`,
     `4. 把我的回答用 ${toWireToolName("jingwei.write")} 写进经纬，统一 layer=dynamic、status=needs-review；等我确认后再升 canon。`,
     "",
-    "不要跳过第 2 步，也不要在我没回答前替我编造设定。技能启用只由我在写作台勾选完成。",
+    "不要跳过第 2 步，也不要在我没回答前替我编造设定。",
   );
 
   return lines.join("\n");

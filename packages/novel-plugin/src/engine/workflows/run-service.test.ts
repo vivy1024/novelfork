@@ -290,36 +290,22 @@ describe("创作工作流运行：服务端到端", () => {
   // 本书 1000 字 → 硬范围 728–1272（与 pipeline.write 同一口径）。
   const lengthRule = { chapterWordCount: 1000, language: "zh" as const };
 
-  it("正文候选提交时按本书硬范围校验字数：154 字被拒并说明差多少，运行原样", async () => {
+  it("正文候选提交时不因字数硬拦，短章与长章均可按剧情自然通过", async () => {
     const { storage, bookRoot } = await setup();
     const run = await toDraftStep(storage, bookRoot);
-    const short = submitWorkflowStepOutput({
+    const short = ok(submitWorkflowStepOutput({
       storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose",
       payload: { content: "短".repeat(154) }, lengthRule,
-    });
-    expect(short.ok).toBe(false);
-    if (!short.ok) {
-      expect(short.code).toBe("length-out-of-range");
-      expect(short.explanation.what).toContain("154字");
-      expect(short.explanation.what).toContain("728-1272");
-      expect(short.explanation.what).toContain("还差 574字");
-    }
-    const after = getActiveWorkflowRunForNarrator(storage, "narrator-1")!;
-    expect(after.state.revision).toBe(run.state.revision);
-    expect(after.state.currentStepId).toBe("step-draft");
-    expect(getWorkflowRunDetail(storage, run.id)!.candidates.filter((c) => c.kind === "prose")).toHaveLength(0);
-
-    const long = submitWorkflowStepOutput({
-      storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose",
-      payload: { content: "长".repeat(1300) }, lengthRule,
-    });
-    expect(!long.ok && long.explanation.what).toContain("超出上限 28字");
-
-    const fine = ok(submitWorkflowStepOutput({
-      storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose",
-      payload: { content: "好".repeat(1000) }, lengthRule,
     }));
-    expect(fine.state.currentStepId).toBe("step-adversarial-audit");
+    expect(short.state.currentStepId).toBe("step-adversarial-audit");
+
+    const { storage: storage2, bookRoot: bookRoot2 } = await setup();
+    const run2 = await toDraftStep(storage2, bookRoot2);
+    const long = ok(submitWorkflowStepOutput({
+      storage: storage2, narratorId: "narrator-1", runRevision: run2.state.revision, kind: "prose",
+      payload: { content: "长".repeat(5200) }, lengthRule,
+    }));
+    expect(long.state.currentStepId).toBe("step-adversarial-audit");
   });
 
   it("落盘工序受阻（如字数 / 写前预检）：运行受阻而非完成；作者可打回写正文重做", async () => {

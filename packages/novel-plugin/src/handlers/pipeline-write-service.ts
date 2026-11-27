@@ -48,7 +48,6 @@ import type { ParsedWritingSkill } from "../engine/writing-skills/types.js";
 import { formatAuthorExplanation, isAuthorFacingDetail } from "./diagnostic-explanation.js";
 import { isBookJsonUnreadable } from "./book-config-readable.js";
 import { checkHighRiskPendingBeforeWrite } from "./high-risk-pending-gate.js";
-import { checkChapterHardLength, describeLengthGap } from "./chapter-length-check.js";
 import { runBookRegisterGuardrail, type RegisterGuardrailReport } from "../engine/compliance/register-guardrail.js";
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import { loadStylePreset } from "../engine/writing-layers/style-preset-store.js";
@@ -845,38 +844,17 @@ async function executePipelineWriteUnlocked(
     // planning input and must not lower or replace the book's hard target.
     const lengthSpec = buildLengthSpec(book.chapterWordCount, book.language === "en" ? "en" : "zh");
 
-    // 情节点预算硬门：预算低于/超出目标必然写出不达标章节，最终撞 length-out-of-range，
-    // 等于白跑一次创作生成。这里提前拒绝，让预算先修好。
-    // 完全没有 beatBudget 的旧书与手写 spec 不阻断，只记 warning。
+    // 情节点预算仅作节奏参考，不阻断写章或入库（字数服从剧情自然展开）。
     let beatBudgetWarning: string | undefined;
     if (sceneSpec.beatBudget && sceneSpec.beatBudget.length > 0) {
       const budget = checkBeatBudget({
         chapterTarget: book.chapterWordCount,
         beats: sceneSpec.beatBudget,
       });
-      const blockers = budget.findings.filter((finding) => finding.severity === "block");
-      if (blockers.length > 0) {
-        return {
-          ok: false,
-          code: "beat-budget-invalid",
-          error: [
-            `第${chapterNumber}章情节点预算不合规，未开始生成（${budget.budgetLine}）。`,
-            ...blockers.map((finding) => [
-              `- ${finding.subject}：${finding.whatHappened}`,
-              `  为什么要看：${finding.whyItMatters}`,
-              `  建议怎么做：${finding.suggestedAction}`,
-            ].join("\n")),
-            "请回到 scene.spec 重排预算后再写章；带着不合格预算进生产只会产出字数不达标的章节。",
-          ].join("\n"),
-        };
-      }
       if (budget.findings.length > 0) {
-        beatBudgetWarning = `情节点预算存在 ${budget.findings.length} 条提示：${budget.findings.map((finding) => finding.whatHappened).join(" ")}`;
-        logger?.warn(`[pipeline.write] ${beatBudgetWarning}`);
+        beatBudgetWarning = `情节点预算参考提示（不阻断）：${budget.findings.map((finding) => finding.whatHappened).join(" ")}`;
+        logger?.info(`[pipeline.write] ${beatBudgetWarning}`);
       }
-    } else {
-      beatBudgetWarning = "本章 sceneSpec 未提供 beatBudget，章内节奏未受预算约束（旧书兼容路径）。";
-      logger?.warn(`[pipeline.write] ${beatBudgetWarning}`);
     }
 
     logger?.info(`[pipeline.write] Starting for book=${bookId} chapter=${chapterNumber}`);
@@ -1157,20 +1135,8 @@ async function executePipelineWriteUnlocked(
     const reviseRounds = 0;
     const factCheckRevised = false;
     const factCheckRound = 0;
-    // 正式保存前只做长度硬校验；超出范围时返回错误，交由同一 Runtime Agent 修订后重试。
-    // 与工作流正文候选提交共用同一口径（chapter-length-check.ts），避免批准后才被字数拒。
+    // 不做字数硬校验：只统计真实字数用于索引记录，字数服从剧情自然展开。
     const finalLengthCount = countChapterLength(finalContent, lengthSpec.countingMode);
-    const lengthViolation = checkChapterHardLength(finalContent, {
-      chapterWordCount: book.chapterWordCount,
-      language: book.language === "en" ? "en" : "zh",
-    });
-    if (lengthViolation) {
-      return {
-        ok: false,
-        code: "length-out-of-range",
-        error: `第${chapterNumber}章最终长度为 ${lengthViolation.count}${lengthViolation.unit}，不在本书 ${lengthViolation.target}${lengthViolation.unit} 的硬范围 ${lengthViolation.hardMin}-${lengthViolation.hardMax} 内（${describeLengthGap(lengthViolation)}）；未保存正式章节。`,
-      };
-    }
 
     // 门禁：剩余 S1（致命）→ 阻断采纳送人工复核；S2 也未清完同样需复核
     const finalGate = evaluateGate(auditResult.issues);

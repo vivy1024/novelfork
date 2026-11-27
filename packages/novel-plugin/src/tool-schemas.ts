@@ -929,7 +929,16 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
   "skills.manage": {
     type: "object",
     properties: {
-      action: enumSchema(["recommend", "check_compliance"], "操作：recommend 按建书设定推荐写作技能 | check_compliance 按已启用技能校验章节正文。"),
+      action: enumSchema(
+        ["list", "preview", "enable", "disable", "recommend", "check_compliance"],
+        "操作：list 浏览写作技能市场与已启用清单 | preview 查看单个技能完整内容 | enable 启用技能到本书 | disable 从本书停用技能 | recommend 按建书设定推荐 | check_compliance 按已启用技能校验章节正文。",
+      ),
+      scope: enumSchema(["available", "enabled"], "list：available 查看全部市场技能（默认）| enabled 仅看本书已启用技能。"),
+      kind: stringSchema("list：按分类筛选（opening/pacing/character/plot/prose/revision/platform/workflow）。"),
+      query: stringSchema("list：按关键词搜索技能名、描述或标签。"),
+      slug: stringSchema("preview：按技能 slug 查看完整内容。"),
+      skillId: stringSchema("preview/enable/disable：单个技能 ID 或 slug。"),
+      skillIds: arraySchema("enable/disable：要启用或停用的技能 ID / slug 列表。", { type: "string" }),
       maxCount: numberSchema("recommend：最多推荐条数（默认 6）。"),
       content: stringSchema("check_compliance：待检查的章节正文。"),
       chapterNumber: numberSchema("check_compliance：章节序号（可选）。"),

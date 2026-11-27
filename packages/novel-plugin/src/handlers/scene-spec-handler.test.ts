@@ -48,7 +48,7 @@ describe("scene.spec word target", () => {
 });
 
 describe("scene.spec deterministic contract", () => {
-  it("校验并提示不合规的 beatBudget", async () => {
+  it("校验 beatBudget 仅作参考提示，不再预告硬拒写", async () => {
     const result = await handleSceneSpec({
       bookId: "book-1",
       chapterNumber: 4,
@@ -59,7 +59,7 @@ describe("scene.spec deterministic contract", () => {
     });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.summary).toContain("beat-budget-invalid");
+    expect(result.summary).not.toContain("beat-budget-invalid");
     expect(result.data.beatBudget?.ok).toBe(false);
   });
 

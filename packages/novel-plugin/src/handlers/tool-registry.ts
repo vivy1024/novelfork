@@ -172,7 +172,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "chapter.commit",
     description:
-      "章节入库结算：当你用原生 Write/Edit 将章节正文写到目标章节文件后，调用本工具完成长度与技能合规校验、确定性审计、正式索引入库并自动发起 memory.settle。\n- mode=new（默认）：写新章入库，自动复用已缓存的 chapter.blueprint 蓝图与 chapter.preflight 召回。\n- mode=revision：已有章节改稿后更新索引、刷新审计并重新结算。\n返回 settlementError 时正文已保存，由你直接重试 memory.settle。拒存码（recall-required / context-not-ready / high-risk-pending / beat-budget-invalid / length-out-of-range / writing-skill-compliance-failed）须按说明修好重交。",
+      "章节入库结算：当你用原生 Write/Edit 将章节正文写到目标章节文件后，调用本工具完成技能合规校验、确定性审计、正式索引入库并自动发起 memory.settle。\n- mode=new（默认）：写新章入库，自动复用已缓存的 chapter.blueprint 蓝图与 chapter.preflight 召回。\n- mode=revision：已有章节改稿后更新索引、刷新审计并重新结算。\n返回 settlementError 时正文已保存，由你直接重试 memory.settle。拒存码（recall-required / context-not-ready / high-risk-pending / writing-skill-compliance-failed）须按说明修好重交。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["chapter.commit"]!),
     risk: "confirmed-write",
     renderer: "pipeline.chapter-result",
@@ -403,9 +403,15 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   }),
   sessionTool({
     name: "skills.manage",
-    description: "写作技能管理（只读）：action=recommend（按建书答案推荐写作技能）| check_compliance（按已启用技能校验章节正文合规项）。",
+    description:
+      "写作技能市场与合规管理：list（浏览市场与本书已启用技能）| preview（查单个技能正文）| enable/disable（为本书启用或停用技能）| recommend（按建书推荐）| check_compliance（校验正文合规项）。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["skills.manage"]!),
     risk: "read",
+    resolveRisk: (input) => {
+      const action = normalizedAction(input);
+      if (action === "enable" || action === "disable") return "draft-write";
+      return "read";
+    },
     renderer: "writing-skills.compliance",
     enabledForModes: ALL_SESSION_PERMISSION_MODES,
     scope: "novel",

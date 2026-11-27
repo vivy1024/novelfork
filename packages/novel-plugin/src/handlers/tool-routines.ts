@@ -73,7 +73,7 @@ const NOVEL_TOOL_ROUTINE_SPECS: Readonly<Record<string, NovelToolRoutineSpec>> =
   "mechanism.distill": ["import", "中观机制拆解", "Mechanism cards", "从参考作品拆解可迁移剧情机制卡供大纲和细纲构思", "Distill transferable plot mechanism cards for outline and scene planning", R],
   "book.import": ["import", "旧书导入与拆书", "Import & dissect", "切章导入已有旧书文本，或按目的拆解正文抽取经纬草稿", "Import manuscript chapters or dissect text into Jingwei drafts", R],
   "market.radar": ["market", "市场榜单雷达", "Market radar", "查看榜单、扫榜、分析历史快照与采样公开样章指标", "List ranks, scan rankings, query trends and sample public chapters", R],
-  "skills.manage": ["style", "写作技能管理", "Writing skills", "按建书答案推荐写作技能或校验正文技能合规项", "Recommend writing skills or check chapter compliance", R],
+  "skills.manage": ["style", "写作技能市场与合规", "Writing skills", "浏览/预览/启用/停用写作技能，推荐技能或校验正文合规项", "Browse, preview, enable/disable, recommend or check writing skills", R],
   "workflow.step": ["workflow", "工作流工序", "Workflow step", "工作流运行中读取当前工序、提交产物或报告阻塞", "Read current step, submit output or report blocker in a workflow run", R],
   "workflow.manage": ["workflow", "工作流方案", "Workflow manager", "列出、查看、编辑工作流方案草稿或在章节上启动运行", "List, inspect, edit workflow recipes or start a workflow run", R],
 };

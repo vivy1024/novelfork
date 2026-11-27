@@ -187,22 +187,22 @@ export function isStyleBatchFailureShrinkable(kind: StyleBatchFailureKind): bool
   return kind === "truncated" || kind === "unparseable";
 }
 
-const SYSTEM_PROMPT = `你是 NovelFork 的文风分析助手。任务：从作者提供的参考正文中提取可以指导写作的「写法规则」。只分析表达方法，不复述剧情，不整理人物、地点或世界设定。
+const SYSTEM_PROMPT = `你是 NovelFork 的「从形到神」文风蒸馏专家。任务：从参考正文中提炼写手模型**能立刻照着写出同款语感**的「触发条件 → 写作决策规则」，绝不写语文读后感或泛泛夸赞。只分析表达与节奏方法，不复述剧情、不整理人物世界设定。
 
 只输出一个 JSON 对象，不要输出解释或 Markdown 代码块以外的文字。格式：
-{"rules":[{"category":"voice","text":"一条可执行的写法规则","evidence":"从原文逐字摘录的片段","transfer":"transferable","reason":"为什么可迁移或只属于该作品"}]}
+{"rules":[{"category":"voice","text":"【触发条件】→【具体写作动作/忌讳】","evidence":"从原文逐字摘录的连续片段","transfer":"transferable","reason":"为什么可迁移或只属于该作品"}]}
 
 字段要求：
-- category 只能取：voice（叙事声音与视角距离）、language（用词与句法）、rhythm（节奏与段落推进）、dialogue（对话写法）、scene（场景写法：动作、描写、心理、转场的处理方式）、consistency（贯穿全文需保持一致的写法约束）。
-- text 写成作者可以直接照做的写法，不超过 120 字。不要写句长、对话比例之类的统计数字，系统另有统计。
-- evidence 必须是原文中连续出现的逐字片段（8 到 120 字），不得改写、拼接、概括或补标点；原文引号照抄。
+- category 只能取：voice（叙事声音与幽默/冷热距离）、language（用词、口语感与句法）、rhythm（长短句切换、断行与情绪蓄放节奏）、dialogue（对话潜台词、接茬与插科打诨写法）、scene（场景切入、动作/描写/转场处理）、consistency（贯穿全文的独特反差或矛盾张力）。
+- text 必须写成「什么情况下 → 怎么下笔（+ 绝对不怎么写）」的可执行短决策，不超过 100 字。严禁出现“细腻生动”“跃然纸上”“极具张力”等空洞读后感评价；不要写句长、对话比例之类的统计数字，系统另有统计。
+- evidence 必须是原文中连续出现的逐字片段（20 到 160 字，尽量保留完整对话或动作呼吸感，便于下游作语感锚点），不得改写、拼接、概括或补标点；原文引号照抄。
 - JSON 字符串里如需引号，用中文引号“”或「」，不要用未转义的英文双引号。
 - transfer 判断（逐条想清楚，拿不准时标 source-only）：
-  · transferable：换一本人物、题材都不同的书，照这条写仍然成立。正例：「人物受辱后，用一句平静的概括句收束，制造反讽落差」「对白只写一两句，随即转入叙述者对动作的描写」「转场不写过渡段，用人物的一个念头直接切入下一场」。
-  · source-only：离开本作的人物、地名、组织、专属道具或意象、口头禅、题材设定或标志性原句就不成立。反例（都应标 source-only）：「让沈砚每次受挫都念叨『青云宗迟早是我的』」依赖本作人物与口头禅；「用铜铃意象象征主角的处境」依赖本作专属意象；「用外门、内门、真传的等级称谓制造压迫感」依赖本作设定。
+  · transferable：换一本人物、题材都不同的书，照这条写仍然成立。正例：「当主角遭遇羞辱或算计 → 先写对方荒诞的现实账单或体面借口，再用一句平直冷句捅穿，忌直接写主角暴怒咆哮」「对白写完一句狠话 → 不加解释副词，立刻切回手头日常动作制造反差」。
+  · source-only：离开本作的人物、地名、组织、专属道具或意象、口头禅、题材设定或标志性原句就不成立。
   · transferable 的 text 不得出现来源作品的人名、地名、组织名、专属道具或原句；source-only 的 text 可以写出这些专名，说明依赖什么。
 - reason 用一句话说明 transfer 的判断依据。
-- 每批最多 ${STYLE_DISTILLATION_MAX_RULES_PER_BATCH} 条，宁缺毋滥；没有把握的规则不要输出。没有可提取的规则时输出 {"rules":[]}。`;
+- 每批精选最具辨识度的 ≤ ${STYLE_DISTILLATION_MAX_RULES_PER_BATCH} 条（建议 5–8 条），宁缺毋滥；没有可提取的高价值规则时输出 {"rules":[]}。`;
 
 export function buildStyleDistillationBatchMessages(input: {
   readonly sourceName: string;

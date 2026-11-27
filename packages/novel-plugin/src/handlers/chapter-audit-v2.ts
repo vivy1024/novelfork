@@ -199,24 +199,6 @@ function checkSoftConstraints(content: string, input: AuditV2Input): AuditV2Viol
   }
 
   const wordCount = countWords(content);
-  const target = input.wordTarget ?? input.sceneSpec?.wordTarget ?? 3000;
-
-  // S1: 字数范围 ±20%
-  if (wordCount < target * 0.8) {
-    violations.push({
-      ruleId: "S1",
-      severity: "soft",
-      description: `章节字数 ${wordCount} 低于目标 ${target} 的 80%（${Math.round(target * 0.8)}）。`,
-      suggestion: "考虑扩展场景描写或增加对话。",
-    });
-  } else if (wordCount > target * 1.2) {
-    violations.push({
-      ruleId: "S1",
-      severity: "soft",
-      description: `章节字数 ${wordCount} 超过目标 ${target} 的 120%（${Math.round(target * 1.2)}）。`,
-      suggestion: "考虑精简冗余描写或拆分场景。",
-    });
-  }
 
   // S2: AI 味检测（简单启发式）
   const aiPatterns = [

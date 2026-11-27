@@ -228,14 +228,14 @@ function scrubGuideNames(text: string, forbiddenTerms: readonly string[]): strin
 /** 统计数字留给写后对照，不当成机械句长配额；来源专属与未审阅规则绝不注入。 */
 export function composeStyleGuide(preset: StylePreset, options: { activeOverlayIds?: ReadonlySet<string>; maxChars?: number } = {}): string {
   const sections: string[] = [];
-  const cap = Math.max(0, options.maxChars ?? (preset.consolidatedRules?.length ? 900 : 2_000));
+  const cap = Math.max(0, options.maxChars ?? (preset.consolidatedRules?.length ? 1_200 : 1_800));
   const allForbiddenTerms = [
     ...preset.sources.flatMap((s) => s.forbiddenSourceTerms ?? []),
     ...(preset.registerGuardrail?.extraForbiddenTerms ?? []),
   ];
   const finish = () => {
     if (!sections.length) return "";
-    const joined = [`## ${preset.name}`, "仅学习表达方法；人物、世界与情节以本书已确认的经纬和当前作者要求为准，不迁移参考作品设定。", ...sections].join("\n\n");
+    const joined = [`## ${preset.name}`, "仅学习表达方法与语感节奏；人物、世界与情节以本书已确认的经纬和当前作者要求为准，不迁移参考作品设定。", ...sections].join("\n\n");
     if (joined.length <= cap) return joined;
     // 按整行收敛，绝不把一条铁律从句子半截劈断
     const lines = joined.split("\n");
@@ -249,20 +249,31 @@ export function composeStyleGuide(preset: StylePreset, options: { activeOverlayI
     }
     return kept.join("\n").slice(0, cap);
   };
+  if (preset.fingerprint && preset.fingerprint.avgSentenceLength > 0) {
+    const fp = preset.fingerprint;
+    const rhythmParts = [
+      `均句长约 ${Math.round(fp.avgSentenceLength)} 字`,
+      fp.sentenceLengthStdDev > 0 ? `句长波动 ±${Math.round(fp.sentenceLengthStdDev)} 字` : "",
+      typeof fp.dialogueRatio === "number" ? `对白占比约 ${Math.round(fp.dialogueRatio * 100)}%` : "",
+    ].filter(Boolean);
+    if (rhythmParts.length > 0) {
+      sections.push(`### 量化节奏基准（仅作语感参考，绝不机械卡数）\n- ${rhythmParts.join(" ｜ ")}`);
+    }
+  }
   const primaryId = primaryStyleSourceId(preset);
   const consolidated = preset.consolidatedRules?.filter((rule) => rule.sourceIds.length === 0 || rule.sourceIds.includes(primaryId ?? ""));
   if (consolidated?.length) {
-    const ruleLines = consolidated.slice(0, 12).map((item) => {
-      const ruleBody = clauseTrim(scrubGuideNames(item.rule, allForbiddenTerms), 68);
+    const ruleLines = consolidated.slice(0, 10).map((item) => {
+      const ruleBody = clauseTrim(scrubGuideNames(item.rule, allForbiddenTerms), 78);
       const dontPart = item.dontExample && item.dontExample !== "空泛套话与抽象形容词堆砌"
-        ? `（忌：${clauseTrim(scrubGuideNames(item.dontExample, allForbiddenTerms), 28)}）`
+        ? `（忌：${clauseTrim(scrubGuideNames(item.dontExample, allForbiddenTerms), 32)}）`
         : "";
       return `- ${ruleBody}${dontPart}`;
     });
-    sections.push(`### 执行铁律\n${ruleLines.join("\n")}`);
+    sections.push(`### 执行铁律（从形到神）\n${ruleLines.join("\n")}`);
   } else {
-    if (preset.generalRules.length) sections.push(`### 通用写法\n${preset.generalRules.map((rule) => `- ${rule}`).join("\n")}`);
-    const sourceRules = selectGuideSourceRules(preset).rules.map((rule) => `- ${rule.text}（来源：${rule.sourceTitles.join("、")}）`);
+    if (preset.generalRules.length) sections.push(`### 通用写法\n${preset.generalRules.slice(0, 10).map((rule) => `- ${rule}`).join("\n")}`);
+    const sourceRules = selectGuideSourceRules(preset).rules.slice(0, 10).map((rule) => `- ${rule.text}（来源：${rule.sourceTitles.join("、")}）`);
     if (sourceRules.length) sections.push(`### 已采纳的来源技法\n${sourceRules.join("\n")}`);
   }
   for (const source of preset.sources) {

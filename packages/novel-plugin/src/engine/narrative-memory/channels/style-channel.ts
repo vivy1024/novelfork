@@ -104,10 +104,19 @@ export function createStyleChannel(): NarrativeRetrievalChannel<StyleChannelInpu
         sceneSpec: input.sceneSpec,
         planText: input.planText,
       });
-      const derivedGuide = input.stylePreset && overlays.activeIds.size > 0
-        ? composeStyleGuide(input.stylePreset, { activeOverlayIds: overlays.activeIds })
+      // 无论是否触发局部语域插件，只要存在结构化 StylePreset 就始终走紧凑的 composeStyleGuide（≤1200/1800 字），
+      // 绝不把未压缩的旧版百条长评 styleGuideText 直接灌爆 14,000+ tokens。
+      const derivedGuide = input.stylePreset
+        ? composeStyleGuide(input.stylePreset, {
+          activeOverlayIds: overlays.activeIds,
+          maxChars: input.stylePreset.consolidatedRules?.length ? 1_200 : 1_800,
+        })
         : undefined;
-      const styleGuide = nonEmpty(derivedGuide) ?? nonEmpty(input.styleGuideText);
+      const rawFallbackGuide = nonEmpty(input.styleGuideText);
+      const boundedFallbackGuide = rawFallbackGuide && rawFallbackGuide.length > 1_800
+        ? `${rawFallbackGuide.slice(0, 1_800)}…`
+        : rawFallbackGuide;
+      const styleGuide = nonEmpty(derivedGuide) ?? boundedFallbackGuide;
       if (styleGuide) {
         cards.push(lowPriority(styleTextToContextCard({
           bookId: input.bookId,

@@ -3,6 +3,7 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import type { SceneSpec } from "../../../handlers/scene-spec-handler.js";
 import type { NarrativeRetrievalChannel } from "../channels.js";
 import { expandFactsOneHop, factToContextCard } from "../facts.js";
+import { queryCurrentNarrativeLedger } from "../ledger.js";
 import { isMachineExtractedFactSource } from "../staleness.js";
 import type { NarrativeContextCard, NarrativeFact } from "../types.js";
 
@@ -77,25 +78,49 @@ export function createFactsChannel(): NarrativeRetrievalChannel<FactsChannelInpu
         ...collectSceneEntities(input.sceneSpec),
         ...collectSceneTextTerms(input.sceneText),
       ]);
-      if (queryEntities.length === 0) {
-        return { status: "skipped", cards: [], warnings: ["facts channel 为空：缺少 sceneSpec/entities/sceneText 查询实体。"] };
+      const staleChapters = new Set(input.staleChapters ?? []);
+
+      let facts: NarrativeFact[];
+      let isFallbackRecent = false;
+      if (queryEntities.length > 0) {
+        facts = expandFactsOneHop(input.storage, {
+          bookId: input.bookId,
+          entities: queryEntities,
+          currentChapter: input.currentChapter,
+          maxPerEntity: input.maxPerEntity ?? 3,
+          limit: input.limit ?? 30,
+        });
+      } else {
+        // 未显式传 entities/sceneSpec/sceneText 时，自动兜底读取台账中最近生效的跨章动态事实（过滤一次性情绪噪音），
+        // 避免 memory.read 不传实体参数时直接 skipped 吐空。
+        isFallbackRecent = true;
+        const asOfChapter = input.currentChapter === undefined
+          ? undefined
+          : Math.max(0, input.currentChapter - 1);
+        const ledger = queryCurrentNarrativeLedger(input.storage, {
+          bookId: input.bookId,
+          asOfChapter,
+          limit: Math.min(input.limit ?? 12, 16),
+        });
+        facts = ledger.items.filter((fact) => fact.predicate !== "情绪");
       }
 
-      const facts = expandFactsOneHop(input.storage, {
-        bookId: input.bookId,
-        entities: queryEntities,
-        currentChapter: input.currentChapter,
-        maxPerEntity: input.maxPerEntity ?? 3,
-        limit: input.limit ?? 30,
-      });
-      const staleChapters = new Set(input.staleChapters ?? []);
       const cards: NarrativeContextCard[] = facts.map((fact) => {
-        const card = factToContextCard(fact, buildReason(fact.subject, fact.object, queryEntities));
+        const reason = isFallbackRecent
+          ? `facts channel 自动兜底返回近期活跃台账事实：${fact.subject}/${fact.predicate}`
+          : buildReason(fact.subject, fact.object, queryEntities);
+        const card = factToContextCard(fact, reason);
         return isStaleSourceFact(fact, staleChapters) ? markStaleFactCard(card) : card;
       });
 
       if (cards.length === 0) {
-        return { status: "skipped", cards: [], warnings: ["facts channel 为空：未找到当前实体相关的可见 narrative facts。"] };
+        return {
+          status: "skipped",
+          cards: [],
+          warnings: [queryEntities.length === 0
+            ? "facts channel 为空：缺少 sceneSpec/entities/sceneText 查询实体，且台账暂无可见 narrative facts。"
+            : "facts channel 为空：未找到当前实体相关的可见 narrative facts。"],
+        };
       }
       return { cards, warnings: [] };
     },

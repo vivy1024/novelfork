@@ -121,6 +121,20 @@ describe("facts channel", () => {
     }
   });
 
+  it("falls back to recent active ledger facts (excluding transient emotion noise) when no query entities are given", async () => {
+    const storage = await createStorage();
+    try {
+      upsertNarrativeFact(storage, fact({ id: "persist-1", subject: "韩立", predicate: "持有", object: "小瓶", validFromChapter: 3 }));
+      upsertNarrativeFact(storage, fact({ id: "noise-emo", subject: "墨大夫", predicate: "情绪", object: "面无血色", validFromChapter: 3 }));
+      const result = await createFactsChannel().run({ storage, bookId: "book-1", currentChapter: 12 });
+
+      expect(result.status).toBeUndefined();
+      expect(result.cards.map((c) => c.sourceId)).toEqual(["persist-1"]);
+    } finally {
+      storage.close();
+    }
+  });
+
   it("returns skipped warning when no query entities or facts are available", async () => {
     const storage = await createStorage();
     try {

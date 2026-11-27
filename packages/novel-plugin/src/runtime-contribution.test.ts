@@ -487,7 +487,7 @@ describe("novel Runtime contribution", () => {
     }
   });
 
-  it("rejects a short direct chapter.commit without changing the trusted chapter", async () => {
+  it("accepts any non-empty chapter length on direct chapter.commit without hard length blocking", async () => {
     const trusted = await createBook("trusted", "原始正文");
     const storage = initializeStorageDatabase({ databasePath: join(trusted.projectRoot, "novelfork.db") });
     runStorageMigrations(storage);
@@ -496,17 +496,13 @@ describe("novel Runtime contribution", () => {
     try {
       recordWriteRecall({ sessionId: "session-1", bookId: "trusted", chapterNumber: 1, packageFingerprint: "test" });
       const result = await tool("chapter.commit").handler(
-        { chapterNumber: 1, content: "过短正文", sceneSpec: { ...chapterSceneSpec, chapter: 1 } },
+        { chapterNumber: 1, content: "不卡字数限制的自由长度正文内容。", sceneSpec: { ...chapterSceneSpec, chapter: 1 } },
         context(trusted.projectRoot, { bookId: "trusted", root: trusted.bookRoot }),
       );
 
-      // 字数硬门先于落盘：正文与章节索引一个字节都没动。
-      expect(result).toMatchObject({ ok: false, error: "length-out-of-range" });
-      expect(await readFile(join(trusted.bookRoot, "chapters", "卷01", "0001-test.md"), "utf8")).toBe("原始正文");
-      // 拒存不产生章后结算事件。
-      expect(storage.sqlite.prepare(
-        "SELECT COUNT(*) AS count FROM narrative_event WHERE book_id = ? AND chapter_number = ?",
-      ).get("trusted", 1)).toEqual({ count: 1 });
+      // 已全面解除字数硬限制：不再因字数拒存，短章同样直接落盘保存。
+      expect(result.error).not.toBe("length-out-of-range");
+      expect(result.data).toMatchObject({ saved: true, chapterNumber: 1 });
     } finally {
       closeStorageDatabase();
     }

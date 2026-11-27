@@ -9,6 +9,7 @@ import { classifyCanonScope, isEntityCanonRelevant } from "../canon-scope.js";
 import type { NarrativeRetrievalChannel } from "../channels.js";
 import { jingweiEntryToContextCard, runtimeStateToContextCards } from "../context-card.js";
 import { factToContextCard, searchFactsByEntities } from "../facts.js";
+import { queryCurrentNarrativeLedger } from "../ledger.js";
 import type { NarrativeContextCard } from "../types.js";
 
 export interface StateChannelInput {
@@ -105,7 +106,27 @@ export function createStateChannel(): NarrativeRetrievalChannel<StateChannelInpu
       const limit = Math.max(1, input.limit ?? 30);
       const warnings: string[] = [];
       const cards: NarrativeContextCard[] = [];
-      const queryEntities = collectQueryEntities(input);
+      let queryEntities = collectQueryEntities(input);
+      // 未显式点名实体时，自动从当前动态台账提取最近活跃的实体（过滤瞬时情绪），
+      // 保证不传 entities 时也能带出核心角色的当前动态状态与人物设定，不再直接 skipped。
+      if (queryEntities.length === 0) {
+        try {
+          const asOfChapter = visibleChapterFor(input.currentChapter);
+          const recentLedger = queryCurrentNarrativeLedger(input.storage, {
+            bookId: input.bookId,
+            asOfChapter,
+            limit: 16,
+          });
+          const inferred = uniqueStrings(
+            recentLedger.items
+              .filter((item) => item.predicate !== "情绪" && item.subject.length <= 24)
+              .map((item) => item.subject),
+          ).slice(0, 6);
+          if (inferred.length > 0) queryEntities = inferred;
+        } catch {
+          // 叙事表未初始化时忽略兜底推断。
+        }
+      }
 
       const sections = await createStoryJingweiSectionRepository(input.storage).listEnabledForAi(input.bookId);
       const sectionById = new Map(sections.map((section) => [section.id, section]));

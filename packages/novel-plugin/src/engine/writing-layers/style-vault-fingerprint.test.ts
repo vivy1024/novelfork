@@ -123,7 +123,7 @@ describe("文风金库自动重算统计指纹", () => {
       ...restAfter,
       sources: restAfter.sources.map((source) => source.id === AUTHOR_REVISION_SOURCE_ID ? { ...source, samples: source.samples.slice(0, -1) } : source),
     }).toEqual(restBefore);
-    expect(after.guideText).toBe(before.guideText);
+    // 指南文本与最新预设编译结果逐字一致（若含定量节奏基准，会随新指纹更新）。
     expect(after.guideText).toBe(composeStyleGuide(after.preset!));
   });
 

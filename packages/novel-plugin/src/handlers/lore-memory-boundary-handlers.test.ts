@@ -609,6 +609,9 @@ describe("lore-memory-boundary handlers", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
+    // 不再重复塞整份 package，且直接返回人模共读 markdown 防止 JSON 膨胀截爆。
+    expect(result.data.package).toBeUndefined();
+    expect(typeof result.data.markdown).toBe("string");
     const warnings = result.data.warnings as string[];
     expect(warnings.some((warning) => warning.includes("hard channel exceeds budget"))).toBe(true);
   });

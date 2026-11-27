@@ -65,17 +65,17 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
   const staleSettlementChapters = await readBookSettlementFreshness(storage, bookId, bookRoot)
     .then((freshness) => freshness.staleChapters)
     .catch(() => [] as readonly number[]);
-  // 角色声线：只注入本章出场角色、作者已确认的字段；无 sceneSpec 时从本章指示文本匹配经纬角色名/别名，读取失败不阻断写作。
+  // 角色声线：只注入本章出场角色、作者已确认的字段；无 sceneSpec 时从本章指示 + 上一章末尾热切片匹配经纬角色名/别名，读取失败不阻断写作。
   let characterNames = sceneSpec ? sceneSpec.scenes.flatMap((scene) => scene.characters) : [];
-  if (characterNames.length === 0 && input.sceneText?.trim()) {
+  const autoMatchCorpus = [input.sceneText?.trim(), input.previousChapterTail?.trim()].filter(Boolean).join("\n");
+  if (characterNames.length === 0 && autoMatchCorpus) {
     try {
-      const hintText = input.sceneText.trim();
       const entries = await createStoryJingweiEntryRepository(storage).listByBook(bookId);
       const matched: string[] = [];
       for (const entry of entries) {
         if (normalizeCategory(entry.category).category !== "characters") continue;
         const labels = [entry.title, ...(entry.aliases ?? [])].map((s) => (s ?? "").trim()).filter((s) => s.length >= 2);
-        if (labels.some((label) => hintText.includes(label))) matched.push(entry.title);
+        if (labels.some((label) => autoMatchCorpus.includes(label))) matched.push(entry.title);
       }
       characterNames = matched;
     } catch {
@@ -100,7 +100,7 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
     chapterNumber: input.chapterNumber,
     ...(sceneSpec ? { sceneSpec } : {}),
     sceneText: sceneSpec ? sceneSpecText(sceneSpec) : (input.sceneText ?? ""),
-    entities: sceneSpec ? sceneSpecEntities(sceneSpec) : [],
+    entities: sceneSpec ? sceneSpecEntities(sceneSpec) : characterNames,
     maxTokens: memoryConfig?.retrieval.maxTokens ?? DEFAULT_WRITE_RECALL_MAX_TOKENS,
     previousChapterTail: input.previousChapterTail,
     runtimeSnapshot,

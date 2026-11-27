@@ -216,9 +216,8 @@ describe("工作流工具（内置子代理侧）", () => {
     expect(leader.data).toMatchObject({ currentStepId: "step-adversarial-audit" });
   });
 
-  it("正文候选按 book.json 硬范围校验（与 chapter.commit 同口径）：字数不够直接拒绝并说明差多少", async () => {
+  it("正文候选不再按字数硬范围拒收，允许自然长度进入审校", async () => {
     const run = await toDraft();
-    // 本书 2000 字 → 硬范围 1455-2545。
     const short = await stepAsSubagent({
       action: "submit",
       runRevision: run.state.revision,
@@ -226,12 +225,9 @@ describe("工作流工具（内置子代理侧）", () => {
       kind: "prose",
       payload: { content: "短".repeat(154) },
     }, "nf-writer");
-    expect(short).toMatchObject({ ok: false, error: "length-out-of-range" });
-    expect(short.summary).toContain("154字");
-    expect(short.summary).toContain("1455-2545");
-    expect(short.summary).toContain("还差 1301字");
+    expect(short).toMatchObject({ ok: true });
     const leader = await current();
-    expect(leader.data).toMatchObject({ runRevision: run.state.revision, currentStepId: "step-draft" });
+    expect(leader.data).toMatchObject({ currentStepId: "step-adversarial-audit" });
   });
 
   it("模板与当前工序不对应：拒绝提交并说明", async () => {

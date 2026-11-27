@@ -12,9 +12,11 @@
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
-import { checkChapterHardLength, describeLengthGap, type ChapterLengthRule } from "../../handlers/chapter-length-check.js";
+import type { ChapterLengthRule } from "../../handlers/chapter-length-check.js";
 import { parseSceneSpecValue } from "../../handlers/scene-spec-handler.js";
 import { replaceChapterScenes, sceneFromSpec } from "../narrative-memory/scene-store.js";
+import { loadWritingSkills } from "../writing-skills/loader.js";
+import { syncProjectWritingSkills } from "../writing-skills/project-storage.js";
 import { buildWorkflowRunBrief } from "./run-brief.js";
 import {
   runningSteps,
@@ -137,12 +139,35 @@ export async function startWorkflowRun(input: StartWorkflowRunInput): Promise<Wo
   // 运行封存：记录本次运行实际使用的工作流版本与各工序子代理版本，并封存对应账本版本（下一次编辑自动开 rev+1）。
   const sealedRecipeRev = await sealWorkflowRecipeVersion(input.bookRoot, recipe.id, resolvedRecipeRev || undefined).catch(() => resolvedRecipeRev);
   const stepAgentRevs: Record<string, { readonly agentId: string; readonly rev: number }> = {};
+  const declaredSkillRefs = new Set<string>();
   for (const step of stepNodes(recipe)) {
+    for (const ref of step.skills ?? []) {
+      const normalized = ref.trim();
+      if (normalized) declaredSkillRefs.add(normalized);
+    }
     const agentId = step.agentRef?.id ?? step.agentId;
     if (!agentId) continue;
     const pinnedRev = step.agentRef?.pin;
     const sealedAgentRev = await sealSubagentVersion(input.bookRoot, agentId, pinnedRev).catch(() => pinnedRev ?? 0);
     stepAgentRevs[step.id] = { agentId, rev: sealedAgentRev };
+  }
+
+  // 自动物化工作流节点声明的写作技能到本书 .novelfork/skills/：
+  // 此前工序挂了 skills 但未物化到书目录，导致 Runtime <available_skills> 里根本没有、子代理全部加载失败。
+  if (declaredSkillRefs.size > 0) {
+    try {
+      const catalog = await loadWritingSkills();
+      const matchedIds: string[] = [];
+      for (const ref of declaredSkillRefs) {
+        const hit = catalog.find((item) => item.name === ref || item.slug === ref || item.id === ref);
+        if (hit && !matchedIds.includes(hit.id)) matchedIds.push(hit.id);
+      }
+      if (matchedIds.length > 0) {
+        await syncProjectWritingSkills(input.bookRoot, catalog, { addSkillIds: matchedIds });
+      }
+    } catch {
+      // 物化失败不阻断工作流启动（如只读测试目录）。
+    }
   }
 
   return createWorkflowRun(input.storage, {
@@ -217,23 +242,6 @@ export function validateWorkflowCandidate(
           why: `单章上限 ${MAX_PROSE_CHARS} 字符，超出通常是把多章或上下文一起贴了进来`,
           action: "只提交本章正文",
         } };
-      }
-      if (context.lengthRule) {
-        // 与 chapter.commit 落盘前的硬校验同一函数：过不了落盘的正文，在这里就不让它进审校与作者确认。
-        const violation = checkChapterHardLength(content, context.lengthRule);
-        if (violation) {
-          return {
-            ok: false,
-            code: "length-out-of-range",
-            explanation: {
-              what: `正文 ${violation.count}${violation.unit}，不在本书 ${violation.target}${violation.unit} 的硬范围 ${violation.hardMin}-${violation.hardMax} 内（${describeLengthGap(violation)}）`,
-              why: "落盘（chapter_commit）按同一硬范围拒存；不合格的正文过了审校和作者确认也写不进书里",
-              action: violation.delta < 0
-                ? `补写到至少 ${violation.hardMin}${violation.unit}（目标 ${violation.target}${violation.unit}）后重交`
-                : `删减到不超过 ${violation.hardMax}${violation.unit}（目标 ${violation.target}${violation.unit}）后重交`,
-            },
-          };
-        }
       }
       const wordCount = countChars(content);
       const title = typeof body.title === "string" ? body.title.trim() : "";

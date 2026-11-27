@@ -392,21 +392,12 @@ describe("pipeline.write narrative context integration helpers", () => {
 
 });
 
-describe("pipeline.write beat budget hard gate", () => {
-  it("rejects a block-level beat budget before persisting and explains why", async () => {
+describe("pipeline.write length and beat budget relaxation", () => {
+  it("never hard-blocks persistence on beat budget or chapter word count", async () => {
     const source = await readFile(SERVICE_SOURCE_PATH, "utf-8");
-    expect(source.indexOf("code: \"beat-budget-invalid\"")).toBeGreaterThan(-1);
-    expect(source).toContain("checkBeatBudget");
-    expect(source).toContain("为什么要看：");
-    expect(source).toContain("建议怎么做：");
-    // 预算目标必须取书籍权威字数，不能被模型生成的 sceneSpec.wordTarget 顶掉。
+    expect(source).not.toContain('code: "beat-budget-invalid"');
+    expect(source).not.toContain('code: "length-out-of-range"');
     expect(source).toContain("chapterTarget: book.chapterWordCount");
-  });
-
-  it("keeps writing when sceneSpec has no beat budget at all", async () => {
-    const source = await readFile(SERVICE_SOURCE_PATH, "utf-8");
-    expect(source).toContain("未提供 beatBudget");
-    expect(source).toContain("旧书兼容路径");
   });
 });
 

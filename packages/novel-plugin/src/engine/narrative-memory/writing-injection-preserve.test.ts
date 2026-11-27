@@ -230,20 +230,22 @@ describe("写作注入保留件（T4.7 尾巴）", () => {
     expect(text.split(RECALL_DATA_NOTICE)).toHaveLength(3);
   });
 
-  it("T-05c：保留件上限与默认召回预算同一常量，默认预算内的完整注入不被截成头部", async () => {
-    expect(WRITING_INJECTION_PRESERVE_MAX_TOKENS).toBe(DEFAULT_NARRATIVE_MEMORY_CONFIG.retrieval.maxTokens);
+  it("保留件上限收紧在合理区间（≤4000 tokens），防止巨型快照每轮常驻撑爆系统提示", async () => {
+    expect(WRITING_INJECTION_PRESERVE_MAX_TOKENS).toBeLessThanOrEqual(4000);
     const bookRoot = makeBookRoot();
-    // 介于旧 8000 与默认预算之间：旧阈值下会整件不注入。
-    const withinDefault = DEFAULT_NARRATIVE_MEMORY_CONFIG.retrieval.maxTokens - 1000;
-    expect(withinDefault).toBeGreaterThan(8000);
     await preserveLatestWritingInjection(bookRoot, makePack({
-      diagnostics: { ...makePack().diagnostics, totalEstimatedTokens: withinDefault },
+      diagnostics: { ...makePack().diagnostics, totalEstimatedTokens: 3200 },
     }));
     const text = renderWritingInjectionPreserve((await loadWritingInjectionPreserve(bookRoot, "book-1"))!);
-
-    expect(text).not.toContain("超过保留件上限");
     expect(text).toContain("硬状态 A");
-    expect(text).toContain("伏笔 C");
+    expect(text).not.toContain("超过保留件上限");
+
+    await preserveLatestWritingInjection(bookRoot, makePack({
+      diagnostics: { ...makePack().diagnostics, totalEstimatedTokens: 12000 },
+    }));
+    const oversizedText = renderWritingInjectionPreserve((await loadWritingInjectionPreserve(bookRoot, "book-1"))!);
+    expect(oversizedText).toContain("超过保留件上限");
+    expect(oversizedText).not.toContain("硬状态 A");
   });
 
   it("落盘后目录里不残留临时文件", async () => {

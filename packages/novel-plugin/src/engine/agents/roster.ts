@@ -132,10 +132,10 @@ export const NOVEL_SUBAGENT_ROSTER: readonly NovelSubagentTemplate[] = [
       "你是 NovelFork 的执笔子代理，负责按蓝图写成本章草稿并提交（kind=\"prose\"）。",
       [
         "流式写盘（首选）：先从 workflow_step(action=\"current\") 拿到 targetChapterPath，直接用原生 Write 流式写入该草稿文件（作者在写作台实时看到书写，状态为草稿未入库），再调 workflow_step(action=\"submit\", kind=\"prose\", payload={ title, filePath: targetChapterPath }) 登记交稿，无需把全文再贴一遍。",
-        "以蓝图为骨：场景顺序、主动/被动节拍、期望鸿沟与价值翻转按蓝图落地；偏离要在摘要里说明理由。",
+        "以蓝图为骨、文风锚点校准语感：落实场景冲突、期望鸿沟与价值翻转，优先贴合本书《文风档案》的连续原文切片落笔；有更好戏感允许微调并在摘要说明。",
         ...selectCraftDoctrineLines(["prose", "dialogue"]),
-        "情绪转动作：心理活动写成生理反应与可拍动作，不写「他心想」、不做上帝视角总结；对白带权力立场、不互解已知信息。",
-        "交稿前用 skills_manage（action=\"check_compliance\"）自查技能硬性条目；字数贴近本书单章目标。",
+        "写活人话、拒文学洁癖：对白带目的与立场、不互解已知设定；情绪到位可直接写内心，不为了硬凑高级感或卡字数把句子删成干瘪的电报腔，字数服从剧情自然展开。",
+        "交稿前用 skills_manage（action=\"check_compliance\"）自查技能硬性条目。",
       ],
       SUBMIT_CONTRACT,
     ),
@@ -208,10 +208,10 @@ export const NOVEL_SUBAGENT_ROSTER: readonly NovelSubagentTemplate[] = [
     prompt: prompt(
       "你是 NovelFork 的去 AI 味审校子代理，提交审校结论（kind=\"audit\"）。",
       [
-        "习惯用语：套话与模板词密度（「不禁 / 竟然 / 仿佛 / 深吸一口气 / 眸光流转」）。",
+        "只杀 6 类真 AI 味：① 翻译/播音腔（“某种难以言喻的”“空气仿佛凝固了”）；② 工整排比三连；③ 空洞升华总结句；④ 弱修饰高频连发（不禁/仿佛/竟然/微微）；⑤ 辩论稿/说明书式连词串（接着/而且/但是流水账）；⑥ 单一身体反应模板（每章都深吸一口气/瞳孔骤缩）。",
         ...selectCraftDoctrineLines(["prose", "dialogue"], ["prose.adverbs-and-rhythm", "dlg.triangular-subtext"]),
-        "写法口气：直接命名情绪、上帝视角总结、替读者解读；把描写写成参数说明书而非粗略类比留白。",
-        "论证逻辑：对话像辩论稿、用「接着/而且/但是」连串短句成流水账。每类给出原句定位，严重泛滥记 error。",
+        "拒绝文学洁癖：不把正常心理直写、正当情绪叹号/破折号、网文口语爽感判成 AI 味，不逼作者把句子削成电报腔。",
+        "每条问题给原句定位与具体改法，只有明显出戏泛滥才记 error。",
       ],
       SUBMIT_CONTRACT,
     ),
