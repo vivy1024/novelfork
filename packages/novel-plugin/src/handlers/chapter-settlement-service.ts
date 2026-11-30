@@ -52,6 +52,8 @@ import { createBookRepository } from "../engine/jingwei/repositories/book-repo.j
 import { getJingweiCategoryAliases, sqlInPlaceholders } from "../engine/jingwei/category-compat.js";
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import type { DiagnosticExplanation } from "./diagnostic-explanation.js";
+import { syncCharacterPinsFromEvents } from "../engine/world-map/spatial-memory-sync.js";
+import { explainSpatialIssue } from "../engine/narrative-memory/consistency-detect.js";
 
 export type ChapterSettlementOptions = Readonly<{
   storage?: StorageDatabase;
@@ -1324,6 +1326,43 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     }
   }
 
+  // 世界地图空间校验（Slice 1B-2 收口双写）：实体索引已刷新完成，直接基于 narrative_state_change + 作者锚点
+  // 做三源投影体检，不再新写 derived 锚点；带三段式 explanation，任何失败只记 warning，绝不阻断或回滚结算。
+  let spatialCheck: { readonly found: number; readonly summary: string } | undefined;
+  if (options.bookRoot?.trim()) {
+    try {
+      const spatial = await syncCharacterPinsFromEvents(options.bookRoot, {
+        chapterNumber: input.chapterNumber,
+        events: eventResults,
+        skipDerivedPinWrite: true,
+        storage,
+        bookId: input.bookId,
+      });
+      const freshIssues = spatial.issues.filter((issue) => issue.toChapter === input.chapterNumber);
+      for (const issue of freshIssues.slice(0, 5)) {
+        const exp = explainSpatialIssue(issue);
+        warnings.push(
+          `[空间连续性] 发生了什么：${exp.whatHappened}｜为什么要看：${exp.whyItMatters}｜建议怎么做：${exp.suggestedAction}`,
+        );
+      }
+      for (const missing of spatial.unresolvedLocations.slice(0, 5)) {
+        warnings.push(
+          `[空间未登记地点] 发生了什么：第 ${missing.chapter} 章事件提到「${missing.characterName}」前往/位于「${missing.name}」，但该地点尚未登记在世界地图中。｜为什么要看：未落图的地点无法参与路程耗时与连续性校验。｜建议怎么做：调用 jingwei.write(action="map", mapAction="upsert_location", location={ name: "${missing.name}" }) 补登该地点（待审），或在世界地图中手动添加。`,
+        );
+      }
+      spatialCheck = {
+        found: freshIssues.length,
+        summary: freshIssues.length > 0
+          ? `空间连续性：发现 ${freshIssues.length} 处异常${spatial.unresolvedLocations.length > 0 ? `，另有 ${spatial.unresolvedLocations.length} 个未落图地点` : ""}。`
+          : spatial.unresolvedLocations.length > 0
+            ? `空间连续性：无路线冲突，另有 ${spatial.unresolvedLocations.length} 个未落图地点待补登。`
+            : "空间连续性：未发现路线或行程异常。",
+      };
+    } catch (error) {
+      warnings.push(`世界地图空间连续性校验失败（不影响结算）：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   const resettled = idempotency.decision === "resettle";
   const idempotencyInfo: ChapterSettlementIdempotency = {
     outcome: resettled ? "resettled" : "first",
@@ -1351,6 +1390,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     stateRevision,
     stateFingerprint,
     ...(sceneCheck ? { sceneCheck: { found: sceneCheck.found, ignored: sceneCheck.ignored, summary: sceneCheck.summary } } : {}),
+    ...(spatialCheck ? { spatialCheck } : {}),
     ...(resettled ? { explanation: explainResettled(input, idempotency, persisted.authorDecidedPreserved) } : {}),
   };
 }

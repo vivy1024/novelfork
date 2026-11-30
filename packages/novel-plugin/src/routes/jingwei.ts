@@ -211,16 +211,57 @@ function normalizeVisibilityType(value: unknown): JingweiVisibilityRule["type"] 
   return value === "global" || value === "nested" || value === "tracked" ? value : "tracked";
 }
 
+class VisibilityRuleValidationError extends Error {
+  readonly code = "JINGWEI_VISIBILITY_RULE_INVALID";
+  readonly explanation: { readonly what: string; readonly why: string; readonly next: string };
+
+  constructor(message: string, explanation: { readonly what: string; readonly why: string; readonly next: string }) {
+    super(message);
+    this.name = "VisibilityRuleValidationError";
+    this.explanation = explanation;
+  }
+}
+
 function normalizeVisibilityRule(value: unknown, fallbackType: JingweiVisibilityRule["type"] = "tracked"): JingweiVisibilityRule {
   const raw = objectRecord(value);
   const type = raw.type === "global" || raw.type === "nested" || raw.type === "tracked" ? raw.type : fallbackType;
   const rule: JingweiVisibilityRule = { type };
-  if (typeof raw.visibleAfterChapter === "number") rule.visibleAfterChapter = raw.visibleAfterChapter;
-  if (typeof raw.visibleUntilChapter === "number") rule.visibleUntilChapter = raw.visibleUntilChapter;
+  const rumored = typeof raw.rumoredFromChapter === "number" && Number.isFinite(raw.rumoredFromChapter)
+    ? Math.trunc(raw.rumoredFromChapter)
+    : undefined;
+  const visibleAfter = typeof raw.visibleAfterChapter === "number" && Number.isFinite(raw.visibleAfterChapter)
+    ? Math.trunc(raw.visibleAfterChapter)
+    : undefined;
+  const visibleUntil = typeof raw.visibleUntilChapter === "number" && Number.isFinite(raw.visibleUntilChapter)
+    ? Math.trunc(raw.visibleUntilChapter)
+    : undefined;
+  if (rumored !== undefined) {
+    if (rumored < 1) {
+      throw new VisibilityRuleValidationError("传闻起始章必须是正整数。", {
+        what: `提交的传闻起始章为 ${rumored}，不是有效的正整数章号。`,
+        why: "章节号从第 1 章起计，无效章号会导致披露状态机无法判定传闻窗口。",
+        next: "将传闻起始章改为 ≥ 1 的整数，或留空关闭传闻期。",
+      });
+    }
+    rule.rumoredFromChapter = rumored;
+  }
+  if (visibleAfter !== undefined) rule.visibleAfterChapter = visibleAfter;
+  if (visibleUntil !== undefined) rule.visibleUntilChapter = visibleUntil;
+  if (rumored !== undefined && visibleAfter !== undefined && rumored >= visibleAfter) {
+    throw new VisibilityRuleValidationError(
+      `传闻起始章（第 ${rumored} 章）必须早于揭示起始章（第 ${visibleAfter} 章）。`,
+      {
+        what: `传闻起始章为第 ${rumored} 章，不小于揭示起始章（第 ${visibleAfter} 章）。`,
+        why: "传闻期位于正式揭示之前；若传闻起始章大于或等于揭示起始章，传闻窗口不会生效。",
+        next: `将传闻起始章调小到第 ${Math.max(1, visibleAfter - 1)} 章或更早，或将揭示起始章调后。`,
+      },
+    );
+  }
   const keywords = stringArray(raw.keywords);
   if (keywords.length > 0) rule.keywords = keywords;
   const parentEntryIds = stringArray(raw.parentEntryIds);
   if (parentEntryIds.length > 0) rule.parentEntryIds = parentEntryIds;
+  if (typeof raw.group === "string" && raw.group.trim()) rule.group = raw.group.trim();
   return rule;
 }
 
@@ -271,6 +312,9 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
   const app = new Hono();
 
   app.onError((error, c) => {
+    if (error instanceof VisibilityRuleValidationError) {
+      return c.json({ error: { code: error.code, message: error.message }, explanation: error.explanation }, 400);
+    }
     if (error instanceof ApiError) {
       return c.json(jsonError(error), error.status as 400);
     }

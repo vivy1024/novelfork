@@ -38,7 +38,7 @@ afterEach(async () => {
 });
 
 describe("handleLoreRelate", () => {
-  it("writes a relationship entry with stable A×B key and needs-review status", async () => {
+  it("writes a relationship entry with stable A×B key and confirmed status", async () => {
     const storage = await createStorage();
     const result = handleLoreRelate({
       bookId: "book-1",
@@ -53,14 +53,14 @@ describe("handleLoreRelate", () => {
 
     expect(result.ok).toBe(true);
     expect(result.title).toBe("林渊 × 苏晴");
-    expect(result.status).toBe("needs-review");
+    expect(result.status).toBe("confirmed");
     expect(result.layer).toBe("dynamic");
 
     const row = storage.sqlite.prepare<{ layer: string; status: string; fieldsJson: string }>(
       "SELECT layer, status, fields_json AS fieldsJson FROM story_jingwei_entry WHERE book_id = ? AND title = ?",
     ).get("book-1", "林渊 × 苏晴");
     expect(row?.layer).toBe("dynamic");
-    expect(row?.status).toBe("needs-review");
+    expect(row?.status).toBe("confirmed");
     expect(JSON.parse(row!.fieldsJson)).toEqual({
       sourceName: "林渊",
       targetName: "苏晴",

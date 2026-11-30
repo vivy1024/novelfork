@@ -50,6 +50,7 @@ import { fingerprintRecallPackage, recordWriteRecall } from "./recall-token.js";
 import { buildWriteChapterRecall, DEFAULT_WRITE_RECALL_MAX_TOKENS } from "./write-recall.js";
 import { loadDueForeshadows, renderDueForeshadowSection, type DueForeshadow } from "../engine/narrative-memory/foreshadow-due.js";
 import { ensureLayerAuthorityMigrated } from "../engine/writing-layers/layer-authority.js";
+import { buildPreflightSpatialSummary, type PreflightSpatialSummary } from "../engine/world-map/spatial-memory-sync.js";
 import {
   describeWritingSkillAcknowledgementRequirement,
   explainWritingSkillAcknowledgementVerdict,
@@ -163,6 +164,12 @@ export interface WritePreflightRecallSummary {
     readonly chapter?: number;
   }>;
   readonly droppedCardIds: readonly string[];
+  readonly droppedCards?: ReadonlyArray<{
+    readonly id: string;
+    readonly title: string;
+    readonly channel: string;
+    readonly refetchHint?: string;
+  }>;
   readonly degradedCount: number;
   readonly trimWarnings: readonly string[];
 }
@@ -186,6 +193,7 @@ export interface WritePreflightWarning {
   readonly code:
     | "style-disabled"
     | "hooks-overdue"
+    | "high-risk-pending"
     | "volume-focus-missing"
     | "short-directive"
     | "focus-default-only"
@@ -193,6 +201,8 @@ export interface WritePreflightWarning {
     | "platform-target-mismatch"
     | "audit-stale"
     | "volume-range-drift"
+    /** 世界地图角色锚点存在跨章空间矛盾（不可达/瞬移/敌对领地）：软提醒，不阻断。 */
+    | "spatial-continuity"
     /** 相关技能未在本会话加载：只告知，不阻断（出口按成品硬拦）。 */
     | "skills-not-acknowledged"
     | "other";
@@ -260,6 +270,8 @@ export interface WritePreflightResult {
   readonly sceneGaps?: readonly ChapterSceneGaps[];
   /** 本章到期伏笔：预定回收区间覆盖 / 临近本章且未回收的经纬伏笔；没有时省略。召回文本里另有同名一段。 */
   readonly dueForeshadows?: readonly DueForeshadow[];
+  /** 世界地图空间上下文（有地图且存在角色位置或空间矛盾时返回；无地图时省略，不制造噪声）。 */
+  readonly spatialContext?: PreflightSpatialSummary;
 }
 
 const MIN_DIRECTIVE_CHARS = 8;
@@ -610,10 +622,22 @@ function summarizeRecallPackage(input: {
         .filter((t) => typeof t?.reason === "string" && t.reason.length > 0)
         .map((t) => `${t.key ?? "范文"}：${t.reason}`)
     : [];
+  const droppedCards = (pack.diagnostics.droppedCards ?? []).map((card) => ({
+    id: card.id,
+    title: card.title,
+    channel: card.channel,
+    ...(card.refetchHint ? { refetchHint: card.refetchHint } : {}),
+  }));
+  const droppedCardById = new Map(droppedCards.map((card) => [card.id, card]));
   const reasonNotes = (pack.diagnostics.trimReasons ?? [])
     .filter((r) => r.kind === "token-budget" || r.kind === "degraded" || r.kind === "count-cap")
-    .slice(0, 8)
-    .map((r) => `${r.id}：${r.reason}`);
+    .map((r) => {
+      const card = droppedCardById.get(r.id);
+      if (card) {
+        return `「${card.title}」(${card.channel})：${r.reason}${card.refetchHint ? ` 重取：${card.refetchHint}` : ""}`;
+      }
+      return `${r.id}：${r.reason}`;
+    });
   const trimWarnings = [...new Set([...sampleTrimNotes, ...reasonNotes])];
 
   return {
@@ -630,6 +654,7 @@ function summarizeRecallPackage(input: {
     samples,
     hooks,
     droppedCardIds: [...pack.diagnostics.droppedCardIds],
+    droppedCards,
     degradedCount: pack.diagnostics.degradedCards.length,
     trimWarnings,
   };
@@ -1097,17 +1122,18 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
     blockers.push(makeBlocker("empty-recent-progress", `已有 ${formalChapterCount} 章进度，但近章摘要/时间线记忆为空。请先 memory.settle_range / book.dissect(settle=true) 回填，或 pipeline.import_chapters 后 autoSettle。`));
   }
 
-  // 高风险待确认事件一律阻断（作者的决定）：没有本书开关，也不读任何配置；放行只走 NarraFork 的通道，
-  // 处理办法见 HIGH_RISK_PENDING_RELEASE_STEPS。
-  // 预览列表只取 20 条；文案里的条数必须用 COUNT(*) 的真实总数，不能拿列表长度冒充。
+  // 高风险待确认事件降级为软提醒（不阻断写章）：安全撤回网就绪后，作者可随时事后核对或撤销，
+  // 不再用审批拦停写作流。预览列表只取 20 条，文案里的条数仍用 COUNT(*) 真实总数。
   const highRisk = listHighRiskPendingNarrativeEvents(storage, { bookId, limit: 20 });
   if (highRisk.length > 0) {
     const total = Math.max(countHighRiskPendingNarrativeEvents(storage, bookId), highRisk.length);
-    blockers.push(makeBlocker(
+    pushWarning(
+      warnings,
+      warningItems,
       "high-risk-pending",
-      `存在 ${total} 条高风险待确认事件未处理，需作者逐条批准或驳回后才能写章。`,
+      `当前有 ${total} 条待裁决叙事事件（不阻断写章，可在「最近改动与冲突」面板随时核对或撤销）。`,
       explainHighRiskPendingBlock(highRisk, total),
-    ));
+    );
   }
   let blockOnOverdueHooks = false;
   if (input.bookRoot?.trim()) {
@@ -1143,11 +1169,14 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
   }
 
   const openHooksForChapter = snapshot.openHooks.items.slice(0, 12);
-  const overdueHooks = snapshot.openHooks.items
-    .filter((hook) => hook.status === "expired-risk" || hook.status === "payoff-due")
-    .slice(0, 12);
-  if (overdueHooks.length > 0) {
-    const msg = `有 ${overdueHooks.length} 条到期/临近伏笔未处理（默认仅警告）。`;
+  const allOverdueHooks = snapshot.openHooks.items
+    .filter((hook) => hook.status === "expired-risk" || hook.status === "payoff-due");
+  const overdueHooks = allOverdueHooks.slice(0, 12);
+  if (allOverdueHooks.length > 0) {
+    const truncatedNote = allOverdueHooks.length > overdueHooks.length
+      ? `（当前展示前 ${overdueHooks.length} 条，完整列表请调 hooks.manage(action="list")）`
+      : "";
+    const msg = `有 ${allOverdueHooks.length} 条到期/临近伏笔未处理${truncatedNote}（默认仅警告）。`;
     if (blockOnOverdueHooks) {
       // 书级可选硬拦：复用 high-risk 语义不合适，只进 warnings + 由调用方看 ok 仍 true；
       // 若未来要硬拦再扩 blocker code。当前按计划默认 false。
@@ -1222,7 +1251,11 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
 
   // 经纬设定 × 叙事记忆现状一致性（纰漏）软提醒：只提示分歧，不自动改任何一边。
   try {
-    const consistency = await runConsistencyCheck(storage, { bookId, asOfChapter: chapterNumber });
+    const consistency = await runConsistencyCheck(storage, {
+      bookId,
+      asOfChapter: chapterNumber,
+      ...(input.bookRoot?.trim() ? { bookRoot: input.bookRoot } : {}),
+    });
     for (const finding of consistency.findings.slice(0, 5)) {
       pushWarning(
         warnings,
@@ -1233,6 +1266,41 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
     }
   } catch {
     // 一致性检测失败不阻断写前检查，只静默跳过。
+  }
+
+  // 世界地图空间连续性（阶段 4）：截至本章的角色位置矛盾 → 非阻断软警告；
+  // 角色当前位置/区域/势力摘要随 spatialContext 返回给生成侧。地图读取失败绝不阻断 preflight。
+  let spatialContext: PreflightSpatialSummary | undefined;
+  if (input.bookRoot?.trim()) {
+    try {
+      const spatial = await buildPreflightSpatialSummary(input.bookRoot, { chapterNumber, storage, bookId });
+      if (spatial) {
+        spatialContext = spatial;
+        const kindLabels: Record<string, string> = {
+          "unreachable-travel": "两地间无可通行路线",
+          "impossible-travel-speed": "剧情时间不足以完成这段行程（瞬移嫌疑）",
+          "hostile-territory-entry": "无交代进入敌对势力控制区",
+        };
+        for (const issue of spatial.issues.slice(0, 5)) {
+          pushWarning(
+            warnings,
+            warningItems,
+            "spatial-continuity",
+            `[空间连续性·${kindLabels[issue.kind] ?? issue.kind}]「${issue.characterName}」第${issue.fromChapter}章在「${issue.fromLocationName}」，第${issue.toChapter}章出现在「${issue.toLocationName}」：${issue.detail}`,
+          );
+        }
+        if (spatial.issues.length > 5) {
+          pushWarning(
+            warnings,
+            warningItems,
+            "spatial-continuity",
+            `另有 ${spatial.issues.length - 5} 处空间连续性矛盾未逐条列出，请在世界地图体检中查看全部。`,
+          );
+        }
+      }
+    } catch {
+      // 世界地图损坏或读取失败只是少一层空间校验，绝不能阻断写章。
+    }
   }
 
   // 写前召回：只在其余硬门都通过时装配（被拦下的章不记召回记录），超预算就在生成前拦下。
@@ -1296,6 +1364,7 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
     ...(recallSummary ? { recallSummary } : {}),
     ...(sceneGaps.length > 0 ? { sceneGaps } : {}),
     ...(dueForeshadows.length > 0 ? { dueForeshadows } : {}),
+    ...(spatialContext ? { spatialContext } : {}),
     ...(targetChapterPath ? { targetChapterPath } : {}),
     bookId,
     chapterNumber,

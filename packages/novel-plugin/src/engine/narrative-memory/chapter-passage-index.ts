@@ -488,6 +488,21 @@ export function searchPassageCandidates(storage: StorageDatabase, input: SearchP
 export interface PassageText extends PassageCandidate {
   readonly text: string;
   readonly fileName: string;
+  /** 相对于书籍根目录的章节文件路径（如 chapters/卷01/0001_第1章.md），可直接交给原生 Read。 */
+  readonly filePath: string;
+  /** 该段落在章节文件中的 1-based 起始行号（供原生 Read offset 使用）。 */
+  readonly startLine: number;
+  /** 该段落在章节文件中的 1-based 结束行号。 */
+  readonly endLine: number;
+}
+
+function lineNumberAtCodePointOffset(codePoints: readonly string[], offset: number): number {
+  const bound = Math.max(0, Math.min(offset, codePoints.length));
+  let line = 1;
+  for (let index = 0; index < bound; index += 1) {
+    if (codePoints[index] === "\n") line += 1;
+  }
+  return line;
 }
 
 /**
@@ -526,10 +541,15 @@ export async function readPassageTexts(
     }
     const codePoints = Array.from(content);
     for (const candidate of list) {
+      const startLine = lineNumberAtCodePointOffset(codePoints, candidate.startOffset);
+      const endLine = lineNumberAtCodePointOffset(codePoints, Math.max(candidate.startOffset, candidate.endOffset - 1));
       texts.set(candidate.passageId, {
         ...candidate,
         text: codePoints.slice(candidate.startOffset, candidate.endOffset).join(""),
         fileName: file.chapterRelativePath,
+        filePath: file.relativePath.replace(/\\/gu, "/"),
+        startLine,
+        endLine,
       });
     }
   }

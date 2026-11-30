@@ -168,3 +168,40 @@ describe("chapter-audit-v2 文本计量 S13-S17", () => {
     }
   });
 });
+
+describe("chapter-audit-v2 空间/时间/数值连续性门禁 (Slice 1B-2)", () => {
+  const sampleExp = {
+    whatHappened: "林舟第 1 章在青云城，第 2 章次日出现在千里之外的白帝城。",
+    whyItMatters: "行程时间与地图里程不匹配，构成跨章瞬移。",
+    suggestedAction: "在正文补足旅途过渡时间或交代传送手段。",
+  };
+
+  it("证据完备的 spatial-impossible-speed / spatial-unreachable 触发 H8 硬约束", () => {
+    const result = handleChapterAuditV2({
+      bookId: "t",
+      chapterNumber: 2,
+      content: "林舟推门而入，眼前已是白帝城。",
+      continuityFindings: [
+        { kind: "spatial-impossible-speed", severity: "warning", explanation: sampleExp, evidenceComplete: true, location: "白帝城" },
+      ],
+    });
+    expect(result.passed).toBe(false);
+    expect(result.hardViolations.some((v) => v.ruleId === "H8" && v.description.includes("白帝城"))).toBe(true);
+  });
+
+  it("证据不完备的 spatial-impossible-speed 降为 S20 软约束，不硬拦", () => {
+    const result = handleChapterAuditV2({
+      bookId: "t",
+      chapterNumber: 2,
+      content: "林舟推门而入，眼前已是白帝城。",
+      continuityFindings: [
+        { kind: "spatial-impossible-speed", severity: "warning", explanation: sampleExp, evidenceComplete: false },
+        { kind: "story-time-backward", severity: "warning", explanation: sampleExp },
+        { kind: "numeric-negative", severity: "warning", explanation: sampleExp },
+      ],
+    });
+    expect(result.passed).toBe(true);
+    expect(result.hardViolations).toHaveLength(0);
+    expect(result.softViolations.map((v) => v.ruleId)).toEqual(expect.arrayContaining(["S20", "S21", "S22"]));
+  });
+});

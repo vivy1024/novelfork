@@ -351,4 +351,65 @@ describe("Jingwei indexed read model", () => {
       storage.close();
     }
   });
+
+  it("brief/category/search 超预算时返回 L3 省略索引 omittedEntries，search 支持 offset 分页", async () => {
+    const storage = await createStorage();
+    try {
+      await seedJingwei(storage);
+      const entries = createStoryJingweiEntryRepository(storage);
+      for (let i = 1; i <= 4; i += 1) {
+        await entries.create(entry({
+          id: `sword-${i}`,
+          sectionId: "sec-people",
+          title: `青锋剑谱第${i}式`,
+          contentMd: `青锋剑谱第${i}式详细招式与心法口诀。`.repeat(12),
+          summaryMd: `青锋剑谱第${i}式核心要点。`,
+        }));
+      }
+
+      const tightBrief = await buildJingweiBrief({
+        storage,
+        bookId: "book-1",
+        chapterNumber: 12,
+        sceneText: "青锋剑谱",
+        tokenBudget: 25,
+      });
+      expect(tightBrief.droppedEntryIds.length).toBeGreaterThan(0);
+      expect(tightBrief.omittedEntries.length).toBe(tightBrief.droppedEntryIds.length);
+      expect(tightBrief.omittedEntries[0]).toEqual(expect.objectContaining({
+        entryId: expect.any(String),
+        title: expect.any(String),
+        category: expect.any(String),
+        snippet: expect.any(String),
+      }));
+      expect(tightBrief.nextStepHint).toContain('scope="entry"');
+
+      const tightCat = await readJingweiCategory({
+        storage,
+        bookId: "book-1",
+        category: "characters",
+        limit: 10,
+        tokenBudget: 80,
+      });
+      expect(tightCat.droppedEntryIds.length).toBeGreaterThan(0);
+      expect(tightCat.omittedEntries.length).toBe(tightCat.droppedEntryIds.length);
+      expect(tightCat.nextStepHint).toContain('scope="entry"');
+
+      const page1 = await searchJingwei({ storage, bookId: "book-1", query: "青锋剑谱", limit: 2, offset: 0 });
+      expect(page1.totalAvailable).toBe(4);
+      expect(page1.returnedCount).toBe(2);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextOffset).toBe(2);
+
+      const page2 = await searchJingwei({ storage, bookId: "book-1", query: "青锋剑谱", limit: 2, offset: 2 });
+      expect(page2.totalAvailable).toBe(4);
+      expect(page2.returnedCount).toBe(2);
+      expect(page2.hasMore).toBe(false);
+      expect(page2.nextOffset).toBeNull();
+      const combinedIds = new Set([...page1.items.map((i) => i.entryId), ...page2.items.map((i) => i.entryId)]);
+      expect(combinedIds.size).toBe(4);
+    } finally {
+      storage.close();
+    }
+  });
 });

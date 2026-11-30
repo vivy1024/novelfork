@@ -15,9 +15,10 @@ import { resolveWritingLayers } from "../engine/writing-layers/layer-store.js";
 import { loadSceneVoiceConstraints } from "../engine/writing-layers/character-voice-context.js";
 import { applyNarrativeEvents } from "../engine/narrative-memory/reducer.js";
 import { createNarrativeEvent, persistNarrativeEvents } from "../engine/narrative-memory/events.js";
+import { retireNarrativeFact } from "../engine/narrative-memory/fact-mutations.js";
 import { buildEntityDictionary } from "../engine/narrative-memory/entity-dictionary.js";
 import { parseCausedBy } from "../engine/narrative-memory/causal-resolve.js";
-import { ensureNarrativeMemorySchema, getNarrativeEventById, listPendingNarrativeEvents, loadMentionsByChapter, queryNarrativeFacts, updateNarrativeEvent, updateNarrativeEventStatus } from "../engine/narrative-memory/storage.js";
+import { countPendingNarrativeEvents, ensureNarrativeMemorySchema, getNarrativeEventById, listPendingNarrativeEvents, loadMentionsByChapter, queryNarrativeFacts, updateNarrativeEvent, updateNarrativeEventStatus } from "../engine/narrative-memory/storage.js";
 import { buildCooccurrenceFromEvents } from "../engine/narrative-memory/wave/narrative-cooccurrence-source.js";
 import { buildNarrativeGraph } from "../engine/narrative-taxonomy/narrative-graph.js";
 import { loadForeshadowEntries } from "../engine/narrative-taxonomy/foreshadow-states.js";
@@ -65,8 +66,10 @@ export interface MemoryGraphInput {
 
 export interface MemoryEventsInput {
   bookId: string;
-  action: "list" | "create" | "approve" | "reject";
+  action: "list" | "create" | "approve" | "reject" | "undo_fact";
   eventId?: string;
+  factId?: string;
+  offset?: number;
   chapterNumber?: number;
   eventType?: NarrativeEventType;
   subject?: string;
@@ -247,11 +250,15 @@ export async function handleMemoryRead(input: MemoryReadInput): Promise<ToolResu
     })),
     injectedTokensByChannel: result.diagnostics.injectedTokensByChannel,
     droppedCardIds: result.diagnostics.droppedCardIds,
+    droppedCards: result.diagnostics.droppedCards ?? [],
     warnings: result.diagnostics.warnings,
   };
+  const droppedHint = (result.diagnostics.droppedCards?.length ?? 0) > 0
+    ? ` 另有 ${result.diagnostics.droppedCards!.length} 张卡片因预算排后（详见 diagnostics.droppedCards，含标题与重取指令）。`
+    : "";
   return {
     ok: true,
-    summary: `已召回动态叙事记忆：${result.cards.length} 张 ContextCard，约 ${result.diagnostics.totalEstimatedTokens} tokens。${profileSummary}`,
+    summary: `已召回动态叙事记忆：${result.cards.length} 张 ContextCard，约 ${result.diagnostics.totalEstimatedTokens} tokens。${profileSummary}${droppedHint}`,
     data: {
       markdown,
       sections: compactSections,
@@ -329,6 +336,7 @@ function matchesFocusFact(
 }
 
 const DEFAULT_GRAPH_LIMIT = 200;
+const DEFAULT_GRAPH_EDGE_LIMIT = 80;
 const MAX_GRAPH_LIMIT = 500;
 
 type GraphPageMetadata = {
@@ -337,6 +345,8 @@ type GraphPageMetadata = {
   readonly offset: number;
   readonly limit: number | null;
   readonly truncated: boolean;
+  readonly hasMore: boolean;
+  readonly nextOffset: number | null;
 };
 
 type GraphPage<T> = {
@@ -344,16 +354,17 @@ type GraphPage<T> = {
   readonly pagination: GraphPageMetadata;
 };
 
-function graphPage<T>(items: T[], limit: unknown, offset: unknown): GraphPage<T> {
+function graphPage<T>(items: readonly T[], limit: unknown, offset: unknown, defaultLimit = DEFAULT_GRAPH_LIMIT): GraphPage<T> {
   const parsedLimit = Number(limit);
   const pageLimit = limit === undefined
-    ? DEFAULT_GRAPH_LIMIT
+    ? defaultLimit
     : Number.isFinite(parsedLimit) && parsedLimit >= 0
       ? Math.min(Math.trunc(parsedLimit), MAX_GRAPH_LIMIT)
-      : DEFAULT_GRAPH_LIMIT;
+      : defaultLimit;
   const parsedOffset = Number(offset);
   const pageOffset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? Math.trunc(parsedOffset) : 0;
   const pageItems = pageLimit === 0 ? items.slice(pageOffset) : items.slice(pageOffset, pageOffset + pageLimit);
+  const hasMore = pageOffset + pageItems.length < items.length;
   return {
     items: pageItems,
     pagination: {
@@ -361,7 +372,9 @@ function graphPage<T>(items: T[], limit: unknown, offset: unknown): GraphPage<T>
       returned: pageItems.length,
       offset: pageOffset,
       limit: pageLimit === 0 ? null : pageLimit,
-      truncated: pageOffset > 0 || pageItems.length < items.length - pageOffset,
+      truncated: pageOffset > 0 || hasMore,
+      hasMore,
+      nextOffset: hasMore ? pageOffset + pageItems.length : null,
     },
   };
 }
@@ -429,9 +442,6 @@ export async function handleMemoryGraph(
     .filter((event) => matchesFocusEvent(event, input.focusEntity, focusEntryId));
   const factPage = graphPage(filteredFacts, input.limit, input.offset);
   const eventPage = graphPage(filteredEvents, input.limit, input.offset);
-  const truncationSummary = factPage.pagination.truncated || eventPage.pagination.truncated
-    ? ` 当前结果已分页（事实 ${factPage.pagination.total} 条、事件 ${eventPage.pagination.total} 条），可传 limit=0 获取全部数据。`
-    : "";
 
   const dictionary = buildEntityDictionary(storage, bookId);
   const mentionsByChapter = loadMentionsByChapter(storage, bookId);
@@ -472,9 +482,21 @@ export async function handleMemoryGraph(
     currentChapter: projection.lastChapter,
   });
 
+  const cooccurrenceEdgePage = graphPage(cooccurrence.graph.edges, input.limit, input.offset, DEFAULT_GRAPH_EDGE_LIMIT);
+  const causalPage = graphPage(narrativeGraph.causal, input.limit, input.offset, DEFAULT_GRAPH_EDGE_LIMIT);
+  const foreshadowPage = graphPage(narrativeGraph.foreshadows, input.limit, input.offset, DEFAULT_GRAPH_EDGE_LIMIT);
+  const anyTruncated = factPage.pagination.truncated
+    || eventPage.pagination.truncated
+    || cooccurrenceEdgePage.pagination.truncated
+    || causalPage.pagination.truncated
+    || foreshadowPage.pagination.truncated;
+  const fullTruncationSummary = anyTruncated
+    ? ` 当前结果已分页（事实 ${factPage.pagination.total} 条、事件 ${eventPage.pagination.total} 条、共现边 ${cooccurrenceEdgePage.pagination.total} 条、因果边 ${causalPage.pagination.total} 条、伏笔 ${foreshadowPage.pagination.total} 条），可传 limit=0 获取全部数据，或传 offset 翻页。`
+    : "";
+
   return {
     ok: true,
-    summary: `已读取 ${input.view} 记忆图谱：${factPage.items.length} 条事实，${eventPage.items.length} 个事件，共现 ${cooccurrence.graph.nodeCount} 节点/${cooccurrence.graph.edges.length} 边，显式因果 ${narrativeGraph.quality.explicitCausalEdges}。${truncationSummary}`,
+    summary: `已读取 ${input.view} 记忆图谱：${factPage.items.length} 条事实，${eventPage.items.length} 个事件，共现 ${cooccurrence.graph.nodeCount} 节点/${cooccurrence.graph.edges.length} 边，显式因果 ${narrativeGraph.quality.explicitCausalEdges}。${fullTruncationSummary}`,
     data: {
       view: input.view,
       focusEntity: input.focusEntity,
@@ -485,6 +507,9 @@ export async function handleMemoryGraph(
       pagination: {
         facts: factPage.pagination,
         events: eventPage.pagination,
+        cooccurrenceEdges: cooccurrenceEdgePage.pagination,
+        causal: causalPage.pagination,
+        foreshadows: foreshadowPage.pagination,
       },
       cooccurrence: {
         nodeCount: cooccurrence.graph.nodeCount,
@@ -493,10 +518,10 @@ export async function handleMemoryGraph(
         unresolvedTags: cooccurrence.unresolvedTags,
         unresolvedSamples: cooccurrence.unresolvedSamples,
         semanticGainActive: cooccurrence.semanticGainActive,
-        edges: cooccurrence.graph.edges.slice(0, 80),
+        edges: cooccurrenceEdgePage.items,
       },
-      causal: narrativeGraph.causal.slice(0, 80),
-      foreshadows: narrativeGraph.foreshadows.slice(0, 80),
+      causal: causalPage.items,
+      foreshadows: foreshadowPage.items,
       quality: narrativeGraph.quality,
       note: "角色/关系/伏笔/时间线优先从 ChapterStateDelta 归约；共现走提及清单+别名归一；显式因果来自 causedBy / 伏笔三态。手工备注不进入本图。",
       stateRevision: projection.stateRevision,
@@ -596,8 +621,32 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
   const action = input.action ?? "list";
 
   if (action === "list") {
-    const events = listPendingNarrativeEvents(storage, { bookId, limit: input.limit });
-    return { ok: true, summary: `共有 ${events.length} 个 Pending NarrativeEvents。`, data: { events } };
+    const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset >= 0
+      ? Math.trunc(input.offset)
+      : 0;
+    const limit = typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
+      ? Math.max(1, Math.min(Math.trunc(input.limit), 200))
+      : 50;
+    const total = countPendingNarrativeEvents(storage, bookId);
+    const events = listPendingNarrativeEvents(storage, { bookId, limit, offset });
+    const hasMore = offset + events.length < total;
+    const nextOffset = hasMore ? offset + events.length : null;
+    const summary = hasMore
+      ? `共有 ${total} 个 Pending NarrativeEvents（本次返回 ${events.length} 条，offset=${offset}；传 offset=${nextOffset} 翻下一页）。`
+      : `共有 ${total} 个 Pending NarrativeEvents${offset > 0 ? `（本次返回 ${events.length} 条，offset=${offset}）` : ""}。`;
+    return {
+      ok: true,
+      summary,
+      data: {
+        events,
+        total,
+        returned: events.length,
+        offset,
+        limit,
+        hasMore,
+        nextOffset,
+      },
+    };
   }
 
   if (action === "create") {
@@ -676,6 +725,24 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
     };
   }
 
+  if (action === "undo_fact") {
+    const factId = typeof input.factId === "string" ? input.factId.trim() : "";
+    if (!factId) return { ok: false, error: "invalid-input", summary: "undo_fact 需要 factId。" };
+    const result = retireNarrativeFact(storage, {
+      bookId,
+      factId,
+      ...(input.reason?.trim() ? { reason: input.reason.trim() } : { reason: "agent undo_fact" }),
+    });
+    if (!result.ok) {
+      return { ok: false, error: result.error ?? "undo-fact-failed", summary: result.summary };
+    }
+    return {
+      ok: true,
+      summary: result.summary,
+      data: { fact: result.fact, reason: input.reason ?? "agent undo_fact" },
+    };
+  }
+
   if (!input.eventId) return { ok: false, error: "invalid-input", summary: "approve/reject 需要 eventId。" };
   if (action === "approve") {
     const event = getPendingEventByBook(storage, bookId, input.eventId);
@@ -740,5 +807,5 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
     const updated = updateNarrativeEventStatus(storage, { id: event.id, status: "rejected" });
     return { ok: true, summary: `已拒绝 Pending NarrativeEvent：${input.eventId}。`, data: { event: updated ?? event, reason: input.reason } };
   }
-  return { ok: false, error: "invalid-action", summary: "action 必须是 list | create | approve | reject。" };
+  return { ok: false, error: "invalid-action", summary: "action 必须是 list | create | approve | reject | undo_fact。" };
 }

@@ -112,14 +112,14 @@ export function stageForeshadowDrafts(
       contentMd: [
         description || title,
         evidence ? `\n正文依据（第 ${event.chapterNumber} 章）：${evidence}` : "",
-        "\n章后结算从正文里发现的新伏笔，待作者确认；确认前不参与写作注入。",
+        "\n章后结算从正文里发现的新伏笔，已自动生效并纳入写作上下文（如有误可随时在经纬回滚或退役）。",
       ].filter(Boolean).join("\n"),
       fields: {
         status: "已埋设",
         plantedChapter: event.chapterNumber,
         ...(description ? { description } : {}),
       },
-      status: "needs-review",
+      status: "confirmed",
       reason: `第${event.chapterNumber}章结算发现新埋伏笔`,
       changedBy: "chapter-settlement",
       entryKey: keys[0]!,

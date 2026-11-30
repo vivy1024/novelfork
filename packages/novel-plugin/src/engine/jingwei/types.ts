@@ -7,6 +7,8 @@ export type JingweiVisibilityRuleType = "tracked" | "global" | "nested";
 
 export interface JingweiVisibilityRule {
   type: JingweiVisibilityRuleType;
+  /** 传闻起始章：在此章起至 visibleAfterChapter 前处于「传闻（半亮）」态，仅注入标题与一句话摘要，不暴露正文。 */
+  rumoredFromChapter?: number;
   visibleAfterChapter?: number;
   visibleUntilChapter?: number;
   keywords?: string[];
@@ -248,6 +250,13 @@ export interface JingweiBriefIndex {
   categories: JingweiBriefIndexCategory[];
 }
 
+export interface JingweiOmittedEntryIndex {
+  entryId: string;
+  title: string;
+  category: JingweiReadCategory;
+  snippet: string;
+}
+
 export interface JingweiReadBriefResult {
   ok: true;
   bookId: string;
@@ -256,7 +265,9 @@ export interface JingweiReadBriefResult {
   recommendedReads: Array<{ category: JingweiReadCategory; reason: string }>;
   estimatedTokens: number;
   droppedEntryIds: string[];
+  omittedEntries: JingweiOmittedEntryIndex[];
   omittedSummary?: string;
+  nextStepHint?: string;
 }
 
 export interface JingweiReadCategoryResult {
@@ -272,6 +283,8 @@ export interface JingweiReadCategoryResult {
   nextPage?: number;
   estimatedTokens: number;
   droppedEntryIds: string[];
+  omittedEntries: JingweiOmittedEntryIndex[];
+  nextStepHint?: string;
 }
 
 export interface JingweiSearchResult {
@@ -279,10 +292,16 @@ export interface JingweiSearchResult {
   bookId: string;
   query: string;
   items: JingweiReadableItem[];
+  offset: number;
+  limit: number;
   totalAvailable: number;
   returnedCount: number;
+  hasMore: boolean;
+  nextOffset: number | null;
   estimatedTokens: number;
   droppedEntryIds: string[];
+  omittedEntries: JingweiOmittedEntryIndex[];
+  nextStepHint?: string;
 }
 
 // --- Core Types ---
@@ -292,9 +311,9 @@ export type JingweiMode = "static" | "dynamic";
 export type JingweiVisibilitySource = "global" | "tracked" | "nested";
 
 export type VisibilityRule =
-  | { type: "global"; visibleAfterChapter?: number; visibleUntilChapter?: number }
-  | { type: "tracked"; visibleAfterChapter?: number; visibleUntilChapter?: number }
-  | { type: "nested"; parentIds: string[]; visibleAfterChapter?: number; visibleUntilChapter?: number };
+  | { type: "global"; rumoredFromChapter?: number; visibleAfterChapter?: number; visibleUntilChapter?: number; group?: string; keywords?: string[] }
+  | { type: "tracked"; rumoredFromChapter?: number; visibleAfterChapter?: number; visibleUntilChapter?: number; group?: string; keywords?: string[] }
+  | { type: "nested"; parentIds: string[]; rumoredFromChapter?: number; visibleAfterChapter?: number; visibleUntilChapter?: number; group?: string; keywords?: string[] };
 
 export type JingweiContextItemType = "character" | "event" | "setting" | "chapter-summary" | "conflict" | "world-model" | "premise" | "character-arc";
 

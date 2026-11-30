@@ -167,6 +167,19 @@ export function formatNarrativeSections(cards: readonly PackedNarrativeContextCa
   return NarrativeContextPackageSchema.shape.sections.parse(sections);
 }
 
+function buildDroppedCardRefetchHint(card: { channel: string; sourceType: string; sourceId: string; title: string }): string {
+  if (card.sourceType === "jingwei" && card.sourceId) {
+    return `jingwei.read(scope="entry", entryId="${card.sourceId}")`;
+  }
+  if (card.channel === "hooks") {
+    return `hooks.manage(action="list")`;
+  }
+  if (card.channel === "prose-evidence") {
+    return `memory.search(mode="text", query="${card.title}")`;
+  }
+  return `memory.read(purpose="write", channels=["${card.channel}"])`;
+}
+
 export function buildNarrativeRetrievalDiagnostics(input: BuildNarrativeRetrievalDiagnosticsInput): NarrativeRetrievalDiagnostics {
   const endedAt = input.endedAt ?? performance.now();
   const channelWarnings = input.channelResults.flatMap((result) => result.warnings);
@@ -186,6 +199,14 @@ export function buildNarrativeRetrievalDiagnostics(input: BuildNarrativeRetrieva
     })),
     injectedTokensByChannel: input.budget.injectedTokensByChannel,
     droppedCardIds: input.budget.droppedCards.map((card) => card.id),
+    droppedCards: input.budget.droppedCards.map((card) => ({
+      id: card.id,
+      title: card.title,
+      channel: card.channel,
+      sourceType: card.sourceType,
+      sourceId: card.sourceId,
+      refetchHint: buildDroppedCardRefetchHint(card),
+    })),
     degradedCards: input.budget.degradedCards,
     warnings: uniqueStrings([...channelWarnings, ...input.budget.warnings, ...errors, ...(input.warnings ?? [])]),
     wave: input.wave,

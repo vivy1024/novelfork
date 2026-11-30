@@ -334,6 +334,44 @@ describe("待确认聚合路由", () => {
     expect(Object.keys(body.explanation ?? {}).sort()).toEqual(["suggestedAction", "whatHappened", "whyItMatters"].sort());
   });
 
+  it("经纬条目被 AI 更新后，修订快照真实出现在 recentApplied 可撤销列表", async () => {
+    const { storage, bookRoot } = await createFixture();
+    // 真实仓储更新路径：update 会先向 jingwei_revision 写快照再改正文。
+    const entry = await createEntry(storage, { title: "陆沉", category: "characters", contentMd: "旧版设定：沉默寡言。" });
+    await createStoryJingweiEntryRepository(storage).update("book-1", entry.id, {
+      contentMd: "新版设定：外冷内热。",
+      source: "agent-write",
+      changedBy: "agent-write",
+      revisionReason: "章后结算更新角色",
+    });
+    // 作者自己改的（changedBy=user）不应混进「AI 已生效改动」列表。
+    await createStoryJingweiEntryRepository(storage).update("book-1", entry.id, {
+      contentMd: "作者手改版。",
+      source: "user",
+      changedBy: "user",
+    });
+
+    const server = app(storage, bookRoot);
+    const response = await server.request("/api/books/book-1/pending-review");
+    expect(response.status).toBe(200);
+    const summary = await summaryOf(response);
+
+    const jingweiItems = (summary.recentApplied ?? []).filter((item) => item.kind === "jingwei");
+    expect(jingweiItems.length).toBeGreaterThan(0);
+    const agentRevision = jingweiItems.find((item) => item.title.includes("陆沉"));
+    expect(agentRevision).toBeDefined();
+    expect(agentRevision).toMatchObject({ kind: "jingwei", entryId: entry.id });
+    expect(agentRevision!.revisionId).toBeTruthy();
+    expect(agentRevision!.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
+
+    // 修订行必须真实来自 jingwei_revision：直接核对库里确有快照，且 revisionId 对得上。
+    const rows = storage.sqlite.prepare(
+      `SELECT id, entry_id AS entryId, changed_by AS changedBy FROM jingwei_revision WHERE entry_id = ? ORDER BY created_at DESC`,
+    ).all(entry.id) as Array<{ id: string; entryId: string; changedBy: string }>;
+    expect(rows.length).toBe(2);
+    expect(rows.some((row) => row.id === agentRevision!.revisionId && row.changedBy === "agent-write")).toBe(true);
+  });
+
   it("剧情线草稿：待审的出现且就地处理，已确认或已驳回的不出现", async () => {
     const { storage, bookRoot } = await createFixture();
     const { createStoryline } = await import("../engine/narrative-memory/scene-store.js");

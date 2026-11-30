@@ -22,6 +22,8 @@ import { listScenesByChapter, type NarrativeScene } from "./scene-store.js";
 import { createTimelineChannel } from "./channels/timeline-channel.js";
 import { buildKernelCards, type KernelChannelInput } from "./channels/kernel-channel.js";
 import { createStoryJingweiEntryRepository } from "../jingwei/repositories/entry-repo.js";
+import { disclosureAtChapter } from "../jingwei/context/visibility-filter.js";
+import { estimateTokens } from "../jingwei/context/token-budget.js";
 import type { StoryJingweiEntryRecord } from "../jingwei/types.js";
 import { normalizeCategory } from "../jingwei/unified-categories.js";
 import { stripParentheticalSuffix } from "./entity-dictionary.js";
@@ -36,6 +38,7 @@ import { buildStorylineStateCard } from "./storyline-state-card.js";
 import { mergeNarrativeContextCards } from "./merge.js";
 import {
   BuildNarrativeContextInputSchema,
+  NarrativeContextCardSchema,
   NarrativeContextPackageSchema,
   WaveMemoryConfigSchema,
   DEFAULT_KERNEL_FIELDS,
@@ -276,6 +279,54 @@ function confirmedCharacterNamesOf(entries: readonly StoryJingweiEntryRecord[]):
   }
 }
 
+function partitionByDisclosure(
+  entries: readonly StoryJingweiEntryRecord[],
+  currentChapter: number,
+): { visible: StoryJingweiEntryRecord[]; rumored: StoryJingweiEntryRecord[] } {
+  const visible: StoryJingweiEntryRecord[] = [];
+  const rumored: StoryJingweiEntryRecord[] = [];
+  for (const entry of entries) {
+    const res = disclosureAtChapter(entry, currentChapter);
+    if (res.retired) continue;
+    if (res.state === "revealed") {
+      visible.push(entry);
+    } else if (res.state === "rumored") {
+      if (entry.lifecycle === "active" && entry.participatesInAi && entry.status === "confirmed") {
+        rumored.push(entry);
+      }
+    }
+    // hidden 物理剔除，不传入下游通道，也不注入正文
+  }
+  return { visible, rumored };
+}
+
+function buildRumoredDisclosureCards(
+  bookId: string,
+  rumoredEntries: readonly StoryJingweiEntryRecord[],
+): NarrativeContextCard[] {
+  return rumoredEntries.map((entry) => {
+    const l0 = entry.summaryL0?.trim() || "（传闻阶段，细节尚未揭示）";
+    const text = `【传闻】${entry.title}：${l0}`;
+    return NarrativeContextCardSchema.parse({
+      id: `jingwei:rumored:${entry.id}`,
+      bookId,
+      sourceType: "jingwei",
+      sourceId: entry.id,
+      channel: "state",
+      title: `【传闻】${entry.title}`,
+      content: text,
+      brief: text.slice(0, 180),
+      tags: ["disclosure-rumored", "jingwei", entry.category],
+      entities: uniqueStrings([entry.title, ...entry.aliases]),
+      priority: 45,
+      importance: Math.min(entry.importance ?? 40, 60),
+      accessCount: 0,
+      reason: "处于作者设定的传闻窗口（rumoredFromChapter），仅提供标题与一句话摘要，严禁剧透正文细节。",
+      estimatedTokens: Math.max(1, estimateTokens(text)),
+    });
+  });
+}
+
 export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeInput): Promise<NarrativeContextPackage> {
   const parsed = BuildNarrativeContextInputSchema.parse({
     bookId: input.bookId,
@@ -315,11 +366,19 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
   const kernelConfig = input.characterKernelConfig;
   const kernelEnabled = Boolean(kernelConfig?.enabled) && isOptionalChannelEnabled(input, "character-kernel");
   // 经纬条目整本只读一次，hard / state / hooks / timeline 与内核门控共用（长篇每读一遍都随条目数线性增长）。
-  let jingweiEntries: readonly StoryJingweiEntryRecord[] | undefined;
+  let rawJingweiEntries: readonly StoryJingweiEntryRecord[] | undefined;
   try {
-    jingweiEntries = await createStoryJingweiEntryRepository(input.storage).listByBook(parsed.bookId);
+    rawJingweiEntries = await createStoryJingweiEntryRepository(input.storage).listByBook(parsed.bookId);
   } catch {
-    jingweiEntries = undefined;
+    rawJingweiEntries = undefined;
+  }
+  // 写前披露物理隔离：按当前章号把经纬分成已揭示 visible / 传闻 rumored / 隐藏（直接剔除）。
+  let jingweiEntries: readonly StoryJingweiEntryRecord[] | undefined = rawJingweiEntries;
+  let rumoredEntries: readonly StoryJingweiEntryRecord[] = [];
+  if (rawJingweiEntries && currentChapter !== undefined) {
+    const partitioned = partitionByDisclosure(rawJingweiEntries, currentChapter);
+    jingweiEntries = partitioned.visible;
+    rumoredEntries = partitioned.rumored;
   }
   const confirmedCharacterNames = kernelEnabled ? confirmedCharacterNamesOf(jingweiEntries ?? []) : [];
 
@@ -487,7 +546,8 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
       }, timeoutMs),
   ]);
 
-  const merged = mergeNarrativeContextCards(channelResults.flatMap((result) => result.cards), {
+  const rumoredCards = buildRumoredDisclosureCards(parsed.bookId, rumoredEntries);
+  const merged = mergeNarrativeContextCards([...channelResults.flatMap((result) => result.cards), ...rumoredCards], {
     currentChapter,
     queryEntities: entities,
   });

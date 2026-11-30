@@ -42,7 +42,7 @@ async function setup(): Promise<{ storage: StorageDatabase; bookRoot: string }> 
 }
 
 describe("memory.search_text", () => {
-  it("返回章号、带高亮的片段、可直接交给 chapter.read 的 offset / limit 与提示", async () => {
+  it("返回章号、文件路径、起止行号、带高亮的片段与原生 Read 提示", async () => {
     const { storage, bookRoot } = await setup();
     const result = await handleMemorySearchText({ bookId: "book-a", bookRoot, query: "铜镜" }, storage);
     expect(result.ok).toBe(true);
@@ -51,12 +51,16 @@ describe("memory.search_text", () => {
     const hit = hits.find((item) => item.chapterNumber === 2)!;
     expect(hit.snippet).toContain("【铜镜】");
     expect(hit.fileName).toBe("卷01/0002_第2章.md");
+    expect(hit.filePath).toBe("chapters/卷01/0002_第2章.md");
+    expect(hit.startLine).toBeGreaterThanOrEqual(1);
+    expect(hit.endLine).toBeGreaterThanOrEqual(hit.startLine);
     expect(hit.matchedTerms).toEqual(["铜镜"]);
-    expect(result.data!.hint).toContain("chapter.read");
+    expect(result.data!.hint).toContain("Read");
+    expect(result.data!.hint).not.toContain("chapter.read");
     expect(result.data!.index.totalChapters).toBe(3);
     expect(result.summary).toContain("第");
 
-    // offset / limit 原样交给 chapter.read 能读回命中的那段
+    // 兼容码点偏移仍然准确
     const read = await handleChapterRead({ bookId: "book-a", chapterNumber: 2, offset: hit.offset, limit: hit.length }, undefined, { bookRoot });
     expect(read.ok).toBe(true);
     expect(read.data!.content).toContain("铜镜");

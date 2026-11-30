@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { splitChapters } from "@vivy1024/novelfork-core";
@@ -10,6 +10,16 @@ import { BookTextFileError, readBookTextFile } from "./source-file-index.js";
 import { collectSourceTerms } from "./style-distillation-terms.js";
 
 export const MECHANISM_CARDS_RELATIVE_PATH = join("story", "mechanism_cards.json");
+const MECHANISM_CARDS_HISTORY_DIR = join("story", ".history", "mechanism-cards");
+const MAX_MECHANISM_CARDS_HISTORY = 10;
+const MECHANISM_HISTORY_ID_PATTERN = /^[a-zA-Z0-9._-]+$/u;
+
+export interface MechanismCardsHistoryEntry {
+  readonly id: string;
+  readonly savedAt: string;
+  readonly revision: string;
+  readonly count: number;
+}
 export const MAX_MECHANISM_CARDS = 200;
 export const MECHANISM_EXTRACT_SOFT_MAX_CHAPTERS = 8;
 export const MECHANISM_EXTRACT_SOFT_MAX_CHARS = 25_000;
@@ -189,12 +199,90 @@ export async function loadMechanismCards(bookRoot: string): Promise<LoadedMechan
   }
 }
 
+async function snapshotExistingMechanismCards(bookRoot: string, existingRaw: string): Promise<void> {
+  const historyDir = join(bookRoot, MECHANISM_CARDS_HISTORY_DIR);
+  await mkdir(historyDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
+  const shortRev = revisionOf(existingRaw).slice(0, 8);
+  await writeFileAtomic(join(historyDir, `${stamp}_${shortRev}.json`), existingRaw);
+  const files = (await readdir(historyDir).catch((error) => {
+    console.warn(`[writing-layers] 历史快照目录读取失败（snapshotExistingMechanismCards），跳过快照清理：${error instanceof Error ? error.message : String(error)}`);
+    return [];
+  }))
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .reverse();
+  for (const stale of files.slice(MAX_MECHANISM_CARDS_HISTORY)) {
+    await unlink(join(historyDir, stale)).catch(() => {});
+  }
+}
+
 async function persistCards(bookRoot: string, cards: readonly MechanismCard[]): Promise<LoadedMechanismCards> {
   await mkdir(join(bookRoot, "story"), { recursive: true });
+  const targetPath = join(bookRoot, MECHANISM_CARDS_RELATIVE_PATH);
   const payload = { schemaVersion: 1 as const, cards: cards.slice(0, MAX_MECHANISM_CARDS) };
   const raw = `${JSON.stringify(payload, null, 2)}\n`;
-  await writeFileAtomic(join(bookRoot, MECHANISM_CARDS_RELATIVE_PATH), raw);
+  const previousRaw = await readFile(targetPath, "utf8").catch(() => null);
+  if (previousRaw !== null && previousRaw !== raw) {
+    // 快照失败不阻断本次写入（写入本身仍原子），但绝不能静默吞掉——
+    // 作者依赖历史快照回滚机制卡，失败必须留痕可查。
+    await snapshotExistingMechanismCards(bookRoot, previousRaw).catch((error) => {
+      console.warn(`[writing-layers] 机制卡历史快照失败，旧版本将不可回滚：${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+  await writeFileAtomic(targetPath, raw);
   return { cards: payload.cards, revision: revisionOf(raw) };
+}
+
+export async function listMechanismCardsHistory(bookRoot: string): Promise<MechanismCardsHistoryEntry[]> {
+  const historyDir = join(bookRoot, MECHANISM_CARDS_HISTORY_DIR);
+  const files = (await readdir(historyDir).catch(() => []))
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .reverse();
+  const entries: MechanismCardsHistoryEntry[] = [];
+  for (const file of files) {
+    const raw = await readFile(join(historyDir, file), "utf8").catch(() => null);
+    if (raw === null) continue;
+    const id = file.slice(0, -".json".length);
+    const stampMatch = id.match(/^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)/u);
+    const savedAt = stampMatch
+      ? stampMatch[1]!.replace(/T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/u, "T$1:$2:$3.$4Z")
+      : "";
+    let count = 0;
+    try {
+      const parsed = JSON.parse(raw) as { cards?: unknown[] } | unknown[];
+      count = Array.isArray(parsed) ? parsed.length : Array.isArray(parsed?.cards) ? parsed.cards.length : 0;
+    } catch {
+      count = 0;
+    }
+    entries.push({ id, savedAt, revision: revisionOf(raw), count });
+  }
+  return entries;
+}
+
+export async function restoreMechanismCardsFromHistory(
+  bookRoot: string,
+  historyId: string,
+): Promise<LoadedMechanismCards> {
+  const cleanId = historyId.trim();
+  if (!cleanId || !MECHANISM_HISTORY_ID_PATTERN.test(cleanId)) {
+    throw new MechanismCardError("历史快照 ID 不合法。", "MECHANISM_CARD_INVALID_INPUT");
+  }
+  const raw = await readFile(join(bookRoot, MECHANISM_CARDS_HISTORY_DIR, `${cleanId}.json`), "utf8").catch(() => null);
+  if (raw === null) {
+    throw new MechanismCardError(`找不到机制卡历史快照「${cleanId}」。`, "MECHANISM_CARD_NOT_FOUND");
+  }
+  let normalized: { cards: MechanismCard[] };
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    normalized = Array.isArray(parsed)
+      ? MechanismCardStoreSchema.parse({ schemaVersion: 1, cards: parsed })
+      : MechanismCardStoreSchema.parse(parsed);
+  } catch {
+    throw new MechanismCardError("目标机制卡历史快照损坏，无法恢复。", "MECHANISM_CARD_CORRUPTED");
+  }
+  return persistCards(bookRoot, normalized.cards);
 }
 
 function structureSignature(card: Pick<MechanismCard, "name" | "triggerAndPayoff" | "tags">): string {

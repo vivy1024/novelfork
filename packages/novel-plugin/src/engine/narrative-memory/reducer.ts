@@ -66,7 +66,9 @@ function factExists(storage: StorageDatabase, factId: string): boolean {
 
 function shouldRemainPending(event: NarrativeEvent): boolean {
   if (event.status === "applied") return false;
-  return event.status === "pending" || event.riskLevel === "high" || event.eventType === "world_fact_introduced" || event.eventType === "relationship_changed";
+  // 审批门禁降级：不再因 riskLevel=high / world_fact_introduced / relationship_changed 强制挂起，
+  // 仅保留显式 pending 待决条目；作者手改槽位保护仍由 slotLockedByManualFact() 强制兜底。
+  return event.status === "pending";
 }
 
 /**

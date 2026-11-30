@@ -4,6 +4,7 @@ import { createStoryJingweiEntryRepository } from "../repositories/entry-repo.js
 import { createStoryJingweiSectionRepository } from "../repositories/section-repo.js";
 import type {
   JingweiContextSource,
+  JingweiOmittedEntryIndex,
   JingweiReadCategory,
   JingweiReadableItem,
   JingweiSearchResult,
@@ -11,7 +12,7 @@ import type {
   StoryJingweiSectionRecord,
 } from "../types.js";
 import { isJingweiReadCategory } from "./category-map.js";
-import { getEntrySummaryMd, toJingweiReadableItem } from "./entry-summary.js";
+import { getEntryL0, getEntrySummaryMd, toJingweiReadableItem } from "./entry-summary.js";
 import { toFtsQuery, verifyMatch } from "../search/grams.js";
 import { ensureBookFtsFresh, searchFtsCandidates } from "../search/fts-index.js";
 
@@ -23,6 +24,7 @@ export interface SearchJingweiInput {
   readonly chapterNumber?: number;
   readonly tokenBudget?: number;
   readonly limit?: number;
+  readonly offset?: number;
   readonly storage?: StorageDatabase;
   readonly detailLevel?: "summary" | "normal" | "full" | "brief";
   /**
@@ -115,14 +117,18 @@ export async function searchJingwei(input: SearchJingweiInput): Promise<JingweiS
 
   const currentChapter = input.chapterNumber ?? book.currentChapter;
   const limit = Math.max(1, input.limit ?? 20);
+  const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset > 0
+    ? Math.trunc(input.offset)
+    : 0;
+  const candidateWindow = Math.max(limit * 20, (offset + limit) * 4);
 
   // 1) 索引自愈（兜住绕过 repo 的直写）
   ensureBookFtsFresh(storage, input.bookId);
 
   const fts = toFtsQuery(query);
 
-  // 2) FTS 候选（标题/别名命中优先，窗口放宽到 limit×20）
-  const candidates = searchFtsCandidates(storage, input.bookId, fts.expr, limit * 20, true, input.includeUnconfirmed);
+  // 2) FTS 候选（标题/别名命中优先，窗口覆盖 offset+limit）
+  const candidates = searchFtsCandidates(storage, input.bookId, fts.expr, candidateWindow, true, input.includeUnconfirmed);
 
   // 3) 按 ID 批量取行（保持 AI 可见性边界；避免逐条查询）
   const repo = createStoryJingweiEntryRepository(storage);
@@ -170,9 +176,9 @@ export async function searchJingwei(input: SearchJingweiInput): Promise<JingweiS
   let effectiveRanked =
     ranked.length > 0
       ? ranked
-      : await fallbackLikeSearch(input, storage, currentChapter, categoryFilter, sectionById, repo, limit * 4, query);
+      : await fallbackLikeSearch(input, storage, currentChapter, categoryFilter, sectionById, repo, Math.max(limit * 4, offset + limit), query);
   if (input.includeUnconfirmed && ranked.length > 0) {
-    const extra = await fallbackLikeSearch(input, storage, currentChapter, categoryFilter, sectionById, repo, limit * 4, query);
+    const extra = await fallbackLikeSearch(input, storage, currentChapter, categoryFilter, sectionById, repo, Math.max(limit * 4, offset + limit), query);
     const seen = new Set(effectiveRanked.map((item) => item.item.id));
     for (const item of extra) {
       if (!seen.has(item.item.id)) effectiveRanked.push(item);
@@ -182,24 +188,51 @@ export async function searchJingwei(input: SearchJingweiInput): Promise<JingweiS
   const sorted = effectiveRanked.sort(
     (a, b) => b.score - a.score || b.item.priority - a.item.priority || b.item.updatedAtMs - a.item.updatedAtMs || a.item.title.localeCompare(b.item.title),
   );
-  const limited = sorted.slice(0, limit).map((ranked) => ({ ...ranked.item, matchReason: ranked.matchReason }));
+  const sliced = sorted.slice(offset, offset + limit).map((ranked) => ({ ...ranked.item, matchReason: ranked.matchReason }));
   const budgeted = input.tokenBudget !== undefined
-    ? applySearchTokenBudget(limited, input.tokenBudget)
+    ? applySearchTokenBudget(sliced, input.tokenBudget)
     : {
-        items: limited,
-        estimatedTokens: limited.reduce((sum, item) => sum + item.estimatedTokens, 0),
+        items: sliced,
+        estimatedTokens: sliced.reduce((sum, item) => sum + item.estimatedTokens, 0),
         droppedEntryIds: [] as string[],
       };
+  const droppedIdSet = new Set(budgeted.droppedEntryIds);
+  const omittedEntries: JingweiOmittedEntryIndex[] = sliced
+    .filter((item) => droppedIdSet.has(item.id) || droppedIdSet.has(item.entryId))
+    .map((item) => {
+      const raw = entryById.get(item.entryId);
+      return {
+        entryId: item.entryId,
+        title: item.title,
+        category: item.category,
+        snippet: raw ? getEntryL0(raw) : item.summaryMd.slice(0, 60),
+      };
+    });
+  const hasMore = offset + sliced.length < sorted.length;
+  const nextOffset = hasMore ? offset + sliced.length : null;
+  const hintParts: string[] = [];
+  if (omittedEntries.length > 0) {
+    hintParts.push('部分搜索结果因 tokenBudget 未展开（见 omittedEntries），可调用 jingwei.read(scope="entry", entryId="...") 读取完整正文。');
+  }
+  if (hasMore && nextOffset !== null) {
+    hintParts.push(`共匹配 ${sorted.length} 条，传 offset=${nextOffset} 可继续翻页。`);
+  }
 
   return {
     ok: true,
     bookId: input.bookId,
     query: input.query,
     items: budgeted.items,
+    offset,
+    limit,
     totalAvailable: sorted.length,
     returnedCount: budgeted.items.length,
+    hasMore,
+    nextOffset,
     estimatedTokens: budgeted.estimatedTokens,
     droppedEntryIds: budgeted.droppedEntryIds,
+    omittedEntries,
+    ...(hintParts.length > 0 ? { nextStepHint: hintParts.join(" ") } : {}),
   };
 }
 

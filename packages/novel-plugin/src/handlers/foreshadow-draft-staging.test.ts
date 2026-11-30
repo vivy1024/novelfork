@@ -70,7 +70,7 @@ function foreshadowRows(storage: StorageDatabase): DraftRow[] {
 }
 
 describe("章后结算的新伏笔草稿", () => {
-  it("经纬里没有对应条目时写一条待审草稿，带来源章节与正文证据", async () => {
+  it("经纬里没有对应条目时直接写入已生效伏笔条目，带来源章节与正文证据", async () => {
     const storage = await createStorage();
     try {
       const result = await settlePlanted(storage);
@@ -79,17 +79,16 @@ describe("章后结算的新伏笔草稿", () => {
       const rows = foreshadowRows(storage);
       expect(rows).toHaveLength(1);
       const draft = rows[0]!;
-      expect(draft).toMatchObject({ title: "小瓶", status: "needs-review", layer: "dynamic", participatesInAi: 0 });
+      expect(draft).toMatchObject({ title: "小瓶", status: "confirmed", layer: "dynamic", participatesInAi: 1 });
       expect(JSON.parse(draft.fieldsJson)).toMatchObject({ status: "已埋设", plantedChapter: 3 });
       expect(JSON.parse(draft.sourceRefsJson)).toEqual([{ chapterNumber: 3, excerpt: plantedContent }]);
-      expect(result.warnings.join("\n")).toContain("待确认的伏笔草稿");
 
-      // 事件挂上草稿条目；作者确认前草稿不进伏笔阶段派生
+      // 事件挂上新建条目，并立即进入伏笔阶段派生
       const event = storage.sqlite.prepare<{ subjectEntryId: string | null }>(
         "SELECT subject_entry_id AS subjectEntryId FROM narrative_event WHERE event_type = 'hook_planted' LIMIT 1",
       ).get();
       expect(event?.subjectEntryId).toBe(draft.id);
-      expect(loadForeshadowStates(storage, "book-1")).toEqual([]);
+      expect(loadForeshadowStates(storage, "book-1").some((item) => item.entryId === draft.id)).toBe(true);
     } finally {
       storage.close();
     }
@@ -126,7 +125,7 @@ describe("章后结算的新伏笔草稿", () => {
 
       await settlePlanted(storage, "墨大夫的药方", "墨大夫留下一张药方。");
       const draft = foreshadowRows(storage).find((row) => row.title === "墨大夫的药方");
-      expect(draft?.status).toBe("needs-review");
+      expect(draft?.status).toBe("confirmed");
       softDeleteLedgerEntry(storage, "book-1", draft!.id);
       await settlePlanted(storage, "墨大夫的药方", "墨大夫又翻出那张药方。");
       expect(foreshadowRows(storage).filter((row) => row.title === "墨大夫的药方")).toHaveLength(1);

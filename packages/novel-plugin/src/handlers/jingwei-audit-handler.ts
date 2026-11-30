@@ -1,4 +1,5 @@
 import { getStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
+import { disclosureAtChapter, parseVisibilityRule } from "../engine/jingwei/context/visibility-filter.js";
 
 export interface JingweiAuditInput {
   readonly bookId: string;
@@ -43,27 +44,23 @@ interface JingweiAuditRow {
   readonly section_participates_in_ai: number;
 }
 
-function parseVisibilityRule(value: string | null): { visibleAfterChapter?: number; visibleUntilChapter?: number } {
-  if (!value) return {};
-  try {
-    const parsed = JSON.parse(value) as { visibleAfterChapter?: unknown; visibleUntilChapter?: unknown };
-    return {
-      visibleAfterChapter: typeof parsed.visibleAfterChapter === "number" ? parsed.visibleAfterChapter : undefined,
-      visibleUntilChapter: typeof parsed.visibleUntilChapter === "number" ? parsed.visibleUntilChapter : undefined,
-    };
-  } catch {
-    return {};
-  }
-}
-
 function isVisibleAtChapter(row: JingweiAuditRow, chapterNumber: number | undefined): string | null {
   if (chapterNumber === undefined) return null;
   const rule = parseVisibilityRule(row.visibility_rule_json);
-  if (rule.visibleAfterChapter !== undefined && chapterNumber < rule.visibleAfterChapter) {
-    return `visibleAfterChapter=${rule.visibleAfterChapter}`;
+  const disclosure = disclosureAtChapter({ visibilityRule: rule }, chapterNumber);
+  if (disclosure.retired && disclosure.visibleUntilChapter !== undefined) {
+    return `visibleUntilChapter=${disclosure.visibleUntilChapter}`;
   }
-  if (rule.visibleUntilChapter !== undefined && chapterNumber > rule.visibleUntilChapter) {
-    return `visibleUntilChapter=${rule.visibleUntilChapter}`;
+  if (disclosure.state === "hidden") {
+    if (disclosure.visibleAfterChapter !== undefined) {
+      return `visibleAfterChapter=${disclosure.visibleAfterChapter}`;
+    }
+    if (disclosure.rumoredFromChapter !== undefined) {
+      return `rumoredFromChapter=${disclosure.rumoredFromChapter}`;
+    }
+  }
+  if (disclosure.state === "rumored" && disclosure.rumoredFromChapter !== undefined) {
+    return `rumoredFromChapter=${disclosure.rumoredFromChapter}（传闻期，仅注入标题与一句话摘要）`;
   }
   return null;
 }

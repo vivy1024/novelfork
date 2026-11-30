@@ -410,10 +410,13 @@ describe("lore-memory-boundary handlers", () => {
     if (!result.ok) return;
     expect((result.data.facts as Array<{ id: string }>).map((item) => item.id)).toEqual(["late-relationship-fact"]);
     expect((result.data.events as Array<{ id: string }>).map((item) => item.id)).toEqual(["late-relationship-event"]);
-    expect(result.data.pagination).toEqual({
+    expect(result.data.pagination).toEqual(expect.objectContaining({
       facts: expect.objectContaining({ total: 1, returned: 1, truncated: false }),
       events: expect.objectContaining({ total: 1, truncated: false }),
-    });
+      cooccurrenceEdges: expect.objectContaining({ total: expect.any(Number) }),
+      causal: expect.objectContaining({ total: expect.any(Number) }),
+      foreshadows: expect.objectContaining({ total: expect.any(Number) }),
+    }));
   });
 
   it("reports graph pagination and supports an explicit full scan", async () => {
@@ -442,20 +445,54 @@ describe("lore-memory-boundary handlers", () => {
     if (!paged.ok) return;
     expect((paged.data.facts as unknown[]).length).toBe(200);
     expect((paged.data.events as unknown[]).length).toBe(200);
-    expect(paged.data.pagination).toEqual({
-      facts: expect.objectContaining({ total: 205, offset: 0, limit: 200, truncated: true }),
-      events: expect.objectContaining({ total: 205, offset: 0, limit: 200, truncated: true }),
-    });
+    expect((paged.data.causal as unknown[]).length).toBe(80);
+    expect(paged.data.pagination).toEqual(expect.objectContaining({
+      facts: expect.objectContaining({ total: 205, offset: 0, limit: 200, truncated: true, hasMore: true }),
+      events: expect.objectContaining({ total: 205, offset: 0, limit: 200, truncated: true, hasMore: true }),
+      causal: expect.objectContaining({ total: 205, offset: 0, limit: 80, truncated: true, hasMore: true }),
+    }));
 
     const full = await handleMemoryGraph({ bookId: "book-1", view: "relationship", focusEntity: "韩立", limit: 0 });
     expect(full.ok).toBe(true);
     if (!full.ok) return;
     expect((full.data.facts as unknown[]).length).toBe(205);
     expect((full.data.events as unknown[]).length).toBe(205);
-    expect(full.data.pagination).toEqual({
-      facts: expect.objectContaining({ total: 205, offset: 0, limit: null, truncated: false }),
-      events: expect.objectContaining({ total: 205, offset: 0, limit: null, truncated: false }),
-    });
+    expect((full.data.causal as unknown[]).length).toBe(205);
+    expect(full.data.pagination).toEqual(expect.objectContaining({
+      facts: expect.objectContaining({ total: 205, offset: 0, limit: null, truncated: false, hasMore: false }),
+      events: expect.objectContaining({ total: 205, offset: 0, limit: null, truncated: false, hasMore: false }),
+      causal: expect.objectContaining({ total: 205, offset: 0, limit: null, truncated: false, hasMore: false }),
+    }));
+  });
+
+  it("memory.events list 返回真实 total 与 offset 分页", async () => {
+    const { handleMemoryEvents } = await import("./lore-memory-boundary-handlers.js");
+    for (let index = 0; index < 5; index += 1) {
+      insertNarrativeEvent(activeStorage!, event({
+        id: `pending-page-${index}`,
+        subject: "韩立",
+        predicate: "状态",
+        object: `阶段-${index}`,
+        chapterNumber: index + 1,
+      }));
+    }
+
+    const page1 = await handleMemoryEvents({ bookId: "book-1", action: "list", limit: 2, offset: 0 });
+    expect(page1.ok).toBe(true);
+    if (!page1.ok) return;
+    expect(page1.summary).toContain("共有 5 个");
+    expect(page1.data.total).toBe(5);
+    expect(page1.data.returned).toBe(2);
+    expect(page1.data.hasMore).toBe(true);
+    expect(page1.data.nextOffset).toBe(2);
+
+    const page3 = await handleMemoryEvents({ bookId: "book-1", action: "list", limit: 2, offset: 4 });
+    expect(page3.ok).toBe(true);
+    if (!page3.ok) return;
+    expect(page3.data.total).toBe(5);
+    expect(page3.data.returned).toBe(1);
+    expect(page3.data.hasMore).toBe(false);
+    expect(page3.data.nextOffset).toBeNull();
   });
 
   it("does not reject pending events from another book", async () => {

@@ -122,4 +122,51 @@ describe("面向模型的文本门禁", () => {
     expect(writeChapter).not.toContain("memory_settle_chapter");
     expect(writeChapter).not.toContain("memory_settle_range");
   });
+
+  it("不引用已下线或不存在的工具名（chapter.read / workflow_get_current_step）", () => {
+    const deprecatedToolNames = [
+      /\bchapter\.read\b/u,
+      /\bchapter_read\b/u,
+      /\bworkflow_get_current_step\b/u,
+    ];
+    const allTexts: Array<[string, string]> = [
+      ...modelFacingTexts(),
+      ...BUNDLED_WRITING_SKILLS.map((skill): [string, string] => [`skill:${skill.slug}`, skill.content]),
+    ];
+    const hits = allTexts.flatMap(([where, text]) => (
+      deprecatedToolNames
+        .filter((pattern) => pattern.test(text))
+        .map((pattern) => `${where}: ${text.match(pattern)?.[0]}`)
+    ));
+    expect(hits).toEqual([]);
+  });
+
+  it("分页与全量回读契约：jingwei.read / memory.graph / memory.events / workflow.step 的 schema 参数与指引一致", () => {
+    const jingweiProps = NOVEL_TOOL_SCHEMAS["jingwei.read"]?.properties ?? {};
+    expect((jingweiProps.scope as { enum?: string[] })?.enum).toEqual(
+      expect.arrayContaining(["brief", "category", "search", "entry", "history"]),
+    );
+    expect(jingweiProps).toHaveProperty("entryId");
+    expect(jingweiProps).toHaveProperty("entryIds");
+    expect(jingweiProps).toHaveProperty("offset");
+
+    const graphProps = NOVEL_TOOL_SCHEMAS["memory.graph"]?.properties ?? {};
+    expect(graphProps).toHaveProperty("limit");
+    expect(graphProps).toHaveProperty("offset");
+
+    const eventsProps = NOVEL_TOOL_SCHEMAS["memory.events"]?.properties ?? {};
+    expect((eventsProps.action as { enum?: string[] })?.enum).toEqual(
+      expect.arrayContaining(["list", "undo_fact"]),
+    );
+    expect(eventsProps).toHaveProperty("offset");
+    expect(eventsProps).toHaveProperty("factId");
+
+    const workflowStepProps = NOVEL_TOOL_SCHEMAS["workflow.step"]?.properties ?? {};
+    expect((workflowStepProps.action as { enum?: string[] })?.enum).toEqual(
+      expect.arrayContaining(["list_runs", "inspect_run", "read_artifact"]),
+    );
+    expect(workflowStepProps).toHaveProperty("runId");
+    expect(workflowStepProps).toHaveProperty("offset");
+    expect(workflowStepProps).toHaveProperty("limit");
+  });
 });

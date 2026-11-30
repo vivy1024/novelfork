@@ -48,7 +48,7 @@ const sceneSpec = {
 };
 
 describe("原文证据通道", () => {
-  it("写第 300 章：从第 47 章正文里找回青铜罗盘，标为原文证据并带 chapter.read 偏移", async () => {
+  it("写第 300 章：从第 47 章正文里找回青铜罗盘，标为原文证据并带原生 Read 路径与行号", async () => {
     const { storage, bookRoot } = await longBookWithProse();
     const result = await createProseEvidenceChannel().run({
       storage, bookId: LONG_BOOK_ID, bookRoot, currentChapter: 300, sceneSpec, entities: ["主角", "青铜罗盘"],
@@ -59,7 +59,8 @@ describe("原文证据通道", () => {
     expect(card.title).toBe("原文证据·第47章");
     expect(card.validFromChapter).toBe(47);
     expect(card.content).toContain("【青铜罗盘】");
-    expect(card.content).toMatch(/chapter\.read offset=\d+ limit=\d+/u);
+    expect(card.content).toMatch(/Read file_path="chapters\/[^"]+" offset=\d+ limit=\d+/u);
+    expect(card.content).not.toContain("chapter.read");
     // 主角名几乎每章都有，不能单独构成证据
     expect(result.cards.every((item) => item.entities.some((entity) => entity !== "主角"))).toBe(true);
     // 预算：最多 3 段、合计不超过 1200 字

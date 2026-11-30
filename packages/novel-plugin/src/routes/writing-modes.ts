@@ -36,7 +36,7 @@ import {
 } from "../engine/writing-layers/style-vault.js";
 import { STYLE_SCENE_TYPES } from "../engine/writing-layers/style-preset.js";
 import {
-  loadStylePreset, readStyleFingerprint, saveStylePreset, StylePresetError, updateStyleFingerprint,
+  listStylePresetHistory, loadStylePreset, readStyleFingerprint, restoreStylePresetFromHistory, saveStylePreset, StylePresetError, updateStyleFingerprint,
 } from "../engine/writing-layers/style-preset-store.js";
 import {
   adoptStyleMemories,
@@ -137,6 +137,18 @@ export function createWritingModesRouter(ctx: RouterContext): Hono {
       return c.json({ error: "保存文风预设必须携带读取时的 expectedRevision。" }, 400);
     }
     return c.json(await saveStylePreset(ctx.state.bookDir(c.req.param("bookId")), body.preset, body.expectedRevision));
+  });
+  app.get("/api/books/:bookId/style/preset/history", async (c) => {
+    const history = await listStylePresetHistory(ctx.state.bookDir(c.req.param("bookId")));
+    return c.json({ ok: true, history });
+  });
+  app.post("/api/books/:bookId/style/preset/restore", async (c) => {
+    const body = await c.req.json().catch(() => null) as { historyId?: unknown } | null;
+    if (!body || typeof body.historyId !== "string" || !body.historyId.trim()) {
+      return c.json({ error: "恢复文风预设必须提供 historyId。" }, 400);
+    }
+    const restored = await restoreStylePresetFromHistory(ctx.state.bookDir(c.req.param("bookId")), body.historyId);
+    return c.json({ ok: true, ...restored });
   });
 
   // 文风金库：AI 原稿与当前正文逐句比对得出人工占比；只读，不写正文也不写预设。

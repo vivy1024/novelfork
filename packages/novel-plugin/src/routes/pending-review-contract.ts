@@ -59,10 +59,26 @@ export interface PendingReviewWarning {
   readonly message: string;
 }
 
+export interface RecentAppliedChange {
+  readonly id: string;
+  readonly kind: "fact" | "jingwei";
+  readonly title: string;
+  readonly detail: string;
+  readonly chapterNumber?: number;
+  readonly updatedAt: string;
+  readonly factId?: string;
+  readonly entryId?: string;
+  readonly revisionId?: string;
+}
+
 export interface PendingReviewSummary {
   readonly bookId: string;
   readonly total: number;
+  /** 仅真正撞到作者手改保护的冲突条数（用于决定是否亮起冲突提醒条）。 */
+  readonly conflictCount?: number;
   readonly groups: readonly PendingReviewGroup[];
+  /** 最近 AI 已自动生效的改动（每条支持一键撤销或回滚）。 */
+  readonly recentApplied?: readonly RecentAppliedChange[];
   /** 口径与空结果说明：全部待确认项为何是这些、为空时各入口在哪。 */
   readonly explanation: string;
   readonly warnings: readonly PendingReviewWarning[];

@@ -1,7 +1,11 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import type { DiagnosticExplanation } from "../../handlers/diagnostic-explanation.js";
+import { explainDisclosureLeak } from "../disclosure/disclosure-state.js";
+import { disclosureAtChapter } from "../jingwei/context/visibility-filter.js";
+import type { StoryJingweiEntryRecord } from "../jingwei/types.js";
 import { createStoryJingweiEntryRepository } from "../jingwei/repositories/entry-repo.js";
+import { stripParentheticalSuffix } from "./entity-dictionary.js";
 import { queryCurrentNarrativeLedger } from "./ledger.js";
 import {
   ignoreKeyString,
@@ -13,6 +17,14 @@ import {
   type SceneCheckFinding,
 } from "./scene-check.js";
 import { readStoryTimeline, type StoryTimeConflict, type StoryTimeConflictKind } from "./story-time.js";
+import {
+  detectNumericLedgerFindings,
+  type NumericLedgerFinding,
+  type NumericLedgerFindingKind,
+} from "./numeric-ledger-check.js";
+import { loadWorldMap } from "../world-map/store.js";
+import { resolveWorldProjection } from "../world-map/world-projection.js";
+import type { SpatialContinuityIssue } from "../world-map/spatial-query.js";
 
 /**
  * 经纬 × 叙事记忆 一致性检测（纰漏检测 v1）。
@@ -25,7 +37,20 @@ import { readStoryTimeline, type StoryTimeConflict, type StoryTimeConflictKind }
  * try/catch 兜底，旧表结构下静默降级为「无检测结果」，不阻断软提醒。
  */
 
-export type ConsistencyFindingKind = "realm-drift" | "orphan-location" | typeof SCENE_DEAD_ACTS | typeof SCENE_LOCATION_JUMP | StoryTimeConflictKind;
+export type SpatialConsistencyFindingKind =
+  | "spatial-unreachable"
+  | "spatial-impossible-speed"
+  | "spatial-hostile-entry";
+
+export type ConsistencyFindingKind =
+  | "realm-drift"
+  | "orphan-location"
+  | "disclosure-leak"
+  | SpatialConsistencyFindingKind
+  | NumericLedgerFindingKind
+  | typeof SCENE_DEAD_ACTS
+  | typeof SCENE_LOCATION_JUMP
+  | StoryTimeConflictKind;
 
 export interface ConsistencyFinding {
   readonly kind: ConsistencyFindingKind;
@@ -51,6 +76,8 @@ export interface ConsistencyFinding {
   readonly evidenceText?: string;
   /** 地点跳变：本章的地点（蓝图场景的地点，或没有场景时本章首个「所在」）。 */
   readonly sceneLocation?: string;
+  /** 空间连续性证据是否完备（用于章后 H8 硬门：路径不可达，或超速且两章均有显式故事时间）。 */
+  readonly evidenceComplete?: boolean;
   /**
    * 作者「忽略此条」用的裁决键（检测类型 + 实体 id + 章号 + 记忆事实 id）。
    * 前端原样回传，不自己拼。
@@ -71,6 +98,8 @@ export interface ConsistencyCheckInput {
   readonly sceneChapters?: readonly number[];
   /** 场景校验读正文（证据核对与人物首句）；缺省时地点跳变不报。 */
   readonly loadChapterText?: (chapterNumber: number) => Promise<string | undefined> | string | undefined;
+  /** 可信书籍目录（存在时启用世界地图空间连续性检测）。 */
+  readonly bookRoot?: string;
 }
 
 export interface ConsistencyCheckResult {
@@ -204,6 +233,164 @@ export async function detectOrphanLocation(storage: StorageDatabase, input: Cons
   return findings;
 }
 
+function extractEvidenceSnippet(content: string, hitIndex: number, hitLength: number): string {
+  const start = Math.max(0, hitIndex - 24);
+  const end = Math.min(content.length, hitIndex + hitLength + 36);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < content.length ? "…" : "";
+  return `${prefix}${content.slice(start, end).replace(/\s+/gu, " ").trim()}${suffix}`;
+}
+
+function collectChapterNumbersForDisclosureScan(storage: StorageDatabase, input: ConsistencyCheckInput): number[] {
+  if (input.sceneChapters && input.sceneChapters.length > 0) {
+    return [...new Set(input.sceneChapters.filter((ch) => Number.isInteger(ch) && ch >= 1))].sort((a, b) => a - b);
+  }
+  const chapters = new Set<number>();
+  try {
+    const rows = storage.sqlite.prepare<{ chapter_number: number }>(`
+      SELECT DISTINCT chapter_number FROM narrative_event WHERE book_id = ? AND chapter_number >= 1
+      UNION
+      SELECT DISTINCT source_chapter AS chapter_number FROM narrative_fact WHERE book_id = ? AND source_chapter >= 1
+    `).all(input.bookId, input.bookId);
+    for (const row of rows) {
+      if (typeof row.chapter_number === "number" && Number.isInteger(row.chapter_number) && row.chapter_number >= 1) {
+        if (input.asOfChapter === undefined || row.chapter_number <= input.asOfChapter) {
+          chapters.add(row.chapter_number);
+        }
+      }
+    }
+  } catch {
+    // 无事件/事实表时兜底用 asOfChapter
+  }
+  if (chapters.size === 0 && input.asOfChapter !== undefined && input.asOfChapter >= 1) {
+    chapters.add(Math.trunc(input.asOfChapter));
+  }
+  return [...chapters].sort((a, b) => a - b);
+}
+
+/**
+ * 确定性未披露设定越界扫描（disclosure-leak）：
+ * 仅扫描作者显式设了可见窗口且在对应章处于 hidden 态的经纬条目，按标题（去括号）与长度 ≥ 2 的别名做字面匹配。
+ * 传闻期（rumored）与已揭示（revealed）均不报；无 loadChapterText 时直接跳过。
+ */
+export async function detectDisclosureLeaks(
+  storage: StorageDatabase,
+  input: {
+    readonly bookId: string;
+    readonly chapters: readonly number[];
+    readonly loadChapterText?: (chapterNumber: number) => Promise<string | undefined> | string | undefined;
+    readonly bookRoot?: string;
+  },
+): Promise<Omit<ConsistencyFinding, "ignoreKey">[]> {
+  if (!input.loadChapterText || input.chapters.length === 0) return [];
+  let entries: StoryJingweiEntryRecord[] = [];
+  try {
+    entries = (await createStoryJingweiEntryRepository(storage).listByBook(input.bookId))
+      .filter((entry) => entry.lifecycle === "active" && entry.status === "confirmed");
+  } catch {
+    entries = [];
+  }
+  let mapLocationsWithOverride: Array<{
+    readonly id: string;
+    readonly name: string;
+    readonly rumoredFromChapter?: number;
+    readonly revealedFromChapter?: number;
+  }> = [];
+  if (input.bookRoot?.trim()) {
+    try {
+      const loaded = await loadWorldMap(input.bookRoot);
+      mapLocationsWithOverride = loaded.map.locations
+        .filter((loc) => !loc.jingweiEntryId && loc.disclosure !== undefined)
+        .map((loc) => ({
+          id: loc.id,
+          name: loc.name,
+          ...(loc.disclosure!.rumoredFromChapter !== undefined ? { rumoredFromChapter: loc.disclosure!.rumoredFromChapter } : {}),
+          ...(loc.disclosure!.revealedFromChapter !== undefined ? { revealedFromChapter: loc.disclosure!.revealedFromChapter } : {}),
+        }));
+    } catch {
+      mapLocationsWithOverride = [];
+    }
+  }
+  if (entries.length === 0 && mapLocationsWithOverride.length === 0) return [];
+
+  const findings: Omit<ConsistencyFinding, "ignoreKey">[] = [];
+  for (const chapter of input.chapters) {
+    if (!Number.isInteger(chapter) || chapter < 1) continue;
+    const hiddenEntries = entries.filter((entry) => {
+      const res = disclosureAtChapter(entry, chapter);
+      return res.source === "override" && !res.retired && res.state === "hidden";
+    });
+    const hiddenMapLocs = mapLocationsWithOverride.filter((loc) => {
+      const res = disclosureAtChapter({
+        visibilityRule: {
+          type: "tracked",
+          ...(loc.rumoredFromChapter !== undefined ? { rumoredFromChapter: loc.rumoredFromChapter } : {}),
+          ...(loc.revealedFromChapter !== undefined ? { visibleAfterChapter: loc.revealedFromChapter } : {}),
+        },
+      }, chapter);
+      return res.source === "override" && !res.retired && res.state === "hidden";
+    });
+    if (hiddenEntries.length === 0 && hiddenMapLocs.length === 0) continue;
+    const content = await input.loadChapterText(chapter);
+    if (!content || !content.trim()) continue;
+
+    for (const entry of hiddenEntries) {
+      const disclosure = disclosureAtChapter(entry, chapter);
+      const baseTitle = (stripParentheticalSuffix(entry.title) || entry.title).trim();
+      const candidates = [...new Set([baseTitle, ...entry.aliases.map((a) => a.trim())])]
+        .filter((term) => term.length >= 2);
+      for (const term of candidates) {
+        const hitIndex = content.indexOf(term);
+        if (hitIndex === -1) continue;
+        findings.push({
+          kind: "disclosure-leak",
+          severity: "warning",
+          title: `未披露设定提前出现：${entry.title}`,
+          detail: `第 ${chapter} 章正文命中了作者设为隐藏状态的设定「${entry.title}」（命中「${term}」）。`,
+          entity: entry.title,
+          jingweiEntryId: entry.id,
+          entityId: entry.id,
+          chapterNumber: chapter,
+          evidenceText: extractEvidenceSnippet(content, hitIndex, term.length),
+          explanation: explainDisclosureLeak({
+            title: entry.title,
+            chapter,
+            ...(disclosure.visibleAfterChapter !== undefined ? { visibleAfterChapter: disclosure.visibleAfterChapter } : {}),
+            ...(disclosure.rumoredFromChapter !== undefined ? { rumoredFromChapter: disclosure.rumoredFromChapter } : {}),
+            hitText: term,
+          }),
+        });
+        break;
+      }
+    }
+
+    for (const loc of hiddenMapLocs) {
+      const term = loc.name.trim();
+      if (term.length < 2) continue;
+      const hitIndex = content.indexOf(term);
+      if (hitIndex === -1) continue;
+      findings.push({
+        kind: "disclosure-leak",
+        severity: "warning",
+        title: `未披露地图地点提前出现：${loc.name}`,
+        detail: `第 ${chapter} 章正文命中了地图中设为隐藏状态的地点「${loc.name}」。`,
+        entity: loc.name,
+        entityId: `maploc:${loc.id}`,
+        chapterNumber: chapter,
+        evidenceText: extractEvidenceSnippet(content, hitIndex, term.length),
+        explanation: explainDisclosureLeak({
+          title: loc.name,
+          chapter,
+          ...(loc.revealedFromChapter !== undefined ? { visibleAfterChapter: loc.revealedFromChapter } : {}),
+          ...(loc.rumoredFromChapter !== undefined ? { rumoredFromChapter: loc.rumoredFromChapter } : {}),
+          hitText: term,
+        }),
+      });
+    }
+  }
+  return findings;
+}
+
 /** 忽略键：检测类型 + 实体 id + 章号 + 记忆事实 id。旧检测器没有实体 id 时退回经纬条目 / 名字。 */
 export function consistencyIgnoreKeyOf(finding: Omit<ConsistencyFinding, "ignoreKey">): ConsistencyIgnoreKey {
   return {
@@ -230,6 +417,97 @@ function fromSceneFinding(finding: SceneCheckFinding): Omit<ConsistencyFinding, 
     memoryPredicate: finding.memoryPredicate,
     memoryValue: finding.memoryValue,
     ...(finding.sceneLocation ? { sceneLocation: finding.sceneLocation } : {}),
+    explanation: finding.explanation,
+  };
+}
+
+function mapSpatialIssueKind(kind: SpatialContinuityIssue["kind"]): SpatialConsistencyFindingKind {
+  switch (kind) {
+    case "unreachable-travel":
+      return "spatial-unreachable";
+    case "impossible-travel-speed":
+      return "spatial-impossible-speed";
+    case "hostile-territory-entry":
+      return "spatial-hostile-entry";
+  }
+}
+
+export function explainSpatialIssue(issue: SpatialContinuityIssue): DiagnosticExplanation {
+  if (issue.kind === "unreachable-travel") {
+    return {
+      whatHappened: `「${issue.characterName}」第 ${issue.fromChapter} 章在「${issue.fromLocationName}」，第 ${issue.toChapter} 章出现在「${issue.toLocationName}」，但两地之间在世界地图上没有可通行路线。${issue.detail}`,
+      whyItMatters: "角色跨过了地图上被封锁或完全断开的地理阻隔，读者会感到明显的空间穿帮。",
+      suggestedAction: "在正文补足借道/传送/突破封锁的交代，或在世界地图中补全两地间的通行路线；若属于特殊剧情可点「忽略此条」。",
+    };
+  }
+  if (issue.kind === "impossible-travel-speed") {
+    const hoursInfo = issue.shortestPathHours !== undefined
+      ? `（地图最短通行约需 ${issue.shortestPathHours} 小时${issue.storyDeltaHours !== undefined ? `，剧情间隔仅约 ${issue.storyDeltaHours} 小时` : ""}）`
+      : "";
+    return {
+      whatHappened: `「${issue.characterName}」从第 ${issue.fromChapter} 章的「${issue.fromLocationName}」抵达第 ${issue.toChapter} 章的「${issue.toLocationName}」耗时不足${hoursInfo}：${issue.detail}`,
+      whyItMatters: "行程时间与地图里程不匹配，会形成「跨章瞬移」观感，破坏世界尺度感。",
+      suggestedAction: `在正文拉长旅途时间过渡（建议至少预留 ${issue.suggestedMinHours ?? issue.shortestPathHours ?? "合理"} 小时）或交代高速交通/传送手段，或在地图里校正路段里程与速度。`,
+    };
+  }
+  return {
+    whatHappened: `「${issue.characterName}」在第 ${issue.toChapter} 章进入敌对势力控制区「${issue.toLocationName}」：${issue.detail}`,
+    whyItMatters: "角色踏入交战或敌对势力的领地却没有潜行/停战/乔装等前提交代，容易让势力格局显得儿戏。",
+    suggestedAction: "核对正文是否已交代潜入、伪装或势力关系缓和；若已有合理铺垫，可点「忽略此条」。",
+  };
+}
+
+/** 世界地图空间连续性体检 → ConsistencyFinding（只读，不修改地图）。 */
+export async function detectSpatialFindings(
+  storage: StorageDatabase,
+  input: ConsistencyCheckInput,
+): Promise<Omit<ConsistencyFinding, "ignoreKey">[]> {
+  if (!input.bookRoot?.trim()) return [];
+  const loaded = await loadWorldMap(input.bookRoot);
+  if (loaded.revision === null || loaded.map.locations.length === 0) return [];
+  const projection = await resolveWorldProjection({
+    map: loaded.map,
+    storage,
+    bookId: input.bookId,
+    ...(input.asOfChapter !== undefined ? { asOfChapter: input.asOfChapter } : {}),
+  });
+  const targetChapters = input.sceneChapters && input.sceneChapters.length > 0 ? new Set(input.sceneChapters) : null;
+  const findings: Omit<ConsistencyFinding, "ignoreKey">[] = [];
+  for (const issue of projection.continuity.issues) {
+    if (targetChapters && !targetChapters.has(issue.toChapter)) continue;
+    const mappedKind = mapSpatialIssueKind(issue.kind);
+    // 证据完备判定（H8 硬门前置）：unreachable-travel 始终完备；impossible-travel-speed 仅在有明确剧情时间差（storyDeltaHours）时完备。
+    const evidenceComplete = issue.kind === "unreachable-travel"
+      || (issue.kind === "impossible-travel-speed" && issue.storyDeltaHours !== undefined);
+    findings.push({
+      kind: mappedKind,
+      severity: issue.kind === "hostile-territory-entry" ? "info" : "warning",
+      title: `空间连续性异常：${issue.characterName}（${issue.fromLocationName} → ${issue.toLocationName}）`,
+      detail: issue.detail,
+      entity: issue.characterName,
+      entityId: `spatial:${issue.characterName}:${issue.fromLocationId}->${issue.toLocationId}`,
+      chapterNumber: issue.toChapter,
+      memoryChapter: issue.fromChapter,
+      sceneLocation: issue.toLocationName,
+      evidenceComplete,
+      explanation: explainSpatialIssue(issue),
+    });
+  }
+  return findings;
+}
+
+function fromNumericLedgerFinding(finding: NumericLedgerFinding): Omit<ConsistencyFinding, "ignoreKey"> {
+  return {
+    kind: finding.kind,
+    severity: finding.severity,
+    title: finding.title,
+    detail: finding.detail,
+    entity: finding.entity,
+    entityId: finding.entityId,
+    chapterNumber: finding.chapterNumber,
+    memoryPredicate: finding.memoryPredicate,
+    memoryValue: finding.memoryValue,
+    ...(finding.evidenceText ? { evidenceText: finding.evidenceText } : {}),
     explanation: finding.explanation,
   };
 }
@@ -283,6 +561,34 @@ export async function runConsistencyCheck(storage: StorageDatabase, input: Consi
     // 时间线读失败按「未检出」降级。
     timeFindings = [];
   }
+  let disclosureFindings: Omit<ConsistencyFinding, "ignoreKey">[];
+  try {
+    const scanChapters = collectChapterNumbersForDisclosureScan(storage, input);
+    disclosureFindings = await detectDisclosureLeaks(storage, {
+      bookId: input.bookId,
+      chapters: scanChapters,
+      loadChapterText: input.loadChapterText,
+      ...(input.bookRoot ? { bookRoot: input.bookRoot } : {}),
+    });
+  } catch {
+    disclosureFindings = [];
+  }
+  let spatialFindings: Omit<ConsistencyFinding, "ignoreKey">[];
+  try {
+    spatialFindings = await detectSpatialFindings(storage, input);
+  } catch {
+    spatialFindings = [];
+  }
+  let numericFindings: Omit<ConsistencyFinding, "ignoreKey">[];
+  try {
+    numericFindings = detectNumericLedgerFindings(storage, {
+      bookId: input.bookId,
+      ...(input.asOfChapter !== undefined ? { asOfChapter: input.asOfChapter } : {}),
+      ...(input.sceneChapters ? { chapters: input.sceneChapters } : {}),
+    }).map(fromNumericLedgerFinding);
+  } catch {
+    numericFindings = [];
+  }
   let ignoredKeys: Set<string>;
   try {
     ignoredKeys = new Set(listConsistencyIgnores(storage, input.bookId).map(ignoreKeyString));
@@ -291,7 +597,7 @@ export async function runConsistencyCheck(storage: StorageDatabase, input: Consi
   }
   const findings: ConsistencyFinding[] = [];
   const ignored: ConsistencyFinding[] = [];
-  for (const raw of [...jingweiFindings, ...sceneFindings, ...timeFindings]) {
+  for (const raw of [...jingweiFindings, ...sceneFindings, ...timeFindings, ...disclosureFindings, ...spatialFindings, ...numericFindings]) {
     const finding: ConsistencyFinding = { ...raw, ignoreKey: consistencyIgnoreKeyOf(raw) };
     (ignoredKeys.has(ignoreKeyString(finding.ignoreKey!)) ? ignored : findings).push(finding);
   }
@@ -327,11 +633,22 @@ export interface ChapterSceneCheckResult {
  * 只读、只提示；结果不落盘，作者在叙事体检面板里查看与处置。
  */
 export async function runChapterSceneCheck(storage: StorageDatabase, input: ChapterSceneCheckInput): Promise<ChapterSceneCheckResult> {
-  const raw = (await runSceneChecks(storage, {
+  const sceneRaw = (await runSceneChecks(storage, {
     bookId: input.bookId,
     chapters: [input.chapterNumber],
     loadChapterText: (chapter) => (chapter === input.chapterNumber ? input.content : undefined),
   })).map(fromSceneFinding);
+  let disclosureRaw: Omit<ConsistencyFinding, "ignoreKey">[] = [];
+  try {
+    disclosureRaw = await detectDisclosureLeaks(storage, {
+      bookId: input.bookId,
+      chapters: [input.chapterNumber],
+      loadChapterText: (chapter) => (chapter === input.chapterNumber ? input.content : undefined),
+    });
+  } catch {
+    disclosureRaw = [];
+  }
+  const raw = [...sceneRaw, ...disclosureRaw];
   const ignoredKeys = new Set(listConsistencyIgnores(storage, input.bookId).map(ignoreKeyString));
   const ignored = raw.filter((finding) => ignoredKeys.has(ignoreKeyString(consistencyIgnoreKeyOf(finding)))).length;
   const found = raw.length - ignored;
@@ -340,6 +657,6 @@ export async function runChapterSceneCheck(storage: StorageDatabase, input: Chap
     ignored,
     summary: found > 0
       ? `场景校验：发现 ${found} 处可能矛盾，详见叙事体检。`
-      : "场景校验：未发现死亡后行动或地点跳变。",
+      : "场景校验：未发现死亡后行动、地点跳变或未披露设定越界。",
   };
 }

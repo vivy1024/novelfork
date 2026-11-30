@@ -60,17 +60,14 @@ function defaultEventId(input: CreateNarrativeEventInput): string {
 
 export function classifyNarrativeEventRisk(input: NarrativeEventRiskInput): NarrativeEventRiskDecision {
   const confidence = clampConfidence(input.confidence);
-  if (input.layer === "canon" || input.eventType === "world_fact_introduced") {
-    return { riskLevel: "high", status: "pending" };
-  }
-  if (input.eventType === "relationship_changed") {
-    return { riskLevel: "high", status: "pending" };
-  }
   if (confidence < 0.6) {
     return { riskLevel: "medium", status: "pending" };
   }
+  if (input.layer === "canon" || input.eventType === "world_fact_introduced" || input.eventType === "relationship_changed") {
+    return { riskLevel: "high", status: "applied" };
+  }
   if (input.eventType === "hook_resolved" || input.eventType === "character_state_changed") {
-    return { riskLevel: "medium", status: confidence >= 0.75 ? "applied" : "pending" };
+    return { riskLevel: "medium", status: "applied" };
   }
   if (
     input.eventType === "location_changed"
@@ -81,7 +78,7 @@ export function classifyNarrativeEventRisk(input: NarrativeEventRiskInput): Narr
   ) {
     return { riskLevel: "low", status: "applied" };
   }
-  return { riskLevel: "medium", status: "pending" };
+  return { riskLevel: "medium", status: "applied" };
 }
 
 export function createNarrativeEvent(input: CreateNarrativeEventInput): NarrativeEvent {

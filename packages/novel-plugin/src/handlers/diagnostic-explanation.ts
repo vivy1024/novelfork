@@ -116,6 +116,12 @@ const PREFLIGHT_EXPLANATIONS: Record<string, ExplanationTemplate> = {
     whyItMatters: "那些章显示「审计通过」，但结论是对修改前的正文得出的，问题可能仍然存在。",
     suggestedAction: "对这些章重新做一次审计，再据新结论决定是否修订。",
   },
+  "spatial-continuity": {
+    kind: "advisory",
+    whatHappened: "世界地图的角色位置锚点之间存在空间连续性矛盾。",
+    whyItMatters: "角色在无法通行的时间里跨越两地、走进唯一通路被封锁的地点，或毫无交代地进入敌对势力腹地，读者会立刻出戏；带着矛盾继续写，后面的章节会把错误越滚越大。",
+    suggestedAction: "打开世界地图核对相关角色的位置锚点：要么在正文里补一段合理的行程交代（绕行、传送阵、被俘押送等），要么修正锚点或正文；核对完再决定本章怎么写。",
+  },
 };
 
 const FALLBACK: ExplanationTemplate = {

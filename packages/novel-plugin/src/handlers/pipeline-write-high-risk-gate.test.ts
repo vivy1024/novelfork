@@ -176,8 +176,8 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-describe("pipeline.write 高风险待确认门禁（T-13）", () => {
-  it("高风险待确认查询本身抛错时阻断写章（fail-closed），且确实走到了门禁分支", async () => {
+describe("pipeline.write 高风险待确认降级为软提醒（阶段 1 模块 B）", () => {
+  it("高风险待确认查询抛错时 fail-closed 阻断写章，返回明确错误", async () => {
     initStorage();
     gate.failQuery = true;
 
@@ -191,11 +191,9 @@ describe("pipeline.write 高风险待确认门禁（T-13）", () => {
     if (result.ok) return;
     expect(result.code).toBe("high-risk-pending");
     expect(result.error).toContain("simulated high-risk query failure");
-    expect(result.explanation ?? "").toContain("发生了什么");
-    expect(result.explanation ?? "").toContain("建议怎么做");
   });
 
-  it("高风险计数抛错时同样 fail-closed", async () => {
+  it("高风险计数抛错时同样 fail-closed 阻断写章", async () => {
     initStorage();
     gate.failCount = true;
 
@@ -209,15 +207,11 @@ describe("pipeline.write 高风险待确认门禁（T-13）", () => {
     if (result.ok) return;
     expect(result.code).toBe("high-risk-pending");
     expect(result.error).toContain("simulated high-risk count failure");
-    expect(result.explanation ?? "").toContain("发生了什么");
-    expect(result.explanation ?? "").toContain("为什么要看");
-    expect(result.explanation ?? "").toContain("建议怎么做");
   });
 
-  it("待确认事件超过 50 条时，阻断文案报真实总数并保留「第 N 章没有生成」", async () => {
+  it("待确认事件超过 50 条时，软提醒报真实总数且章节照常落盘", async () => {
     seedManyHighRiskPending(initStorage(), 55);
 
-    // 跳过写前预检，单测管线自己的门禁（写前预检那条路径另有 20 条预览上限）。
     const result = await executePipelineWrite(
       { bookId: "book-1", skipContextGate: true, sceneSpec, content: CHAPTER_TEXT },
       { root, bookRoot, logger: silentLogger, dispatchToolCall: settled },
@@ -225,12 +219,9 @@ describe("pipeline.write 高风险待确认门禁（T-13）", () => {
 
     expect(gate.calls).toBeGreaterThan(0);
     expect(gate.countCalls).toBeGreaterThan(0);
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.code).toBe("high-risk-pending");
-    expect(result.error).toContain("第2章没有生成");
-    expect(result.error).toContain("55 条");
-    expect(result.explanation ?? "").toContain("本书有 55 条");
+    if (!result.ok) throw new Error(`expected ok, got ${result.code}: ${result.error}`);
+    expect(result.ok).toBe(true);
+    expect(result.publishHint?.warnings.join("\n") ?? "").toContain("55 条");
   });
 
   it("正常情况下没有高风险待确认事件时放行，章节照常保存", async () => {
@@ -246,23 +237,7 @@ describe("pipeline.write 高风险待确认门禁（T-13）", () => {
     expect(result.ok).toBe(true);
   });
 
-  it("没有任何本书设置时，存在高风险待确认事件就停写；模型自己传 continueWithHighRiskPending 也不能放行", async () => {
-    seedHighRiskPending(initStorage());
-
-    // 跳过写前预检，直接验证管线自己的门禁：不看本书开关，也不读模型传入的继续参数。
-    const result = await executePipelineWrite(
-      { bookId: "book-1", skipContextGate: true, sceneSpec, content: CHAPTER_TEXT, continueWithHighRiskPending: true } as never,
-      { root, bookRoot, logger: silentLogger, dispatchToolCall: settled },
-    );
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.code).toBe("high-risk-pending");
-    expect(result.error).toContain("外人入山者死");
-    expectReleaseFlow(result.explanation);
-  });
-
-  it("走写前预检时同样拦下，返回码仍是 high-risk-pending（不混成「近章记忆未就绪」）", async () => {
+  it("存在高风险待确认事件时顺流写章并带出软提醒", async () => {
     seedHighRiskPending(initStorage());
 
     const result = await executePipelineWrite(
@@ -270,14 +245,12 @@ describe("pipeline.write 高风险待确认门禁（T-13）", () => {
       { root, bookRoot, logger: silentLogger, dispatchToolCall: settled },
     );
 
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.code).toBe("high-risk-pending");
-    expect(result.error).toContain("外人入山者死");
-    expectReleaseFlow(result.explanation);
+    if (!result.ok) throw new Error(`expected ok, got ${result.code}: ${result.error}`);
+    expect(result.ok).toBe(true);
+    expect(result.publishHint?.warnings.join("\n") ?? "").toContain("高风险待确认");
   });
 
-  it("旧书 book.json 残留 blockWriteOnHighRiskPending=false 时正常读取，照样停写", async () => {
+  it("旧书 book.json 残留 blockWriteOnHighRiskPending=false 时正常读取并顺流写章", async () => {
     await writeBookJson({ settlement: { blockWriteOnHighRiskPending: false } });
     seedHighRiskPending(initStorage());
 
@@ -286,39 +259,13 @@ describe("pipeline.write 高风险待确认门禁（T-13）", () => {
       { root, bookRoot, logger: silentLogger, dispatchToolCall: settled },
     );
 
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.code).toBe("high-risk-pending");
-  });
-
-  it.each(["approve", "reject"] as const)("作者选择后经 memory.events %s 处理掉，再写就放行", async (action) => {
-    const storage = initStorage();
-    seedHighRiskPending(storage);
-
-    const blocked = await executePipelineWrite(
-      { bookId: "book-1", sceneSpec, content: CHAPTER_TEXT },
-      { root, bookRoot, logger: silentLogger, dispatchToolCall: settled },
-    );
-    expect(blocked.ok).toBe(false);
-
-    const handled = await handleMemoryEvents({ bookId: "book-1", action, eventId: "pending-high", bookRoot }, storage);
-    expect(handled.ok).toBe(true);
-
-    const result = await executePipelineWrite(
-      { bookId: "book-1", sceneSpec, content: CHAPTER_TEXT },
-      { root, bookRoot, logger: silentLogger, dispatchToolCall: settled },
-    );
     if (!result.ok) throw new Error(`expected ok, got ${result.code}: ${result.error}`);
     expect(result.ok).toBe(true);
-    // 高风险待确认是硬门，不是成功结果里的提醒：highRiskPendingReminder 已从
-    // PipelineWriteSuccess 移除（它从来没有被赋值过），断言它不被重新加回来。
-    expect(result).not.toHaveProperty("highRiskPendingReminder");
   });
 
-  it("T-29：agent 抽取的高风险草案未经作者确认，下一章写章被拦下", async () => {
+  it("agent 抽取的世界事实默认立即生效（applied），可随时经 undo_fact 撤销", async () => {
     const storage = initStorage();
 
-    // agent 抽取器提交一条高风险草案（世界规则，classifyNarrativeEventRisk 判 high）。
     const created = await handleMemoryEvents({
       bookId: "book-1",
       action: "create",
@@ -334,21 +281,7 @@ describe("pipeline.write 高风险待确认门禁（T-13）", () => {
     expect(created.ok).toBe(true);
     if (!created.ok) return;
     const draft = created.data.event as { id: string; status: string };
-    expect(draft.status).toBe("pending");
-
-    // 这条草案还没被作者确认，下一章就写不下去。
-    const blocked = await executePipelineWrite(
-      { bookId: "book-1", sceneSpec, content: CHAPTER_TEXT },
-      { root, bookRoot, logger: silentLogger, dispatchToolCall: settled },
-    );
-    expect(blocked.ok).toBe(false);
-    if (blocked.ok) return;
-    expect(blocked.code).toBe("high-risk-pending");
-    expect(blocked.error).toContain("外人入山者死");
-
-    // 作者批准后放行——证明拦的确实是「未确认」，不是永久堵死。
-    const approved = await handleMemoryEvents({ bookId: "book-1", action: "approve", eventId: draft.id, bookRoot }, storage);
-    expect(approved.ok).toBe(true);
+    expect(draft.status).toBe("applied");
 
     const result = await executePipelineWrite(
       { bookId: "book-1", sceneSpec, content: CHAPTER_TEXT },

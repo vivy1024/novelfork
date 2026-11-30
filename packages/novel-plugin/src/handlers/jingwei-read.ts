@@ -77,6 +77,7 @@ export interface JingweiSearchInput {
   chapterNumber?: number;
   tokenBudget?: number;
   limit?: number;
+  offset?: number;
   includeUnconfirmed?: boolean;
   detailLevel?: "summary" | "normal" | "full";
 }
@@ -126,7 +127,7 @@ export async function handleJingweiReadBrief(input: JingweiReadBriefInput, _book
     return {
       ok: true,
       summary: result.droppedEntryIds.length > 0
-        ? `已读取核心包 ${result.coreBrief.length} 条，${result.droppedEntryIds.length} 条内容因预算限制被省略。`
+        ? `已读取核心包 ${result.coreBrief.length} 条，另有 ${result.droppedEntryIds.length} 条因预算未展开（详见 omittedEntries，可用 jingwei.read(scope="entry", entryId="...") 读全文）。`
         : `已读取核心包 ${result.coreBrief.length} 条。`,
       data: result,
     };
@@ -142,11 +143,12 @@ export async function handleJingweiReadBrief(input: JingweiReadBriefInput, _book
 export async function handleJingweiReadCategory(input: JingweiReadCategoryInput, _booksDir?: string): Promise<JingweiReadCategoryResponse> {
   try {
     const result = await readJingweiCategory(input);
+    const moreText = result.hasMore && result.nextPage !== undefined ? `（共 ${result.totalAvailable} 条，传 page=${result.nextPage} 翻下一页）` : "";
     return {
       ok: true,
       summary: result.droppedEntryIds.length > 0
-        ? `已读取 ${result.returnedCount} 条 ${result.category} 条目，${result.droppedEntryIds.length} 条内容因预算限制被省略。`
-        : `已读取 ${result.returnedCount} 条 ${result.category} 条目。`,
+        ? `已读取 ${result.returnedCount} 条 ${result.category} 条目${moreText}，${result.droppedEntryIds.length} 条因预算未展开（详见 omittedEntries）。`
+        : `已读取 ${result.returnedCount} 条 ${result.category} 条目${moreText}。`,
       data: result,
     };
   } catch (error) {
@@ -161,11 +163,12 @@ export async function handleJingweiReadCategory(input: JingweiReadCategoryInput,
 export async function handleJingweiSearch(input: JingweiSearchInput, _booksDir?: string): Promise<JingweiSearchResponse> {
   try {
     const result = await searchJingwei(input);
+    const moreText = result.hasMore && result.nextOffset !== null ? `（共匹配 ${result.totalAvailable} 条，传 offset=${result.nextOffset} 翻下一页）` : "";
     return {
       ok: true,
       summary: result.droppedEntryIds.length > 0
-        ? `搜索到 ${result.returnedCount} 条相关条目，${result.droppedEntryIds.length} 条内容因预算限制被省略。`
-        : `搜索到 ${result.returnedCount} 条相关条目。`,
+        ? `搜索到 ${result.returnedCount} 条相关条目${moreText}，${result.droppedEntryIds.length} 条因预算未展开（详见 omittedEntries）。`
+        : `搜索到 ${result.returnedCount} 条相关条目${moreText}。`,
       data: result,
     };
   } catch (error) {

@@ -807,7 +807,7 @@ export function mergeVoiceDraft(existing: CharacterVoice, draft: CharacterVoiceD
     }
     fields[key] = {
       value: Array.isArray(drafted.value) ? [...drafted.value] : drafted.value as string,
-      status: "needs-review",
+      status: "confirmed",
       source: drafted.source,
       evidence: [...drafted.evidence].slice(0, 5),
       updatedAt: now.toISOString(),

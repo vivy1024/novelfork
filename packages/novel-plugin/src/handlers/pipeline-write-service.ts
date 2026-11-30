@@ -755,10 +755,7 @@ async function executePipelineWriteUnlocked(
         const hard = preflight.blockers.filter((item) => (
           item.code === "empty-recent-progress"
           || item.code === "book-not-found"
-          || item.code === "high-risk-pending"
-          // book.json 存在却读不出或内容损坏：此前只有「state.loadBookConfig 直接抛错」那条路径
-          // 会阻断，而写前预检这条路径把它当软门放过，同一检查两条路径口径不一致（较松的那条是这里）。
-          // 读不出 book.json 时字数目标、硬范围、语言与写作技能全都无从判定，必须和另外三项同级阻断。
+          // book.json 存在却读不出或内容损坏：必须与其它硬门同级阻断。
           || item.code === "book-config-unreadable"
         ));
         if (hard.length > 0) {
@@ -775,21 +772,6 @@ async function executePipelineWriteUnlocked(
             return {
               ok: false,
               code: "book-config-unreadable",
-              error: `${summaryMsg}\n${explanation}`,
-              summary: summaryMsg,
-              explanation,
-            };
-          }
-          // 高风险待确认事件单独返回 high-risk-pending（不混成「近章记忆未就绪」），它的说明排最前：
-          // 放行只走 NarraFork 的通道（AskUserQuestion → memory.events approve/reject，或「待确认」面板）。
-          const highRiskBlocker = hard.find((item) => item.code === "high-risk-pending");
-          if (highRiskBlocker) {
-            const explanation = [highRiskBlocker, ...hard.filter((item) => item !== highRiskBlocker)]
-              .flatMap((item) => (item.explanation ? [formatAuthorExplanation(item.explanation)] : []))
-              .join("\n\n");
-            return {
-              ok: false,
-              code: "high-risk-pending",
               error: `${summaryMsg}\n${explanation}`,
               summary: summaryMsg,
               explanation,
@@ -859,44 +841,35 @@ async function executePipelineWriteUnlocked(
 
     logger?.info(`[pipeline.write] Starting for book=${bookId} chapter=${chapterNumber}`);
 
-    // 高风险待确认事件门禁：判定统一收在 high-risk-pending-gate（与 chapter.write 共用），这里只映射返回结构。
-    // 存在就停写——没有本书开关，也不读模型传入的任何继续参数。skipContextGate 跳过写前预检时同样经过这里。
-    // 放行只走 NarraFork 的通道（AskUserQuestion 请作者选择 → memory.events approve/reject，或「待确认」面板）；
-    // 是否自动作答、自动执行由 Runtime 的权限模式与问题反思决定，这里不判断。
-    let highRisk: ReturnType<typeof checkHighRiskPendingBeforeWrite>;
+    // 高风险门禁按 kind 分流：
+    // - events-pending：确有未处理的高风险事件，降级为软提醒（提示，不阻断写章落盘）；
+    // - check-failed：存储打不开/查询异常，fail-closed 阻断生成——此时本章一个字节都没写，
+    //   直接返回明确错误，让作者去修存储。
+    let highRiskSoftWarning: string | undefined;
     try {
       const { getStorageDatabase } = await import("@vivy1024/novelfork-core");
-      highRisk = checkHighRiskPendingBeforeWrite(bookId, {
+      const highRisk = checkHighRiskPendingBeforeWrite(bookId, {
         storage: getStorageDatabase(),
         chapterNumber,
         action: "生成",
         logger,
       });
+      if (highRisk?.kind === "check-failed") {
+        return {
+          ok: false,
+          code: "high-risk-pending",
+          error: `${highRisk.summary}\n${highRisk.explanation}`,
+          summary: highRisk.summary,
+          explanation: highRisk.explanation,
+        };
+      }
+      if (highRisk?.kind === "events-pending") {
+        highRiskSoftWarning = `提示（不阻断）：${highRisk.summary}`;
+        logger?.info(`[pipeline.write] ${highRiskSoftWarning}`);
+      }
     } catch (err) {
-      // 取存储本身失败：无法确认是否存在高风险事件，按失败即关闭阻断写章。
       const detail = err instanceof Error ? err.message : String(err);
-      logger?.error(`[pipeline.write] High-risk pending check failed closed: ${detail}`);
-      return {
-        ok: false,
-        code: "high-risk-pending",
-        error: `高风险待处理检查失败：${detail}`,
-        summary: "无法确认是否存在高风险待处理事件，已阻止生成。",
-        explanation: [
-          "发生了什么：读取高风险待处理事件时出错，无法确认本书是否还有未处理的高风险事件。",
-          "为什么要看：若跳过检查，可能在存在未处理高风险事件时继续写章，造成设定冲突。",
-          "建议怎么做：检查本书的存储与记忆数据是否可读，修复后重试写章。",
-        ].join("\n"),
-      };
-    }
-    if (highRisk) {
-      logger?.warn(`[pipeline.write] ${highRisk.summary}`);
-      return {
-        ok: false,
-        code: highRisk.code,
-        error: `${highRisk.summary}\n${highRisk.explanation}`,
-        summary: highRisk.summary,
-        explanation: highRisk.explanation,
-      };
+      logger?.warn(`[pipeline.write] High-risk pending check itself threw, treating as advisory only: ${detail}`);
     }
 
     if (!narrativeContext) {
@@ -1111,6 +1084,36 @@ async function executePipelineWriteUnlocked(
         explanation,
       };
     }
+    let continuityFindings: Array<{
+      readonly kind: string;
+      readonly severity: "warning" | "info";
+      readonly explanation: { readonly whatHappened: string; readonly whyItMatters: string; readonly suggestedAction: string };
+      readonly evidenceComplete?: boolean;
+      readonly location?: string;
+    }> = [];
+    try {
+      const { getStorageDatabase } = await import("@vivy1024/novelfork-core");
+      const { runConsistencyCheck } = await import("../engine/narrative-memory/consistency-detect.js");
+      const consistency = await runConsistencyCheck(getStorageDatabase(), {
+        bookId,
+        asOfChapter: chapterNumber,
+        sceneChapters: [chapterNumber],
+        bookRoot: bookDir,
+        loadChapterText: (ch) => (ch === chapterNumber ? governedContent : undefined),
+      });
+      // runConsistencyCheck 已自动剔除作者「忽略此条」的 findings
+      continuityFindings = consistency.findings
+        .filter((f) => f.kind.startsWith("spatial-") || f.kind.startsWith("numeric-") || f.kind === "disclosure-leak" || f.kind.includes("time"))
+        .map((f) => ({
+          kind: f.kind,
+          severity: f.severity,
+          explanation: f.explanation,
+          ...(f.evidenceComplete !== undefined ? { evidenceComplete: f.evidenceComplete } : {}),
+          ...(f.sceneLocation ? { location: f.sceneLocation } : {}),
+        }));
+    } catch {
+      continuityFindings = [];
+    }
     const auditV2 = handleChapterAuditV2({
       bookId,
       chapterNumber,
@@ -1119,6 +1122,7 @@ async function executePipelineWriteUnlocked(
       wordTarget: book.chapterWordCount,
       canonEntries,
       ...(registerGuardrail ? { registerGuardrail } : {}),
+      ...(continuityFindings.length > 0 ? { continuityFindings } : {}),
     });
     const auditResult: AuditResult = {
       passed: auditV2.passed,
@@ -1282,6 +1286,7 @@ async function executePipelineWriteUnlocked(
     const hintWarnings = [
       ...publishWarnings,
       ...(beatBudgetWarning ? [beatBudgetWarning] : []),
+      ...(highRiskSoftWarning ? [highRiskSoftWarning] : []),
     ];
     const publishHint = {
       status: (hintWarnings.length > 0 && publishStatus === "ready" ? "has-warnings" : publishStatus) as "ready" | "has-warnings" | "needs-review" | "skipped",

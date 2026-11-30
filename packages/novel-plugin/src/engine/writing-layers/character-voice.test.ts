@@ -106,14 +106,13 @@ describe("角色声线：确定性初稿", () => {
 });
 
 describe("角色声线：合并与作者确认", () => {
-  it("草稿只写成待审；已确认的字段不被覆盖", () => {
+  it("草稿默认立即生效（confirmed）；作者已确认的字段不被再次覆盖", () => {
     let voice = mergeVoiceDraft(createEmptyCharacterVoice(), draftCharacterVoice({ card: luChen, dialogueSamples: luChenSamples }), NOW).voice;
-    expect(voice.fields.sentenceLength.status).toBe("needs-review");
+    expect(voice.fields.sentenceLength.status).toBe("confirmed");
     voice = applyVoiceFieldUpdates(voice, { sentenceLength: { value: "极短，常一两个字", status: "confirmed" } }, NOW);
     const again = mergeVoiceDraft(voice, draftCharacterVoice({ card: luChen, dialogueSamples: luChenSamples }), NOW);
     expect(again.keptConfirmedKeys).toContain("sentenceLength");
     expect(again.voice.fields.sentenceLength).toMatchObject({ value: "极短，常一两个字", status: "confirmed", source: "author" });
-    expect(again.appliedKeys).toContain("catchphrases");
   });
 
   it("原样确认保留来源与证据，改写记为作者，清空退回待补充", () => {
@@ -145,8 +144,9 @@ describe("角色声线：写对白约束文本", () => {
   it("只收本场出场角色的已确认字段，两人的约束能明显区分", () => {
     const lu = confirmAll(mergeVoiceDraft(createEmptyCharacterVoice(), draftCharacterVoice({ card: luChen, dialogueSamples: luChenSamples }), NOW).voice);
     const suDraft = mergeVoiceDraft(createEmptyCharacterVoice(), draftCharacterVoice({ card: suWanqing, dialogueSamples: suSamples }), NOW).voice;
-    // 苏晚晴的声音定位保持待审，不应注入。
+    // 显式将声音定位降为待审时，不应注入。
     const su = applyVoiceFieldUpdates(suDraft, {
+      positioning: { value: suDraft.fields.positioning.value, status: "needs-review" },
       sentenceLength: { value: suDraft.fields.sentenceLength.value, status: "confirmed" },
       pauses: { value: suDraft.fields.pauses.value, status: "confirmed" },
       signaturePatterns: { value: suDraft.fields.signaturePatterns.value, status: "confirmed" },
@@ -171,9 +171,10 @@ describe("角色声线：写对白约束文本", () => {
   });
 
   it("没有已确认声线或无人出场时返回空串", () => {
-    const pending = mergeVoiceDraft(createEmptyCharacterVoice(), draftCharacterVoice({ card: luChen, dialogueSamples: luChenSamples }), NOW).voice;
-    expect(buildVoiceConstraintText([{ characterId: "c-lu", name: "陆沉", voice: pending }], ["c-lu"])).toBe("");
-    expect(buildVoiceConstraintText([{ characterId: "c-lu", name: "陆沉", voice: confirmAll(pending) }], [])).toBe("");
+    const empty = createEmptyCharacterVoice();
+    expect(buildVoiceConstraintText([{ characterId: "c-lu", name: "陆沉", voice: empty }], ["c-lu"])).toBe("");
+    const confirmed = mergeVoiceDraft(createEmptyCharacterVoice(), draftCharacterVoice({ card: luChen, dialogueSamples: luChenSamples }), NOW).voice;
+    expect(buildVoiceConstraintText([{ characterId: "c-lu", name: "陆沉", voice: confirmed }], [])).toBe("");
   });
 
   it("从经纬条目读声线时单独列出坏数据", () => {

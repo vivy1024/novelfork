@@ -29,6 +29,16 @@ import {
   scanPovSelfSightLeaks,
 } from "../engine/compliance/prose-lenses.js";
 
+import type { DiagnosticExplanation } from "./diagnostic-explanation.js";
+
+export interface AuditContinuityFindingInput {
+  readonly kind: string;
+  readonly severity: "warning" | "info";
+  readonly explanation: DiagnosticExplanation;
+  readonly evidenceComplete?: boolean;
+  readonly location?: string;
+}
+
 export interface AuditV2Input {
   readonly bookId: string;
   readonly chapterNumber: number;
@@ -55,6 +65,14 @@ export interface AuditV2Input {
   readonly wordTarget?: number;
   readonly checks?: readonly string[];
   readonly registerGuardrail?: Omit<CheckRegisterGuardrailInput, "content">;
+  /**
+   * 外部已过滤掉作者忽略项的连续性检测结果（空间/时间/数值/未披露越界）：
+   * - H8（硬约束，ruleId="H8-spatial" / 兼容识别 "H8"）：仅当 spatial-unreachable，或 spatial-impossible-speed 且 evidenceComplete=true；
+   * - S20：证据不完备的空间告警与敌对领地进入；
+   * - S21：故事时间冲突；
+   * - S22：数值流水异常与未披露设定越界。
+   */
+  readonly continuityFindings?: readonly AuditContinuityFindingInput[];
 }
 
 export interface AuditV2Violation {
@@ -377,6 +395,49 @@ export function handleChapterAuditV2(input: AuditV2Input): AuditV2Result {
     }))
     : [];
 
+  const continuityHardViolations: AuditV2Violation[] = [];
+  const continuitySoftViolations: AuditV2Violation[] = [];
+  const runContinuity = !enabledChecks || enabledChecks.has("continuity") || enabledChecks.has("spatial");
+  if (runContinuity && input.continuityFindings && input.continuityFindings.length > 0) {
+    for (const item of input.continuityFindings) {
+      const isHardSpatial = (item.kind === "spatial-unreachable" || item.kind === "spatial-impossible-speed")
+        && item.evidenceComplete === true;
+      if (isHardSpatial) {
+        continuityHardViolations.push({
+          ruleId: "H8",
+          severity: "hard",
+          ...(item.location ? { location: item.location } : {}),
+          description: item.explanation.whatHappened,
+          suggestion: item.explanation.suggestedAction,
+        });
+      } else if (item.kind.startsWith("spatial-")) {
+        continuitySoftViolations.push({
+          ruleId: "S20",
+          severity: "soft",
+          ...(item.location ? { location: item.location } : {}),
+          description: item.explanation.whatHappened,
+          suggestion: item.explanation.suggestedAction,
+        });
+      } else if (item.kind.startsWith("story-time") || item.kind.includes("time")) {
+        continuitySoftViolations.push({
+          ruleId: "S21",
+          severity: "soft",
+          ...(item.location ? { location: item.location } : {}),
+          description: item.explanation.whatHappened,
+          suggestion: item.explanation.suggestedAction,
+        });
+      } else {
+        continuitySoftViolations.push({
+          ruleId: "S22",
+          severity: "soft",
+          ...(item.location ? { location: item.location } : {}),
+          description: item.explanation.whatHappened,
+          suggestion: item.explanation.suggestedAction,
+        });
+      }
+    }
+  }
+
   // H2 一律 soft（见 checkCanonViolations 的误报说明），放进 softViolations。
   const canonViolations = runCanon ? checkCanonViolations(content, canonEntries) : [];
   const hardViolations = [
@@ -384,11 +445,13 @@ export function handleChapterAuditV2(input: AuditV2Input): AuditV2Result {
     ...(runPov ? checkPovViolations(content, sceneSpec, povCharacter) : []),
     ...ledgerViolations.filter((v) => v.severity === "hard"),
     ...registerViolations.filter((v) => v.severity === "hard"),
+    ...continuityHardViolations,
   ];
 
   const softViolations = [
     ...canonViolations.filter((v) => v.severity === "soft"),
     ...registerViolations.filter((v) => v.severity === "soft"),
+    ...continuitySoftViolations,
     ...metaLeakViolations,
     ...proseCraftViolations,
     ...povSelfSightViolations,

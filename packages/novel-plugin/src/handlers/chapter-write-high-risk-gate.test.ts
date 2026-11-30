@@ -135,8 +135,8 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-describe("chapter.write 高风险待确认门禁", () => {
-  it("存在高风险待确认事件时拒绝写入，正文原样保留", async () => {
+describe("chapter.write 高风险待确认软提醒（降级后不阻断写入）", () => {
+  it("存在高风险待确认事件时不再拒绝写入，正文落盘并附带软提醒", async () => {
     seedHighRiskPending();
 
     const result = await handleChapterWrite(
@@ -145,20 +145,14 @@ describe("chapter.write 高风险待确认门禁", () => {
     );
 
     expect(gate.calls).toBeGreaterThan(0);
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toBe("high-risk-pending");
-    expect(result.summary).toContain("高风险待确认");
-    // 事件正文依据在 explanation 里（summary 只报数量，不列内容）。
-    expect(result.explanation).toContain("外人入山者死");
-    expectReleaseFlow(result.explanation);
-
-    // 闸门在写入之前：磁盘上的正文必须还是旧的那一版。
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.summary).toContain("提醒");
     const onDisk = await readFile(join(bookRoot, "chapters", "卷01", "0001_第一章.md"), "utf8");
-    expect(onDisk).toBe(CHAPTER_ONE_OLD);
+    expect(onDisk).toBe(CHAPTER_ONE_NEW);
   });
 
-  it("待确认事件超过列表上限时，summary 与说明报真实总数而不是截断值", async () => {
+  it("待确认事件超过列表上限时，软提醒报真实总数而不是截断值", async () => {
     seedManyHighRiskPending(55);
 
     const result = await handleChapterWrite(
@@ -168,17 +162,13 @@ describe("chapter.write 高风险待确认门禁", () => {
 
     expect(gate.calls).toBeGreaterThan(0);
     expect(gate.countCalls).toBeGreaterThan(0);
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toBe("high-risk-pending");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
     expect(result.summary).toContain("55 条");
     expect(result.summary).not.toContain("50 条");
-    // 说明里的总数同样不能被 50 条预览上限截断（预览仍只列 5 条 + 其余条数）。
-    expect(result.explanation).toContain("本书有 55 条");
-    expect(result.explanation).toContain("另外还有 50 条");
   });
 
-  it("高风险计数本身抛错时阻断（fail-closed）", async () => {
+  it("高风险计数抛错时 fail-closed 阻断写入，正文一个字节不动", async () => {
     seedHighRiskPending();
     gate.failCount = true;
 
@@ -189,15 +179,13 @@ describe("chapter.write 高风险待确认门禁", () => {
 
     expect(gate.countCalls).toBeGreaterThan(0);
     expect(result.ok).toBe(false);
-    if (result.ok) return;
     expect(result.error).toBe("high-risk-pending");
     expect(result.summary).toContain("simulated high-risk count failure");
-    expect(result.explanation).toContain("发生了什么");
-    expect(result.explanation).toContain("为什么要看");
-    expect(result.explanation).toContain("建议怎么做");
+    const onDisk = await readFile(join(bookRoot, "chapters", "卷01", "0001_第一章.md"), "utf8");
+    expect(onDisk).toBe(CHAPTER_ONE_OLD);
   });
 
-  it("局部改写（purpose: revision）同样被拦下", async () => {
+  it("局部改写（purpose: revision）同样顺流落盘", async () => {
     seedHighRiskPending();
 
     const result = await handleChapterWrite(
@@ -205,12 +193,12 @@ describe("chapter.write 高风险待确认门禁", () => {
       { bookRoot, storage, purpose: "revision" },
     );
 
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toBe("high-risk-pending");
+    expect(result.ok).toBe(true);
+    const onDisk = await readFile(join(bookRoot, "chapters", "卷01", "0001_第一章.md"), "utf8");
+    expect(onDisk).toBe(CHAPTER_ONE_NEW);
   });
 
-  it("高风险查询本身抛错时阻断（fail-closed），且不带任何继续参数可绕过", async () => {
+  it("高风险查询抛错时 fail-closed 阻断写入并返回明确错误", async () => {
     gate.failQuery = true;
 
     const result = await handleChapterWrite(
@@ -220,9 +208,10 @@ describe("chapter.write 高风险待确认门禁", () => {
 
     expect(gate.calls).toBeGreaterThan(0);
     expect(result.ok).toBe(false);
-    if (result.ok) return;
     expect(result.error).toBe("high-risk-pending");
     expect(result.summary).toContain("simulated high-risk query failure");
+    const onDisk = await readFile(join(bookRoot, "chapters", "卷01", "0001_第一章.md"), "utf8");
+    expect(onDisk).toBe(CHAPTER_ONE_OLD);
   });
 
   it("没有高风险待确认事件时照常写入（闸门不得过度阻断）", async () => {

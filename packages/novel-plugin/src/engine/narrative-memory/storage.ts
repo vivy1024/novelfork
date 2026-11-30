@@ -202,8 +202,9 @@ export type QueryNarrativeContextVectorsResult = Readonly<{
 export const ListPendingNarrativeEventsInputSchema = z.object({
   bookId: nonEmptyString,
   limit: positiveInteger.max(200).optional(),
+  offset: nonNegativeInteger.optional(),
 });
-export type ListPendingNarrativeEventsInput = Readonly<{ bookId: string; limit?: number }>;
+export type ListPendingNarrativeEventsInput = Readonly<{ bookId: string; limit?: number; offset?: number }>;
 
 function placeholders(count: number): string {
   return Array.from({ length: count }, () => "?").join(", ");
@@ -1491,9 +1492,19 @@ export function listPendingNarrativeEvents(storage: StorageDatabase, input: List
     ${EVENT_SELECT}
     WHERE book_id = ? AND status = 'pending'
     ORDER BY chapter_number DESC, created_at DESC, id ASC
-    LIMIT ?
-  `).all(parsed.bookId, Math.max(1, Math.min(parsed.limit ?? 50, 200)));
+    LIMIT ? OFFSET ?
+  `).all(parsed.bookId, Math.max(1, Math.min(parsed.limit ?? 50, 200)), parsed.offset ?? 0);
   return rows.map(eventRowToRecord);
+}
+
+export function countPendingNarrativeEvents(storage: StorageDatabase, bookId: string): number {
+  ensureNarrativeMemorySchema(storage);
+  const row = storage.sqlite.prepare<{ count: number }>(`
+    SELECT COUNT(*) AS count
+    FROM narrative_event
+    WHERE book_id = ? AND status = 'pending'
+  `).get(bookId);
+  return row?.count ?? 0;
 }
 
 export function listHighRiskPendingNarrativeEvents(storage: StorageDatabase, input: ListPendingNarrativeEventsInput): NarrativeEvent[] {

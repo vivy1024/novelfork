@@ -726,3 +726,124 @@ describe("buildNarrativeContext character-kernel author confirmation gate", () =
     }
   });
 });
+
+describe("buildNarrativeContext disclosure isolation (Slice 1A)", () => {
+  async function seedSecretSystemEntry(storage: StorageDatabase, visibilityRule: {
+    type: "global" | "tracked";
+    rumoredFromChapter?: number;
+    visibleAfterChapter?: number;
+  }): Promise<void> {
+    runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+    const now = new Date("2026-06-22T00:00:00.000Z");
+    await createBookRepository(storage).create({
+      id: "book-1",
+      name: "披露隔离测试书",
+      jingweiMode: "dynamic",
+      currentChapter: 12,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await createStoryJingweiSectionRepository(storage).create({
+      id: "sec-power",
+      bookId: "book-1",
+      key: "power-system",
+      name: "力量体系",
+      description: "",
+      icon: null,
+      order: 1,
+      enabled: true,
+      showInSidebar: true,
+      participatesInAi: true,
+      defaultVisibility: "global",
+      fieldsJson: [],
+      builtinKind: "world-model",
+      sourceTemplate: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await createStoryJingweiEntryRepository(storage).create({
+      id: "entry-secret-realm",
+      bookId: "book-1",
+      sectionId: "sec-power",
+      title: "玄冥殿秘法",
+      contentMd: "绝密核心真相：玄冥殿主其实是主角亲生父亲，掌握太初禁术。",
+      summaryMd: "绝密摘要",
+      summaryL0: "江湖传闻北境有一座神秘黑殿。",
+      category: "power-system",
+      fields: {},
+      customFields: {},
+      parentId: null,
+      sortOrder: 0,
+      lifecycle: "active",
+      status: "confirmed",
+      version: 1,
+      tags: [],
+      aliases: [],
+      relatedChapterNumbers: [],
+      relatedEntryIds: [],
+      visibilityRule,
+      participatesInAi: true,
+      tokenBudget: null,
+      priorityTier: "core",
+      layer: "canon",
+      importance: 90,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  it("第 5 章写前物理剔除 visibleAfterChapter=30 的隐藏条目，正文与全部分段零泄露", async () => {
+    const storage = await createStorage();
+    try {
+      await seedSecretSystemEntry(storage, { type: "global", rumoredFromChapter: 8, visibleAfterChapter: 30 });
+
+      const ch5 = await buildNarrativeContext({
+        storage,
+        bookId: "book-1",
+        purpose: "write_chapter",
+        chapterNumber: 5,
+        entities: ["玄冥殿秘法"],
+        sceneText: "主角打探玄冥殿秘法的下落",
+        maxTokens: 4000,
+      });
+
+      const allTextCh5 = Object.values(ch5.sections).join("\n");
+      expect(allTextCh5).not.toContain("玄冥殿秘法");
+      expect(allTextCh5).not.toContain("太初禁术");
+      expect(ch5.cards.some((c) => c.sourceId === "entry-secret-realm")).toBe(false);
+
+      // 第 10 章处于传闻期（8 <= 10 < 30）：仅注入【传闻】标题+L0摘要，绝不泄露 contentMd 正文
+      const ch10 = await buildNarrativeContext({
+        storage,
+        bookId: "book-1",
+        purpose: "write_chapter",
+        chapterNumber: 10,
+        entities: ["玄冥殿秘法"],
+        sceneText: "茶客说起玄冥殿秘法的传闻",
+        maxTokens: 4000,
+      });
+
+      const allTextCh10 = Object.values(ch10.sections).join("\n");
+      expect(allTextCh10).toContain("【传闻】玄冥殿秘法");
+      expect(allTextCh10).toContain("江湖传闻北境有一座神秘黑殿");
+      expect(allTextCh10).not.toContain("太初禁术");
+      expect(allTextCh10).not.toContain("亲生父亲");
+      expect(ch10.cards.some((c) => c.tags.includes("disclosure-rumored"))).toBe(true);
+
+      // 第 30 章正式揭示：完整正文进入上下文
+      const ch30 = await buildNarrativeContext({
+        storage,
+        bookId: "book-1",
+        purpose: "write_chapter",
+        chapterNumber: 30,
+        entities: ["玄冥殿秘法"],
+        sceneText: "主角揭开玄冥殿秘法真相",
+        maxTokens: 4000,
+      });
+      const allTextCh30 = Object.values(ch30.sections).join("\n");
+      expect(allTextCh30).toContain("太初禁术");
+    } finally {
+      storage.close();
+    }
+  });
+});

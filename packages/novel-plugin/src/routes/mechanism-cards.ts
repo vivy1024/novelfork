@@ -4,8 +4,10 @@ import type { RuntimeTextGenerator } from "@vivy1024/novelfork-core/plugins";
 import {
   deleteMechanismCard,
   extractAndSaveMechanismCards,
+  listMechanismCardsHistory,
   loadMechanismCards,
   MechanismCardError,
+  restoreMechanismCardsFromHistory,
   updateMechanismCard,
 } from "../engine/writing-layers/mechanism-cards.js";
 import type { RouterContext } from "./context.js";
@@ -71,6 +73,22 @@ export function createMechanismCardsRouter(
     const bookRoot = resolveBookRoot(c.req.param("bookId"));
     const loaded = await loadMechanismCards(bookRoot);
     return c.json({ ok: true, ...loaded });
+  });
+
+  app.get("/api/books/:bookId/mechanism-cards/history", async (c) => {
+    const bookRoot = resolveBookRoot(c.req.param("bookId"));
+    const history = await listMechanismCardsHistory(bookRoot);
+    return c.json({ ok: true, history });
+  });
+
+  app.post("/api/books/:bookId/mechanism-cards/restore", async (c) => {
+    const bookRoot = resolveBookRoot(c.req.param("bookId"));
+    const body = await c.req.json().catch(() => null);
+    if (!isRecord(body) || typeof body.historyId !== "string" || !body.historyId.trim()) {
+      return c.json({ error: "恢复机制卡历史快照必须提供 historyId。", code: "MECHANISM_CARD_INVALID_INPUT" }, 400);
+    }
+    const restored = await restoreMechanismCardsFromHistory(bookRoot, body.historyId);
+    return c.json({ ok: true, ...restored });
   });
 
   app.post("/api/books/:bookId/mechanism-cards/extract", async (c) => {

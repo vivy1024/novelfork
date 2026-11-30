@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { createStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { runConsistencyCheck, detectRealmDrift, detectOrphanLocation } from "./consistency-detect.js";
+import { runConsistencyCheck, runChapterSceneCheck, detectRealmDrift, detectOrphanLocation } from "./consistency-detect.js";
+import { addConsistencyIgnore } from "./scene-check.js";
 import { ensureNarrativeMemorySchema, insertNarrativeFact } from "./storage.js";
 import type { NarrativeFact } from "./types.js";
 
@@ -66,17 +67,19 @@ function insertJingweiEntry(storage: StorageDatabase, input: {
   title: string;
   fields?: Record<string, unknown>;
   aliases?: string[];
+  visibilityRule?: Record<string, unknown>;
 }): void {
   storage.sqlite.prepare(`
     INSERT INTO story_jingwei_entry (
-      id, book_id, section_id, title, category, fields_json, aliases_json, created_at, updated_at
-    ) VALUES (?, 'book-1', '', ?, ?, ?, ?, 0, 0)
+      id, book_id, section_id, title, category, fields_json, aliases_json, visibility_rule_json, created_at, updated_at
+    ) VALUES (?, 'book-1', '', ?, ?, ?, ?, ?, 0, 0)
   `).run(
     input.id,
     input.title,
     input.category,
     JSON.stringify(input.fields ?? {}),
     JSON.stringify(input.aliases ?? []),
+    JSON.stringify(input.visibilityRule ?? { type: "tracked" }),
   );
 }
 
@@ -293,6 +296,76 @@ describe("narrative memory consistency detection", () => {
       const result = await runConsistencyCheck(storage, { bookId: "book-1" });
       expect(result.findings).toEqual([]);
       expect(result.summary).toContain("未发现纰漏");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("检测未披露设定在隐藏期提前出现，传闻期不报，且支持忽略此条", async () => {
+    const storage = await createStorage();
+    try {
+      storage.sqlite.exec(`
+        CREATE TABLE IF NOT EXISTS narrative_consistency_ignore (
+          id TEXT PRIMARY KEY NOT NULL,
+          book_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          entity_id TEXT NOT NULL,
+          chapter_number INTEGER NOT NULL,
+          fact_id TEXT NOT NULL DEFAULT '',
+          note TEXT,
+          created_at TEXT NOT NULL
+        );
+      `);
+      insertJingweiEntry(storage, {
+        id: "entry-xuanming",
+        category: "factions",
+        title: "玄冥殿",
+        aliases: ["黑殿"],
+        visibilityRule: { type: "tracked", rumoredFromChapter: 8, visibleAfterChapter: 30 },
+      });
+
+      // 第 6 章处于隐藏期：正文出现即报 warning 且带完整三段 explanation
+      const check6 = await runConsistencyCheck(storage, {
+        bookId: "book-1",
+        sceneChapters: [6],
+        loadChapterText: (ch) => (ch === 6 ? "少年在古碑上偶然看见玄冥殿三字，心中剧震。" : undefined),
+      });
+      expect(check6.findings).toHaveLength(1);
+      expect(check6.findings[0]).toMatchObject({
+        kind: "disclosure-leak",
+        severity: "warning",
+        jingweiEntryId: "entry-xuanming",
+        chapterNumber: 6,
+      });
+      expect(check6.findings[0]?.explanation.whatHappened).toContain("玄冥殿");
+      expect(check6.findings[0]?.explanation.whyItMatters.length).toBeGreaterThan(8);
+      expect(check6.findings[0]?.explanation.suggestedAction).toContain("忽略此条");
+
+      // 结算章后校验同步检出
+      const settle6 = await runChapterSceneCheck(storage, {
+        bookId: "book-1",
+        chapterNumber: 6,
+        content: "少年听说黑殿曾在此现身。",
+      });
+      expect(settle6.found).toBe(1);
+
+      // 第 10 章进入传闻期（rumoredFromChapter=8）：不报越界
+      const check10 = await runConsistencyCheck(storage, {
+        bookId: "book-1",
+        sceneChapters: [10],
+        loadChapterText: (ch) => (ch === 10 ? "茶馆里流传着玄冥殿的传闻。" : undefined),
+      });
+      expect(check10.findings).toEqual([]);
+
+      // 忽略此条后进入 ignored
+      addConsistencyIgnore(storage, "book-1", check6.findings[0]!.ignoreKey!);
+      const afterIgnore = await runConsistencyCheck(storage, {
+        bookId: "book-1",
+        sceneChapters: [6],
+        loadChapterText: (ch) => (ch === 6 ? "少年在古碑上偶然看见玄冥殿三字。" : undefined),
+      });
+      expect(afterIgnore.findings).toHaveLength(0);
+      expect(afterIgnore.ignored).toHaveLength(1);
     } finally {
       storage.close();
     }

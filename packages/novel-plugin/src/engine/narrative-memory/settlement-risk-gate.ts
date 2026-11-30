@@ -105,6 +105,8 @@ export type ChapterSettlementResult = Readonly<{
    * found 是未被作者忽略的条数，summary 是一行摘要，详情在叙事体检面板。
    */
   sceneCheck?: Readonly<{ found: number; ignored: number; summary: string }>;
+  /** 结算后的世界地图空间连续性体检摘要（收口双写后只读投影）。 */
+  spatialCheck?: Readonly<{ found: number; summary: string }>;
 }>;
 
 const REQUIRED_FIELDS: readonly (keyof Pick<NarrativeEventDraft, "subject" | "predicate" | "object" | "evidenceText">)[] = ["subject", "predicate", "object", "evidenceText"];
@@ -158,7 +160,7 @@ export function decideSettlementRisk(
   const minConfidence = options.minConfidence ?? 0.75;
   const autoApplyLowRisk = options.autoApplyLowRisk ?? true;
   const autoApplyMediumRisk = options.autoApplyMediumRisk ?? true;
-  const highRiskAlwaysPending = options.highRiskAlwaysPending ?? true;
+  const highRiskAlwaysPending = options.highRiskAlwaysPending ?? false;
 
   for (const field of REQUIRED_FIELDS) {
     if (!draft[field]?.trim()) {

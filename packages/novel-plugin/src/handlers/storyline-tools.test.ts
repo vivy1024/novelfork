@@ -75,12 +75,12 @@ afterEach(async () => {
 });
 
 describe("storyline.propose", () => {
-  it("提交待审草稿：只进 needs-review，确认权在作者", async () => {
+  it("提交剧情线：默认立即生效（confirmed），可随时回滚或退役", async () => {
     const result = await propose({ bookId: "book-test-1", name: "主线·寻找失踪的哥哥", kind: "main", goal: "找到哥哥的下落" });
     expect(result.ok).toBe(true);
     const lines = listStorylines(activeStorage!, "book-test-1");
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatchObject({ name: "主线·寻找失踪的哥哥", kind: "main", status: "needs-review", layer: "dynamic", source: "inferred" });
+    expect(lines[0]).toMatchObject({ name: "主线·寻找失踪的哥哥", kind: "main", status: "confirmed", layer: "dynamic", source: "inferred" });
   });
 
   it("同书同名的待审草稿幂等复用，不重复创建", async () => {
@@ -172,9 +172,9 @@ describe("storyline.propose", () => {
   });
 
   it("作者驳回过的名字不再重复起草", async () => {
-    const { reviewStoryline } = await import("../engine/narrative-memory/scene-store.js");
-    const first = await propose({ bookId: "book-test-1", name: "宫斗线" });
-    expect(reviewStoryline(activeStorage!, (first.data as { storylineId: string }).storylineId, "rejected").ok).toBe(true);
+    const { createStoryline, reviewStoryline } = await import("../engine/narrative-memory/scene-store.js");
+    const draft = createStoryline(activeStorage!, { bookId: "book-test-1", name: "宫斗线", layer: "dynamic", status: "needs-review", source: "inferred" });
+    expect(reviewStoryline(activeStorage!, draft.data!.id, "rejected").ok).toBe(true);
     const again = await propose({ bookId: "book-test-1", name: "宫斗线" });
     expect(again.ok).toBe(false);
     expect(again.error).toBe("storyline-rejected");

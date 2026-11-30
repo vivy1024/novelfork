@@ -1,9 +1,9 @@
 /**
- * memory.search_text — 按关键词搜章节原文，返回命中段落的章号、带高亮的短片段与章内偏移。
+ * memory.search_text — 按关键词搜章节原文，返回命中段落的章号、文件路径、起止行号与带高亮短片段。
  *
  * 与 memory.search 的区别：memory.search 查的是记忆库里的事实 / 事件 / 日志；这里查的是正文本身，
- * 摘要和设定没记下的细节（某章出现过的一件物品、一句誓言）也能找到。要看上下文时按返回的
- * offset / limit 调 chapter.read 分段读原文。
+ * 摘要和设定没记下的细节（某章出现过的一件物品、一句誓言）也能找到。要看上下文时直接用原生
+ * Read(file_path, offset, limit) 按返回的文件路径与行号分段读原文。
  */
 
 import { getStorageDatabase } from "@vivy1024/novelfork-core";
@@ -32,12 +32,18 @@ export interface MemorySearchTextInput {
 export interface MemorySearchTextHit {
   readonly chapterNumber: number;
   readonly fileName: string;
+  /** 相对于书籍根目录的章节文件路径（如 chapters/卷01/0001_第1章.md），可直接交给原生 Read。 */
+  readonly filePath: string;
+  /** 命中段落在文件中的 1-based 起始行号（供原生 Read offset 使用）。 */
+  readonly startLine: number;
+  /** 命中段落在文件中的 1-based 结束行号。 */
+  readonly endLine: number;
   /** 命中词用【】标出的短片段。 */
   readonly snippet: string;
-  /** 片段在章内的起点与长度（按字计），可直接作为 chapter.read 的 offset / limit。 */
+  /** 片段在章内的起点与长度（按码点计）。 */
   readonly offset: number;
   readonly length: number;
-  /** 整个命中段落的范围，需要更多上下文时用它读。 */
+  /** 整个命中段落的码点范围。 */
   readonly passage: { readonly offset: number; readonly limit: number };
   readonly matchedTerms: readonly string[];
   readonly score: number;
@@ -118,6 +124,9 @@ export async function handleMemorySearchText(input: MemorySearchTextInput, stora
     hits.push({
       chapterNumber: passage.chapterNumber,
       fileName: passage.fileName,
+      filePath: passage.filePath,
+      startLine: passage.startLine,
+      endLine: passage.endLine,
       snippet: snippet.snippet,
       offset: snippet.offset,
       length: snippet.length,
@@ -141,7 +150,7 @@ export async function handleMemorySearchText(input: MemorySearchTextInput, stora
       terms: termTexts,
       ignoredTerms: ignored,
       hits,
-      hint: "要看上下文，用 chapter.read 传 chapterNumber 和命中的 offset / limit 分段读；passage 是整段的范围。",
+      hint: "要看上下文，用原生 Read(file_path=命中的 filePath, offset=startLine, limit=40) 分段读原文。",
       index: {
         totalChapters: index.totalChapters,
         reindexed: index.reindexed.length,

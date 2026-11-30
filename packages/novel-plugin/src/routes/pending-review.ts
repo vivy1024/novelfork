@@ -56,6 +56,7 @@ import {
   type PendingReviewSummary,
   type PendingReviewTarget,
   type PendingReviewWarning,
+  type RecentAppliedChange,
 } from "./pending-review-contract.js";
 
 export {
@@ -67,6 +68,7 @@ export {
   type PendingReviewSummary,
   type PendingReviewTarget,
   type PendingReviewWarning,
+  type RecentAppliedChange,
 } from "./pending-review-contract.js";
 
 export interface CollectPendingReviewOptions {
@@ -332,6 +334,96 @@ function collectLedgerConflictItems(storage: StorageDatabase, bookId: string): P
 // 聚合
 // ---------------------------------------------------------------------------
 
+/** SQLite 的「表不存在」错误：旧库尚未迁移到时按空集降级，其余异常不得静默吞掉。 */
+function isMissingTableError(error: unknown, table: string): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes("no such table") && message.includes(table);
+}
+
+/** 最近 AI 已自动生效的改动：最新生效事实（可一键 undo_fact）与经纬修订（可一键 revert）。 */
+function collectRecentAppliedChanges(
+  storage: StorageDatabase,
+  bookId: string,
+  limit: number,
+  warnings: PendingReviewWarning[],
+): RecentAppliedChange[] {
+  const items: RecentAppliedChange[] = [];
+  try {
+    const facts = storage.sqlite.prepare<{
+      id: string;
+      subject: string;
+      predicate: string;
+      object: string;
+      sourceChapter: number | null;
+      updatedAt: string;
+    }>(`
+      SELECT id, subject, predicate, object, source_chapter AS sourceChapter, updated_at AS updatedAt
+      FROM narrative_fact
+      WHERE book_id = ? AND source_type = 'event' AND valid_until_chapter IS NULL
+      ORDER BY updated_at DESC
+      LIMIT ?
+    `).all(bookId, Math.max(limit, 8));
+    for (const f of facts) {
+      items.push({
+        id: `applied-fact:${f.id}`,
+        kind: "fact",
+        title: `${f.subject} · ${f.predicate}`,
+        detail: clip(f.object, 80),
+        ...(typeof f.sourceChapter === "number" ? { chapterNumber: f.sourceChapter } : {}),
+        updatedAt: f.updatedAt,
+        factId: f.id,
+      });
+    }
+  } catch (error) {
+    // 旧库可能还没有 narrative_fact 表：按空降级；其余异常（库损坏、权限等）如实告警。
+    if (!isMissingTableError(error, "narrative_fact")) {
+      warnings.push({
+        code: "PENDING_REVIEW_FACTS_UNREADABLE",
+        message: `最近生效事实统计失败：${error instanceof Error ? error.message : String(error)}。`,
+      });
+    }
+  }
+  try {
+    const revs = storage.sqlite.prepare<{
+      id: string;
+      entryId: string;
+      title: string;
+      reason: string | null;
+      changedBy: string | null;
+      createdAt: number;
+    }>(`
+      SELECT r.id AS id, r.entry_id AS entryId, e.title AS title, r.reason AS reason, r.changed_by AS changedBy, r.created_at AS createdAt
+      FROM jingwei_revision r
+      JOIN story_jingwei_entry e ON e.id = r.entry_id AND e.book_id = r.book_id
+      WHERE r.book_id = ? AND e.deleted_at IS NULL AND COALESCE(r.changed_by, '') IN ('agent', 'chapter-settlement', 'lore.relate', 'agent-write')
+      ORDER BY r.created_at DESC
+      LIMIT ?
+    `).all(bookId, Math.max(limit, 8));
+    for (const r of revs) {
+      items.push({
+        id: `applied-jingwei:${r.id}`,
+        kind: "jingwei",
+        title: `经纬「${r.title}」`,
+        detail: clip(r.reason || `${r.changedBy ?? "AI"} 已更新并留存上一版快照`, 80),
+        updatedAt: new Date(r.createdAt).toISOString(),
+        entryId: r.entryId,
+        revisionId: r.id,
+      });
+    }
+  } catch (error) {
+    // 修订表不存在（未迁移的旧库）时按空降级；其余异常如实告警，不再静默吞掉。
+    if (!isMissingTableError(error, "jingwei_revision")) {
+      warnings.push({
+        code: "PENDING_REVIEW_REVISIONS_UNREADABLE",
+        message: `经纬修订统计失败：${error instanceof Error ? error.message : String(error)}。`,
+      });
+    }
+  }
+  return items
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, Math.max(limit, 10));
+}
+
 export async function collectPendingReview(
   options: CollectPendingReviewOptions & { readonly bookId: string },
 ): Promise<PendingReviewSummary> {
@@ -353,6 +445,7 @@ export async function collectPendingReview(
   const revisionItems = bookRoot ? await collectRevisionItems(bookRoot, preset, warnings) : [];
   const storylineItems = options.storage ? collectStorylineItems(options.storage, options.bookId) : [];
   const conflictItems = options.storage ? collectLedgerConflictItems(options.storage, options.bookId) : [];
+  const recentApplied = options.storage ? collectRecentAppliedChanges(options.storage, options.bookId, limit, warnings) : [];
 
   const groups: PendingReviewGroup[] = (
     [
@@ -373,25 +466,23 @@ export async function collectPendingReview(
     items: items.slice(0, limit),
   }));
   const total = groups.reduce((sum, group) => sum + group.count, 0);
+  const conflictCount = conflictItems.length;
 
   const kindCount = PENDING_REVIEW_KINDS.length;
   const kindList = PENDING_REVIEW_KINDS.map((kind) => PENDING_REVIEW_LABELS[kind]).join("、");
   const explanation = total > 0
     ? [
-        "这些产物要作者确认后才生效：声线规则（确认前先不进对白约束）、文风规则（确认前不进写作指南）、",
-        "人物草稿（确认前不进实体图谱与场景校验）、伏笔草稿与待确认事件（确认前不进写作上下文）、改稿段（采纳后才成为范文）、剧情线草稿（确认后才进故事推进）。",
-        "逐项去「去处理」列出的原有入口决定；剧情线草稿没有专属页面，在本面板就地确认。",
+        "AI 常规写入已默认直接生效并保留历史快照，随时可一键撤销；",
+        "这里仅汇总撞到作者手改保护的冲突项或待选草案，不阻断继续写作。",
         `各分类只列出前 ${limit} 条，标题上的合计是真实总数。`,
       ].join("")
     : [
-        // 类别数从 PENDING_REVIEW_KINDS 推导：这里原先写字面量「七类」，而实际是八类
-        // （面板加载文案又写「六类」），三处数字各不相同，改一次要同时改三处。
         `${kindCount} 类待确认来源都查过了，当前没有待处理项。`,
         `来源包括：${kindList}；入口分别是角色卡、文风蒸馏、旧稿导入、章后结算、写作视图收尾、文风金库与 storyline.propose。`,
-        "以后机器生成的草稿会先在这里排队，确认入口不变。",
+        "常规改动已默认直接生效，可在下方「最近 AI 已生效改动」随时核对或一键撤销。",
       ].join("");
 
-  return { bookId: options.bookId, total, groups, explanation, warnings };
+  return { bookId: options.bookId, total, conflictCount, groups, recentApplied, explanation, warnings };
 }
 
 // ---------------------------------------------------------------------------

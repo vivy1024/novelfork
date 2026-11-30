@@ -356,20 +356,21 @@ describe("write.preflight", () => {
       cockpitState: cockpitState({ formalChapterCount: 11 }),
     });
 
+    // book.json 损坏依然硬阻断；高风险待确认事件降级为软提醒
     expect(result.ok).toBe(false);
-    expect(result.blockers.some((item) => item.code === "high-risk-pending")).toBe(true);
+    expect(result.blockers.some((item) => item.code === "book-config-unreadable")).toBe(true);
+    expect(result.warningItems.some((item) => item.code === "high-risk-pending")).toBe(true);
   });
 
 });
 
 /**
- * 高风险待确认事件门禁（作者 2026-10-15 的决定）：没有本书开关，存在就停写；
- * 放行只走 NarraFork 的通道——AskUserQuestion 请作者逐条批准/驳回，再按选择调 memory.events approve/reject，
- * 或作者在「待确认」面板处理。NovelFork 不按权限模式替作者放行。
+ * 高风险待确认事件降级为软提醒（阶段 1 模块 B）：
+ * 安全撤回网就绪后，未处理事件不再阻断写章，而是以带真实总数与摘要的 warningItems 提示作者事后核对或撤销。
  */
-describe("write.preflight：高风险待确认事件一律阻断，放行只走 NarraFork 的通道", () => {
+describe("write.preflight：高风险待确认事件降级为软提醒，不阻断写章", () => {
   async function bookRootWithJson(book: Record<string, unknown>): Promise<string> {
-    const bookRoot = join(tmpdir(), `novelfork-high-risk-${crypto.randomUUID()}`);
+    const bookRoot = join(tmpdir(), `novelfork-hr-${crypto.randomUUID()}`);
     tempDirs.push(bookRoot);
     await mkdir(bookRoot, { recursive: true });
     await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: "book-1", title: "测试书", ...book }), "utf-8");
@@ -387,45 +388,29 @@ describe("write.preflight：高风险待确认事件一律阻断，放行只走 
     });
   }
 
-  function expectReleaseFlow(text: string | undefined): void {
-    const value = text ?? "";
-    expect(value).toContain("AskUserQuestion");
-    expect(value).toContain("memory.events");
-    expect(value).toContain("approve");
-    expect(value).toContain("reject");
-    expect(value).toContain("「待确认」面板");
-    // 同步阻塞地问作者，不用异步提问；也不许绕过。
-    expect(value).toMatch(/不要用异步|不要 async/u);
-    expect(value).toContain("不要换别的工具绕过");
-  }
-
-  it("没有任何本书设置时，存在高风险待确认事件就阻断，三段式说明写明 AskUserQuestion → memory.events 的流程", async () => {
+  it("存在高风险待确认事件时放行写章，并在 warningItems 带完整摘要与说明", async () => {
     const bookRoot = await bookRootWithJson({});
     insertNarrativeEvent(activeStorage!, { ...pendingHighRiskEvent("e-hr-1", 3), subject: "山门", predicate: "规则", object: "外人入山者死" });
 
     const result = await preflight(bookRoot);
 
-    expect(result.ok).toBe(false);
-    const blocker = result.blockers.find((item) => item.code === "high-risk-pending");
-    expect(blocker).toBeTruthy();
-    expect(blocker?.explanation?.whatHappened).toContain("外人入山者死");
-    expect(blocker?.explanation?.whyItMatters).toBeTruthy();
-    expectReleaseFlow(blocker?.explanation?.suggestedAction);
-    // 不再有「只提醒、默认不拦」的分支。
-    expect(result.warningItems.some((item) => item.code === "high-risk-pending")).toBe(false);
-    expect(result.warnings.join("\n")).not.toContain("高风险");
+    expect(result.ok).toBe(true);
+    expect(result.blockers.some((item) => item.code === "high-risk-pending")).toBe(false);
+    const warning = result.warningItems.find((item) => item.code === "high-risk-pending");
+    expect(warning).toBeTruthy();
+    expect(warning?.explanation?.whatHappened).toContain("外人入山者死");
   });
 
-  it("不传 bookRoot 时同样阻断（门禁不依赖任何本书配置）", async () => {
+  it("不传 bookRoot 时同样以软提醒放行", async () => {
     insertNarrativeEvent(activeStorage!, pendingHighRiskEvent("e-hr-noroot", 3));
 
     const result = await preflight();
 
-    expect(result.ok).toBe(false);
-    expect(result.blockers.some((item) => item.code === "high-risk-pending")).toBe(true);
+    expect(result.ok).toBe(true);
+    expect(result.warningItems.some((item) => item.code === "high-risk-pending")).toBe(true);
   });
 
-  it("旧书 book.json 残留 blockWriteOnHighRiskPending=false：正常读取，照样阻断", async () => {
+  it("旧书 book.json 残留 blockWriteOnHighRiskPending=false：正常读取，不阻断写章", async () => {
     const bookRoot = await bookRootWithJson({
       narrativeMemory: { settlement: { blockWriteOnHighRiskPending: false, minConfidence: 0.8 } },
     });
@@ -434,48 +419,49 @@ describe("write.preflight：高风险待确认事件一律阻断，放行只走 
     const result = await preflight(bookRoot);
 
     expect(result.blockers.some((item) => item.code === "book-config-unreadable")).toBe(false);
-    expect(result.ok).toBe(false);
-    expect(result.blockers.some((item) => item.code === "high-risk-pending")).toBe(true);
+    expect(result.ok).toBe(true);
+    expect(result.warningItems.some((item) => item.code === "high-risk-pending")).toBe(true);
   });
 
-  it("作者批准或驳回后放行；只剩中风险待确认时不阻断", async () => {
+  it("作者处理完高风险待确认事件后，软提醒消失", async () => {
     const bookRoot = await bookRootWithJson({});
     insertNarrativeEvent(activeStorage!, pendingHighRiskEvent("e-hr-approve", 3));
     insertNarrativeEvent(activeStorage!, pendingHighRiskEvent("e-hr-reject", 4));
     insertNarrativeEvent(activeStorage!, { ...pendingHighRiskEvent("e-medium", 4), riskLevel: "medium" });
 
-    expect((await preflight(bookRoot)).ok).toBe(false);
+    expect((await preflight(bookRoot)).warningItems.some((item) => item.code === "high-risk-pending")).toBe(true);
 
     updateNarrativeEventStatus(activeStorage!, { id: "e-hr-approve", status: "applied" });
-    expect((await preflight(bookRoot)).ok).toBe(false);
+    expect((await preflight(bookRoot)).warningItems.some((item) => item.code === "high-risk-pending")).toBe(true);
 
     updateNarrativeEventStatus(activeStorage!, { id: "e-hr-reject", status: "rejected" });
     const released = await preflight(bookRoot);
     expect(released.blockers).toEqual([]);
+    expect(released.warningItems.some((item) => item.code === "high-risk-pending")).toBe(false);
     expect(released.ok).toBe(true);
   });
 
-  it("待确认事件超过预览上限时，blocker 文案报真实总数而不是 20", async () => {
+  it("待确认事件超过预览上限时，warning 文案报真实总数而不是 20", async () => {
     for (let index = 0; index < 55; index += 1) {
       insertNarrativeEvent(activeStorage!, pendingHighRiskEvent(`e-hr-many-${index}`, 3));
     }
 
     const result = await preflight();
 
-    expect(result.ok).toBe(false);
-    const blocker = result.blockers.find((item) => item.code === "high-risk-pending");
-    expect(blocker?.message).toContain("55 条");
-    expect(blocker?.message).not.toContain("20 条");
-    expect(blocker?.explanation?.whatHappened).toContain("本书有 55 条");
-    // 预览仍只列 5 条，其余只报数量。
-    expect(blocker?.explanation?.whatHappened).toContain("另外还有 50 条");
+    expect(result.ok).toBe(true);
+    const warning = result.warningItems.find((item) => item.code === "high-risk-pending");
+    expect(warning?.message).toContain("55 条");
+    expect(warning?.message).not.toContain("20 条");
+    expect(warning?.explanation?.whatHappened).toContain("本书有 55 条");
+    expect(warning?.explanation?.whatHappened).toContain("另外还有 50 条");
   });
 
-  it("没有高风险待确认事件时照常放行", async () => {
+  it("没有高风险待确认事件时照常放行且无告警", async () => {
     const bookRoot = await bookRootWithJson({});
     const result = await preflight(bookRoot);
     expect(result.ok).toBe(true);
     expect(result.blockers).toEqual([]);
+    expect(result.warningItems.some((item) => item.code === "high-risk-pending")).toBe(false);
   });
 });
 

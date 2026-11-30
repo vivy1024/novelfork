@@ -5,11 +5,13 @@ import { createStoryJingweiSectionRepository } from "../repositories/section-rep
 import type {
   JingweiBriefIndex,
   JingweiContextSource,
+  JingweiOmittedEntryIndex,
   JingweiReadBriefResult,
   StoryJingweiEntryRecord,
   StoryJingweiSectionRecord,
 } from "../types.js";
-import { toJingweiReadableItem, getEntryReadableContent } from "./entry-summary.js";
+import { toJingweiReadableItem, getEntryReadableContent, getEntryL0 } from "./entry-summary.js";
+import { resolveJingweiReadCategory } from "./category-map.js";
 import { buildJingweiIndexFromItems } from "./build-jingwei-index.js";
 import { applyTokenBudgetWithDegradation, type DegradableItem, type JingweiBudgetDetailLevel } from "./token-budget.js";
 import { estimateTokens as estimateJingweiTokens } from "../context/token-budget.js";
@@ -232,6 +234,15 @@ export async function buildJingweiBrief(input: BuildJingweiBriefInput): Promise<
     const candidate = candidateById.get(d.id)!;
     return toJingweiReadableItem(candidate.entry, candidate.section, candidate.source, d.detailLevel);
   });
+  const omittedEntries: JingweiOmittedEntryIndex[] = degraded.droppedEntryIds
+    .map((id) => candidateById.get(id))
+    .filter((candidate): candidate is CandidateItem => Boolean(candidate))
+    .map((candidate) => ({
+      entryId: candidate.entry.id,
+      title: candidate.entry.title,
+      category: resolveJingweiReadCategory(candidate.entry, candidate.section),
+      snippet: getEntryL0(candidate.entry),
+    }));
   const index = buildJingweiIndexFromItems(entries.map((entry) => {
     const section = sectionById.get(entry.sectionId);
     if (!section) {
@@ -241,6 +252,10 @@ export async function buildJingweiBrief(input: BuildJingweiBriefInput): Promise<
     return toJingweiReadableItem(entry, section, source, "summary");
   }).filter((item): item is NonNullable<typeof item> => item !== null));
 
+  const nextStepHint = omittedEntries.length > 0
+    ? '部分条目因预算未展开（已列在 omittedEntries）；需要完整正文时调用 jingwei.read(scope="entry", entryId="...")。'
+    : undefined;
+
   return {
     ok: true,
     bookId: input.bookId,
@@ -249,6 +264,8 @@ export async function buildJingweiBrief(input: BuildJingweiBriefInput): Promise<
     recommendedReads: toRecommendedReads(index, sceneText, chapterIntent),
     estimatedTokens: degraded.estimatedTokens,
     droppedEntryIds: degraded.droppedEntryIds,
+    omittedEntries,
     omittedSummary: degraded.droppedEntryIds.length > 0 ? buildOmittedSummary(degraded.droppedEntryIds.length, budget, degraded.estimatedTokens) : undefined,
+    ...(nextStepHint ? { nextStepHint } : {}),
   };
 }

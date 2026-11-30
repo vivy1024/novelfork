@@ -105,15 +105,13 @@ export async function handleStorylinePropose(input: StorylineProposeInput): Prom
   if (existing) {
     const unresolvedText = unresolved.length > 0 ? `未解析的名字：${unresolved.join("、")}。` : "";
     const stateText = existing.status === "needs-review" ? "已存在（待审中）" : "已是本书的正式剧情线";
-    // 复用的待审草稿还没挂关联条目时，把这次新解析出的首个条目补挂上（与新建时同一口径）；
-    // 已挂了条目的不改，作者确认过的线也不由叙述者改挂。
+    // 复用的待审/推断剧情线还没挂关联条目时，把这次新解析出的首个条目补挂上；
+    // 已挂了条目的不改，作者手建（source=manual）的线也不由叙述者改挂。
     const primary = resolved[0];
-    const wantsBackfill = Boolean(primary && !existing.entryId && existing.status === "needs-review");
-    // 写入时再核对一次书与状态：读到写之间作者可能已确认这条线，确认过的线不由叙述者改挂。
-    // 按实际改动行数决定提示，没改成就不说「已补挂」。
+    const wantsBackfill = Boolean(primary && !existing.entryId && (existing.status === "needs-review" || existing.source === "inferred"));
     const backfill = wantsBackfill && primary
       ? storage.sqlite
-        .prepare("UPDATE narrative_storyline SET entry_id = ?, updated_at = ? WHERE id = ? AND book_id = ? AND status = 'needs-review' AND entry_id IS NULL")
+        .prepare("UPDATE narrative_storyline SET entry_id = ?, updated_at = ? WHERE id = ? AND book_id = ? AND (status = 'needs-review' OR source = 'inferred') AND entry_id IS NULL")
         .run(primary.id, Date.now(), existing.id, input.bookId).changes > 0
       : false;
     const linkedId = backfill && primary ? primary.id : existing.entryId;
@@ -142,7 +140,7 @@ export async function handleStorylinePropose(input: StorylineProposeInput): Prom
     ...(input.goal?.trim() ? { goal: input.goal } : {}),
     ...(resolved[0] ? { entryId: resolved[0].id } : {}),
     layer: "dynamic",
-    status: "needs-review",
+    status: "confirmed",
     source: "inferred",
   });
   if (!created.ok || !created.data) {
@@ -157,7 +155,7 @@ export async function handleStorylinePropose(input: StorylineProposeInput): Prom
   const evidenceText = evidenceBody ? `依据：${evidenceBody}。` : "";
   return {
     ok: true,
-    summary: `已提交剧情线草稿「${name}」（待确认）。${evidenceText}${unresolvedText}`.trim(),
+    summary: `已创建并生效剧情线「${name}」。${evidenceText}${unresolvedText}`.trim(),
     data: {
       storylineId: created.data.id,
       name: created.data.name,

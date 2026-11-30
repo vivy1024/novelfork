@@ -104,7 +104,7 @@ export function handleLoreRelate(input: LoreRelateInput): LoreRelateResult {
       description,
       ...(typeof input.chapterNumber === "number" ? { lastChangedChapter: input.chapterNumber } : {}),
     },
-    status: "needs-review",
+    status: "confirmed",
     reason: input.reason?.trim() || "lore.relate 关系写入",
     changedBy: "lore.relate",
     expectedVersion,
@@ -114,13 +114,13 @@ export function handleLoreRelate(input: LoreRelateInput): LoreRelateResult {
   return {
     ok: true,
     summary: staleConflict
-      ? `关系「${title}」（${relationType}）的这次变化没有覆盖作者已改过的内容，已放进待确认交你核对。`
-      : `已写入关系「${title}」（${relationType}），待作者在经纬确认。`,
+      ? `关系「${title}」（${relationType}）的这次变化没有覆盖作者已改过的内容，已放进冲突待裁决交你核对。`
+      : `已写入并生效关系「${title}」（${relationType}），可在经纬历史随时回滚。`,
     entryId: entry.id,
     title: entry.title,
     category: "relationships",
     layer: "dynamic",
-    status: "needs-review",
+    status: "confirmed",
   };
 }
 

@@ -99,6 +99,11 @@ export type ChapterWriteResult =
         writingSkillViolations?: WritingSkillViolation[];
         currentHash?: string;
         expectedHash?: string;
+        /** 高风险门禁 fail-closed 阻断时置 true，kind 为 "check-failed"。 */
+        blocked?: boolean;
+        soft?: boolean;
+        kind?: "events-pending" | "check-failed";
+        explanation?: string;
       };
     };
 
@@ -241,28 +246,30 @@ export async function handleChapterWrite(
     const validation = await validateCompleteChapterWrite(input, options, length, lengthSpec);
     if (!Array.isArray(validation)) return validation;
 
-    // T-13 / T-29：高风险待确认事件门禁。pipeline.write 有这条闸门，chapter.write 此前没有——
-    // 模型被 pipeline 拦下后可以改用 chapter.write 覆盖同一章正文绕过它。
-    //
-    // 位置放在 CAS 与长度/技能校验之后：那些是「这次写入本身就不合法」的更具体原因，
-    // 先报出来比笼统的「有高风险待确认」更有用；而闸门在 fileStore.update 之前，
-    // 正文与索引仍然一个字节都没动。
-    //
-    // 局部改写（purpose: "revision"）同样受约束：改动会在未确认的高风险事件之上继续叠加。
-    // 存储取不到或读取失败一律 fail-closed（见 high-risk-pending-gate.ts）。
-    const highRisk = checkHighRiskPendingBeforeWrite(input.bookId, {
+    // 高风险待确认事件门禁（与 pipeline.write 共用 high-risk-pending-gate）：
+    // - events-pending：确有未处理的高风险事件，按当前产品决策软提醒、不阻断落盘；
+    //   提醒措辞只说「有事件待处理」，不拼「本章没有落盘」——正文明明写成功了。
+    // - check-failed：存储打不开或查询异常，fail-closed 阻断写入并返回明确错误；
+    //   此时一个字节都还没动（闸门在 fileStore.update 之前）。
+    const blocker = checkHighRiskPendingBeforeWrite(input.bookId, {
       storage: options.storage,
       chapterNumber: input.chapterNumber,
       action: "写入",
     });
-    if (highRisk) {
+    if (blocker?.kind === "check-failed") {
       return {
         ok: false,
-        error: highRisk.code,
-        summary: highRisk.summary,
-        explanation: highRisk.explanation,
+        error: blocker.code,
+        summary: blocker.summary,
+        data: {
+          blocked: true,
+          soft: false,
+          kind: blocker.kind,
+          explanation: blocker.explanation,
+        },
       };
     }
+    const highRiskWarning = blocker?.kind === "events-pending" ? blocker : undefined;
 
     const previous = await fileStore.findAcceptedChapter(input.bookId, input.chapterNumber);
     const updatedAt = new Date().toISOString();
@@ -297,7 +304,9 @@ export async function handleChapterWrite(
 
     return {
       ok: true,
-      summary: `已写入第 ${input.chapterNumber} 章，等待 Runtime 权限确认记录完成。`,
+      summary: highRiskWarning
+        ? `已写入第 ${input.chapterNumber} 章（提醒：${highRiskWarning.summary}）。`
+        : `已写入第 ${input.chapterNumber} 章。`,
       data: {
         bookId: input.bookId,
         chapterNumber: input.chapterNumber,
@@ -313,6 +322,7 @@ export async function handleChapterWrite(
         length,
         writingSkillWarnings: validation.filter((violation) => violation.severity === "warning"),
         ...(vaultWarning ? { vaultWarning } : {}),
+        ...(highRiskWarning ? { highRiskWarning: highRiskWarning.summary } : {}),
       },
     };
   } catch (error) {

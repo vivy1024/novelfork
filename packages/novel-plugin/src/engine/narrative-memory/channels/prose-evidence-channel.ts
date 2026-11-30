@@ -109,15 +109,18 @@ function markupOverhead(text: string, hits: readonly string[]): number {
   return Math.min(24, occurrences * 2) + 2;
 }
 
-function cardFor(input: ProseEvidenceChannelInput, scored: ScoredPassage, perCardChars: number): NarrativeContextCard {
+function cardFor(input: ProseEvidenceChannelInput, scored: ScoredPassage, perCardTotalChars: number): NarrativeContextCard {
   const { passage, hits } = scored;
-  const bodyChars = Math.max(20, perCardChars - markupOverhead(passage.text, hits));
+  const label = `原文证据·第${passage.chapterNumber}章`;
+  const lineLimit = Math.max(20, passage.endLine - passage.startLine + 10);
+  const pointer = `（第${passage.chapterNumber}章原文，Read file_path="${passage.filePath}" offset=${passage.startLine} limit=${lineLimit}）`;
+  const pointerLen = Array.from(pointer).length + 1;
+  const availableForSnippet = Math.max(20, perCardTotalChars - pointerLen);
+  const bodyChars = Math.max(20, availableForSnippet - markupOverhead(passage.text, hits));
   const full = buildPassageSnippet(passage.text, passage.startOffset, hits, bodyChars);
-  const normal = buildPassageSnippet(passage.text, passage.startOffset, hits, Math.max(80, Math.floor(perCardChars / 2)));
+  const normal = buildPassageSnippet(passage.text, passage.startOffset, hits, Math.max(40, Math.floor(availableForSnippet / 2)));
   const summary = buildPassageSnippet(passage.text, passage.startOffset, hits, 80);
   const brief = buildPassageSnippet(passage.text, passage.startOffset, hits, 40);
-  const label = `原文证据·第${passage.chapterNumber}章`;
-  const pointer = `（第${passage.chapterNumber}章原文，chapter.read offset=${full.offset} limit=${full.length}）`;
   const content = `${full.snippet}\n${pointer}`;
   return NarrativeContextCardSchema.parse({
     id: `chapter-text:${input.bookId}:${passage.chapterNumber}:${passage.startOffset}`,
@@ -241,9 +244,9 @@ export function createProseEvidenceChannel(): NarrativeRetrievalChannel<ProseEvi
       if (picked.length === 0) {
         return { status: "skipped", cards: [], diagnostics: { reason: "命中段落都太泛或已被事实覆盖", dedupedByFacts, staleChapters } };
       }
-      // 每段配额里扣掉指针行（约 45 字）、省略号与高亮括号，保证整个通道不超过 maxChars。
-      const perCardChars = Math.max(30, Math.floor(maxChars / picked.length) - 45);
-      const cards = picked.map((item) => cardFor(input, item, perCardChars));
+      // 每段配额按总字数均分，cardFor 内精确扣减实际指针长度、省略号与高亮括号，保证整个通道不超过 maxChars。
+      const perCardTotalChars = Math.max(60, Math.floor(maxChars / picked.length));
+      const cards = picked.map((item) => cardFor(input, item, perCardTotalChars));
       return {
         cards,
         warnings: index.pending.length > 0 ? [`原文证据：还有 ${index.pending.length} 章正文没来得及建索引，下次召回会接着补。`] : [],

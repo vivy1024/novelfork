@@ -597,6 +597,10 @@ describe("chapter settlement service", () => {
         content,
       }, {
         storage,
+        config: {
+          ...DEFAULT_NARRATIVE_MEMORY_CONFIG,
+          settlement: { ...DEFAULT_NARRATIVE_MEMORY_CONFIG.settlement, highRiskAlwaysPending: true },
+        },
         llmExtractor: async () => [{
           eventType: "location_changed",
           subject: "韩立",
@@ -883,13 +887,17 @@ it("即使 manual 事实的 source_id 与旧台账事件碰撞，作废也只针
 
     it("作者批准过的旧事件，改写后其事实仍有效；同章机器自动应用的旧事实照常作废", async () => {
       const storage = await createStorage();
+      const strictHighRiskConfig = {
+        ...DEFAULT_NARRATIVE_MEMORY_CONFIG,
+        settlement: { ...DEFAULT_NARRATIVE_MEMORY_CONFIG.settlement, highRiskAlwaysPending: true },
+      };
       try {
         const first = await settleConfirmedChapter({
           bookId: "book-1",
           chapterNumber: 12,
           content: "韩立抵达药园。\n韩立亲眼确认灵根可被后天逆转。",
           confirmedAt: "2026-07-02T00:00:00.000Z",
-        }, { storage, llmExtractor: async () => [LOCATION_DRAFT, WORLD_RULE_DRAFT] });
+        }, { storage, config: strictHighRiskConfig, llmExtractor: async () => [LOCATION_DRAFT, WORLD_RULE_DRAFT] });
         expect(first.status).toBe("completed");
 
         // 作者在面板里批准这条高风险待审事件（走真实批准路径），它的事实才写进记忆。
@@ -1239,9 +1247,13 @@ it("即使 manual 事实的 source_id 与旧台账事件碰撞，作废也只针
       }];
       const content = "【地点】韩立抵达药园\n韩立亲眼确认灵根可被后天逆转。";
 
+      const strictHighRiskConfig = {
+        ...DEFAULT_NARRATIVE_MEMORY_CONFIG,
+        settlement: { ...DEFAULT_NARRATIVE_MEMORY_CONFIG.settlement, highRiskAlwaysPending: true },
+      };
       const first = await settleConfirmedChapter(
         { bookId: "book-1", chapterNumber: 20, content },
-        { storage, llmExtractor },
+        { storage, config: strictHighRiskConfig, llmExtractor },
       );
       expect(first.highRiskPending).toBe(1);
       const pendingAfterFirst = storage.sqlite
@@ -1250,9 +1262,9 @@ it("即使 manual 事实的 source_id 与旧台账事件碰撞，作废也只针
       expect(pendingAfterFirst).toBe(1);
 
       // 同内容重复结算（agent 重试 / 管线后又手动补一次）。
-      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content }, { storage, llmExtractor });
+      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content }, { storage, config: strictHighRiskConfig, llmExtractor });
       // force 重结算：抽取真的又跑了一遍，但待审队列不能翻倍。
-      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content, force: true }, { storage, llmExtractor });
+      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content, force: true }, { storage, config: strictHighRiskConfig, llmExtractor });
 
       expect(
         storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_event WHERE status = 'pending'").get()?.count,
@@ -1276,7 +1288,11 @@ it("即使 manual 事实的 source_id 与旧台账事件碰撞，作废也只针
       }];
       const content = "【地点】韩立抵达药园\n韩立亲眼确认灵根可被后天逆转。";
 
-      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content }, { storage, llmExtractor });
+      const strictHighRiskConfig = {
+        ...DEFAULT_NARRATIVE_MEMORY_CONFIG,
+        settlement: { ...DEFAULT_NARRATIVE_MEMORY_CONFIG.settlement, highRiskAlwaysPending: true },
+      };
+      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content }, { storage, config: strictHighRiskConfig, llmExtractor });
 
       // 作者驳回这条高风险事件。
       const eventId = storage.sqlite
@@ -1288,7 +1304,7 @@ it("即使 manual 事实的 source_id 与旧台账事件碰撞，作废也只针
       // 正文改写后重结算，抽取器又抽出同一条。
       const resettled = await settleConfirmedChapter(
         { bookId: "book-1", chapterNumber: 20, content: `${content}\n韩立随后离开。` },
-        { storage, llmExtractor },
+        { storage, config: strictHighRiskConfig, llmExtractor },
       );
       expect(resettled.status).toBe("completed");
       expect(resettled.idempotency?.authorDecidedPreserved).toBeGreaterThan(0);

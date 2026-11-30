@@ -15,11 +15,10 @@ const DEFAULT_SETTLEMENT_CONFIG = {
   enabled: true,
   autoApplyLowRisk: true,
   autoApplyMediumRisk: true,
-  highRiskAlwaysPending: true,
+  highRiskAlwaysPending: false,
   minConfidence: 0.75,
-  // 没有「高风险待确认时是否停写」的本书开关：存在高风险待确认事件一律停写，放行只走 NarraFork 的
-  // 权限通道（AskUserQuestion 请作者选择 → memory.events approve/reject）。旧书 book.json 里残留的
-  // blockWriteOnHighRiskPending 由下方 zod 对象的默认 strip 行为在读取时丢弃，下次保存即清掉，无需迁移。
+  // 审批门禁降级后默认直接生效，作者手改槽位由 reducer 的 manual 槽位保护兜底；
+  // 误抽事实可通过「最近改动与冲突」或 memory.events(action="undo_fact") 一键撤销。
   useLlmExtraction: true,
   autoChapterSummary: true,
 };

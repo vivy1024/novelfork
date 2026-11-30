@@ -341,12 +341,30 @@ export const WriteProfileSchema = z.object({
   trimReasons: z.array(WriteProfileTrimReasonSchema).default([]),
 });
 
+export const DroppedCardSummarySchema = z.object({
+  id: nonEmptyString,
+  title: z.string(),
+  channel: z.string(),
+  sourceType: z.string().optional(),
+  sourceId: z.string().optional(),
+  refetchHint: z.string().optional(),
+});
+export type DroppedCardSummary = Readonly<{
+  id: string;
+  title: string;
+  channel: string;
+  sourceType?: string;
+  sourceId?: string;
+  refetchHint?: string;
+}>;
+
 export const NarrativeRetrievalDiagnosticsSchema = z.object({
   totalMs: nonNegativeNumber,
   totalEstimatedTokens: nonNegativeInteger,
   channelStats: z.array(NarrativeChannelStatSchema).default([]),
   injectedTokensByChannel: z.record(z.string(), nonNegativeInteger).default({}),
   droppedCardIds: z.array(z.string()).default([]),
+  droppedCards: z.array(DroppedCardSummarySchema).default([]),
   degradedCards: z.array(z.object({ id: nonEmptyString, from: nonEmptyString, to: nonEmptyString })).default([]),
   warnings: z.array(z.string()).default([]),
   wave: WaveMemoryDiagnosticsSchema.optional(),
@@ -359,6 +377,7 @@ export type NarrativeRetrievalDiagnostics = Readonly<{
   channelStats: readonly NarrativeChannelStat[];
   injectedTokensByChannel: Readonly<Record<string, number>>;
   droppedCardIds: readonly string[];
+  droppedCards?: readonly DroppedCardSummary[];
   degradedCards: readonly Readonly<{ id: string; from: string; to: string }>[];
   warnings: readonly string[];
   wave?: WaveMemoryDiagnostics;
