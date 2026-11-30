@@ -38,6 +38,12 @@ export type {
   LoreRelateResult,
 } from "./lore-story-progress.js";
 export { handleJingweiRead, type JingweiReadInput, type JingweiReadResult } from "./jingwei-read-unified.js";
+export {
+  handleMediaManage,
+  clearMediaManageTurnDedupForTest,
+  type MediaManageDeps,
+  type MediaManageResult,
+} from "./media-manage-handler.js";
 export { handleJingweiAudit } from "./jingwei-audit-handler.js";
 export type { JingweiAuditFinding, JingweiAuditInput, JingweiAuditResult, JingweiAuditSeverity } from "./jingwei-audit-handler.js";
 export {

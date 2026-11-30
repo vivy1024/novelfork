@@ -184,9 +184,9 @@ function seedAppliedEvent(storage: ReturnType<typeof initializeStorageDatabase>,
 
 describe("novel Runtime contribution", () => {
   it("uses the catalog's exact ready tool set", () => {
-    expect(NOVEL_READY_RUNTIME_TOOL_NAMES).toHaveLength(25);
+    expect(NOVEL_READY_RUNTIME_TOOL_NAMES).toHaveLength(26);
     expect(NOVEL_RUNTIME_TOOL_CATALOG).toHaveLength(NOVEL_READY_RUNTIME_TOOL_NAMES.length);
-    // 25 个核心工具：8 写章与章节 + 4 经纬与大纲 + 5 叙事记忆 + 8 专项与工作流。
+    // 26 个核心工具：8 写章与章节 + 4 经纬与大纲 + 5 叙事记忆 + 9 专项、工作流与多模态媒体。
     expect(NOVEL_READY_RUNTIME_TOOL_NAMES).toEqual(expect.arrayContaining([
       "book.overview",
       "chapter.preflight",

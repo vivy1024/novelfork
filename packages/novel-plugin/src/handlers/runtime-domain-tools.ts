@@ -38,6 +38,8 @@ import { executeWorkflowRunTool } from "./workflow-run-tools.js";
 import { getApprovedProse, getApprovedSceneSpec } from "../engine/workflows/run-service.js";
 import { getActiveWorkflowRunForNarrator } from "../engine/workflows/run-store.js";
 import { executeStyleDistillationTool } from "./style-distill-tools.js";
+import { handleWorldMapWrite, type WorldMapWriteInput } from "./world-map-write-handler.js";
+import { handleMediaManage } from "./media-manage-handler.js";
 import { BookTextFileError, readBookTextFile } from "../engine/writing-layers/source-file-index.js";
 import { MAX_MANUSCRIPT_CHAPTERS } from "../engine/manuscript-import/manuscript-import.js";
 import { executeMechanismDistillTool, executeStyleConsolidateTool } from "./mechanism-distill-tools.js";
@@ -1307,6 +1309,21 @@ export async function executeRuntimeDomainTool(
         if (!result.ok) return fail(result.error ?? "storyline-propose-failed", result.summary);
         return ok(result.summary, result.data);
       }
+      if (action === "map") {
+        const result = await handleWorldMapWrite(
+          {
+            ...(input as unknown as WorldMapWriteInput),
+            bookId: binding.bookId,
+          },
+          {
+            bookRoot: binding.root,
+            storage: getStorageDatabase(),
+          },
+        );
+        return result.ok
+          ? ok(result.summary, { renderer: result.renderer, ...result.data })
+          : fail(result.error, result.summary, { renderer: result.renderer, ...(result.data ?? {}) });
+      }
       // create / update / delete / retire / 缺省：交由 runtime-contribution 的 handleJingweiWrite 执行
       return null;
     }
@@ -1347,6 +1364,20 @@ export async function executeRuntimeDomainTool(
       return executeWorkflowRunTool(toolName, input, binding, context);
     case "workflow_manage":
       return executeWorkflowRecipeTool(toolName, input, binding, context);
+    case "media_manage": {
+      const turnKey = context.sessionId
+        ? `${context.sessionId}:${(context as unknown as { turnId?: string; messageId?: string }).turnId ?? (context as unknown as { messageId?: string }).messageId ?? "current"}`
+        : undefined;
+      const result = await handleMediaManage(input, {
+        bookId: binding.bookId,
+        bookRoot: binding.root,
+        storage: getStorageDatabase(),
+        ...(turnKey ? { turnKey } : {}),
+      });
+      return result.ok
+        ? ok(result.summary, { renderer: result.renderer, ...result.data })
+        : fail(result.error, result.summary, { renderer: result.renderer, ...(result.data ?? {}) });
+    }
     default:
       return null;
   }

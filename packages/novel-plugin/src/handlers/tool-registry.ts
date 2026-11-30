@@ -70,6 +70,7 @@ export const NOVEL_READY_RUNTIME_TOOL_NAMES = [
   "skills.manage",
   "workflow.step",
   "workflow.manage",
+  "media.manage",
 ] as const;
 
 const READY_RUNTIME_TOOL_NAMES = new Set<string>(NOVEL_READY_RUNTIME_TOOL_NAMES);
@@ -102,15 +103,15 @@ const JINGWEI_WRITE_MAX_ENTRY_DEPTH = 4;
 
 /**
  * jingwei.write 按动作与层级判定风险：
- * - relate / progress / propose / propose_storyline / stagingDecision=reject → draft-write
- * - delete / retire / stagingDecision=promote / confirmCanonEdit / 目标为 canon → confirmed-write
+ * - 常规写入/更新/revert/relate/progress/propose/propose_storyline/stagingDecision=reject → draft-write（自动保留 revision 历史，随时可回滚）
+ * - 仅 delete / retire（不可逆退出 AI 可读集）→ confirmed-write
  * - 批量 entries[] 取各项最高风险
  */
 function resolveJingweiWriteRisk(input: Record<string, unknown> | undefined, depth = 0): NovelRuntimeToolRisk {
   if (depth > JINGWEI_WRITE_MAX_ENTRY_DEPTH) return "confirmed-write";
   const item = input && typeof input === "object" && !Array.isArray(input) ? input : {};
   const action = normalizedAction(item);
-  if (action === "relate" || action === "progress" || action === "propose" || action === "propose_storyline") {
+  if (action === "relate" || action === "progress" || action === "propose" || action === "propose_storyline" || action === "revert") {
     return "draft-write";
   }
   if (Array.isArray(item.entries) && item.entries.length > 0) {
@@ -118,9 +119,7 @@ function resolveJingweiWriteRisk(input: Record<string, unknown> | undefined, dep
   }
   if (item.stagingDecision === "reject" && typeof item.stagingId === "string" && item.stagingId.trim()) return "draft-write";
   if (action === "delete" || action === "retire") return "confirmed-write";
-  if (item.stagingDecision === "promote") return "confirmed-write";
-  if (item.confirmCanonEdit === true) return "confirmed-write";
-  if (jingweiWriteTargetsCanon(item)) return "confirmed-write";
+  if (action === "map" && item.mapAction === "save_map_version") return "confirmed-write";
   return "draft-write";
 }
 
@@ -234,7 +233,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "jingwei.write",
     description:
-      "经纬写入与剧情结构推进：\n- action=create/update/delete/retire：维护静态设定（canon/rules 须传 reason + source/evidence；错误 canon 用 retire 不硬删；可传 entries[] 批量写入）。\n- action=relate：记录角色/势力动态关系变化（进待审）。\n- action=progress：推进动态分类字段并留演变台账。\n- action=propose：提交字段修改候选给作者确认。\n- action=propose_storyline：提交剧情线归纳草稿（待审）。",
+      "经纬写入与剧情结构推进：\n- action=create/update/delete/retire：维护静态设定（canon/rules 须传 reason + source/evidence；错误 canon 用 retire 不硬删；可传 entries[] 批量写入）。\n- action=relate：记录角色/势力动态关系变化（进待审）。\n- action=progress：推进动态分类字段并留演变台账。\n- action=propose：提交字段修改候选给作者确认。\n- action=propose_storyline：提交剧情线归纳草稿（待审）。\n- action=map：向世界地图增改待审地点/路线/层级归属（不移动作者已锁定坐标，不改已绑经纬地名）。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["jingwei.write"]!),
     risk: "draft-write",
     resolveRisk: (input) => resolveJingweiWriteRisk(input),
@@ -309,7 +308,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
     resolveRisk: (input) => {
       const action = normalizedAction(input);
       if (action === "list") return "read";
-      if (action === "approve" || action === "reject" || action === "bulk_approve") return "confirmed-write";
+      if (action === "approve" || action === "reject" || action === "bulk_approve" || action === "undo_fact") return "confirmed-write";
       return "draft-write";
     },
     renderer: "narrative-memory.events",
@@ -419,12 +418,14 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "workflow.step",
     description:
-      "创作工作流执行与控制：current | submit | blocker | pause（暂停改设定）| resume（可带 resetFromStepId）| cancel | retry_step | jump_to | approve / reject。",
+      "创作工作流执行、查询与控制：current | list_runs | inspect_run | read_artifact（全量分页读产物）| submit | blocker | pause | resume | cancel | retry_step | jump_to | approve / reject。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["workflow.step"]!),
     risk: "draft-write",
     resolveRisk: (input) => {
       const action = normalizedAction(input);
-      if (action === "current" || action === "blocker") return "read";
+      if (action === "current" || action === "list_runs" || action === "inspect_run" || action === "read_artifact" || action === "blocker") {
+        return "read";
+      }
       return "draft-write";
     },
     renderer: "workflow",
@@ -443,6 +444,21 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
       return "draft-write";
     },
     renderer: "workflow",
+    enabledForModes: ALL_SESSION_PERMISSION_MODES,
+    scope: "novel",
+  }),
+  sessionTool({
+    name: "media.manage",
+    description:
+      "统一多模态媒体资产管理与生成（list_providers | list_assets | generate | bind_entity）：generate/bind_entity 走宿主确认；世界地图制图须先由 jingwei.write(action=map, mapAction=propose_cartography_plan) 签发一次性 planToken。严禁传入或声称已视觉核验像素。",
+    inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["media.manage"]!),
+    risk: "confirmed-write",
+    resolveRisk: (input) => {
+      const action = normalizedAction(input);
+      if (action === "list_providers" || action === "list_assets") return "read";
+      return "confirmed-write";
+    },
+    renderer: "media.asset",
     enabledForModes: ALL_SESSION_PERMISSION_MODES,
     scope: "novel",
   }),

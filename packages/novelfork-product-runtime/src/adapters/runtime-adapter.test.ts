@@ -58,6 +58,7 @@ const CANONICAL_READY_TOOL_NAMES = [
   "skills.manage",
   "workflow.step",
   "workflow.manage",
+  "media.manage",
 ];
 
 const READY_TOOL_NAMES = CANONICAL_READY_TOOL_NAMES.map(toRuntimeToolName);

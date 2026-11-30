@@ -21,7 +21,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { fetchJson } from "@/hooks/use-api";
+import { fetchJson, useAuthorizedMediaUrl } from "@/hooks/use-api";
 import {
   Save,
   Loader2,
@@ -43,6 +43,7 @@ import {
   PackageOpen,
   ShieldAlert,
   RefreshCw,
+  ImagePlus,
 } from "lucide-react";
 
 import { opensInEditMode, type JingweiEntryData, type JingweiEntrySavePayload, type RelatedEntryItem } from "./JingweiEntryEditor";
@@ -647,6 +648,76 @@ export function CharacterCardPage(props: CharacterCardPageProps) {
   const [isEditing, setIsEditing] = useState(() => opensInEditMode(entry.status));
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [baseline, setBaseline] = useState<CharacterCardBaseline>(() => baselineFromEntry(entry));
+  const [portraitAssetId, setPortraitAssetId] = useState<string>(() => readString(entry.fields, "portraitAssetId"));
+  const [portraitBusy, setPortraitBusy] = useState(false);
+  const [portraitError, setPortraitError] = useState<string | null>(null);
+  const portraitSrc = useAuthorizedMediaUrl(
+    portraitAssetId && props.bookId
+      ? `/api/books/${encodeURIComponent(props.bookId)}/media-assets/${encodeURIComponent(portraitAssetId)}/content`
+      : null,
+  );
+
+  useEffect(() => {
+    setPortraitAssetId(readString(entry.fields, "portraitAssetId"));
+  }, [entry.id, entry.fields]);
+
+  async function handleGeneratePortrait() {
+    if (!props.bookId) return;
+    setPortraitBusy(true);
+    setPortraitError(null);
+    try {
+      const appearance = [
+        `角色名：${title.trim() || entry.title}`,
+        roleType ? `定位：${roleType}` : "",
+        realm ? `境界/身份：${realm}` : "",
+        personality ? `气质性格：${personality}` : "",
+        tagline ? `核心动机：${tagline}` : "",
+      ].filter(Boolean).join("；");
+      const created = await fetchJson<{ asset: { assetId: string; status: string } }>(
+        `/api/books/${encodeURIComponent(props.bookId)}/media-assets/generate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            kind: "image",
+            capability: "text-to-image",
+            title: `${title.trim() || entry.title} 角色立绘`,
+            prompt: `电影级人物半身立绘插画，高精细度光影，背景虚化。${appearance}`,
+            aspectRatio: "3:4",
+            boundEntityRef: { scope: "character", entityId: entry.id },
+          }),
+        },
+      );
+      let status = created.asset.status;
+      let errMsg: string | undefined;
+      for (let i = 0; i < 45 && (status === "queued" || status === "running"); i += 1) {
+        await new Promise((r) => setTimeout(r, 1_500));
+        const polled = await fetchJson<{ asset?: { status: string; error?: { message?: string } } }>(
+          `/api/books/${encodeURIComponent(props.bookId)}/media-assets/${encodeURIComponent(created.asset.assetId)}`,
+        );
+        if (polled.asset) {
+          status = polled.asset.status;
+          errMsg = polled.asset.error?.message;
+        }
+      }
+      if (status !== "ready") {
+        throw new Error(errMsg || `角色立绘生成未就绪（${status}），请检查「设置 → 小说 → 多模态生图/视频」。`);
+      }
+      setPortraitAssetId(created.asset.assetId);
+      await onSave(entry.id, {
+        title: title.trim() || entry.title,
+        contentMd: currentContentMd(),
+        fields: {
+          ...(entry.fields ?? {}),
+          portraitAssetId: created.asset.assetId,
+        },
+      });
+    } catch (error) {
+      setPortraitError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPortraitBusy(false);
+    }
+  }
 
   // tipTap 编辑器（详细背景）
   const editor = useEditor({
@@ -820,9 +891,34 @@ export function CharacterCardPage(props: CharacterCardPageProps) {
         <div className="flex items-start justify-between gap-6">
           <div className="flex-1 min-w-0 space-y-3">
             <div className="flex items-center gap-3">
-              {/* 头像占位（未来可加图片） */}
-              <div className="w-16 h-16 rounded-full bg-primary/10 flex items-center justify-center flex-shrink-0">
-                <User className="w-8 h-8 text-primary/60" />
+              {/* 角色立绘 / 头像（复用统一媒体资产库） */}
+              <div className="flex flex-col items-center gap-1 flex-shrink-0">
+                <div className="w-16 h-16 rounded-full bg-primary/10 overflow-hidden flex items-center justify-center border border-border/60">
+                  {portraitSrc ? (
+                    <img
+                      src={portraitSrc}
+                      alt={title.trim() || "角色立绘"}
+                      className="w-full h-full object-cover"
+                      data-testid="character-portrait-image"
+                    />
+                  ) : (
+                    <User className="w-8 h-8 text-primary/60" />
+                  )}
+                </div>
+                {props.bookId ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="h-6 px-1.5 text-2xs text-muted-foreground hover:text-foreground"
+                    disabled={portraitBusy}
+                    onClick={() => void handleGeneratePortrait()}
+                    data-testid="character-generate-portrait-btn"
+                  >
+                    {portraitBusy ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <ImagePlus className="w-3 h-3 mr-1" />}
+                    {portraitBusy ? "生成中" : portraitAssetId ? "重绘立绘" : "生成立绘"}
+                  </Button>
+                ) : null}
               </div>
 
               <div className="flex-1 min-w-0">
@@ -884,6 +980,7 @@ export function CharacterCardPage(props: CharacterCardPageProps) {
                 </span>
               )}
               {isEditing ? <Badge className="text-2xs">编辑中</Badge> : null}
+              {portraitError ? <span className="text-xs text-destructive">{portraitError}</span> : null}
             </div>
           </div>
 

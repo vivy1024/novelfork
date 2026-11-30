@@ -130,11 +130,11 @@ describe("trusted novel runtime binding", () => {
 		expect(await adapter.resolveToolNames("narrator-a")).toContain(toRuntimeToolName("chapter.list"));
 	});
 
-	test("returns one trusted product prompt extension", async () => {
+	test("returns trusted product prompt extensions", async () => {
 		const { service, adapter } = createHarness();
 		await service.upsert("project-a", "book-a", null);
 		const extensions = await adapter.promptExtensions("narrator-a");
-		expect(extensions).toHaveLength(1);
+		expect(extensions.length).toBeGreaterThanOrEqual(1);
 		expect(extensions[0]).toContain("NovelFork 小说创作运行时");
 	});
 

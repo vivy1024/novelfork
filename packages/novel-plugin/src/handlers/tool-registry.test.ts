@@ -16,9 +16,9 @@ function tool(name: string) {
   return NOVEL_SESSION_TOOL_DEFINITIONS.find((definition) => definition.name === name);
 }
 
-describe("novel tool registry：25 个核心工具的边界", () => {
-  it("只注册 25 个核心工具，旧入口全部下线", () => {
-    expect(NOVEL_SESSION_TOOL_DEFINITIONS).toHaveLength(25);
+describe("novel tool registry：26 个核心工具的边界", () => {
+  it("只注册 26 个核心工具，旧入口全部下线", () => {
+    expect(NOVEL_SESSION_TOOL_DEFINITIONS).toHaveLength(26);
     expect(NOVEL_SESSION_TOOL_DEFINITIONS.map((definition) => definition.name).sort()).toEqual([
       "book.import",
       "book.overview",
@@ -35,6 +35,7 @@ describe("novel tool registry：25 个核心工具的边界", () => {
       "jingwei.write",
       "market.radar",
       "mechanism.distill",
+      "media.manage",
       "memory.events",
       "memory.graph",
       "memory.read",
@@ -299,6 +300,12 @@ describe("T-05a 按动作判定风险（jingwei.write 与 memory.events）", () 
     expect(RANK[risk("memory.events", { action: "bulk_approve" })]!).toBeGreaterThanOrEqual(RANK["confirmed-write"]!);
   });
 
+  it("memory.events 的 undo_fact 是 confirmed-write（撤销已生效事实等同改写记忆正史）", () => {
+    // undo_fact 不是「新建 pending 草稿」：它直接撤销一条已 applied 的事件并写撤销台账，
+    // 效果与 approve/reject 同级，必须走确认写通道，不能落在 draft-write 被宽松放行。
+    expect(risk("memory.events", { action: "undo_fact", eventId: "e1", reason: "写错了" })).toBe("confirmed-write");
+  });
+
   it("只读与非 canon 的新建/更新不被误升到 confirmed-write 或更高", () => {
     expect(RANK[risk("memory.events", { action: "list" })]!).toBeLessThanOrEqual(RANK["draft-write"]!);
     // 普通 dynamic / reference 写入仍是草稿级；canon 才升级（见下方 canon 用例）。
@@ -330,19 +337,14 @@ describe("T-05a 按动作判定风险（jingwei.write 与 memory.events）", () 
     ] })).toBe("draft-write");
   });
 
-  it("jingwei.write 写入或覆盖 canon、晋升拆书候选一律升到 confirmed-write（顶层与 entries[] 都看）", () => {
-    expect(risk("jingwei.write", { action: "create", layer: "canon", category: "characters", title: "主角" })).toBe("confirmed-write");
-    expect(risk("jingwei.write", { action: "update", layer: "canon", category: "characters", title: "主角" })).toBe("confirmed-write");
-    expect(risk("jingwei.write", { action: "update", confirmCanonEdit: true, title: "主角", layer: "dynamic" })).toBe("confirmed-write");
-    expect(risk("jingwei.write", { stagingId: "s1", stagingDecision: "promote" })).toBe("confirmed-write");
-    // 不显式给 layer 时 handler 按分类默认层落盘：canon 默认分类等同写 canon。
-    expect(risk("jingwei.write", { action: "create", category: "characters", title: "主角" })).toBe("confirmed-write");
-    expect(risk("jingwei.write", { action: "create", category: "character", title: "主角" })).toBe("confirmed-write");
-    // 不给分类时 handler 按标题/正文推断分类，可能落到 canon 分类，按 canon 计。
-    expect(risk("jingwei.write", { action: "create", title: "主角", contentMd: "主角设定" })).toBe("confirmed-write");
-    expect(risk("jingwei.write", { entries: [{ action: "create", layer: "canon", category: "premise", title: "基线" }] })).toBe("confirmed-write");
-    expect(risk("jingwei.write", { entries: [{ action: "update", confirmCanonEdit: true, layer: "dynamic", title: "主角" }] })).toBe("confirmed-write");
-    expect(risk("jingwei.write", { entries: [{ stagingId: "s1", stagingDecision: "promote" }] })).toBe("confirmed-write");
+  it("jingwei.write 常规写入/更新/revert 为 draft-write，仅 delete/retire 保持 confirmed-write（顶层与 entries[] 都看）", () => {
+    expect(risk("jingwei.write", { action: "create", layer: "canon", category: "characters", title: "主角" })).toBe("draft-write");
+    expect(risk("jingwei.write", { action: "update", layer: "canon", category: "characters", title: "主角" })).toBe("draft-write");
+    expect(risk("jingwei.write", { action: "revert", entryId: "e1", revisionId: "r1" })).toBe("draft-write");
+    expect(risk("jingwei.write", { stagingId: "s1", stagingDecision: "promote" })).toBe("draft-write");
+    expect(risk("jingwei.write", { action: "delete", entryId: "e1" })).toBe("confirmed-write");
+    expect(risk("jingwei.write", { action: "retire", entryId: "e1", reason: "过期" })).toBe("confirmed-write");
+    expect(risk("jingwei.write", { entries: [{ action: "retire", entryId: "e1", reason: "过期" }] })).toBe("confirmed-write");
   });
 
   it("memory.events 的批量 events[] 不携带逐条动作，风险只由顶层 action 决定", () => {

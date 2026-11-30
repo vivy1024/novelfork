@@ -68,6 +68,9 @@ export {
   type PendingReviewWarning,
 } from "./pending-review.js";
 export { createBookArchiveRouter, type BookArchiveImportRequest, type BookArchiveImportResult, type CreateBookArchiveRouterOptions } from "./book-archive.js";
+export { createWorldMapRouter, type CreateWorldMapRouterOptions } from "./world-map.js";
+export { createMediaProvidersRouter, type CreateMediaProvidersRouterOptions } from "./media-providers.js";
+export { createMediaAssetsRouter, type CreateMediaAssetsRouterOptions } from "./media-assets.js";
 export type {
   AiObservationScope,
   AiObservationSuccess,

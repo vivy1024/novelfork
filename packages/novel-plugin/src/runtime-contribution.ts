@@ -130,7 +130,7 @@ ${NARRATOR_REPLY_LANGUAGE_RULE}
 ### 3. 停写、高风险放行与改稿
 - chapter.preflight 或 chapter.commit 返回 blockers 时立即停写，不得绕过。high-risk-pending（高风险事件待确认）放行流程：① memory.events（action=list）取出待确认事件；② 用 AskUserQuestion 同步问作者（每次最多 4 条，多了分批）选批准或驳回；③ 逐条执行 approve / reject；④ 全部处理完再重新 chapter.preflight。
 - 读章/改稿：先用 chapter.list 查路径，原生 Read / Edit 局部修订或 Write 覆盖，改完调 chapter.commit（mode=revision）。写作台划词改写用 chapter.propose_selection 原样带回 requestId、chapterNumber、from、to、sourceText 与 candidateText。
-- 其他场景：概览 book.overview；拆书与导入 book.import；文风蒸馏 style.manage（start 后台跑批返回 jobId，用 status 查进度）；角色核查与声线 character.inspect；卷纲 outline.volume；伏笔 hooks.manage；审校与投稿自检 chapter.audit；榜单 market.radar；工作流与帮手 workflow.manage / workflow.step。
+- 其他场景：概览 book.overview；拆书与导入 book.import；文风蒸馏 style.manage（start 后台跑批返回 jobId，用 status 查进度）；角色核查与声线 character.inspect；卷纲 outline.volume；伏笔 hooks.manage；审校与投稿自检 chapter.audit；榜单 market.radar；工作流与帮手 workflow.manage / workflow.step；多模态生图/分镜/立绘 media.manage。没有可用文本模型时如实说明阻塞。
 
 查询、讨论、查看设定时只做所需的读取，不要强行进入写章流程。`;
 
@@ -159,7 +159,8 @@ type CustomReadyRuntimeToolName =
   | "market.radar"
   | "skills.manage"
   | "workflow.step"
-  | "workflow.manage";
+  | "workflow.manage"
+  | "media.manage";
 type LegacyReadHandler = (input: Record<string, unknown>) => Promise<unknown> | unknown;
 
 function bridgeLegacyHandler<TInput>(handler: (input: TInput) => Promise<unknown> | unknown): LegacyReadHandler {
@@ -510,7 +511,12 @@ async function executeReadyToolImpl(
           ...(typeof injectedInput.chapterNumber === "number" ? { chapterNumber: injectedInput.chapterNumber } : {}),
         }));
       }
-      return toRuntimeToolResult(await handleJingweiRead(injectedInput as unknown as Parameters<typeof handleJingweiRead>[0]));
+      // injectedInput 已含宿主注入的 bookId/bookRoot（scope=spatial 读取世界地图依赖 bookRoot）。
+      return toRuntimeToolResult(await handleJingweiRead({
+        ...(injectedInput as unknown as Parameters<typeof handleJingweiRead>[0]),
+        bookId: binding.bookId,
+        bookRoot: binding.root,
+      }));
     }
     if (matchesToolName(tool.name, "jingwei.write")) {
       return toRuntimeToolResult(await handleJingweiWrite(injectedInput as unknown as Parameters<typeof handleJingweiWrite>[0]));

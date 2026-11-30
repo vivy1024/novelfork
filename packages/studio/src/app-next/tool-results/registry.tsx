@@ -8,6 +8,7 @@ import { GenericToolResultRenderer } from "./GenericToolResultCard";
 import { GuidedPlanCard } from "./GuidedPlanCard";
 import { LoreProposalCard } from "./LoreProposalCard";
 import { LoreTreeCard } from "./LoreTreeCard";
+import { MediaAssetToolCard } from "./MediaAssetToolCard";
 import { MemoryEventsCard } from "./MemoryEventsCard";
 import { MemoryReadCard } from "./MemoryReadCard";
 import { NarrativeLineCard } from "./NarrativeLineCard";
@@ -45,6 +46,7 @@ export const RESERVED_TOOL_RESULT_RENDERERS = [
   "memory-graph",
   "memory-events",
   "lore-tree",
+  "media-asset",
 ] as const;
 
 const DEFAULT_RENDERERS: Record<(typeof RESERVED_TOOL_RESULT_RENDERERS)[number], ToolResultRenderer> = {
@@ -69,6 +71,7 @@ const DEFAULT_RENDERERS: Record<(typeof RESERVED_TOOL_RESULT_RENDERERS)[number],
   "memory-graph": LoreTreeCard,
   "memory-events": MemoryEventsCard,
   "lore-tree": LoreTreeCard,
+  "media-asset": MediaAssetToolCard,
 };
 
 const EXACT_RUNTIME_RENDERERS: Record<string, (typeof RESERVED_TOOL_RESULT_RENDERERS)[number]> = {
@@ -137,6 +140,10 @@ const EXACT_RUNTIME_RENDERERS: Record<string, (typeof RESERVED_TOOL_RESULT_RENDE
   "jingwei.read": "lore-tree",
   "jingwei-read": "lore-tree",
   "jingwei.read_brief": "lore-tree",
+  "media.asset": "media-asset",
+  "media-asset": "media-asset",
+  "media.manage": "media-asset",
+  "media_manage": "media-asset",
 };
 
 function rendererFromValue(value: unknown): string | null {

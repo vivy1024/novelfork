@@ -18,6 +18,8 @@ import {
 	createJingweiRouter,
 	createKnowledgeRouter,
 	createMarketRouter,
+	createMediaAssetsRouter,
+	createMediaProvidersRouter,
 	createNarrativeLineRouter,
 	createNarrativeMemoryRouter,
 	createManuscriptImportRouter,
@@ -37,9 +39,15 @@ import {
 	createWritingToolsRouter,
 	createWorkflowsRouter,
 	createWorkflowRunsRouter,
+	createWorldMapRouter,
 	createNarrativeStructureRouter,
 	type RouterContext,
 } from "@vivy1024/novelfork-novel-plugin/routes";
+import {
+	createWorkflowRunnerExecutor,
+	MediaJobManager,
+	WorkflowServerDriver,
+} from "@vivy1024/novelfork-novel-plugin/engine";
 import {
 	ValidationError,
 	runtimeProductHostServices,
@@ -298,12 +306,32 @@ novelDomainRoutes.route(
 		}),
 	),
 );
+// 统一多模态媒体异步任务管理器（提前构造，同时供媒体路由与工作流多模态执行器使用）
+export const mediaJobManager = new MediaJobManager({
+	resolveBookRoot: resolveDomainBookRoot,
+});
 // 创作工作流运行：产品持有的工序状态机。叙述者归属经可信绑定校验，不接受任意 narratorId。
+// 注入服务端驱动器与多模态 runnerExecutor：start / approve / reject / retry / skip / resume 后自动推进 auto-gate 与执行器节点。
+const workflowServerDriver = new WorkflowServerDriver({
+	storage: () => getStorageDatabase(),
+	resolveBookRoot: resolveDomainBookRoot,
+	runnerExecutor: createWorkflowRunnerExecutor({
+		storage: () => getStorageDatabase(),
+		mediaJobManager,
+	}),
+});
+mediaJobManager.onSettled(async (event) => {
+	await workflowServerDriver.onMediaJobSettled(event).catch(() => {});
+});
 novelDomainRoutes.route(
 	"",
 	asRuntimeRouter(
 		createWorkflowRunsRouter({
 			resolveBookRoot: resolveDomainBookRoot,
+			driver: workflowServerDriver,
+			onRunPausedOrCancelled: async (runId) => {
+				await mediaJobManager.cancelJobsByWorkflowRun(runId);
+			},
 			authorizeNarrator: async (c, bookId, narratorId) => {
 				const user = c.get("user") as { sub: string; role: "admin" | "user" } | undefined;
 				if (!user) return false;
@@ -314,6 +342,15 @@ novelDomainRoutes.route(
 					return false;
 				}
 			},
+		}),
+	),
+);
+// 世界地图与确定性空间查询（地理拓扑、势力领地、Dijkstra 寻路测距与跨章瞬移检测）。
+novelDomainRoutes.route(
+	"",
+	asRuntimeRouter(
+		createWorldMapRouter(productRouterContext, {
+			resolveBookRoot: resolveDomainBookRoot,
 		}),
 	),
 );
@@ -386,6 +423,22 @@ novelDomainRoutes.route("", asRuntimeRouter(createMarketRouter()));
 // 独立 embedding 提供商：落到 NovelFork 产品库，不挤进 Runtime AI 供应商。
 // 全局配置影响所有书与用户：写入与探测只允许管理员（见文件前部的统一守卫；GET 只返回脱敏信息，保持公开）。
 novelDomainRoutes.route("", asRuntimeRouter(createEmbeddingSettingsRouter()));
+
+// 统一多模态媒体 Provider 与书级媒体资产/异步任务（Slice 2A）
+// 延迟恢复上次进程中断的挂起任务（测试环境存储可能尚未初始化，静默吞掉启动期异常）
+queueMicrotask(() => {
+	try {
+		getStorageDatabase();
+		void mediaJobManager.recoverPendingJobs().catch(() => {});
+	} catch {
+		// ignore until storage is initialized
+	}
+});
+novelDomainRoutes.route("", asRuntimeRouter(createMediaProvidersRouter()));
+novelDomainRoutes.route("", asRuntimeRouter(createMediaAssetsRouter(productRouterContext, {
+	resolveBookRoot: resolveDomainBookRoot,
+	jobManager: mediaJobManager,
+})));
 
 // Runtime state panel: knowledge / timeline / resource ledger from story/state.
 novelDomainRoutes.get("/api/books/:bookId/state", async (c) => {

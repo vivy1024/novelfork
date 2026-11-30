@@ -53,8 +53,9 @@ describe("tool renderer 契约", () => {
 
   it("能从 tool-registry 读到 renderer 声明", () => {
     const source = readFileSync(TOOL_REGISTRY_PATH, "utf8");
-    expect([...source.matchAll(/^\s+name:\s*"([^"]+)"/gmu)]).toHaveLength(25);
+    expect([...source.matchAll(/^\s+name:\s*"([^"]+)"/gmu)]).toHaveLength(26);
     expect(renderers).toContain("write.preflight");
+    expect(renderers).toContain("media.asset");
   });
 
   it("每个声明的 renderer 要么已注册，要么显式走 generic", () => {

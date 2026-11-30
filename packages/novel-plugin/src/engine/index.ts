@@ -87,6 +87,9 @@ export * from "./workflows/workflow-graph.js";
 export * from "./workflows/workflow-team.js";
 export * from "./workflows/book-default-workflow.js";
 export * from "./workflows/draft-write-scope.js";
+export * from "./workflows/server-driver.js";
+export * from "./workflows/runner-executor.js";
+export * from "./workflows/workflow-export.js";
 export * from "./agents/roster.js";
 export * from "./agents/roster-prompt.js";
 export * from "./agents/custom-subagents.js";
@@ -183,6 +186,9 @@ export type {
 // ─── Jingwei (worldbuilding) ─────────────────────────────────────────────────
 export * from "./jingwei/index.js";
 
+// ─── World Map & Deterministic Spatial Query ────────────────────────────────
+export * from "./world-map/index.js";
+
 // ─── Filter (AI taste detection) ─────────────────────────────────────────────
 export * from "./filter/index.js";
 
@@ -225,3 +231,8 @@ export {
 export type { WritingInjectionPreserveSnapshot } from "./narrative-memory/writing-injection-preserve.js";
 export { getLatestNarrativeRetrievalLog, insertRetrievalLog } from "./narrative-memory/storage.js";
 export { findHardOverflowWarning, hardOverflowExplanation, HARD_OVERFLOW_WARNING_PREFIX } from "./narrative-memory/overflow-guard.js";
+
+// ─── Unified Media Assets / Providers / Async Jobs (Slice 2A) ─────────────
+export * from "./media-assets/index.js";
+export * from "./media-providers/index.js";
+export * from "./media-jobs/index.js";
