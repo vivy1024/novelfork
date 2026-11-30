@@ -47,10 +47,14 @@ import {
 import { readWorkflowRecipes } from "./workflow-store.js";
 import { getWorkflowRecipeView, sealWorkflowRecipeVersion } from "./workflow-ledger.js";
 import { sealSubagentVersion } from "../agents/subagent-ledger.js";
-import { stepNodes } from "./workflow-graph.js";
+import { forwardDescendants, stepNodes } from "./workflow-graph.js";
 
 const MAX_PROSE_CHARS = 200_000;
 const MAX_SUMMARY_CHARS = 20_000;
+/** 多模态候选的 content 字符上限（与正文候选同一量级，防止超大载荷写入候选表）。 */
+const MAX_MEDIA_CONTENT_CHARS = 200_000;
+/** 多模态候选的镜头条数上限。 */
+const MAX_MEDIA_FRAMES = 500;
 /** 大纲候选单次最多推演的章数。 */
 const MAX_OUTLINE_CHAPTERS = 30;
 
@@ -355,7 +359,80 @@ export function validateWorkflowCandidate(
       }
       return { ok: true, value: { payload: { ...body, summary: body.summary.trim().slice(0, MAX_SUMMARY_CHARS) }, validation: {} } };
     }
+    case "storyboard":
+    case "script":
+    case "media":
+      return validateMediaCandidate(kind, body);
   }
+}
+
+const MEDIA_KIND_LABELS: Record<"storyboard" | "script" | "media", string> = {
+  storyboard: "分镜产物",
+  script: "剧本产物",
+  media: "媒体产物",
+};
+
+/**
+ * 多模态候选（分镜 / 剧本 / 媒体）：要求非空 summary 与一个产物载体（uri / content / frames / metadata 之一）。
+ * mediaType / mimeType / uri / metadata 均为可选元数据，原样保留供作者与下游工序使用。
+ */
+function validateMediaCandidate(
+  kind: "storyboard" | "script" | "media",
+  body: Record<string, unknown>,
+): { ok: true; value: CandidateValidation; code?: undefined } | { ok: false; explanation: WorkflowExplanation; code?: string } {
+  const label = MEDIA_KIND_LABELS[kind];
+  const summary = typeof body.summary === "string" ? body.summary.trim() : "";
+  if (!summary) {
+    return { ok: false, explanation: {
+      what: `${label}缺少说明`,
+      why: "作者要靠 summary 判断这个产物做了什么、结果如何",
+      action: `提交 { summary: "${label}的用途与结果", uri 或 content 等产物载体，可选 mediaType / mimeType / metadata }`,
+    } };
+  }
+  const uri = typeof body.uri === "string" ? body.uri.trim() : "";
+  const content = typeof body.content === "string" ? body.content : "";
+  const rawFrames = Array.isArray(body.frames) ? body.frames : [];
+  const frames = rawFrames.filter((frame) => record(frame));
+  const metadata = record(body.metadata);
+  if (content.length > MAX_MEDIA_CONTENT_CHARS) {
+    return { ok: false, explanation: {
+      what: `${label}的 content 过长（${content.length} 字符）`,
+      why: `单份多模态候选的内容上限 ${MAX_MEDIA_CONTENT_CHARS} 字符，超出通常是贴入了多份产物或整本书的上下文`,
+      action: `只提交本工序的一份产物；确实是大文件时改用 uri 引用资源`,
+    } };
+  }
+  if (rawFrames.length > MAX_MEDIA_FRAMES) {
+    return { ok: false, explanation: {
+      what: `${label}一次带了 ${rawFrames.length} 个镜头`,
+      why: `单份候选的镜头上限 ${MAX_MEDIA_FRAMES} 个，超出无法有效审查`,
+      action: `把产物拆成不超过 ${MAX_MEDIA_FRAMES} 个镜头后重交；更多镜头分多份产物`,
+    } };
+  }
+  const hasCarrier = Boolean(uri) || Boolean(content.trim()) || frames.length > 0 || Boolean(metadata && Object.keys(metadata).length > 0);
+  if (!hasCarrier) {
+    return { ok: false, explanation: {
+      what: `${label}没有任何产物载体`,
+      why: "多模态产物至少要有一个可检查的内容：资源地址、正文内容、分镜镜头或元数据",
+      action: "补上 uri（资源地址）、content（文本内容）、frames（分镜镜头）或 metadata（结构化信息）之一后重交",
+    } };
+  }
+  if (kind === "media" && typeof body.mediaType === "string" && !["image", "audio", "video", "text", "markdown", "json", "storyboard", "script"].includes(body.mediaType)) {
+    return { ok: false, explanation: {
+      what: `mediaType「${body.mediaType}」不合法`,
+      why: "媒体类型决定前端怎么展示这个产物",
+      action: "mediaType 用 image / audio / video / text / markdown / json / storyboard / script 之一，或省略",
+    } };
+  }
+  const payload: Record<string, unknown> = { ...body, summary: summary.slice(0, MAX_SUMMARY_CHARS) };
+  if (frames.length > 0) payload.frames = frames;
+  const validation: Record<string, unknown> = {
+    hasUri: Boolean(uri),
+    hasContent: Boolean(content.trim()),
+    ...(frames.length > 0 ? { frameCount: frames.length } : {}),
+    ...(typeof body.mediaType === "string" && body.mediaType.trim() ? { mediaType: body.mediaType.trim() } : {}),
+    ...(typeof body.mimeType === "string" && body.mimeType.trim() ? { mimeType: body.mimeType.trim() } : {}),
+  };
+  return { ok: true, value: { payload, validation } };
 }
 
 /** 把已通过（无需确认或已被批准）的候选提交进既有权威源；返回提交引用。 */
@@ -532,11 +609,30 @@ export function submitWorkflowStepOutput(input: SubmitStepOutputInput): Workflow
         decidePendingProse(input.storage, run.id, "rejected", audit.note.what);
         return;
       }
-      // 无需确认的工序：提交即批准，立即写进权威源。
-      // 正文例外：它只有经作者确认（本工序或下游审校 / 门禁）才算批准，提交时一律保持待定。
-      if (nextStep?.status === "done" && kind !== "prose") {
-        const committedRef = commitCandidate(input.storage, run, { kind, payload: checked.value.payload });
-        decideWorkflowCandidate(input.storage, { candidateId, decision: "approved", ...(committedRef ? { committedRef } : {}) });
+      // 无需确认（或 approver="auto" 自动放行）的工序：提交即批准，立即写进权威源或标记为已通过；
+      // 仅当正文下游仍有启用的审校/门禁节点时，才保持 pending 等审校一起放行或打回（避免未审正文抢先成 approved）。
+      // 「下游」按封存方案的图可达性判定（沿有向边前向遍历），不靠序号排序——并行分支上的审校不在这条正文的下游，不能误卡它。
+      if (nextStep?.status === "done") {
+        const downstreamIds = forwardDescendants(run.recipe, step.stepId);
+        const hasDownstreamReview =
+          kind === "prose"
+          && next.steps.some(
+            (candidate) =>
+              candidate.enabled
+              && candidate.stepId !== step.stepId
+              && downstreamIds.has(candidate.stepId)
+              && REVIEW_STEP_KINDS.has(candidate.kind)
+              && candidate.status !== "done"
+              && candidate.status !== "skipped"
+              && candidate.status !== "bypassed",
+          );
+        if (!hasDownstreamReview) {
+          const committedRef = commitCandidate(input.storage, run, { kind, payload: checked.value.payload });
+          decideWorkflowCandidate(input.storage, { candidateId, decision: "approved", ...(committedRef ? { committedRef } : {}) });
+        }
+        if (REVIEW_STEP_KINDS.has(step.kind)) {
+          decidePendingProse(input.storage, run.id, "approved");
+        }
       }
     },
   });
@@ -584,10 +680,10 @@ export interface AuthorActionInput {
   readonly expectedRevision: number;
 }
 
-export function approveWorkflowStep(input: AuthorActionInput & { readonly stepId: string; readonly note?: string; readonly actor?: "author" | "narrator" }): WorkflowServiceResult<WorkflowRunRecord> {
+export function approveWorkflowStep(input: AuthorActionInput & { readonly stepId: string; readonly note?: string; readonly actor?: "author" | "narrator"; readonly outcome?: string }): WorkflowServiceResult<WorkflowRunRecord> {
   const run = getWorkflowRun(input.storage, input.runId);
   const candidate = run ? getLatestCandidate(input.storage, run.id, input.stepId) : null;
-  return applyWorkflowAction(input.storage, input.runId, input.expectedRevision, { type: "approve", stepId: input.stepId, ...(input.actor ? { actor: input.actor } : {}) }, {
+  return applyWorkflowAction(input.storage, input.runId, input.expectedRevision, { type: "approve", stepId: input.stepId, ...(input.actor ? { actor: input.actor } : {}), ...(input.outcome !== undefined ? { outcome: input.outcome } : {}) }, {
     beforeCommit: ({ run: current }) => {
       const step = stepOf(current.state, input.stepId);
       // 在审校 / 门禁工序放行，等于认可了它审过的那份正文：一并批准，落盘工序才能引用它。

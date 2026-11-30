@@ -26,6 +26,7 @@ import {
   type WorkflowRunRecord,
 } from "./run-store";
 import { proseSha256 } from "../writing-resource/prose-digest";
+import { validateWorkflowRecipes } from "./workflow-store";
 
 const tempDirs: string[] = [];
 const storages: StorageDatabase[] = [];
@@ -145,13 +146,10 @@ describe("创作工作流运行：服务端到端", () => {
     expect(buildWorkflowRunBrief(run)).toContain("第二场冲突没有升级");
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose", payload: { title: "突围", content: "萧炎一路杀出后山。追兵更近了。" } }));
 
-    // 审校通过后进入待确认（默认由叙述者把关，简报给出 approve/reject 指引；作者在面板同样可放行）。
+    // 审校通过后内置方案默认顺流放行（approver="auto"），自动批准被审正文并直接进入落盘工序。
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "audit", payload: { passed: true, summary: "可以放行", issues: [] } }));
-    expect(run.state.status).toBe("awaiting_approval");
-    expect(buildWorkflowRunBrief(run)).toContain('action="approve"');
-    run = ok(approveWorkflowStep({ storage, runId: run.id, stepId: "step-adversarial-audit", expectedRevision: run.state.revision }));
+    expect(run.state.status).toBe("running");
     expect(run.state.currentStepId).toBe("step-settlement");
-    // 作者在审校处放行，等于确认了它审过的那份正文。
     expect(getApprovedProse(storage, run)).toEqual({ title: "突围", content: "萧炎一路杀出后山。追兵更近了。" });
 
     // 5. 落盘守卫：写入内容必须与已批准正文一致；按引用落盘（不传正文）放行。
@@ -160,10 +158,8 @@ describe("创作工作流运行：服务端到端", () => {
     expect(findApprovedProseMismatch(storage, run, "chapter.commit", { fromWorkflowRun: true })).toBeNull();
     expect(findApprovedProseMismatch(storage, run, "jingwei.write", { content: "随便" })).toBeNull();
 
-    // 6. 最后一道因 requireFinalApproval 需要终审。
+    // 6. 最后一道默认不再强制终审，提交即完成。
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "other", payload: { summary: "已落盘并结算" } }));
-    expect(run.state.status).toBe("awaiting_approval");
-    run = ok(approveWorkflowStep({ storage, runId: run.id, stepId: "step-settlement", expectedRevision: run.state.revision }));
     expect(run.state.status).toBe("done");
     expect(buildWorkflowRunBrief(run)).toBeNull();
     expect(getActiveWorkflowRunForNarrator(storage, "narrator-1")).toBeNull();
@@ -205,8 +201,7 @@ describe("创作工作流运行：服务端到端", () => {
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "audit", payload: { passed: false, summary: "重写", issues: [] } }));
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose", payload: { title: "突围", content: "第二版正文。" } }));
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "audit", payload: { passed: true, summary: "可以", issues: [] } }));
-    run = ok(approveWorkflowStep({ storage, runId: run.id, stepId: "step-adversarial-audit", expectedRevision: run.state.revision }));
-    // 进行中：落盘闸门仍能拿到全文。
+    // 内置方案审校默认顺流放行，进行中落盘闸门仍能拿到全文。
     expect(getApprovedProse(storage, run)).toEqual({ title: "突围", content: "第二版正文。" });
     expect(findApprovedProseMismatch(storage, run, "chapter.commit", { content: "另一份" })).not.toBeNull();
     expect(compactFinishedWorkflowProseCandidates(storage).candidates).toEqual({ approved: 0, rejected: 0, pending: 0 });
@@ -313,7 +308,6 @@ describe("创作工作流运行：服务端到端", () => {
     let run = await toDraftStep(storage, bookRoot);
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose", payload: { content: "萧炎一路杀出后山。" } }));
     run = ok(submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "audit", payload: { passed: true, summary: "可以放行", issues: [] } }));
-    run = ok(approveWorkflowStep({ storage, runId: run.id, stepId: "step-adversarial-audit", expectedRevision: run.state.revision }));
     expect(run.state.currentStepId).toBe("step-settlement");
     expect(getApprovedProse(storage, run)).not.toBeNull();
 
@@ -356,5 +350,173 @@ describe("创作工作流运行：服务端到端", () => {
     const result = await startWorkflowRun({ storage, bookId: "book-1", bookRoot, recipeId: "nope", chapterNumber: 1, narratorId: "n" });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.status).toBe(404);
+  });
+});
+
+describe("多模态候选校验（storyboard / script / media）", () => {
+  async function validate(kind: string, payload: unknown) {
+    const { validateWorkflowCandidate } = await import("./run-service.js");
+    return validateWorkflowCandidate(kind as never, payload, { chapterNumber: 7 });
+  }
+
+  it("缺 summary 或没有任何产物载体时拒绝并说明怎么办", async () => {
+    const emptySummary = await validate("storyboard", { frames: [{ shot: 1 }] });
+    expect(emptySummary.ok).toBe(false);
+    if (!emptySummary.ok) expect(emptySummary.explanation.what).toContain("说明");
+
+    const noCarrier = await validate("media", { summary: "生成了一张图" });
+    expect(noCarrier.ok).toBe(false);
+    if (!noCarrier.ok) expect(noCarrier.explanation.what).toContain("载体");
+  });
+
+  it("合法多模态候选：uri / content / frames / metadata 任一载体即可，媒体元数据进 validation", async () => {
+    const board = await validate("storyboard", {
+      summary: "四格分镜",
+      frames: [{ shot: 1, description: "开场" }],
+      mediaType: "storyboard",
+      mimeType: "application/json",
+      metadata: { model: "test" },
+    });
+    expect(board.ok).toBe(true);
+    if (board.ok) {
+      expect(board.value.validation).toMatchObject({ frameCount: 1, mediaType: "storyboard", mimeType: "application/json" });
+      expect((board.value.payload as { summary: string }).summary).toBe("四格分镜");
+    }
+
+    const script = await validate("script", { summary: "第一幕剧本", content: "场景一：……" });
+    expect(script.ok).toBe(true);
+
+    const image = await validate("media", { summary: "封面图", uri: "file:///tmp/cover.png", mediaType: "image", mimeType: "image/png" });
+    expect(image.ok).toBe(true);
+    if (image.ok) expect(image.value.validation).toMatchObject({ hasUri: true, mediaType: "image" });
+
+    const meta = await validate("media", { summary: "生成参数存档", metadata: { seed: 42 } });
+    expect(meta.ok).toBe(true);
+  });
+
+  it("media 的 mediaType 枚举非法时拒绝", async () => {
+    const bad = await validate("media", { summary: "图", uri: "x", mediaType: "hologram" });
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.explanation.what).toContain("mediaType");
+  });
+
+  it("content 超过 200k 字符、frames 超过 500 个时拒绝并说明上限（M7）", async () => {
+    const huge = await validate("media", { summary: "超大产物", content: "x".repeat(200_001) });
+    expect(huge.ok).toBe(false);
+    if (!huge.ok) expect(huge.explanation.what).toContain("过长");
+    const atLimit = await validate("media", { summary: "临界产物", content: "x".repeat(200_000) });
+    expect(atLimit.ok).toBe(true);
+
+    const manyFrames = await validate("storyboard", {
+      summary: "超镜头产物",
+      frames: Array.from({ length: 501 }, (_, i) => ({ shot: i + 1 })),
+    });
+    expect(manyFrames.ok).toBe(false);
+    if (!manyFrames.ok) expect(manyFrames.explanation.what).toContain("镜头");
+    const frameLimit = await validate("storyboard", {
+      summary: "临界镜头",
+      frames: Array.from({ length: 500 }, (_, i) => ({ shot: i + 1 })),
+    });
+    expect(frameLimit.ok).toBe(true);
+  });
+
+  it("并行分支上的审校不在正文下游，不阻塞主干正文的自动批准（M4）", async () => {
+    const { storage, bookRoot } = await setup();
+    const { saveWorkflowRecipeToLedger } = await import("./workflow-ledger.js");
+    // 正文 draft 与平行审校 parallel-audit 同时从起点出发：审校根本不是正文的下游。
+    // nodes 数组顺序故意把审校放在正文之后，使其拓扑序号更大——按旧「序号比较」会被误判成下游。
+    const [parallel] = validateWorkflowRecipes([{
+      schemaVersion: 2,
+      id: "parallel-review-flow",
+      name: "并行审校流程",
+      commandId: "/novel:parallel-review",
+      description: "",
+      status: "published",
+      revision: 1,
+      nodes: [
+        { id: "start", type: "start", label: "开始" },
+        { id: "draft", type: "step", label: "写正文", kind: "writer-generate", enabled: true },
+        { id: "parallel-audit", type: "step", label: "平行审校", kind: "audit", enabled: true },
+        { id: "join", type: "join", label: "汇合" },
+        { id: "end", type: "end", label: "完成" },
+      ] as never,
+      edges: [
+        { id: "e1", source: "start", target: "draft", kind: "next" },
+        { id: "e2", source: "start", target: "parallel-audit", kind: "next" },
+        { id: "e3", source: "draft", target: "join", kind: "next" },
+        { id: "e4", source: "parallel-audit", target: "join", kind: "next" },
+        { id: "e5", source: "join", target: "end", kind: "next" },
+      ],
+      resultStrategy: "formal-chapter",
+      maxRetries: 1,
+    } as never]);
+    await saveWorkflowRecipeToLedger(bookRoot, parallel!, { expectedRevision: 0 });
+
+    const run = ok(await startWorkflowRun({ storage, bookId: "book-1", bookRoot, recipeId: "parallel-review-flow", chapterNumber: 7, narratorId: "narrator-1" }));
+    // 两道工序并行进行中：正文必须指明 stepId 提交。
+    expect(run.state.steps.filter((s) => s.status === "running").map((s) => s.stepId).sort()).toEqual(["draft", "parallel-audit"]);
+    const draft = run.state.steps.find((s) => s.stepId === "draft")!;
+    const audit = run.state.steps.find((s) => s.stepId === "parallel-audit")!;
+    // 前置条件：审校的拓扑序号确实比正文大（否则这个测试证伪不了旧逻辑）。
+    expect(audit.ordinal).toBeGreaterThan(draft.ordinal);
+
+    const next = ok(submitWorkflowStepOutput({
+      storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose", stepId: "draft",
+      payload: { title: "突围", content: "萧炎一路杀出后山。" },
+    }));
+    expect(next.state.steps.find((s) => s.stepId === "draft")!.status).toBe("done");
+    // 关键断言：平行分支的审校没有卡住正文候选——提交即批准。
+    const detail = getWorkflowRunDetail(storage, run.id)!;
+    const prose = detail.candidates.find((c) => c.kind === "prose")!;
+    expect(prose.decision).toBe("approved");
+    expect(getApprovedProse(storage, next)).toEqual({ title: "突围", content: "萧炎一路杀出后山。" });
+  });
+
+  it("storyboard / script 候选经提交通道入库且按预期类型校验", async () => {
+    const { storage, bookRoot } = await setup();
+    // 构造一个多模态工作流：执行器产物走与模型提交完全相同的通道。
+    const { saveWorkflowRecipeToLedger } = await import("./workflow-ledger.js");
+    await saveWorkflowRecipeToLedger(bookRoot, {
+      schemaVersion: 2,
+      id: "media-flow",
+      name: "多模态流程",
+      commandId: "/novel:media",
+      description: "",
+      status: "published",
+      revision: 1,
+      nodes: [
+        { id: "start", type: "start", label: "开始" },
+        { id: "gen", type: "runner", label: "生成分镜", runnerKind: "multimodal", outputPorts: [{ id: "board", mediaType: "storyboard" }] },
+        { id: "end", type: "end", label: "完成" },
+      ],
+      edges: [
+        { id: "e1", source: "start", target: "gen", kind: "next" },
+        { id: "e2", source: "gen", target: "end", kind: "next" },
+      ],
+      resultStrategy: "formal-chapter",
+      maxRetries: 1,
+    }, { expectedRevision: 0 });
+
+    let run = ok(await startWorkflowRun({ storage, bookId: "book-1", bookRoot, recipeId: "media-flow", chapterNumber: 7, narratorId: "narrator-1" }));
+    expect(run.state.steps[0]!.executorKind).toBe("server-runner");
+    expect(run.state.steps[0]!.expectedOutput).toBe("storyboard");
+
+    // 交错类别：kind-mismatch 指明要交什么。
+    const wrong = submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "prose", payload: { content: "x" } });
+    expect(!wrong.ok && wrong.code).toBe("kind-mismatch");
+
+    // 无载体的分镜被拒。
+    const empty = submitWorkflowStepOutput({ storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "storyboard", payload: { summary: "只有说明" } });
+    expect(empty.ok).toBe(false);
+
+    run = ok(submitWorkflowStepOutput({
+      storage, narratorId: "narrator-1", runRevision: run.state.revision, kind: "storyboard",
+      payload: { summary: "分镜已生成", frames: [{ shot: 1, description: "开场" }], mediaType: "storyboard" },
+    }));
+    expect(run.state.status).toBe("done");
+    const detail = getWorkflowRunDetail(storage, run.id)!;
+    const candidate = detail.candidates.find((c) => c.kind === "storyboard")!;
+    expect(candidate.decision).toBe("approved");
+    expect(candidate.validation).toMatchObject({ frameCount: 1 });
   });
 });

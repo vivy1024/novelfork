@@ -167,6 +167,7 @@ export const FANQIE_XUANHUAN_SERIAL_RECIPE: NovelWorkflowRecipe = builtinRecipe(
       executionMode: "subagent",
       tools: ["chapter.audit", "memory.graph"],
       requiresApproval: true,
+      approver: "auto",
       onFailure: "stop",
     },
     {
@@ -180,7 +181,7 @@ export const FANQIE_XUANHUAN_SERIAL_RECIPE: NovelWorkflowRecipe = builtinRecipe(
     },
   ],
   resultStrategy: "formal-chapter",
-  requireFinalApproval: true,
+  requireFinalApproval: false,
   maxRetries: 1,
 } satisfies LegacyWorkflowRecipe);
 
@@ -242,6 +243,7 @@ export const ZHIHU_SHORT_STORY_RECIPE: NovelWorkflowRecipe = builtinRecipe({
       executionMode: "subagent",
       tools: ["chapter.audit"],
       requiresApproval: true,
+      approver: "auto",
       onFailure: "stop",
     },
     {
@@ -254,7 +256,7 @@ export const ZHIHU_SHORT_STORY_RECIPE: NovelWorkflowRecipe = builtinRecipe({
     },
   ],
   resultStrategy: "formal-chapter",
-  requireFinalApproval: true,
+  requireFinalApproval: false,
   maxRetries: 1,
 } satisfies LegacyWorkflowRecipe);
 
@@ -314,19 +316,20 @@ export const TRADITIONAL_XIANXIA_RECIPE: NovelWorkflowRecipe = builtinRecipe({
       executionMode: "subagent",
       tools: ["chapter.audit", "memory.read", "memory.graph"],
       requiresApproval: true,
+      approver: "auto",
       onFailure: "stop",
     },
     {
       id: "step-settlement",
       kind: "post-settlement",
-      label: "境界账本结算与伏笔落盘",
+      label: "伏笔与境界账本更新",
       enabled: true,
       tools: ["chapter.commit", "jingwei.write", "memory.settle"],
       onFailure: "stop",
     },
   ],
   resultStrategy: "formal-chapter",
-  requireFinalApproval: true,
+  requireFinalApproval: false,
   maxRetries: 1,
 } satisfies LegacyWorkflowRecipe);
 
@@ -405,6 +408,7 @@ export const REFINE_CHAPTER_RECIPE: NovelWorkflowRecipe = {
       skills: ["去AI味重写"],
       customPrompt: "以本章已保存的正文为底稿，逐条落实上游三份审校意见，提交改好的完整正文；只改被指出的问题，不动情节与设定。",
       requiresApproval: true,
+      approver: "auto",
       onFailure: "stop",
     },
     {
@@ -483,6 +487,7 @@ export const OUTLINE_FORECAST_RECIPE: NovelWorkflowRecipe = {
       skills: ["设计分卷大纲", "伏笔"],
       customPrompt: "从本次运行的章开始推演接下来 5–10 章的大纲：伏笔回收排期、节奏与冲突升级，参考上游市场分析；不改卷纲、不写正文。",
       requiresApproval: true,
+      approver: "auto",
       onFailure: "stop",
     },
     {
@@ -554,6 +559,7 @@ export const GOLDEN_OPENING_LAUNCH_RECIPE: NovelWorkflowRecipe = {
       skills: ["黄金三章", "设计分卷大纲", "伏笔"],
       customPrompt: "结合上游市场定位，确立本书读者契约，推演第 1–10 章首卷开局大纲（第 1–3 章困境/代价转机/更大危机，第 4–10 章首轮小高潮与核心伏笔埋设）；不直接改卷纲、不写正文。",
       requiresApproval: true,
+      approver: "auto",
       onFailure: "stop",
     },
     {
@@ -675,6 +681,7 @@ export const DAILY_SERIAL_PACK_RECIPE: NovelWorkflowRecipe = {
       skills: ["去AI味重写", "元信息泄漏扫描"],
       customPrompt: "以初稿为底本，逐条落实连续性、节奏与去 AI 味三路审校意见，保留角色声口与剧情张力，提交定稿完整正文。",
       requiresApproval: true,
+      approver: "auto",
       onFailure: "stop",
     },
     {
@@ -755,6 +762,7 @@ export const DRAMA_STORYBOARD_ADAPT_RECIPE: NovelWorkflowRecipe = {
       executionMode: "subagent",
       customPrompt: "对照经纬设定与原章事实核查分镜剧本：人物外貌服饰锁脸锚点、持有道具、空间方位与台词立场是否与原著严丝合缝。",
       requiresApproval: true,
+      approver: "auto",
       onFailure: "stop",
     },
     {
@@ -816,6 +824,7 @@ export const AUDIOBOOK_SCRIPT_ADAPT_RECIPE: NovelWorkflowRecipe = {
       executionMode: "subagent",
       customPrompt: "保持原文词句顺序不漏段，将本章切分为旁白与各角色对白台本，绑定说话人声线锚点、情绪语气、停顿重音与环境音效提示。",
       requiresApproval: true,
+      approver: "auto",
       onFailure: "stop",
     },
     {
@@ -839,6 +848,117 @@ export const AUDIOBOOK_SCRIPT_ADAPT_RECIPE: NovelWorkflowRecipe = {
   maxRetries: 1,
 };
 
+/**
+ * 章节视觉分镜与动态视频流（Slice 2B 预置多模态模板）：
+ * 读本章与角色视觉锚点 → 提示词蒸馏 → 分镜审阅门禁（可打回重蒸馏）→ 分镜生图入库 →
+ * 分镜图验收门禁（生成动态视频 / 仅保留静图）→ [图生视频] → 汇合 → 完成。
+ */
+export const CHAPTER_VISUAL_STORYBOARD_RECIPE: NovelWorkflowRecipe = {
+  schemaVersion: WORKFLOW_GRAPH_SCHEMA_VERSION,
+  id: "chapter-visual-storyboard",
+  name: "章节视觉分镜与动态视频流",
+  commandId: "/novel:chapter-visual-storyboard",
+  genre: "adaptation",
+  description: "多模态生图/生视频闭环：自动读取本章与角色外貌锚点 → 蒸馏画面分镜提示词 → 作者审阅打回/放行 → 真实生图入统一资产库 → 可选图生视频或仅保留静图归档",
+  status: "published",
+  revision: 1,
+  nodes: [
+    { id: START_NODE_ID, type: "start", label: "开始" },
+    {
+      id: "runner-context",
+      type: "runner",
+      label: "读取本章与角色外貌锚点",
+      runnerKind: "tool",
+      commandOrTool: "chapter.visual_context",
+      outputPorts: [{ id: "context", label: "视觉上下文", mediaType: "json" }],
+      enabled: true,
+      onFailure: "stop",
+    },
+    {
+      id: "runner-distill",
+      type: "runner",
+      label: "文学→画面分镜提示词蒸馏",
+      runnerKind: "multimodal",
+      commandOrTool: "prompt-distill",
+      inputPorts: [{ id: "context", label: "视觉上下文", mediaType: "json" }],
+      outputPorts: [{ id: "frames", label: "分镜提示词", mediaType: "storyboard" }],
+      config: { action: "prompt-distill", style: "电影级国风奇幻、精细光影构图" },
+      enabled: true,
+      onFailure: "stop",
+    },
+    {
+      id: "gate-storyboard-review",
+      type: "gate",
+      label: "分镜审阅门禁",
+      approver: "author",
+      outcomes: ["确认生图", "仅归档"],
+      enabled: true,
+    },
+    {
+      id: "runner-storyboard-image",
+      type: "runner",
+      label: "分镜生图入库",
+      runnerKind: "multimodal",
+      commandOrTool: "storyboard-batch-image",
+      inputPorts: [{ id: "frames", label: "分镜提示词", mediaType: "storyboard" }],
+      outputPorts: [{ id: "image", label: "分镜静图", mediaType: "image" }],
+      config: { action: "storyboard-batch-image", size: "1024x1024" },
+      enabled: true,
+      onFailure: "stop",
+    },
+    {
+      id: "gate-image-review",
+      type: "gate",
+      label: "分镜图验收",
+      approver: "author",
+      outcomes: ["生成动态视频", "仅保留静图"],
+      enabled: true,
+    },
+    {
+      id: "runner-image-to-video",
+      type: "runner",
+      label: "图生视频",
+      runnerKind: "multimodal",
+      commandOrTool: "image-to-video",
+      inputPorts: [{ id: "image", label: "分镜静图", mediaType: "image" }],
+      outputPorts: [{ id: "video", label: "动态分镜视频", mediaType: "video" }],
+      config: { action: "image-to-video" },
+      enabled: true,
+      onFailure: "stop",
+    },
+    {
+      id: "runner-manifest-archive",
+      type: "runner",
+      label: "汇总视觉资产清单",
+      runnerKind: "script",
+      commandOrTool: "media.manifest_export",
+      outputPorts: [{ id: "manifest", label: "资产清单", mediaType: "json" }],
+      enabled: true,
+      onFailure: "stop",
+    },
+    { id: "join-visual-end", type: "join", label: "汇合" },
+    { id: END_NODE_ID, type: "end", label: "完成" },
+  ],
+  edges: [
+    ...nextEdgesOf([
+      [START_NODE_ID, "runner-context"],
+      ["runner-context", "runner-distill"],
+      ["runner-distill", "gate-storyboard-review"],
+      ["runner-storyboard-image", "gate-image-review"],
+      ["runner-image-to-video", "join-visual-end"],
+      ["join-visual-end", "runner-manifest-archive"],
+      ["runner-manifest-archive", END_NODE_ID],
+    ]),
+    { id: "e-gate-storyboard-image", source: "gate-storyboard-review", target: "runner-storyboard-image", kind: "next", outcome: "确认生图" },
+    { id: "e-gate-storyboard-archive", source: "gate-storyboard-review", target: "join-visual-end", kind: "next", outcome: "仅归档" },
+    { id: "e-gate-image-video", source: "gate-image-review", target: "runner-image-to-video", kind: "next", outcome: "生成动态视频" },
+    { id: "e-gate-image-keep", source: "gate-image-review", target: "join-visual-end", kind: "next", outcome: "仅保留静图" },
+    { id: "r-gate-storyboard-distill", source: "gate-storyboard-review", target: "runner-distill", kind: "reject" },
+  ],
+  resultStrategy: "version-result",
+  maxRetries: 1,
+};
+
 export const NOVEL_BUILTIN_WORKFLOWS: readonly NovelWorkflowRecipe[] = [
   FANQIE_XUANHUAN_SERIAL_RECIPE,
   ZHIHU_SHORT_STORY_RECIPE,
@@ -849,6 +969,7 @@ export const NOVEL_BUILTIN_WORKFLOWS: readonly NovelWorkflowRecipe[] = [
   DAILY_SERIAL_PACK_RECIPE,
   DRAMA_STORYBOARD_ADAPT_RECIPE,
   AUDIOBOOK_SCRIPT_ADAPT_RECIPE,
+  CHAPTER_VISUAL_STORYBOARD_RECIPE,
 ];
 
 export function getNovelWorkflow(commandId: string): NovelWorkflowRecipe | undefined {

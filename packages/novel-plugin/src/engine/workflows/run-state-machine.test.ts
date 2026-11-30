@@ -228,3 +228,93 @@ describe("transition 非法迁移一律被拒且带说明", () => {
     if (!result.ok) expect(result.code).toBe("gate-cannot-reject");
   });
 });
+
+describe("runner / gate 节点的运行时语义", () => {
+  function mediaGraph(): NovelWorkflowRecipe {
+    const nodes: import("./workflow-graph").WorkflowGraphNode[] = [
+      { id: "start", type: "start", label: "开始" },
+      { id: "gen", type: "runner", label: "生成分镜", runnerKind: "multimodal", enabled: true, outputPorts: [{ id: "board", mediaType: "storyboard" }] } as never,
+      { id: "qc", type: "gate", label: "质量门禁", approver: "author", outcomes: ["pass", "fail"], enabled: true } as never,
+      { id: "end", type: "end", label: "完成" },
+    ];
+    return {
+      schemaVersion: 2,
+      id: "media-flow",
+      name: "多模态流程",
+      commandId: "/test-media",
+      description: "",
+      status: "published",
+      revision: 1,
+      nodes,
+      edges: [
+        { id: "e1", source: "start", target: "gen", kind: "next" },
+        { id: "e2", source: "gen", target: "qc", kind: "next" },
+        { id: "e3", source: "qc", target: "end", kind: "next", outcome: "pass" },
+        { id: "e4", source: "qc", target: "end", kind: "next" },
+      ],
+      resultStrategy: "formal-chapter",
+      maxRetries: 1,
+    } as NovelWorkflowRecipe;
+  }
+
+  it("runner 编译为 server-runner 执行器工序，产物按输出端口决定", () => {
+    const state = start(mediaGraph());
+    const gen = state.steps.find((step) => step.stepId === "gen")!;
+    expect(gen).toMatchObject({
+      executorKind: "server-runner",
+      nodeType: "runner",
+      runnerKind: "multimodal",
+      expectedOutput: "storyboard",
+      status: "running",
+    });
+    const qc = state.steps.find((step) => step.stepId === "qc")!;
+    expect(qc).toMatchObject({
+      executorKind: "manual-gate",
+      nodeType: "gate",
+      expectedOutput: null,
+      requiresApproval: true,
+      outcomes: ["pass", "fail"],
+    });
+  });
+
+  it("分支门禁放行必须给出决定；unknown 结果拒绝；合法 outcome 决定走哪条线", () => {
+    let state = start(mediaGraph());
+    state = apply(state, { type: "submit", stepId: "gen" });
+    expect(state.steps.find((step) => step.stepId === "qc")!.status).toBe("awaiting_approval");
+    expect(state.status).toBe("awaiting_approval");
+
+    // 不给决定：拒绝并列出可选值。
+    const missing = transition(currentRecipe, state, { type: "approve", stepId: "qc" });
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.code).toBe("outcome-required");
+    // 给声明之外的决定：拒绝。
+    const unknown = transition(currentRecipe, state, { type: "approve", stepId: "qc", outcome: "maybe" });
+    expect(unknown.ok).toBe(false);
+    if (!unknown.ok) expect(unknown.code).toBe("outcome-unknown");
+
+    state = apply(state, { type: "approve", stepId: "qc", outcome: "pass" });
+    expect(state.status).toBe("done");
+    expect(state.steps.find((step) => step.stepId === "qc")!.outcome).toBe("pass");
+  });
+
+  it("执行器节点产物提交与跳过的规则与普通工序一致", () => {
+    let state = start(mediaGraph());
+    // 执行器在 running 状态可 submit（服务端驱动器走这个通道）。
+    state = apply(state, { type: "submit", stepId: "gen" });
+    expect(state.steps.find((step) => step.stepId === "gen")!.status).toBe("done");
+    // 停用的执行器走到时跳过。
+    const disabledGraph = mediaGraph();
+    disabledGraph.nodes = disabledGraph.nodes.map((node) =>
+      node.id === "gen" ? ({ ...node, enabled: false }) as never : node);
+    const disabled = start(disabledGraph);
+    expect(disabled.steps.find((step) => step.stepId === "gen")!.status).toBe("skipped");
+  });
+
+  it("打回线可从需要确认的门禁类节点连出（gate 的打回由状态机按 executorKind 拦截）", () => {
+    let state = start(mediaGraph());
+    state = apply(state, { type: "submit", stepId: "gen" });
+    const rejected = transition(currentRecipe, state, { type: "reject", stepId: "qc", note });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.code).toBe("gate-cannot-reject");
+  });
+});

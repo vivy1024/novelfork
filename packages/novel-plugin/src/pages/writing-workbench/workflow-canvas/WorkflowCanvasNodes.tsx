@@ -8,6 +8,7 @@
  */
 
 import { memo } from "react";
+import { useAuthorizedMediaUrl } from "@/hooks/use-api";
 import {
   BaseEdge,
   EdgeLabelRenderer,
@@ -18,7 +19,7 @@ import {
   type EdgeProps,
   type NodeProps,
 } from "@xyflow/react";
-import { AlertTriangle, CheckCircle2, Circle, Clock, Flag, GitMerge, Loader2, Pause, Play, ShieldCheck, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Circle, Clock, Cpu, Flag, GitMerge, Loader2, Pause, Play, ShieldCheck, XCircle } from "lucide-react";
 
 import {
   HANDLE_IN,
@@ -184,11 +185,139 @@ function StepNodeView(props: NodeProps<WorkflowCanvasNode>) {
   );
 }
 
+const RUNNER_KIND_LABEL: Record<string, string> = {
+  multimodal: "多模态执行器",
+  tool: "工具执行器",
+  script: "声明式转换器",
+  webhook: "外部 Webhook",
+};
+
+function RunnerNodeView(props: NodeProps<WorkflowCanvasNode>) {
+  const { node, issues, run } = props.data;
+  if (node.type !== "runner") return null;
+  const dimmed = node.enabled === false || run?.status === "bypassed" || run?.status === "skipped";
+  const media = run?.mediaPreview;
+  const resolvedMediaUri = useAuthorizedMediaUrl(media?.uri);
+  return (
+    <div
+      className={`nf-canvas-node-card w-56 rounded-lg border-2 bg-card text-xs shadow-sm ${frameClass(props)} ${dimmed ? "opacity-55" : ""}`}
+      data-testid={`workflow-node-${props.id}`}
+    >
+      <Handle id={HANDLE_IN} type="target" position={Position.Top} className={handleClass} />
+      <Handle id={HANDLE_REJECT_IN} type="target" position={Position.Right} style={{ top: "30%" }} className="!size-1.5 !border-0 !opacity-0" />
+      <div className="flex items-start justify-between gap-1 px-2.5 pt-2">
+        <span className="flex items-center gap-1 font-medium leading-snug">
+          <Cpu className="size-3.5 shrink-0 text-primary" />
+          <span className={node.enabled === false ? "line-through" : ""}>{node.label}</span>
+        </span>
+        <IssueMark count={issues.length} />
+      </div>
+      <div className="flex flex-wrap items-center gap-1 px-2.5 pb-2 pt-1 text-2xs text-muted-foreground">
+        <span>{RUNNER_KIND_LABEL[node.runnerKind] ?? node.runnerKind}</span>
+        {node.commandOrTool ? <span className="truncate font-mono">· {node.commandOrTool}</span> : null}
+        {node.enabled === false ? <span>· 已停用</span> : null}
+      </div>
+      {resolvedMediaUri && media?.mediaType === "image" ? (
+        <div className="border-t px-2 py-1.5">
+          <img
+            src={resolvedMediaUri}
+            alt={node.label}
+            className="h-24 w-full rounded object-cover"
+            loading="lazy"
+          />
+        </div>
+      ) : null}
+      {resolvedMediaUri && media?.mediaType === "video" ? (
+        <div className="border-t px-2 py-1.5">
+          <video
+            src={resolvedMediaUri}
+            controls
+            muted
+            className="h-24 w-full rounded bg-black object-cover"
+          />
+        </div>
+      ) : null}
+      {run?.status === "running" && typeof media?.progressPct === "number" ? (
+        <div className="border-t px-2.5 py-1.5">
+          <div className="mb-1 flex justify-between text-2xs text-muted-foreground tabular-nums">
+            <span className="truncate">{media.stageLabel ?? "生成中"}</span>
+            <span>{media.progressPct}%</span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+            <div className="h-full bg-primary transition-all" style={{ width: `${Math.min(100, Math.max(0, media.progressPct))}%` }} />
+          </div>
+        </div>
+      ) : null}
+      {run ? (
+        <div className="flex items-center gap-1 border-t px-2.5 py-1 text-2xs" data-testid={`workflow-node-run-${props.id}`}>
+          <RunStatusIcon status={run.status} />
+          <span>{RUN_STATUS_LABEL[run.status]}</span>
+          {run.outcome ? <span className="rounded bg-primary/10 px-1 text-primary">结果：{run.outcome}</span> : null}
+          {run.attempt > 1 ? <span className="ml-auto text-muted-foreground">第 {run.attempt} 次</span> : null}
+        </div>
+      ) : null}
+      <Handle id={HANDLE_NEXT} type="source" position={Position.Bottom} className={handleClass} />
+    </div>
+  );
+}
+
+function GateNodeView(props: NodeProps<WorkflowCanvasNode>) {
+  const { node, issues, run, canReject } = props.data;
+  if (node.type !== "gate") return null;
+  const dimmed = node.enabled === false || run?.status === "bypassed" || run?.status === "skipped";
+  const approverLabel = node.approver === "auto" ? "自动判定" : node.approver === "narrator" ? "叙述者把关" : "作者审阅门禁";
+  return (
+    <div
+      className={`nf-canvas-node-card w-52 rounded-lg border-2 border-dashed bg-card text-xs shadow-sm ${frameClass(props)} ${dimmed ? "opacity-55" : ""}`}
+      data-testid={`workflow-node-${props.id}`}
+    >
+      <Handle id={HANDLE_IN} type="target" position={Position.Top} className={handleClass} />
+      <div className="flex items-start justify-between gap-1 px-2.5 pt-2">
+        <span className="flex items-center gap-1 font-medium leading-snug">
+          <ShieldCheck className="size-3.5 shrink-0 text-warning" />
+          <span className={node.enabled === false ? "line-through" : ""}>{node.label}</span>
+        </span>
+        <IssueMark count={issues.length} />
+      </div>
+      <div className="flex flex-wrap items-center gap-1 px-2.5 pb-2 pt-1 text-2xs text-muted-foreground">
+        <span>{approverLabel}</span>
+        {node.outcomes?.length ? (
+          <span className="flex flex-wrap gap-0.5">
+            {node.outcomes.map((outcome) => (
+              <span key={outcome} className="rounded bg-muted px-1">{outcome}</span>
+            ))}
+          </span>
+        ) : null}
+      </div>
+      {run ? (
+        <div className="flex items-center gap-1 border-t px-2.5 py-1 text-2xs" data-testid={`workflow-node-run-${props.id}`}>
+          <RunStatusIcon status={run.status} />
+          <span>{RUN_STATUS_LABEL[run.status]}</span>
+          {run.outcome ? <span className="rounded bg-primary/10 px-1 text-primary">决定：{run.outcome}</span> : null}
+        </div>
+      ) : null}
+      <Handle id={HANDLE_NEXT} type="source" position={Position.Bottom} className={handleClass} />
+      {canReject ? (
+        <Handle
+          id={HANDLE_REJECT}
+          type="source"
+          position={Position.Right}
+          style={{ top: "70%" }}
+          className="!size-2.5 !border-2 !border-background !bg-warning"
+          title="从这里拖到要重做的上游工序或执行器：门禁打回时回到那里"
+        />
+      ) : null}
+    </div>
+  );
+}
+
 export const workflowNodeTypes = {
   start: memo(StartNodeView),
   end: memo(EndNodeView),
   join: memo(JoinNodeView),
   step: memo(StepNodeView),
+  runner: memo(RunnerNodeView),
+  gate: memo(GateNodeView),
 };
 
 function WorkflowEdgeView(props: EdgeProps<WorkflowCanvasEdge>) {

@@ -9,12 +9,12 @@ import type { Edge, Node } from "@xyflow/react";
 
 import type { NovelWorkflowStepKind } from "../../../engine/workflows/novel-workflows.js";
 import {
+  canRejectFromNode,
   END_NODE_ID,
   forwardDescendants,
   LAYOUT_LANE_GAP,
   LAYOUT_RANK_GAP,
   layoutWorkflowGraph,
-  requiresAuthorDecision,
   START_NODE_ID,
   type WorkflowGraphEdge,
   type WorkflowGraphIssue,
@@ -50,6 +50,14 @@ export interface CanvasRunStep {
   readonly status: CanvasRunStatus;
   readonly outcome?: string;
   readonly attempt: number;
+  /** 可选多模态产出预览（由时间线/运行态叠加到执行器卡片上）。 */
+  readonly mediaPreview?: {
+    readonly mediaType: "image" | "video" | "audio" | "storyboard";
+    readonly uri?: string;
+    readonly summary?: string;
+    readonly progressPct?: number;
+    readonly stageLabel?: string;
+  };
 }
 
 export interface WorkflowCanvasNodeData {
@@ -122,7 +130,7 @@ export function toCanvasNodes(
     data: {
       node,
       issues: issues.filter((issue) => issue.nodeId === node.id),
-      canReject: node.type === "step" && requiresAuthorDecision(node),
+      canReject: canRejectFromNode(node),
       editable: options.editable,
       ...(node.type === "step" && node.agentId
         ? { agentLabel: options.agentLabels?.get(node.agentId) ?? node.agentId }
@@ -163,12 +171,14 @@ export function toCanvasEdges(
       : hasSelectedNode
         ? "dim"
         : undefined;
+    const srcType = typeOf.get(edge.source);
+    const tgtType = typeOf.get(edge.target);
     return {
       id: edge.id,
       source: edge.source,
       target: edge.target,
-      sourceHandle: isReject && typeOf.get(edge.source) === "step" ? HANDLE_REJECT : HANDLE_NEXT,
-      targetHandle: isReject && typeOf.get(edge.target) === "step" ? HANDLE_REJECT_IN : HANDLE_IN,
+      sourceHandle: isReject && (srcType === "step" || srcType === "gate") ? HANDLE_REJECT : HANDLE_NEXT,
+      targetHandle: isReject && (tgtType === "step" || tgtType === "runner") ? HANDLE_REJECT_IN : HANDLE_IN,
       type: "workflow",
       selected: options.selectedId === edge.id,
       deletable: options.editable,
@@ -198,6 +208,8 @@ export function connectionToOp(connection: { source: string | null; target: stri
 
 export const NEW_NODE_LABEL: Record<Exclude<WorkflowNodeType, "start">, string> = {
   step: "新工序",
+  runner: "执行器",
+  gate: "条件门禁",
   join: "汇合",
   end: "完成",
 };
@@ -214,7 +226,11 @@ export function addNodeOps(
 ): WorkflowGraphOp[] {
   const node = type === "step"
     ? { type, id: newId, label: NEW_NODE_LABEL.step, kind: "custom-tool" as const, enabled: true }
-    : { type, id: newId, label: NEW_NODE_LABEL[type] };
+    : type === "runner"
+      ? { type, id: newId, label: NEW_NODE_LABEL.runner, runnerKind: "tool" as const, enabled: true }
+      : type === "gate"
+        ? { type, id: newId, label: NEW_NODE_LABEL.gate, approver: "author" as const }
+        : { type, id: newId, label: NEW_NODE_LABEL[type] };
   const ops: WorkflowGraphOp[] = [{ op: "add_node", node }];
   const anchor = after ? recipe.nodes.find((candidate) => candidate.id === after) : undefined;
   if (!anchor || anchor.type === "end") return ops;

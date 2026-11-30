@@ -156,6 +156,19 @@ export function ensureWorkflowRunSchema(storage: StorageDatabase): void {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS "idx_workflow_run_events_seq"
       ON "workflow_run_events" ("run_id", "seq");
+    CREATE TABLE IF NOT EXISTS "workflow_run_step_claims" (
+      "run_id"      TEXT NOT NULL,
+      "step_id"     TEXT NOT NULL,
+      "attempt"     INTEGER NOT NULL,
+      "claim_token" TEXT NOT NULL,
+      "owner_id"    TEXT NOT NULL,
+      "job_id"      TEXT,
+      "claimed_at"  INTEGER NOT NULL,
+      "lease_until" INTEGER NOT NULL,
+      PRIMARY KEY ("run_id", "step_id", "attempt")
+    );
+    CREATE INDEX IF NOT EXISTS "idx_workflow_run_step_claims_job"
+      ON "workflow_run_step_claims"("job_id");
   `);
   // 正式环境由迁移 0038 加列；这里只为未跑迁移的库兜底。
   const columns = storage.sqlite.prepare<{ name: string }>(`PRAGMA table_info("workflow_run_steps")`).all();
@@ -695,6 +708,184 @@ export function decideWorkflowCandidate(storage: StorageDatabase, input: DecideC
       input.committedRef ?? null,
       input.candidateId,
     );
+}
+
+// ─── 数据库级原子认领租约（防多模态 runner 重复计费） ────────────────────────
+
+export interface WorkflowStepClaimRecord {
+  readonly runId: string;
+  readonly stepId: string;
+  readonly attempt: number;
+  readonly claimToken: string;
+  readonly ownerId: string;
+  readonly jobId?: string;
+  readonly claimedAt: number;
+  readonly leaseUntil: number;
+}
+
+interface StepClaimRow {
+  run_id: string;
+  step_id: string;
+  attempt: number;
+  claim_token: string;
+  owner_id: string;
+  job_id: string | null;
+  claimed_at: number;
+  lease_until: number;
+}
+
+function rowToStepClaim(row: StepClaimRow): WorkflowStepClaimRecord {
+  return {
+    runId: row.run_id,
+    stepId: row.step_id,
+    attempt: row.attempt,
+    claimToken: row.claim_token,
+    ownerId: row.owner_id,
+    ...(row.job_id ? { jobId: row.job_id } : {}),
+    claimedAt: row.claimed_at,
+    leaseUntil: row.lease_until,
+  };
+}
+
+/**
+ * 原子认领 (run_id, step_id, attempt)：
+ * - 尚无认领行时插入并返回 { acquired: true, claim }；
+ * - 若已存在且未过期（或已绑定异步 job_id），直接返回 { acquired: false, existing }；
+ * - 若未绑定 job_id 且租约已过期（进程异常退出），原子抢占接管。
+ */
+export function tryClaimWorkflowStep(
+  storage: StorageDatabase,
+  input: {
+    readonly runId: string;
+    readonly stepId: string;
+    readonly attempt: number;
+    readonly ownerId: string;
+    readonly leaseMs?: number;
+    readonly now?: number;
+  },
+): { readonly acquired: true; readonly claim: WorkflowStepClaimRecord } | { readonly acquired: false; readonly existing: WorkflowStepClaimRecord } {
+  ensureWorkflowRunSchema(storage);
+  const now = input.now ?? Date.now();
+  const leaseUntil = now + Math.max(1_000, input.leaseMs ?? 120_000);
+  const claimToken = `wfclaim:${crypto.randomUUID()}`;
+
+  return storage.sqlite.transaction(() => {
+    const inserted = storage.sqlite
+      .prepare(`
+        INSERT OR IGNORE INTO "workflow_run_step_claims"
+          ("run_id", "step_id", "attempt", "claim_token", "owner_id", "job_id", "claimed_at", "lease_until")
+        VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+      `)
+      .run(input.runId, input.stepId, input.attempt, claimToken, input.ownerId, now, leaseUntil);
+    if (Number(inserted.changes) === 1) {
+      return {
+        acquired: true as const,
+        claim: {
+          runId: input.runId,
+          stepId: input.stepId,
+          attempt: input.attempt,
+          claimToken,
+          ownerId: input.ownerId,
+          claimedAt: now,
+          leaseUntil,
+        },
+      };
+    }
+
+    const existing = storage.sqlite
+      .prepare<StepClaimRow>(`SELECT * FROM "workflow_run_step_claims" WHERE "run_id" = ? AND "step_id" = ? AND "attempt" = ?`)
+      .get(input.runId, input.stepId, input.attempt);
+    if (existing && !existing.job_id && existing.lease_until <= now) {
+      const taken = storage.sqlite
+        .prepare(`
+          UPDATE "workflow_run_step_claims"
+          SET "claim_token" = ?, "owner_id" = ?, "claimed_at" = ?, "lease_until" = ?
+          WHERE "run_id" = ? AND "step_id" = ? AND "attempt" = ? AND "job_id" IS NULL AND "lease_until" <= ?
+        `)
+        .run(claimToken, input.ownerId, now, leaseUntil, input.runId, input.stepId, input.attempt, now);
+      if (Number(taken.changes) === 1) {
+        return {
+          acquired: true as const,
+          claim: {
+            runId: input.runId,
+            stepId: input.stepId,
+            attempt: input.attempt,
+            claimToken,
+            ownerId: input.ownerId,
+            claimedAt: now,
+            leaseUntil,
+          },
+        };
+      }
+    }
+
+    const latest = storage.sqlite
+      .prepare<StepClaimRow>(`SELECT * FROM "workflow_run_step_claims" WHERE "run_id" = ? AND "step_id" = ? AND "attempt" = ?`)
+      .get(input.runId, input.stepId, input.attempt)!;
+    return { acquired: false as const, existing: rowToStepClaim(latest) };
+  })();
+}
+
+export function bindJobToWorkflowStepClaim(
+  storage: StorageDatabase,
+  input: {
+    readonly runId: string;
+    readonly stepId: string;
+    readonly attempt: number;
+    readonly claimToken: string;
+    readonly jobId: string;
+    readonly leaseMs?: number;
+    readonly now?: number;
+  },
+): boolean {
+  ensureWorkflowRunSchema(storage);
+  const now = input.now ?? Date.now();
+  const leaseUntil = now + Math.max(60_000, input.leaseMs ?? 3_600_000);
+  const res = storage.sqlite
+    .prepare(`
+      UPDATE "workflow_run_step_claims"
+      SET "job_id" = ?, "lease_until" = ?
+      WHERE "run_id" = ? AND "step_id" = ? AND "attempt" = ? AND "claim_token" = ?
+    `)
+    .run(input.jobId, leaseUntil, input.runId, input.stepId, input.attempt, input.claimToken);
+  return Number(res.changes) === 1;
+}
+
+export function releaseWorkflowStepClaim(
+  storage: StorageDatabase,
+  input: {
+    readonly runId: string;
+    readonly stepId: string;
+    readonly attempt: number;
+    readonly claimToken?: string;
+  },
+): void {
+  ensureWorkflowRunSchema(storage);
+  if (input.claimToken) {
+    storage.sqlite
+      .prepare(`DELETE FROM "workflow_run_step_claims" WHERE "run_id" = ? AND "step_id" = ? AND "attempt" = ? AND "claim_token" = ?`)
+      .run(input.runId, input.stepId, input.attempt, input.claimToken);
+  } else {
+    storage.sqlite
+      .prepare(`DELETE FROM "workflow_run_step_claims" WHERE "run_id" = ? AND "step_id" = ? AND "attempt" = ?`)
+      .run(input.runId, input.stepId, input.attempt);
+  }
+}
+
+export function getWorkflowStepClaimByJobId(storage: StorageDatabase, jobId: string): WorkflowStepClaimRecord | null {
+  ensureWorkflowRunSchema(storage);
+  const row = storage.sqlite
+    .prepare<StepClaimRow>(`SELECT * FROM "workflow_run_step_claims" WHERE "job_id" = ? LIMIT 1`)
+    .get(jobId);
+  return row ? rowToStepClaim(row) : null;
+}
+
+export function listWorkflowStepClaims(storage: StorageDatabase, runId: string): WorkflowStepClaimRecord[] {
+  ensureWorkflowRunSchema(storage);
+  const rows = storage.sqlite
+    .prepare<StepClaimRow>(`SELECT * FROM "workflow_run_step_claims" WHERE "run_id" = ?`)
+    .all(runId);
+  return rows.map(rowToStepClaim);
 }
 
 // ─── 结束后的正文候选压缩 ─────────────────────────────────────────────────────

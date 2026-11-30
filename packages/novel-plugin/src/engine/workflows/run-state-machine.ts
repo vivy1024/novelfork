@@ -17,24 +17,33 @@
 import type { NovelWorkflowStepApprover, NovelWorkflowStepKind } from "./novel-workflows.js";
 import {
   checkWorkflowGraph,
+  executableNodes,
   forwardDescendants,
   nextEdges,
   requiresAuthorDecision,
   stepNodes,
   topologicalOrder,
+  type WorkflowArtifactPort,
+  type WorkflowGateNode,
   type WorkflowGraphEdge,
   type WorkflowGraphRecipe,
+  type WorkflowRunnerKind,
+  type WorkflowRunnerNode,
   type WorkflowStepNode,
 } from "./workflow-graph.js";
 
 export type WorkflowRunStatus = "running" | "awaiting_approval" | "paused" | "blocked" | "done" | "cancelled";
 /** bypassed：所在分支没被选中，这道工序不会执行。skipped：执行路径上被跳过，流程照常往下走。 */
 export type WorkflowStepStatus = "pending" | "running" | "awaiting_approval" | "done" | "skipped" | "bypassed" | "failed";
-export type WorkflowExecutorKind = "narrator" | "subagent" | "domain-tool" | "manual-gate";
-/** outline：后续若干章的大纲调整候选，只留在候选表供作者确认，不写卷纲。 */
-export type WorkflowCandidateKind = "scene-spec" | "prose" | "audit" | "outline" | "scene-deduction" | "other";
+/** server-runner：由服务端驱动器执行（执行器节点），无驱动器时停在 running 等人工介入。 */
+export type WorkflowExecutorKind = "narrator" | "subagent" | "domain-tool" | "manual-gate" | "server-runner";
+/**
+ * outline：后续若干章的大纲调整候选，只留在候选表供作者确认，不写卷纲。
+ * storyboard / script / media：多模态候选（分镜 / 剧本 / 媒体产物），由执行器节点或扩展工序提交。
+ */
+export type WorkflowCandidateKind = "scene-spec" | "prose" | "audit" | "outline" | "scene-deduction" | "storyboard" | "script" | "media" | "other";
 
-export const WORKFLOW_CANDIDATE_KINDS: readonly WorkflowCandidateKind[] = ["scene-spec", "prose", "audit", "outline", "scene-deduction", "other"];
+export const WORKFLOW_CANDIDATE_KINDS: readonly WorkflowCandidateKind[] = ["scene-spec", "prose", "audit", "outline", "scene-deduction", "storyboard", "script", "media", "other"];
 export const ACTIVE_WORKFLOW_RUN_STATUSES: readonly WorkflowRunStatus[] = ["running", "awaiting_approval", "paused", "blocked"];
 
 export interface WorkflowExplanation {
@@ -65,12 +74,21 @@ export interface WorkflowStepState {
   readonly expectedOutput: WorkflowCandidateKind | null;
   /** 声明的提交结果；非空时提交必须给出其中之一，出线据此分支。 */
   readonly outcomes: readonly string[];
-  /** 本轮提交给出的结果。 */
+  /** 本轮提交给出的结果（门禁由放行/自动评估给出）。 */
   readonly outcome?: string;
   /** 最近一次打回意见或阻塞说明，会进入下一次工序简报。 */
   readonly note?: WorkflowExplanation;
   /** 审校工序：因审校不通过自动打回上游的次数（由事件派生，不另存列）。 */
   readonly autoReturns?: number;
+  /** 来源节点类型（缺省等同 "step"；运行旧快照重派生时保持兼容）。 */
+  readonly nodeType?: "step" | "runner" | "gate";
+  /** 执行器节点：runnerKind 与要执行的命令 / 工具 / Webhook 目标。 */
+  readonly runnerKind?: WorkflowRunnerKind;
+  readonly commandOrTool?: string;
+  /** 执行器节点的输出产物端口（决定候选的媒体类型）。 */
+  readonly outputPorts?: readonly WorkflowArtifactPort[];
+  /** 门禁节点：自动评估时的判定表达式。 */
+  readonly conditionExpr?: string;
 }
 
 /** 审校不通过时自动打回上游重写的最多轮数；用完后转作者确认并带警告。 */
@@ -93,7 +111,7 @@ export interface WorkflowRunState {
 
 export type WorkflowRunAction =
   | { readonly type: "submit"; readonly stepId: string; readonly outcome?: string; readonly audit?: WorkflowAuditVerdict }
-  | { readonly type: "approve"; readonly stepId: string; readonly actor?: "author" | "narrator" }
+  | { readonly type: "approve"; readonly stepId: string; readonly outcome?: string; readonly actor?: "author" | "narrator" }
   | { readonly type: "reject"; readonly stepId: string; readonly note: WorkflowExplanation; readonly actor?: "author" | "narrator" }
   | { readonly type: "block"; readonly stepId: string; readonly explanation: WorkflowExplanation }
   | { readonly type: "retry"; readonly stepId?: string }
@@ -140,6 +158,15 @@ function executorKindFor(step: WorkflowStepNode): WorkflowExecutorKind {
   return "narrator";
 }
 
+/** 执行器节点的必交产物：按输出端口的媒体类型映射到多模态候选类别。 */
+function expectedOutputForRunner(node: WorkflowRunnerNode): WorkflowCandidateKind {
+  const types = new Set((node.outputPorts ?? []).map((port) => port.mediaType ?? "text"));
+  if (types.has("storyboard")) return "storyboard";
+  if (types.has("script")) return "script";
+  if (types.has("image") || types.has("audio") || types.has("video")) return "media";
+  return "other";
+}
+
 function reject(code: string, what: string, why: string, action: string): WorkflowTransition {
   return { ok: false, code, explanation: { what, why, action } };
 }
@@ -168,9 +195,16 @@ export function writesChapter(step: Pick<WorkflowStepState, "tools">): boolean {
  */
 function hasDownstreamReviewGate(recipe: WorkflowGraphRecipe, stepId: string): boolean {
   const descendants = forwardDescendants(recipe, stepId);
-  return stepNodes(recipe).some((node) =>
-    descendants.has(node.id) && node.enabled && REVIEW_GATE_KINDS.includes(node.kind) && requiresAuthorDecision(node),
-  );
+  for (const node of executableNodes(recipe)) {
+    if (!descendants.has(node.id)) continue;
+    if (node.type === "gate") {
+      // 人工门禁（非 auto 放行）同样是正文必须过的审校门禁。
+      if (node.enabled !== false && node.approver !== "auto") return true;
+      continue;
+    }
+    if (node.type === "step" && node.enabled && REVIEW_GATE_KINDS.includes(node.kind) && requiresAuthorDecision(node)) return true;
+  }
+  return false;
 }
 
 /** 这道工序的正向下游有没有启用的写正文工序（审校意见可以直接交给它改）。 */
@@ -183,14 +217,72 @@ export function hasDownstreamProseStep(recipe: WorkflowGraphRecipe, stepId: stri
  * 由冻结的工作流派生工序模板（全部 pending、attempt 0），按正向拓扑序编号。
  * 建运行与从库里加载运行都用这一份映射，工序的静态属性只有一个来源。
  */
+/**
+ * 编译执行器节点（runner）为运行时工序模板。
+ * 执行器由服务端驱动器执行：产物按输出端口的媒体类型判定，失败默认停止（除非显式声明）。
+ */
+function templateForRunner(node: WorkflowRunnerNode, id: string, ordinal: number, maxAttempts: number): WorkflowStepState {
+  return {
+    stepId: id,
+    ordinal,
+    label: node.label,
+    kind: "custom-tool",
+    status: "pending",
+    attempt: 0,
+    maxAttempts,
+    executorKind: "server-runner",
+    requiresApproval: false,
+    approver: "auto",
+    onFailure: node.onFailure ?? "stop",
+    enabled: node.enabled ?? true,
+    tools: [],
+    expectedOutput: expectedOutputForRunner(node),
+    outcomes: [...(node.outcomes ?? [])],
+    nodeType: "runner",
+    runnerKind: node.runnerKind,
+    ...(node.commandOrTool !== undefined ? { commandOrTool: node.commandOrTool } : {}),
+    ...(node.outputPorts !== undefined ? { outputPorts: node.outputPorts } : {}),
+  };
+}
+
+/**
+ * 编译门禁节点（gate）为运行时工序模板。
+ * 门禁与人工门禁工序一样进入 awaiting_approval：author / narrator 把关人等人工放行，
+ * auto 把关人由服务端驱动器评估 conditionExpr 放行；放行时带 outcome 决定分支。
+ */
+function templateForGate(node: WorkflowGateNode, id: string, ordinal: number, maxAttempts: number): WorkflowStepState {
+  return {
+    stepId: id,
+    ordinal,
+    label: node.label,
+    kind: "approval-gate",
+    status: "pending",
+    attempt: 0,
+    maxAttempts,
+    executorKind: "manual-gate",
+    requiresApproval: true,
+    approver: node.approver ?? "author",
+    onFailure: "stop",
+    enabled: node.enabled ?? true,
+    tools: [],
+    expectedOutput: null,
+    outcomes: [...(node.outcomes ?? [])],
+    nodeType: "gate",
+    ...(node.conditionExpr !== undefined ? { conditionExpr: node.conditionExpr } : {}),
+  };
+}
+
 export function buildStepTemplates(recipe: WorkflowGraphRecipe): WorkflowStepState[] {
   const order = topologicalOrder(recipe) ?? recipe.nodes.map((node) => node.id);
-  const byId = new Map(stepNodes(recipe).map((node) => [node.id, node]));
+  const byId = new Map(executableNodes(recipe).map((node) => [node.id, node]));
   const maxAttempts = Math.max(1, 1 + Math.max(0, Math.floor(recipe.maxRetries)));
   return order
     .filter((id) => byId.has(id))
     .map((id, index) => {
-      const step = byId.get(id)!;
+      const node = byId.get(id)!;
+      if (node.type === "runner") return templateForRunner(node, id, index + 1, maxAttempts);
+      if (node.type === "gate") return templateForGate(node, id, index + 1, maxAttempts);
+      const step = node;
       const tools = [...(step.tools ?? [])];
       // 落盘工序「失败时跳过」一律按停止处理（含旧书磁盘里存着 skip 的方案与库里进行中的运行）。
       const onFailure = step.onFailure === "skip" && writesChapter({ tools }) ? "stop" : step.onFailure ?? "stop";
@@ -205,14 +297,14 @@ export function buildStepTemplates(recipe: WorkflowGraphRecipe): WorkflowStepSta
         maxAttempts,
         executorKind: executorKindFor(step),
         ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
-        requiresApproval: requiresAuthorDecision(step)
-          || (step.kind === "writer-generate" && !hasDownstreamReviewGate(recipe, step.id)),
+        requiresApproval: requiresAuthorDecision(step),
         approver: step.approver ?? "narrator",
         onFailure,
         enabled: step.enabled,
         tools,
         expectedOutput: expectedOutputFor(step.kind),
         outcomes: [...(step.outcomes ?? [])],
+        nodeType: "step" as const,
       };
     });
 }
@@ -237,7 +329,8 @@ function createDeliveryResolver(recipe: WorkflowGraphRecipe, steps: readonly Wor
   function edgeDelivery(edge: WorkflowGraphEdge): Delivery {
     const source = nodeById.get(edge.source);
     if (!source) return "dead";
-    if (source.type !== "step") return nodeDelivery(source.id);
+    // 可执行节点（工序 / 执行器 / 门禁）按运行时工序状态判断；结构节点（起点 / 汇合 / 终点）递归汇入线。
+    if (source.type !== "step" && source.type !== "runner" && source.type !== "gate") return nodeDelivery(source.id);
     const step = stepById.get(source.id);
     if (!step) return "dead";
     if (step.status === "bypassed") return "dead";
@@ -350,7 +443,7 @@ export function createRunState(recipe: WorkflowGraphRecipe): WorkflowTransition 
       `到「写作 › 工作流」的画布上修好后再启动（${first.action}）`,
     );
   }
-  if (!stepNodes(recipe).some((step) => step.enabled)) {
+  if (!executableNodes(recipe).some((node) => node.type === "gate" || node.enabled !== false)) {
     return reject(
       "no-enabled-steps",
       `工作流「${recipe.name}」没有启用的工序`,
@@ -369,7 +462,7 @@ function staleStep(stepId: string, state: WorkflowRunState): WorkflowTransition 
     "stale-step",
     `工序 ${stepId} 现在不能这样操作（进行中：${active.join("、") || "无"}）`,
     "只能操作正在进行或等待确认的工序，旧工序的操作多半来自过期的页面或模型记错了进度",
-    "重新读取运行状态（叙述者调用 workflow_get_current_step，作者刷新「工作流」页）后再操作",
+    "重新读取运行状态（叙述者调用 workflow_step(action=\"current\")，作者刷新「工作流」页）后再操作",
   );
 }
 
@@ -622,8 +715,31 @@ export function transition(recipe: WorkflowGraphRecipe, state: WorkflowRunState,
           "等叙述者提交本工序产物后再批准",
         );
       }
-      steps[index] = { ...current, status: "done" };
-      events.push({ type: "step_approved", payload: { stepId: current.stepId, ...(action.actor ? { by: action.actor } : {}) } });
+      // 分支门禁（或声明了结果的等待确认节点）：放行要给出决定。
+      let outcome: string | undefined = current.outcome;
+      if (outcome === undefined && current.outcomes.length > 0) {
+        if (action.outcome !== undefined && current.outcomes.includes(action.outcome)) {
+          outcome = action.outcome;
+        } else if (action.outcome !== undefined) {
+          return reject(
+            "outcome-unknown",
+            `决定「${action.outcome}」不是「${current.label}」声明的结果`,
+            "放行后的流程按决定分支",
+            `outcome 取 ${current.outcomes.join(" / ")} 之一`,
+          );
+        } else if (current.outcomes.length === 1) {
+          outcome = current.outcomes[0]!;
+        } else {
+          return reject(
+            "outcome-required",
+            `放行「${current.label}」要给出决定：${current.outcomes.join(" / ")}`,
+            "放行后的流程按决定分支，不指明就不知道该走哪条",
+            `带上 outcome（${current.outcomes.join(" / ")} 之一）后重试`,
+          );
+        }
+      }
+      steps[index] = { ...current, status: "done", ...(outcome !== undefined ? { outcome } : {}) };
+      events.push({ type: "step_approved", payload: { stepId: current.stepId, ...(outcome !== undefined ? { outcome } : {}), ...(action.actor ? { by: action.actor } : {}) } });
       return done();
     }
 

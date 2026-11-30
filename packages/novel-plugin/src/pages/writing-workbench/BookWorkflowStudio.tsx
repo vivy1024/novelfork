@@ -8,8 +8,8 @@
  * 3. 「写作帮手工坊」：按本书子代理版本账本统一管理出厂帮手与自定义帮手。
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, Bot, ScrollText, Sparkles, Star, Workflow } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, Bot, CheckCircle2, Download, Play, ScrollText, Sparkles, Star, Upload, Workflow, X } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,7 +17,7 @@ import { cn } from "@/lib/utils";
 import type { WorkflowGraphRecipe } from "../../engine/workflows/workflow-graph.js";
 import { blankRecipe, copyRecipe, uniqueRecipeId } from "./workflow-canvas/workflow-canvas-model";
 import { WorkflowRecipeEditor } from "./workflow-canvas/WorkflowRecipeEditor";
-import { WorkflowTimelinePanel } from "./WorkflowTimelinePanel";
+import { buildWorkflowKickoffMessage, WorkflowTimelinePanel } from "./WorkflowTimelinePanel";
 import { WorkflowSubagentRoster } from "../workflows/WorkflowSubagentRoster";
 import {
   bookApiBase,
@@ -62,6 +62,8 @@ export function BookWorkflowStudio({
   const [error, setError] = useState<{ message: string; explanation?: Explanation } | null>(null);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -109,6 +111,32 @@ export function BookWorkflowStudio({
         jsonInit("PUT", { recipeId }),
       );
       setDefaultView(next);
+    } catch (cause) {
+      setError(errorExplanation(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQuickRunSelected = async () => {
+    if (!selected || !narratorId) {
+      setError({ message: !narratorId ? "请先在右侧打开本书的叙述者会话，再运行工作流。" : "请先选择一个已发布的工作流方案。" });
+      return;
+    }
+    const targetChapter = typeof currentChapter === "number" && Number.isInteger(currentChapter) && currentChapter > 0 ? currentChapter : 1;
+    setBusy(true);
+    setError(null);
+    try {
+      await workflowRequest(`${apiBase}/workflow-runs`, jsonInit("POST", {
+        recipeId: selected.id,
+        chapterNumber: targetChapter,
+        narratorId,
+      }));
+      window.dispatchEvent(new CustomEvent("novelfork:workflow-run-updated", { detail: { bookId } }));
+      setMode("logs");
+      if (onSendToNarrator) {
+        await onSendToNarrator(buildWorkflowKickoffMessage(selected.name, targetChapter));
+      }
     } catch (cause) {
       setError(errorExplanation(cause));
     } finally {
@@ -170,6 +198,80 @@ export function BookWorkflowStudio({
     onBackToWrite?.();
   };
 
+  const handleExportSelected = async () => {
+    if (!selected) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const pkg = await workflowRequest<Record<string, unknown>>(
+        `${apiBase}/workflow-recipes/${encodeURIComponent(selected.id)}/export`,
+      );
+      const json = JSON.stringify(pkg, null, 2);
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `workflow-${selected.id}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setNotice(`已导出方案「${selected.name}」（workflow-${selected.id}.json）`);
+    } catch (cause) {
+      setError(errorExplanation(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setError({ message: `「${file.name}」体积超过 2 MB 上限，无法作为工作流方案包导入。` });
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const text = await file.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        setError({ message: `无法解析「${file.name}」：不是有效的 JSON 文件。` });
+        return;
+      }
+      const res = await workflowRequest<{
+        recipe: WorkflowGraphRecipe;
+        ledger: WorkflowRecipeLedgerClientView;
+        renamed?: boolean;
+      }>(
+        `${apiBase}/workflow-recipes/import`,
+        jsonInit("POST", { package: parsed, conflictStrategy: "rename" }),
+      );
+      setRecipes((prev) => {
+        const exists = prev.some((r) => r.id === res.recipe.id);
+        return exists ? prev.map((r) => (r.id === res.recipe.id ? res.recipe : r)) : [...prev, res.recipe];
+      });
+      setLedgers((prev) => ({ ...prev, [res.recipe.id]: res.ledger }));
+      setSelectedId(res.recipe.id);
+      setDirty(false);
+      setNotice(
+        res.renamed
+          ? `已导入方案「${res.recipe.name}」（同名已自动重命名为 ${res.recipe.id}）`
+          : `已导入方案「${res.recipe.name}」`,
+      );
+    } catch (cause) {
+      setError(errorExplanation(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const renderRecipeItem = (recipe: WorkflowGraphRecipe) => {
     const active = recipe.id === selected?.id;
     const isDef = defaultView?.recipeId === recipe.id;
@@ -189,7 +291,7 @@ export function BookWorkflowStudio({
           <span className="truncate">{recipe.name}</span>
           <span className="flex shrink-0 items-center gap-1">
             {view?.customized ? (
-              <span className="rounded bg-primary/10 px-1 text-[10px] font-medium text-primary tabular-nums">
+              <span className="rounded bg-primary/10 px-1 text-2xs font-medium text-primary tabular-nums">
                 v{view.head}
               </span>
             ) : null}
@@ -266,6 +368,62 @@ export function BookWorkflowStudio({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {mode === "canvas" ? (
+            <>
+              <input
+                ref={importFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={(event) => void handleImportFileChange(event)}
+                className="hidden"
+                data-testid="wf-import-file-input"
+                aria-label="选择工作流方案 JSON 文件"
+              />
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={busy || dirty}
+                onClick={() => importFileInputRef.current?.click()}
+                data-testid="wf-studio-import-json"
+                className="gap-1"
+                title={dirty ? "请先保存当前画布修改再导入" : "导入单个工作流方案 JSON 包（同名自动改名避免覆盖）"}
+              >
+                <Upload className="size-3.5" />
+                导入 JSON
+              </Button>
+              {selected && (selectedLedger?.isBuiltin || selected.revision > 0) ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => void handleExportSelected()}
+                  data-testid="wf-studio-export-json"
+                  className="gap-1"
+                  title={`导出「${selected.name}」为可复用的单方案 JSON 文件`}
+                >
+                  <Download className="size-3.5" />
+                  导出 JSON
+                </Button>
+              ) : null}
+            </>
+          ) : null}
+          {mode === "canvas" && selected && selected.status === "published" && (selectedLedger?.isBuiltin || selected.revision > 0) ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="default"
+              disabled={busy || dirty || !narratorId}
+              onClick={() => void handleQuickRunSelected()}
+              data-testid="wf-studio-run-selected"
+              className="gap-1"
+              title={!narratorId ? "需先在右侧连接叙述者对话" : dirty ? "请先保存当前画布修改再运行" : `立即对第 ${currentChapter ?? 1} 章运行「${selected.name}」`}
+            >
+              <Play className="size-3.5" />
+              运行此方案（第 {currentChapter ?? 1} 章）
+            </Button>
+          ) : null}
           {onSendToNarrator ? (
             <Button
               type="button"
@@ -351,6 +509,17 @@ export function BookWorkflowStudio({
 
             {/* 唯一统一无限画布：所有方案（含出厂基线）直接可编辑，不再 key={id:rev} 销毁重建 */}
             <div className="flex min-w-0 flex-1 flex-col p-3">
+              {notice ? (
+                <div role="status" className="mb-2 flex items-center justify-between rounded-md border border-emerald-500/35 bg-emerald-500/5 px-3 py-1.5 text-xs text-emerald-700 dark:text-emerald-300" data-testid="wf-studio-notice">
+                  <span className="inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="size-3.5 shrink-0" />
+                    {notice}
+                  </span>
+                  <button type="button" onClick={() => setNotice(null)} aria-label="关闭提示" className="rounded p-0.5 hover:bg-emerald-500/10">
+                    <X className="size-3" />
+                  </button>
+                </div>
+              ) : null}
               {error ? (
                 <div role="alert" className="mb-2 flex items-center justify-between rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
                   <span className="inline-flex items-center gap-1.5">
@@ -389,6 +558,7 @@ export function BookWorkflowStudio({
             <WorkflowTimelinePanel
               bookId={bookId}
               currentChapter={currentChapter}
+              {...(selectedId ? { initialRecipeId: selectedId } : {})}
               hideEmbeddedEditor
               {...(narratorId ? { narratorId } : {})}
               {...(onSendToNarrator ? { onSendToNarrator } : {})}

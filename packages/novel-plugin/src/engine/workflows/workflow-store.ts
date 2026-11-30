@@ -15,15 +15,20 @@ import {
 import {
   checkWorkflowGraph,
   linearRecipeToGraph,
+  WORKFLOW_ARTIFACT_MEDIA_TYPES,
   WORKFLOW_GRAPH_SCHEMA_VERSION,
+  WORKFLOW_RUNNER_KINDS,
+  type WorkflowArtifactPort,
   type WorkflowExecutionPolicy,
   type WorkflowExplanationText,
+  type WorkflowGateNode,
   type WorkflowGraphEdge,
   type WorkflowGraphNode,
   type WorkflowGraphRecipe,
   type WorkflowInputField,
   type WorkflowNodePosition,
   type WorkflowRunScope,
+  type WorkflowRunnerNode,
   type WorkflowStepNode,
 } from "./workflow-graph.js";
 import {
@@ -329,9 +334,134 @@ function validateStep(
   };
 }
 
-const NODE_TYPES = new Set(["start", "end", "step", "join"]);
+const NODE_TYPES = new Set(["start", "end", "step", "join", "runner", "gate"]);
 const EDGE_KINDS = new Set(["next", "reject"]);
 const RECIPE_STATUSES = new Set(["draft", "published"]);
+
+const GATE_APPROVERS = new Set(["author", "narrator", "auto"]);
+
+function validateArtifactPorts(raw: unknown, at: string): readonly WorkflowArtifactPort[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new WorkflowStoreError(`${at} artifact ports must be an array`);
+  }
+  const ports: WorkflowArtifactPort[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isPlainObject(item) || typeof item.id !== "string" || !item.id.trim()) {
+      throw new WorkflowStoreError(`${at} artifact ports must have non-empty ids`);
+    }
+    const id = item.id.trim();
+    if (seen.has(id)) throw new WorkflowStoreError(`${at} has duplicate artifact port id "${id}"`);
+    seen.add(id);
+    if (item.mediaType !== undefined && (typeof item.mediaType !== "string" || !WORKFLOW_ARTIFACT_MEDIA_TYPES.includes(item.mediaType as WorkflowArtifactPort["mediaType"] & string))) {
+      throw new WorkflowStoreError(`${at} port "${id}" has invalid mediaType "${String(item.mediaType)}"`);
+    }
+    ports.push({
+      id,
+      ...(typeof item.label === "string" && item.label.trim() ? { label: item.label.trim() } : {}),
+      ...(typeof item.mediaType === "string" && item.mediaType.trim() ? { mediaType: item.mediaType as WorkflowArtifactPort["mediaType"] } : {}),
+      ...(typeof item.required === "boolean" ? { required: item.required } : {}),
+    });
+  }
+  return ports;
+}
+
+function validateExecutableOutcomes(raw: unknown, at: string): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string" || !item.trim())) {
+    throw new WorkflowStoreError(`${at} outcomes must be an array of non-empty strings`);
+  }
+  return raw.map((item: string) => item.trim());
+}
+
+/** 执行器节点（runner）：字段枚举校验，端口结构校验。 */
+function validateRunnerNode(raw: Record<string, unknown>, index: number, nodeIndex: number, seen: Set<string>): WorkflowRunnerNode {
+  const id = requireText(raw.id, `Recipe #${index + 1} node #${nodeIndex + 1} requires a non-empty id`);
+  if (seen.has(id)) throw new WorkflowStoreError(`Recipe #${index + 1} has duplicate node id: "${id}"`);
+  seen.add(id);
+  const label = requireText(raw.label, `Recipe #${index + 1} node "${id}" requires a non-empty label`);
+  if (typeof raw.runnerKind !== "string" || !WORKFLOW_RUNNER_KINDS.includes(raw.runnerKind as WorkflowRunnerNode["runnerKind"])) {
+    throw new WorkflowStoreError(`Recipe #${index + 1} node "${id}" has invalid runnerKind: "${String(raw.runnerKind)}"`);
+  }
+  const at = `Recipe #${index + 1} node "${id}"`;
+  const commandOrTool = typeof raw.commandOrTool === "string" && raw.commandOrTool.trim() ? raw.commandOrTool.trim() : undefined;
+  if (raw.commandOrTool !== undefined && !commandOrTool) {
+    throw new WorkflowStoreError(`${at} commandOrTool must be a non-empty string`);
+  }
+  const inputPorts = validateArtifactPorts(raw.inputPorts, at);
+  const outputPorts = validateArtifactPorts(raw.outputPorts, at);
+  const outcomes = validateExecutableOutcomes(raw.outcomes, at);
+  if (raw.config !== undefined && !isPlainObject(raw.config)) {
+    throw new WorkflowStoreError(`${at} config must be an object`);
+  }
+  const enabled = raw.enabled === undefined ? undefined : typeof raw.enabled === "boolean" ? raw.enabled : undefined;
+  if (raw.enabled !== undefined && enabled === undefined) {
+    throw new WorkflowStoreError(`${at} enabled must be a boolean`);
+  }
+  let onFailure: NovelWorkflowStepOnFailure | undefined;
+  if (raw.onFailure !== undefined) {
+    if (typeof raw.onFailure !== "string" || !ALLOWED_FAILURE_ACTIONS.has(raw.onFailure as NovelWorkflowStepOnFailure)) {
+      throw new WorkflowStoreError(`${at} has invalid onFailure: "${String(raw.onFailure)}"`);
+    }
+    onFailure = raw.onFailure as NovelWorkflowStepOnFailure;
+  }
+  let maxAutoReturns: number | undefined;
+  if (raw.maxAutoReturns !== undefined) {
+    if (typeof raw.maxAutoReturns !== "number" || !Number.isInteger(raw.maxAutoReturns) || raw.maxAutoReturns < 0 || raw.maxAutoReturns > 5) {
+      throw new WorkflowStoreError(`${at} maxAutoReturns must be an integer between 0 and 5`);
+    }
+    maxAutoReturns = raw.maxAutoReturns;
+  }
+  return {
+    id,
+    type: "runner",
+    label,
+    runnerKind: raw.runnerKind as WorkflowRunnerNode["runnerKind"],
+    ...(commandOrTool !== undefined ? { commandOrTool } : {}),
+    ...(inputPorts !== undefined ? { inputPorts } : {}),
+    ...(outputPorts !== undefined ? { outputPorts } : {}),
+    ...(raw.config !== undefined ? { config: raw.config as Record<string, unknown> } : {}),
+    ...(outcomes !== undefined ? { outcomes } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(onFailure !== undefined ? { onFailure } : {}),
+    ...(maxAutoReturns !== undefined ? { maxAutoReturns } : {}),
+  };
+}
+
+/** 门禁节点（gate）：字段枚举校验。 */
+function validateGateNode(raw: Record<string, unknown>, index: number, nodeIndex: number, seen: Set<string>): WorkflowGateNode {
+  const id = requireText(raw.id, `Recipe #${index + 1} node #${nodeIndex + 1} requires a non-empty id`);
+  if (seen.has(id)) throw new WorkflowStoreError(`Recipe #${index + 1} has duplicate node id: "${id}"`);
+  seen.add(id);
+  const label = requireText(raw.label, `Recipe #${index + 1} node "${id}" requires a non-empty label`);
+  const at = `Recipe #${index + 1} node "${id}"`;
+  let approver: WorkflowGateNode["approver"];
+  if (raw.approver !== undefined) {
+    if (typeof raw.approver !== "string" || !GATE_APPROVERS.has(raw.approver)) {
+      throw new WorkflowStoreError(`${at} has invalid approver: "${String(raw.approver)}"`);
+    }
+    approver = raw.approver as WorkflowGateNode["approver"];
+  }
+  const conditionExpr = typeof raw.conditionExpr === "string" && raw.conditionExpr.trim() ? raw.conditionExpr : undefined;
+  if (raw.conditionExpr !== undefined && typeof raw.conditionExpr !== "string") {
+    throw new WorkflowStoreError(`${at} conditionExpr must be a string`);
+  }
+  const outcomes = validateExecutableOutcomes(raw.outcomes, at);
+  const enabled = raw.enabled === undefined ? undefined : typeof raw.enabled === "boolean" ? raw.enabled : undefined;
+  if (raw.enabled !== undefined && enabled === undefined) {
+    throw new WorkflowStoreError(`${at} enabled must be a boolean`);
+  }
+  return {
+    id,
+    type: "gate",
+    label,
+    ...(conditionExpr !== undefined ? { conditionExpr } : {}),
+    ...(outcomes !== undefined ? { outcomes } : {}),
+    ...(approver !== undefined ? { approver } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+  };
+}
 
 function requireText(value: unknown, message: string): string {
   const text = typeof value === "string" ? value.trim() : "";
@@ -391,6 +521,8 @@ function validateNode(raw: unknown, index: number, nodeIndex: number, seen: Set<
     const step = validateStep(raw, index, nodeIndex, seen);
     return { ...step, type: "step" } as WorkflowStepNode;
   }
+  if (raw.type === "runner") return validateRunnerNode(raw, index, nodeIndex, seen);
+  if (raw.type === "gate") return validateGateNode(raw, index, nodeIndex, seen);
   const id = requireText(raw.id, `Recipe #${index + 1} node #${nodeIndex + 1} requires a non-empty id`);
   if (seen.has(id)) throw new WorkflowStoreError(`Recipe #${index + 1} has duplicate node id: "${id}"`);
   seen.add(id);

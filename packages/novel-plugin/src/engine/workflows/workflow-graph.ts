@@ -18,11 +18,71 @@ import type {
   NovelWorkflowExecutionMode,
   NovelWorkflowResultStrategy,
   NovelWorkflowStep,
+  NovelWorkflowStepApprover,
   NovelWorkflowStepKind,
   NovelWorkflowStepOnFailure,
 } from "./novel-workflows.js";
 
 export const WORKFLOW_GRAPH_SCHEMA_VERSION = 2;
+
+// ─── 多模态产物端口（预留商业剧本 / 分镜 / 视频等扩展） ─────────────────────────
+
+/** 产物端口的媒体类型：文本类之外预留图像 / 音频 / 视频 / 分镜 / 剧本。 */
+export type WorkflowArtifactMediaType = "text" | "markdown" | "json" | "image" | "audio" | "video" | "storyboard" | "script";
+
+export const WORKFLOW_ARTIFACT_MEDIA_TYPES: readonly WorkflowArtifactMediaType[] = [
+  "text", "markdown", "json", "image", "audio", "video", "storyboard", "script",
+];
+
+/** 执行器节点的输入 / 输出产物端口声明。 */
+export interface WorkflowArtifactPort {
+  readonly id: string;
+  readonly label?: string;
+  readonly mediaType?: WorkflowArtifactMediaType;
+  readonly required?: boolean;
+}
+
+/** 服务端执行器类别：工具调用 / 脚本 / 多模态生成 / 外部 Webhook。 */
+export type WorkflowRunnerKind = "tool" | "script" | "multimodal" | "webhook";
+
+export const WORKFLOW_RUNNER_KINDS: readonly WorkflowRunnerKind[] = ["tool", "script", "multimodal", "webhook"];
+
+/**
+ * 执行器节点：由服务端驱动器（或叙述者降级）执行的纯服务端 / 多模态工序。
+ * 与普通工序一样参与拓扑、分支与打回，但产物是媒体端口而不是写作产物。
+ */
+export interface WorkflowRunnerNode {
+  readonly id: string;
+  readonly type: "runner";
+  readonly label: string;
+  readonly runnerKind: WorkflowRunnerKind;
+  readonly commandOrTool?: string;
+  readonly inputPorts?: readonly WorkflowArtifactPort[];
+  readonly outputPorts?: readonly WorkflowArtifactPort[];
+  readonly config?: Record<string, unknown>;
+  /** 提交时必须给出的结果之一，出线按结果分支；不声明则所有出线同时走（并行）。 */
+  readonly outcomes?: readonly string[];
+  readonly enabled?: boolean;
+  readonly onFailure?: NovelWorkflowStepOnFailure;
+  readonly maxAutoReturns?: number;
+}
+
+/**
+ * 门禁节点：流程在这里停下来等一个决定。
+ * - approver 为 author / narrator 时等人工放行（人工可顺带选择 outcome 决定分支）；
+ * - approver 为 auto 时由服务端驱动器评估 conditionExpr 自动放行。
+ */
+export interface WorkflowGateNode {
+  readonly id: string;
+  readonly type: "gate";
+  readonly label: string;
+  /** 自动门禁的判定表达式（服务端驱动器求值；见 server-driver.ts 的语法说明）。 */
+  readonly conditionExpr?: string;
+  /** 门禁可选的决定结果，出线按结果分支。 */
+  readonly outcomes?: readonly string[];
+  readonly approver?: NovelWorkflowStepApprover;
+  readonly enabled?: boolean;
+}
 
 export interface WorkflowExplanationText {
   readonly what: string;
@@ -32,7 +92,7 @@ export interface WorkflowExplanationText {
 
 // ─── 类型 ────────────────────────────────────────────────────────────────────
 
-export type WorkflowNodeType = "start" | "end" | "step" | "join";
+export type WorkflowNodeType = "start" | "end" | "step" | "join" | "runner" | "gate";
 export type WorkflowEdgeKind = "next" | "reject";
 export type WorkflowRecipeStatus = "draft" | "published";
 
@@ -62,7 +122,10 @@ export interface WorkflowStepNode extends NovelWorkflowStep {
   readonly outcomes?: readonly string[];
 }
 
-export type WorkflowGraphNode = WorkflowStartNode | WorkflowEndNode | WorkflowJoinNode | WorkflowStepNode;
+export type WorkflowGraphNode = WorkflowStartNode | WorkflowEndNode | WorkflowJoinNode | WorkflowStepNode | WorkflowRunnerNode | WorkflowGateNode;
+
+/** 可执行节点：编译为运行时工序（step / runner / gate）。 */
+export type WorkflowExecutableNode = WorkflowStepNode | WorkflowRunnerNode | WorkflowGateNode;
 
 export interface WorkflowGraphEdge {
   readonly id: string;
@@ -195,6 +258,21 @@ export function stepNodes(recipe: Pick<WorkflowGraphRecipe, "nodes">): WorkflowS
   return recipe.nodes.filter((node): node is WorkflowStepNode => node.type === "step");
 }
 
+/** 全部执行器节点（runner）。 */
+export function runnerNodes(recipe: Pick<WorkflowGraphRecipe, "nodes">): WorkflowRunnerNode[] {
+  return recipe.nodes.filter((node): node is WorkflowRunnerNode => node.type === "runner");
+}
+
+/** 全部门禁节点（gate）。 */
+export function gateNodes(recipe: Pick<WorkflowGraphRecipe, "nodes">): WorkflowGateNode[] {
+  return recipe.nodes.filter((node): node is WorkflowGateNode => node.type === "gate");
+}
+
+/** 全部可执行节点（step / runner / gate），按声明顺序。 */
+export function executableNodes(recipe: Pick<WorkflowGraphRecipe, "nodes">): WorkflowExecutableNode[] {
+  return recipe.nodes.filter((node): node is WorkflowExecutableNode => node.type === "step" || node.type === "runner" || node.type === "gate");
+}
+
 export function nextEdges(recipe: Pick<WorkflowGraphRecipe, "edges">): WorkflowGraphEdge[] {
   return recipe.edges.filter((edge) => edge.kind === "next");
 }
@@ -272,8 +350,8 @@ export function checkWorkflowGraph(recipe: Pick<WorkflowGraphRecipe, "nodes" | "
     issues.push(issue("start-count", `工作流有 ${starts.length} 个起点`, "运行从唯一的起点出发", starts.length === 0 ? "添加一个起点" : "只保留一个起点"));
   }
   if (ends.length === 0) issues.push(issue("no-end", "工作流没有终点", "流程走到终点才算完成", "添加一个终点并连上"));
-  if (!recipe.nodes.some((node) => node.type === "step")) {
-    issues.push(issue("no-step", "工作流没有任何工序", "没有工序就无事可做", "至少添加一道工序"));
+  if (!recipe.nodes.some((node) => node.type === "step" || node.type === "runner" || node.type === "gate")) {
+    issues.push(issue("no-step", "工作流没有任何工序", "没有工序就无事可做", "至少添加一道工序、一个执行器或一个门禁节点"));
   }
 
   const edgeIds = new Set<string>();
@@ -314,13 +392,19 @@ export function checkWorkflowGraph(recipe: Pick<WorkflowGraphRecipe, "nodes" | "
         if (ins.length < 2) issues.push(issue("join-inputs", `汇合「${node.label}」只有 ${ins.length} 条入线`, "汇合用来等多条分支会合", "至少连入两条分支，或删掉这个汇合", at));
         if (outs.length === 0) issues.push(issue("join-dangling", `汇合「${node.label}」没有连出去`, "分支会合后要继续往下走", "把汇合连到下一道工序或终点", at));
         break;
-      case "step": {
-        if (ins.length === 0) issues.push(issue("step-unreached", `工序「${node.label}」没有入线`, "没有上一步的工序永远不会开始", "把它接到流程里，或删掉它", at));
+      case "step":
+      case "runner":
+      case "gate": {
+        const noun = node.type === "step" ? "工序" : node.type === "runner" ? "执行器" : "门禁";
+        if (ins.length === 0) issues.push(issue("step-unreached", `${noun}「${node.label}」没有入线`, "没有上一步的工序永远不会开始", "把它接到流程里，或删掉它", at));
         if (ins.length > 1) {
-          issues.push(issue("step-multi-input", `工序「${node.label}」有 ${ins.length} 条入线`, "多条分支直接汇到一道工序时，不清楚该等全部还是等任意一条", "在它前面加一个汇合节点", at));
+          issues.push(issue("step-multi-input", `${noun}「${node.label}」有 ${ins.length} 条入线`, "多条分支直接汇到一道工序时，不清楚该等全部还是等任意一条", "在它前面加一个汇合节点", at));
         }
-        if (outs.length === 0) issues.push(issue("step-dangling", `工序「${node.label}」没有下一步`, "流程会停在这里，走不到终点", "把它连到下一道工序或终点", at));
-        issues.push(...checkStepOutcomes(node, outs));
+        if (outs.length === 0) issues.push(issue("step-dangling", `${noun}「${node.label}」没有下一步`, "流程会停在这里，走不到终点", "把它连到下一道工序或终点", at));
+        issues.push(...checkExecutableOutcomes(node, outs));
+        if (node.type === "gate" && (node as WorkflowGateNode).approver === "auto" && !String((node as WorkflowGateNode).conditionExpr ?? "").trim()) {
+          issues.push(issue("gate-no-condition", `自动门禁「${node.label}」没有判定表达式`, "把关人设为 auto 时，服务端靠 conditionExpr 决定放行与分支", "填写 conditionExpr，或把关人改为 author / narrator", at));
+        }
         break;
       }
     }
@@ -355,12 +439,12 @@ export function checkWorkflowGraph(recipe: Pick<WorkflowGraphRecipe, "nodes" | "
     const source = nodes.get(edge.source)!;
     const target = nodes.get(edge.target)!;
     const at = { edgeId: edge.id };
-    if (source.type !== "step" || !requiresAuthorDecision(source)) {
-      issues.push(issue("reject-source", `「${source.label}」不需要作者确认，不能连出打回线`, "打回是作者在确认环节做的决定", "给这道工序开启「需要确认」，或删掉打回线", at));
+    if (!canRejectFromNode(source)) {
+      issues.push(issue("reject-source", `「${source.label}」不需要作者确认，不能连出打回线`, "打回是作者在确认环节做的决定", "给这道工序开启「需要确认」，或使用人工门禁节点，或删掉打回线", at));
       continue;
     }
-    if (target.type !== "step") {
-      issues.push(issue("reject-target", `打回线指向了「${target.label}」`, "只能打回到某道工序重做", "把打回线改指向上游的一道工序", at));
+    if (target.type !== "step" && target.type !== "runner") {
+      issues.push(issue("reject-target", `打回线指向了「${target.label}」`, "只能打回到某道工序或执行器节点重做", "把打回线改指向上游的一道工序或执行器", at));
       continue;
     }
     if (!forwardDescendants(recipe, target.id).has(source.id)) {
@@ -379,35 +463,43 @@ export function requiresAuthorDecision(step: Pick<WorkflowStepNode, "kind" | "re
   return step.kind === "approval-gate" || step.requiresApproval === true;
 }
 
-function checkStepOutcomes(step: WorkflowStepNode, outs: readonly WorkflowGraphEdge[]): WorkflowGraphIssue[] {
+/** 节点是否可作为打回线起点：需人工确认的工序，或非自动门禁节点。 */
+export function canRejectFromNode(node: WorkflowGraphNode): boolean {
+  if (node.type === "step") return requiresAuthorDecision(node);
+  if (node.type === "gate") return node.approver !== "auto";
+  return false;
+}
+
+function checkExecutableOutcomes(node: WorkflowExecutableNode, outs: readonly WorkflowGraphEdge[]): WorkflowGraphIssue[] {
   const issues: WorkflowGraphIssue[] = [];
-  const at = { nodeId: step.id };
-  const outcomes = step.outcomes ?? [];
+  const at = { nodeId: node.id };
+  const noun = node.type === "step" ? "工序" : node.type === "runner" ? "执行器" : "门禁";
+  const outcomes = node.outcomes ?? [];
   const conditioned = outs.filter((edge) => edge.outcome !== undefined);
   if (outcomes.length === 0) {
     for (const edge of conditioned) {
-      issues.push(issue("outcome-undeclared", `「${step.label}」没有声明结果，连线却带了条件「${edge.outcome}」`, "工序不声明结果时所有出线都会同时走", "给工序声明结果，或去掉连线上的条件", { edgeId: edge.id }));
+      issues.push(issue("outcome-undeclared", `「${node.label}」没有声明结果，连线却带了条件「${edge.outcome}」`, `${noun}不声明结果时所有出线都会同时走`, `给${noun}声明结果，或去掉连线上的条件`, { edgeId: edge.id }));
     }
     return issues;
   }
   if (new Set(outcomes).size !== outcomes.length) {
-    issues.push(issue("outcome-duplicate", `「${step.label}」声明的结果有重复`, "提交时按结果名选线，重名会分不清", "去掉重复的结果", at));
+    issues.push(issue("outcome-duplicate", `「${node.label}」声明的结果有重复`, "提交时按结果名选线，重名会分不清", "去掉重复的结果", at));
   }
   for (const edge of conditioned) {
     if (!outcomes.includes(edge.outcome!)) {
-      issues.push(issue("outcome-unknown", `连线条件「${edge.outcome}」不是「${step.label}」声明的结果`, "提交永远不会给出这个结果，这条线走不到", `改成 ${outcomes.join(" / ")} 之一`, { edgeId: edge.id }));
+      issues.push(issue("outcome-unknown", `连线条件「${edge.outcome}」不是「${node.label}」声明的结果`, "提交永远不会给出这个结果，这条线走不到", `改成 ${outcomes.join(" / ")} 之一`, { edgeId: edge.id }));
     }
   }
   const hasDefault = outs.some((edge) => edge.outcome === undefined);
   const uncovered = outcomes.filter((outcome) => !conditioned.some((edge) => edge.outcome === outcome));
   if (!hasDefault && uncovered.length > 0) {
-    issues.push(issue("outcome-uncovered", `「${step.label}」提交「${uncovered.join(" / ")}」时无路可走`, "每种结果都要有去处，否则流程会停在这里", "为这些结果各连一条线，或加一条不带条件的默认线", at));
+    issues.push(issue("outcome-uncovered", `「${node.label}」提交「${uncovered.join(" / ")}」时无路可走`, "每种结果都要有去处，否则流程会停在这里", "为这些结果各连一条线，或加一条不带条件的默认线", at));
   }
-  if (step.enabled === false) {
-    issues.push(issue("branch-disabled", `分支工序「${step.label}」被停用了`, "停用的工序会被直接跳过，没有结果就不知道该走哪条分支", "重新启用它，或删掉它并改好连线", at));
+  if (node.enabled === false) {
+    issues.push(issue("branch-disabled", `分支${noun}「${node.label}」被停用了`, "停用的节点会被直接跳过，没有结果就不知道该走哪条分支", "重新启用它，或删掉它并改好连线", at));
   }
-  if (step.onFailure === "skip") {
-    issues.push(issue("branch-skip", `分支工序「${step.label}」失败时设为跳过`, "跳过就没有结果，不知道该走哪条分支", "失败处理改为停止或重试", at));
+  if (node.type !== "gate" && node.onFailure === "skip") {
+    issues.push(issue("branch-skip", `分支${noun}「${node.label}」失败时设为跳过`, "跳过就没有结果，不知道该走哪条分支", "失败处理改为停止或重试", at));
   }
   return issues;
 }
@@ -429,7 +521,7 @@ export type WorkflowOpsResult =
 const STEP_KINDS: readonly NovelWorkflowStepKind[] = [
   "context-load", "deduce-scene", "guided-plan", "approval-gate", "writer-generate", "adversarial-audit", "audit", "outline-plan", "post-settlement", "canvas-open", "custom-tool",
 ];
-const NODE_TYPES: readonly WorkflowNodeType[] = ["start", "end", "step", "join"];
+const NODE_TYPES: readonly WorkflowNodeType[] = ["start", "end", "step", "join", "runner", "gate"];
 /** update_node 不允许改的字段：id 与类型决定了节点身份，改它们应删掉重建。 */
 const IMMUTABLE_NODE_FIELDS = new Set(["id", "type"]);
 
@@ -459,7 +551,7 @@ export function applyWorkflowOps(recipe: WorkflowGraphRecipe, ops: readonly Work
     switch (op.op) {
       case "add_node": {
         const type = op.node.type;
-        if (!NODE_TYPES.includes(type)) return opFailure(index, `第 ${index + 1} 条指令：节点类型「${String(type)}」不存在`, "节点只有起点、终点、工序、汇合四种", "type 用 start / end / step / join 之一");
+        if (!NODE_TYPES.includes(type)) return opFailure(index, `第 ${index + 1} 条指令：节点类型「${String(type)}」不存在`, "节点只有起点、终点、工序、汇合、执行器、门禁六种", "type 用 start / end / step / join / runner / gate 之一");
         const labelText = typeof op.node.label === "string" && op.node.label.trim() ? op.node.label.trim() : "";
         if (!labelText) return opFailure(index, `第 ${index + 1} 条指令：新节点缺少名称`, "画布与简报都靠名称认节点", "给 node.label 一个名字");
         const requestedId = typeof op.node.id === "string" ? op.node.id.trim() : "";
@@ -474,6 +566,18 @@ export function applyWorkflowOps(recipe: WorkflowGraphRecipe, ops: readonly Work
           const stepFields = pickStepFields(op.node as Record<string, unknown>);
           if (!stepFields.ok) return opFailure(index, `第 ${index + 1} 条指令：${stepFields.what}`, stepFields.why, stepFields.action);
           nodes.push({ ...stepFields.value, id, type: "step", label: labelText, kind, enabled: stepFields.value.enabled ?? true } as WorkflowStepNode);
+        } else if (type === "runner") {
+          const runnerFields = pickRunnerFields(op.node as Record<string, unknown>);
+          if (!runnerFields.ok) return opFailure(index, `第 ${index + 1} 条指令：${runnerFields.what}`, runnerFields.why, runnerFields.action);
+          const runnerKind = (op.node as Partial<WorkflowRunnerNode>).runnerKind;
+          if (!runnerKind || !WORKFLOW_RUNNER_KINDS.includes(runnerKind)) {
+            return opFailure(index, `第 ${index + 1} 条指令：执行器「${labelText}」的 runnerKind「${String(runnerKind)}」不合法`, "执行器类别决定服务端怎么执行它", `runnerKind 用 ${WORKFLOW_RUNNER_KINDS.join(" / ")} 之一`);
+          }
+          nodes.push({ ...runnerFields.value, id, type: "runner", label: labelText, runnerKind, enabled: runnerFields.value.enabled ?? true } as WorkflowRunnerNode);
+        } else if (type === "gate") {
+          const gateFields = pickGateFields(op.node as Record<string, unknown>);
+          if (!gateFields.ok) return opFailure(index, `第 ${index + 1} 条指令：${gateFields.what}`, gateFields.why, gateFields.action);
+          nodes.push({ ...gateFields.value, id, type: "gate", label: labelText, enabled: gateFields.value.enabled ?? true } as WorkflowGateNode);
         } else {
           nodes.push({ id, type, label: labelText } as WorkflowGraphNode);
         }
@@ -496,6 +600,22 @@ export function applyWorkflowOps(recipe: WorkflowGraphRecipe, ops: readonly Work
           // 补丁里显式给 null 的字段表示删除（如去掉 agentId、取消分支结果）。
           for (const [key, field] of Object.entries(op.patch)) if (field === null && key !== "label" && key !== "kind" && key !== "enabled") delete merged[key];
           nodes[at] = merged as unknown as WorkflowStepNode;
+        } else if (current.type === "runner") {
+          const picked = pickRunnerFields(op.patch);
+          if (!picked.ok) return opFailure(index, `第 ${index + 1} 条指令：${picked.what}`, picked.why, picked.action);
+          const labelText = "label" in op.patch ? String(op.patch.label ?? "").trim() : current.label;
+          if (!labelText) return opFailure(index, `第 ${index + 1} 条指令：节点名称不能为空`, "画布与简报都靠名称认节点", "给 label 一个名字");
+          const merged: Record<string, unknown> = { ...current, ...picked.value, label: labelText };
+          for (const [key, field] of Object.entries(op.patch)) if (field === null && key !== "label" && key !== "enabled") delete merged[key];
+          nodes[at] = merged as unknown as WorkflowRunnerNode;
+        } else if (current.type === "gate") {
+          const picked = pickGateFields(op.patch);
+          if (!picked.ok) return opFailure(index, `第 ${index + 1} 条指令：${picked.what}`, picked.why, picked.action);
+          const labelText = "label" in op.patch ? String(op.patch.label ?? "").trim() : current.label;
+          if (!labelText) return opFailure(index, `第 ${index + 1} 条指令：节点名称不能为空`, "画布与简报都靠名称认节点", "给 label 一个名字");
+          const merged: Record<string, unknown> = { ...current, ...picked.value, label: labelText };
+          for (const [key, field] of Object.entries(op.patch)) if (field === null && key !== "label" && key !== "enabled") delete merged[key];
+          nodes[at] = merged as unknown as WorkflowGateNode;
         } else {
           const labelText = "label" in op.patch ? String(op.patch.label ?? "").trim() : current.label;
           const extra = Object.keys(op.patch).filter((key) => key !== "label");
@@ -664,6 +784,136 @@ function pickStepFields(raw: Record<string, unknown>): PickResult {
   return { ok: true, value: value as Partial<WorkflowStepNode> };
 }
 
+type ExecutablePickResult =
+  | { readonly ok: true; readonly value: Record<string, unknown> }
+  | { readonly ok: false; readonly what: string; readonly why: string; readonly action: string };
+
+/** 校验产物端口数组：每项都要有非空 id，mediaType 用已声明的枚举。 */
+function pickArtifactPorts(raw: unknown, key: string, fail: (what: string, action: string) => ExecutablePickResult): { readonly ok: true; readonly value: WorkflowArtifactPort[] } | { readonly ok: false; readonly error: ExecutablePickResult } {
+  if (!Array.isArray(raw)) return { ok: false, error: fail(`${key} 必须是数组`, `给 ${key} 一个端口列表`) };
+  const ports: WorkflowArtifactPort[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return { ok: false, error: fail(`${key} 的每一项必须是对象`, "端口形如 { id, mediaType, label, required }") };
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (!id) return { ok: false, error: fail(`${key} 的每一项都要有非空 id`, "端口 id 是执行器读写产物的唯一标识") };
+    if (seen.has(id)) return { ok: false, error: fail(`${key} 里端口 id「${id}」重复`, "给重复端口换一个 id") };
+    seen.add(id);
+    let mediaType: WorkflowArtifactMediaType | undefined;
+    if (rec.mediaType !== undefined && rec.mediaType !== null) {
+      if (typeof rec.mediaType !== "string" || !WORKFLOW_ARTIFACT_MEDIA_TYPES.includes(rec.mediaType as WorkflowArtifactMediaType)) {
+        return { ok: false, error: fail(`端口「${id}」的 mediaType「${String(rec.mediaType)}」不合法`, `用 ${WORKFLOW_ARTIFACT_MEDIA_TYPES.join(" / ")} 之一`) };
+      }
+      mediaType = rec.mediaType as WorkflowArtifactMediaType;
+    }
+    ports.push({
+      id,
+      ...(typeof rec.label === "string" && rec.label.trim() ? { label: rec.label.trim() } : {}),
+      ...(mediaType !== undefined ? { mediaType } : {}),
+      ...(typeof rec.required === "boolean" ? { required: rec.required } : {}),
+    });
+  }
+  return { ok: true, value: ports };
+}
+
+/** 从补丁里取出执行器节点可改字段并校验类型；未知字段报错。 */
+function pickRunnerFields(raw: Record<string, unknown>): ExecutablePickResult {
+  const value: Record<string, unknown> = {};
+  const fail = (what: string, action: string): ExecutablePickResult => ({ ok: false, what, why: "执行器节点字段类型不对会让服务端驱动器读错配置", action });
+  const known = new Set([
+    "id", "type", "label", "runnerKind", "commandOrTool", "inputPorts", "outputPorts", "config", "outcomes", "enabled", "onFailure", "maxAutoReturns",
+  ]);
+  for (const [key, field] of Object.entries(raw)) {
+    if (!known.has(key)) {
+      return fail(`执行器节点没有字段「${key}」`, `可改字段：${[...known].filter((k) => k !== "id" && k !== "type").join("、")}`);
+    }
+    if (key === "id" || key === "type" || key === "label") continue;
+    if (field === null || field === undefined) {
+      value[key] = undefined;
+      continue;
+    }
+    switch (key) {
+      case "runnerKind":
+        if (!WORKFLOW_RUNNER_KINDS.includes(field as WorkflowRunnerKind)) return fail(`runnerKind「${String(field)}」不合法`, `用 ${WORKFLOW_RUNNER_KINDS.join(" / ")} 之一`);
+        value[key] = field;
+        break;
+      case "commandOrTool":
+        if (typeof field !== "string") return fail("commandOrTool 必须是字符串", "给 commandOrTool 一段文字（工具名、脚本命令或 Webhook 地址）");
+        value[key] = field.trim();
+        break;
+      case "inputPorts":
+      case "outputPorts": {
+        const picked = pickArtifactPorts(field, key, fail);
+        if (!picked.ok) return picked.error;
+        value[key] = picked.value;
+        break;
+      }
+      case "config":
+        if (!field || typeof field !== "object" || Array.isArray(field)) return fail("config 必须是对象", "执行器配置是一个键值对象");
+        value[key] = field;
+        break;
+      case "enabled":
+        if (typeof field !== "boolean") return fail("enabled 必须是布尔值", "给 enabled true 或 false");
+        value[key] = field;
+        break;
+      case "onFailure":
+        if (!FAILURE_ACTIONS.includes(field as NovelWorkflowStepOnFailure)) return fail(`onFailure「${String(field)}」不合法`, `用 ${FAILURE_ACTIONS.join(" / ")} 之一`);
+        value[key] = field;
+        break;
+      case "outcomes": {
+        if (!Array.isArray(field) || field.some((item) => typeof item !== "string" || !item.trim())) return fail("outcomes 必须是非空字符串数组", "给 outcomes 一个字符串列表");
+        value[key] = field.map((item: string) => item.trim());
+        break;
+      }
+      case "maxAutoReturns":
+        if (typeof field !== "number" || !Number.isInteger(field) || field < 0 || field > 5) return fail("maxAutoReturns 必须是 0–5 的整数", "给 maxAutoReturns 一个 0–5 的整数");
+        value[key] = field;
+        break;
+    }
+  }
+  for (const [key, field] of Object.entries(value)) if (field === undefined) delete value[key];
+  return { ok: true, value };
+}
+
+/** 从补丁里取出门禁节点可改字段并校验类型；未知字段报错。 */
+function pickGateFields(raw: Record<string, unknown>): ExecutablePickResult {
+  const value: Record<string, unknown> = {};
+  const fail = (what: string, action: string): ExecutablePickResult => ({ ok: false, what, why: "门禁节点字段类型不对会让服务端驱动器读错配置", action });
+  const known = new Set(["id", "type", "label", "conditionExpr", "outcomes", "approver", "enabled"]);
+  for (const [key, field] of Object.entries(raw)) {
+    if (!known.has(key)) {
+      return fail(`门禁节点没有字段「${key}」`, `可改字段：${[...known].filter((k) => k !== "id" && k !== "type").join("、")}`);
+    }
+    if (key === "id" || key === "type" || key === "label") continue;
+    if (field === null || field === undefined) {
+      value[key] = undefined;
+      continue;
+    }
+    switch (key) {
+      case "conditionExpr":
+        if (typeof field !== "string") return fail("conditionExpr 必须是字符串", "给 conditionExpr 一段表达式文字");
+        value[key] = field;
+        break;
+      case "outcomes": {
+        if (!Array.isArray(field) || field.some((item) => typeof item !== "string" || !item.trim())) return fail("outcomes 必须是非空字符串数组", "给 outcomes 一个字符串列表");
+        value[key] = field.map((item: string) => item.trim());
+        break;
+      }
+      case "approver":
+        if (!APPROVERS.includes(field as (typeof APPROVERS)[number])) return fail(`approver「${String(field)}」不合法`, `用 ${APPROVERS.join(" / ")} 之一`);
+        value[key] = field;
+        break;
+      case "enabled":
+        if (typeof field !== "boolean") return fail("enabled 必须是布尔值", "给 enabled true 或 false");
+        value[key] = field;
+        break;
+    }
+  }
+  for (const [key, field] of Object.entries(value)) if (field === undefined) delete value[key];
+  return { ok: true, value };
+}
+
 // ─── 自动排版 ────────────────────────────────────────────────────────────────
 
 /** 相邻两层（先后工序）之间的纵向距离。 */
@@ -671,7 +921,7 @@ export const LAYOUT_RANK_GAP = 110;
 /** 同一层并行节点之间的横向距离（中心到中心）。 */
 export const LAYOUT_LANE_GAP = 260;
 /** 画布上各类节点的标称宽度：排版按它把节点中心对齐到同一条竖线上。 */
-export const WORKFLOW_NODE_WIDTH: Readonly<Record<WorkflowNodeType, number>> = { step: 208, start: 112, end: 112, join: 112 };
+export const WORKFLOW_NODE_WIDTH: Readonly<Record<WorkflowNodeType, number>> = { step: 208, start: 112, end: 112, join: 112, runner: 208, gate: 112 };
 
 /**
  * 自上而下分层排版：按「下一步」连线的最长路径分层，层内从左到右排开并水平居中。

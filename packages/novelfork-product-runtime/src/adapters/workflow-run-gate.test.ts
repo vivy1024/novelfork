@@ -126,16 +126,19 @@ describe("创作工作流对叙述者的约束", () => {
 		expect(prompts.some((prompt) => prompt.includes("创作工作流 · 由产品状态机驱动"))).toBe(false);
 	});
 
-	test("运行中：注入工序简报，只露本工序允许的写入工具，读类与 workflow 工具不受影响", async () => {
+	test("运行中：注入工序简报，常规设定/记忆写入放行，正文落盘与结算仍按工序受控", async () => {
 		await startRun();
 		const tools = await adapter.resolveToolNames("narrator-a");
 		expect(tools).not.toContain("chapter_commit");
-		expect(tools).not.toContain("jingwei_write");
 		expect(tools).not.toContain("memory_settle");
 		expect(tools).toEqual(expect.arrayContaining([
 			"book_overview",
 			"chapter_list",
 			"jingwei_read",
+			"jingwei_write",
+			"hooks_manage",
+			"outline_volume",
+			"memory_events",
 			"workflow_step",
 			"workflow_manage",
 		]));

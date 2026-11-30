@@ -44,7 +44,9 @@ import {
   getActiveWorkflowRunForNarrator,
   getLatestApprovedCandidate,
   getLatestCandidateOfKind,
+  getWorkflowRun,
   listWorkflowRunCandidates,
+  listWorkflowRunsForBook,
   type WorkflowCandidateRecord,
   type WorkflowRunRecord,
   type WorkflowStoreResult,
@@ -391,14 +393,37 @@ function fromStore(
 
 function nextStepSummary(run: WorkflowRunRecord): string {
   if (run.state.status === "done") return "工作流已完成。";
-  if (run.state.status === "awaiting_approval") return "已提交，等待作者在「写作 › 工作流」确认；现在停止产出。";
+  if (run.state.status === "awaiting_approval") {
+    const awaiting = run.state.steps.filter((step) => step.status === "awaiting_approval");
+    const narratorOwned = awaiting.filter((step) => step.approver === "narrator");
+    const authorOwned = awaiting.filter((step) => step.approver === "author");
+    if (narratorOwned.length > 0 && authorOwned.length === 0) {
+      return `已提交，待你（叙述者）复核工序：${narratorOwned.map((step) => `「${step.label}」(stepId="${step.stepId}")`).join("、")}。可直接调用 workflow_step(action="approve" 或 "reject", runRevision=${run.state.revision}, stepId="...") 放行或打回。`;
+    }
+    if (narratorOwned.length > 0 && authorOwned.length > 0) {
+      return `已提交：${narratorOwned.map((step) => `「${step.label}」`).join("、")} 可由你直接 approve/reject；${authorOwned.map((step) => `「${step.label}」`).join("、")} 等待作者确认。`;
+    }
+    return "已提交，等待作者在「写作 › 工作流」或对话区确认；确认前暂停后续正文产出。";
+  }
   const running = runningSteps(run.state);
   if (running.length === 0) return "已提交。";
   return `进行中的工序：${running.map((step) => `「${step.label}」`).join("、")}，按返回的 brief 继续。`;
 }
 
+const READ_INSPECT_ACTIONS = new Set(["list_runs", "inspect_run", "read_artifact"]);
 const LEADER_CONTROL_ACTIONS = new Set(["pause", "resume", "cancel", "retry_step", "jump_to", "approve", "reject"]);
-const ALL_STEP_ACTIONS = new Set(["current", "submit", "blocker", ...LEADER_CONTROL_ACTIONS]);
+const ALL_STEP_ACTIONS = new Set(["current", "submit", "blocker", ...READ_INSPECT_ACTIONS, ...LEADER_CONTROL_ACTIONS]);
+
+function serializeCandidateArtifactText(candidate: WorkflowCandidateRecord): string {
+  const payload = candidate.payload;
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const record = payload as Record<string, unknown>;
+    if (typeof record.content === "string" && record.content.length > 0) {
+      return record.content;
+    }
+  }
+  return typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+}
 
 export async function executeWorkflowRunTool(
   toolName: string,
@@ -413,8 +438,146 @@ export async function executeWorkflowRunTool(
   if (!ALL_STEP_ACTIONS.has(stepAction)) {
     return fail(
       "invalid-action",
-      `未知的 workflow.step action：${String(input.action ?? "")}。支持 current | submit | blocker | pause | resume | cancel | retry_step | jump_to | approve | reject。`,
+      `未知的 workflow.step action：${String(input.action ?? "")}。支持 current | list_runs | inspect_run | read_artifact | submit | blocker | pause | resume | cancel | retry_step | jump_to | approve | reject。`,
     );
+  }
+
+  const storage = getStorageDatabase();
+
+  // ─── 只读查询：支持任意运行列表、运行详情与全量产物分页读取（脱离单会话绑定限制） ───
+  if (stepAction === "list_runs") {
+    const limit = typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
+      ? Math.min(50, Math.trunc(input.limit))
+      : 20;
+    const runs = listWorkflowRunsForBook(storage, binding.bookId, limit);
+    return {
+      ok: true,
+      summary: runs.length === 0
+        ? "本书暂无工作流运行记录。"
+        : `本书最近 ${runs.length} 条工作流运行（可用 inspect_run / read_artifact 查看任意运行详情与完整产物）。`,
+      data: {
+        bookId: binding.bookId,
+        total: runs.length,
+        runs: runs.map((item) => ({
+          runId: item.id,
+          recipeId: item.recipeId,
+          recipeName: item.recipe.name,
+          chapterNumber: item.chapterNumber,
+          status: item.state.status,
+          revision: item.state.revision,
+          narratorId: item.narratorId,
+          currentStepId: item.state.currentStepId,
+          createdAt: new Date(item.createdAt).toISOString(),
+          updatedAt: new Date(item.updatedAt).toISOString(),
+          ...(item.finishedAt ? { finishedAt: new Date(item.finishedAt).toISOString() } : {}),
+        })),
+      },
+    };
+  }
+
+  if (stepAction === "inspect_run") {
+    const requestedRunId = typeof input.runId === "string" ? input.runId.trim() : "";
+    const sessionIdForInspect = resolveNarratorId(context);
+    const targetRun = requestedRunId
+      ? getWorkflowRun(storage, requestedRunId)
+      : sessionIdForInspect
+        ? activeRunFor(storage, binding, context.delegatedBy?.narratorId ?? sessionIdForInspect)
+        : listWorkflowRunsForBook(storage, binding.bookId, 1)[0] ?? null;
+    if (!targetRun || targetRun.bookId !== binding.bookId) {
+      return fail("run-not-found", requestedRunId ? `找不到本书的工作流运行 ${requestedRunId}。` : "当前没有可查看的工作流运行，请传 runId 或先用 list_runs 查看。");
+    }
+    const candidates = listWorkflowRunCandidates(storage, targetRun.id);
+    return {
+      ok: true,
+      summary: `运行 ${targetRun.id}（${targetRun.recipe.name} · 第 ${targetRun.chapterNumber} 章，状态 ${targetRun.state.status}，共 ${candidates.length} 份候选产物）。可用 read_artifact 读任意候选完整原文。`,
+      data: {
+        runId: targetRun.id,
+        recipeId: targetRun.recipeId,
+        recipeName: targetRun.recipe.name,
+        chapterNumber: targetRun.chapterNumber,
+        status: targetRun.state.status,
+        revision: targetRun.state.revision,
+        narratorId: targetRun.narratorId,
+        brief: buildWorkflowRunBrief(targetRun),
+        steps: targetRun.state.steps.map((step) => ({
+          stepId: step.stepId,
+          ordinal: step.ordinal,
+          label: step.label,
+          kind: step.kind,
+          status: step.status,
+          approver: step.approver,
+          requiresApproval: step.requiresApproval,
+          attempt: step.attempt,
+          ...(step.outcome ? { outcome: step.outcome } : {}),
+          ...(step.note ? { note: step.note } : {}),
+        })),
+        candidates: candidates.map((c) => {
+          const fullText = serializeCandidateArtifactText(c);
+          return {
+            candidateId: c.id,
+            stepId: c.stepId,
+            kind: c.kind,
+            decision: c.decision,
+            totalChars: fullText.length,
+            preview: fullText.slice(0, 200),
+            submittedAt: new Date(c.submittedAt).toISOString(),
+            ...(c.reviewerNote ? { reviewerNote: c.reviewerNote } : {}),
+          };
+        }),
+      },
+    };
+  }
+
+  if (stepAction === "read_artifact") {
+    const requestedRunId = typeof input.runId === "string" ? input.runId.trim() : "";
+    const sessionIdForArtifact = resolveNarratorId(context);
+    const targetRun = requestedRunId
+      ? getWorkflowRun(storage, requestedRunId)
+      : sessionIdForArtifact
+        ? activeRunFor(storage, binding, context.delegatedBy?.narratorId ?? sessionIdForArtifact)
+        : listWorkflowRunsForBook(storage, binding.bookId, 1)[0] ?? null;
+    if (!targetRun || targetRun.bookId !== binding.bookId) {
+      return fail("run-not-found", requestedRunId ? `找不到本书的工作流运行 ${requestedRunId}。` : "未找到工作流运行，请传 runId。");
+    }
+    const candidates = listWorkflowRunCandidates(storage, targetRun.id);
+    const candidateId = typeof input.candidateId === "string" ? input.candidateId.trim() : "";
+    const stepId = typeof input.stepId === "string" ? input.stepId.trim() : "";
+    let candidate: WorkflowCandidateRecord | undefined;
+    if (candidateId) {
+      candidate = candidates.find((c) => c.id === candidateId);
+    } else if (stepId) {
+      candidate = [...candidates].reverse().find((c) => c.stepId === stepId);
+    } else {
+      candidate = candidates.at(-1);
+    }
+    if (!candidate) {
+      return fail("artifact-not-found", "未找到匹配的候选产物，请先用 inspect_run 查看 candidateId 或 stepId。");
+    }
+    const fullText = serializeCandidateArtifactText(candidate);
+    const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset >= 0 ? Math.trunc(input.offset) : 0;
+    const rawLimit = typeof input.limit === "number" && Number.isFinite(input.limit) ? Math.trunc(input.limit) : 40_000;
+    const slice = rawLimit === 0 ? fullText.slice(offset) : fullText.slice(offset, offset + Math.max(1, rawLimit));
+    const hasMore = offset + slice.length < fullText.length;
+    return {
+      ok: true,
+      summary: hasMore
+        ? `已读取候选 ${candidate.id}（${candidate.kind}）第 ${offset}–${offset + slice.length} / ${fullText.length} 字符；继续传 offset=${offset + slice.length} 可读完剩余内容。`
+        : `已读取候选 ${candidate.id}（${candidate.kind}）完整内容（共 ${fullText.length} 字符）。`,
+      data: {
+        runId: targetRun.id,
+        candidateId: candidate.id,
+        stepId: candidate.stepId,
+        kind: candidate.kind,
+        decision: candidate.decision,
+        totalChars: fullText.length,
+        offset,
+        returnedChars: slice.length,
+        hasMore,
+        nextOffset: hasMore ? offset + slice.length : null,
+        text: slice,
+        ...(offset === 0 && !hasMore ? { payload: candidate.payload } : {}),
+      },
+    };
   }
 
   const sessionId = resolveNarratorId(context);
@@ -428,7 +591,6 @@ export async function executeWorkflowRunTool(
     return fail("leader-only-action", `子代理不能执行 ${stepAction}，请汇报给领导者决定。`);
   }
   const narratorId = delegation?.narratorId ?? sessionId;
-  const storage = getStorageDatabase();
   const run = activeRunFor(storage, binding, narratorId);
   const allowedStepIds = delegation && run ? delegatedStepIdsFor(run, delegation.template) : undefined;
   const displayName = delegation ? await delegatedTemplateDisplayName(binding, delegation.template) : undefined;

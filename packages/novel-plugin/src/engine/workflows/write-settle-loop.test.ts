@@ -95,12 +95,13 @@ describe("审校不通过的自动打回", () => {
     expect(r.status("step-settlement")).toBe("running");
   });
 
-  it("审校通过：不打回，等作者确认", () => {
+  it("审校通过：内置方案默认顺流自动通过并进入落盘", () => {
     const r = run(FANQIE_XUANHUAN_SERIAL_RECIPE);
     advanceToDraft(r);
     r.apply({ type: "submit", stepId: "step-draft" });
     r.apply({ type: "submit", stepId: "step-adversarial-audit", audit: { passed: true, note: failNote } });
-    expect(r.status("step-adversarial-audit")).toBe("awaiting_approval");
+    expect(r.status("step-adversarial-audit")).toBe("done");
+    expect(r.status("step-settlement")).toBe("running");
     expect(r.step("step-adversarial-audit").note).toBeUndefined();
   });
 
@@ -139,19 +140,17 @@ describe("领导者简报", () => {
     expect(draftBrief).toContain("候选 id");
     r.apply({ type: "submit", stepId: "step-draft" });
     r.apply({ type: "submit", stepId: "step-adversarial-audit", audit: { passed: true, note: failNote } });
-    r.apply({ type: "approve", stepId: "step-adversarial-audit" });
     const settleBrief = buildWorkflowRunBrief(record(r.state))!;
     expect(settleBrief).toContain("fromWorkflowRun=true");
   });
 });
 
-/** 走到落盘工序：上下文 → 蓝图 → 正文 → 审校通过 → 作者放行。 */
+/** 走到落盘工序：上下文 → 蓝图 → 正文 → 审校通过（默认顺流放行）。 */
 function advanceToSettlement(r: ReturnType<typeof run>) {
   advanceToDraft(r);
   r.apply({ type: "submit", stepId: "step-draft" });
   const audit = r.state.steps.find((step) => step.expectedOutput === "audit")!.stepId;
   r.apply({ type: "submit", stepId: audit, audit: { passed: true, note: failNote } });
-  r.apply({ type: "approve", stepId: audit });
   expect(r.status("step-settlement")).toBe("running");
 }
 
@@ -191,7 +190,6 @@ describe("落盘工序失败不能静默跳过", () => {
     // 不写章节的工序仍可按方案跳过。
     expect(r.step("note").onFailure).toBe("skip");
     r.apply({ type: "submit", stepId: "draft" });
-    r.apply({ type: "approve", stepId: "draft" });
     r.apply({ type: "block", stepId: "save", explanation: writeBlocked });
     expect(r.state.status).toBe("blocked");
     expect(r.status("note")).toBe("pending");
@@ -238,8 +236,8 @@ describe("落盘受阻后作者打回写正文", () => {
   });
 });
 
-describe("正文必须经作者确认", () => {
-  it("写正文之后没有需要确认的审校 / 门禁时，写正文这一步自己要求确认", () => {
+describe("正文确认配置完全尊重方案设定（不再强加隐式确认）", () => {
+  it("写正文未配 requiresApproval 时默认顺流进入落盘，显式开启 requiresApproval 才停等确认", () => {
     const recipe = linearRecipeToGraph({
       id: "draft-only",
       name: "只写不审",
@@ -254,15 +252,34 @@ describe("正文必须经作者确认", () => {
       maxRetries: 0,
     });
     const r = run(recipe);
-    expect(r.step("draft").requiresApproval).toBe(true);
+    expect(r.step("draft").requiresApproval).toBe(false);
     r.apply({ type: "submit", stepId: "draft" });
-    expect(r.status("draft")).toBe("awaiting_approval");
-    expect(r.status("save")).toBe("pending");
+    expect(r.status("draft")).toBe("done");
+    expect(r.status("save")).toBe("running");
+
+    const gated = linearRecipeToGraph({
+      id: "draft-gated",
+      name: "写完人工确认",
+      commandId: "/novel:draft-gated",
+      description: "",
+      steps: [
+        { id: "draft", kind: "writer-generate", label: "写正文", enabled: true, requiresApproval: true, approver: "author" },
+        { id: "save", kind: "post-settlement", label: "落盘", enabled: true, tools: ["chapter.commit"] },
+      ],
+      resultStrategy: "formal-chapter",
+      requireFinalApproval: false,
+      maxRetries: 0,
+    });
+    const r2 = run(gated);
+    expect(r2.step("draft").requiresApproval).toBe(true);
+    r2.apply({ type: "submit", stepId: "draft" });
+    expect(r2.status("draft")).toBe("awaiting_approval");
+    expect(r2.status("save")).toBe("pending");
   });
 
-  it("下游有需要确认的审校时，写正文本身不再多一道确认（在审校处一并确认）", () => {
+  it("下游有审校时，写正文本身不额外多一道确认", () => {
     const r = run(FANQIE_XUANHUAN_SERIAL_RECIPE);
     expect(r.step("step-draft").requiresApproval).toBe(false);
-    expect(r.step("step-adversarial-audit").requiresApproval).toBe(true);
+    expect(r.step("step-adversarial-audit").approver).toBe("auto");
   });
 });

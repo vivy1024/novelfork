@@ -275,3 +275,102 @@ describe("layoutWorkflowGraph 与图查询", () => {
     expect(Math.abs(center("fix", "step") - line)).toBeGreaterThanOrEqual(WORKFLOW_NODE_WIDTH.step / 2);
   });
 });
+
+describe("runner / gate 节点：多模态扩展", () => {
+  const runner = (id: string, extra: Record<string, unknown> = {}): WorkflowGraphNode =>
+    ({ id, type: "runner", label: id, runnerKind: "multimodal", enabled: true, ...extra }) as WorkflowGraphNode;
+  const gate = (id: string, extra: Record<string, unknown> = {}): WorkflowGraphNode =>
+    ({ id, type: "gate", label: id, approver: "author", enabled: true, ...extra }) as WorkflowGraphNode;
+
+  it("runner / gate 与工序一样参与结构检查：断线、多入线、分支覆盖", () => {
+    const good = recipe([start, runner("gen"), gate("check", { approver: "auto", conditionExpr: "candidate.score >= 80", outcomes: ["pass", "fail"] }), end], [
+      { source: "start", target: "gen" },
+      { source: "gen", target: "check" },
+      { source: "check", target: "end", outcome: "pass" },
+      { source: "check", target: "end" },
+    ]);
+    expect(codes(good)).toEqual([]);
+
+    const noLine = recipe([start, runner("gen"), end], [
+      { source: "start", target: "end" },
+    ]);
+    expect(codes(noLine)).toContain("step-unreached");
+
+    // 分支执行器：结果没有去处要指出；失败跳过也要指出。
+    const branch = recipe([start, runner("gen", { outcomes: ["ok", "bad"], onFailure: "skip" }), end], [
+      { source: "start", target: "gen" },
+      { source: "gen", target: "end", outcome: "ok" },
+    ]);
+    const branchCodes = codes(branch);
+    expect(branchCodes).toContain("outcome-uncovered");
+    expect(branchCodes).toContain("branch-skip");
+  });
+
+  it("自动门禁（approver=auto）没有 conditionExpr 是结构问题；人工门禁不需要", () => {
+    const missing = recipe([start, gate("g", { approver: "auto" }), end], [
+      { source: "start", target: "g" },
+      { source: "g", target: "end" },
+    ]);
+    expect(codes(missing)).toContain("gate-no-condition");
+    const manual = recipe([start, gate("g", { approver: "author" }), end], [
+      { source: "start", target: "g" },
+      { source: "g", target: "end" },
+    ]);
+    expect(codes(manual)).toEqual([]);
+  });
+
+  it("applyWorkflowOps：add_node 建 runner / gate 并校验字段，update_node 改 runner / gate 字段", () => {
+    const base = recipe([start, end], [{ source: "start", target: "end" }]);
+    const built = applyWorkflowOps(base, [
+      { op: "add_node", node: { type: "runner", id: "gen", label: "生成分镜", runnerKind: "multimodal", outputPorts: [{ id: "board", mediaType: "storyboard" }] } },
+      { op: "add_node", node: { type: "gate", id: "qc", label: "质量门禁", approver: "auto", conditionExpr: "candidate.score >= 80", outcomes: ["pass"] } },
+      { op: "disconnect", source: "start", target: "end" },
+      { op: "connect", source: "start", target: "gen" },
+      { op: "connect", source: "gen", target: "qc" },
+      { op: "connect", source: "qc", target: "end" },
+    ]);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    const gen = built.recipe.nodes.find((node) => node.type === "runner") as { runnerKind?: string; outputPorts?: unknown[] } | undefined;
+    expect(gen?.runnerKind).toBe("multimodal");
+    expect(gen?.outputPorts).toHaveLength(1);
+
+    // runnerKind 不合法 / 未知字段：整批不生效。
+    const bad = applyWorkflowOps(base, [
+      { op: "add_node", node: { type: "runner", label: "坏执行器", runnerKind: "wizard" as never } },
+    ]);
+    expect(bad.ok).toBe(false);
+    const badField = applyWorkflowOps(base, [
+      { op: "add_node", node: { type: "gate", label: "坏门禁", nonsense: 1 } as never },
+    ]);
+    expect(badField.ok).toBe(false);
+
+    // update_node：改端口与表达式；null 删除 conditionExpr。
+    const updated = applyWorkflowOps(built.recipe, [
+      { op: "update_node", id: "qc", patch: { conditionExpr: "candidate.score >= 90" } },
+      { op: "update_node", id: "gen", patch: { outputPorts: [{ id: "board", mediaType: "image" }] } },
+    ]);
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    const gateNode = updated.recipe.nodes.find((node) => node.id === "qc") as { conditionExpr?: string };
+    expect(gateNode.conditionExpr).toBe("candidate.score >= 90");
+    const runnerNode = updated.recipe.nodes.find((node) => node.id === "gen") as { outputPorts?: { mediaType?: string }[] };
+    expect(runnerNode.outputPorts?.[0]?.mediaType).toBe("image");
+  });
+
+  it("layoutWorkflowGraph 给 runner / gate 排版，宽度各按其类型", () => {
+    const r = recipe([start, runner("gen"), gate("check"), end], [
+      { source: "start", target: "gen" },
+      { source: "gen", target: "check" },
+      { source: "check", target: "end" },
+    ]);
+    const positions = layoutWorkflowGraph(r);
+    expect(WORKFLOW_NODE_WIDTH.runner).toBe(208);
+    expect(WORKFLOW_NODE_WIDTH.gate).toBe(112);
+    const center = (id: string, type: keyof typeof WORKFLOW_NODE_WIDTH) => positions[id]!.x + WORKFLOW_NODE_WIDTH[type] / 2;
+    expect(center("start", "start")).toBe(center("gen", "runner"));
+    expect(center("gen", "runner")).toBe(center("check", "gate"));
+    expect(positions.gen!.y).toBe(LAYOUT_RANK_GAP);
+    expect(positions.check!.y).toBe(2 * LAYOUT_RANK_GAP);
+  });
+});

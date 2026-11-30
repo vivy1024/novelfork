@@ -135,7 +135,34 @@ describe("工作流工具（叙述者侧）", () => {
   it("未知 action 被拒并列出可用动作", async () => {
     const invalid = await step({ action: "advance" });
     expect(invalid).toMatchObject({ ok: false, error: "invalid-action" });
-    expect(invalid.summary).toContain("current | submit | blocker");
+    expect(invalid.summary).toContain("current | list_runs | inspect_run | read_artifact | submit | blocker");
+  });
+
+  it("list_runs / inspect_run / read_artifact 可查任意运行与分页读取完整产物", async () => {
+    const started = await startRun();
+    const longText = "第一段。".repeat(300);
+    await step({ action: "submit", runRevision: 0, kind: "other", payload: { summary: longText.slice(0, 800) } });
+
+    const listed = await step({ action: "list_runs", limit: 10 });
+    expect(listed.ok).toBe(true);
+    expect((listed.data as { runs: Array<{ runId: string }> }).runs.some((r) => r.runId === started.id)).toBe(true);
+
+    const inspected = await step({ action: "inspect_run", runId: started.id });
+    expect(inspected.ok).toBe(true);
+    const candidates = (inspected.data as { candidates: Array<{ candidateId: string; totalChars: number }> }).candidates;
+    expect(candidates.length).toBeGreaterThanOrEqual(1);
+
+    const part1 = await step({ action: "read_artifact", runId: started.id, candidateId: candidates[0]!.candidateId, offset: 0, limit: 100 });
+    expect(part1.ok).toBe(true);
+    const p1Data = part1.data as { hasMore: boolean; nextOffset: number; text: string };
+    expect(p1Data.hasMore).toBe(true);
+    expect(p1Data.text.length).toBe(100);
+
+    const part2 = await step({ action: "read_artifact", runId: started.id, candidateId: candidates[0]!.candidateId, offset: p1Data.nextOffset, limit: 0 });
+    expect(part2.ok).toBe(true);
+    const p2Data = part2.data as { hasMore: boolean; text: string };
+    expect(p2Data.hasMore).toBe(false);
+    expect((p1Data.text + p2Data.text).length).toBe(candidates[0]!.totalChars);
   });
 
   it("报告阻塞需要三段说明；stop 策略下运行进入受阻", async () => {

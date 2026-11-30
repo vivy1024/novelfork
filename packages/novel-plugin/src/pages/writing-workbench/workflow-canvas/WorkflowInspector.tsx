@@ -11,9 +11,12 @@ import { getStepPromptPresetsForKind, STEP_PROMPT_PRESETS } from "../../../engin
 import {
   START_NODE_ID,
   requiresAuthorDecision,
+  type WorkflowGateNode,
   type WorkflowGraphIssue,
   type WorkflowGraphOp,
   type WorkflowGraphRecipe,
+  type WorkflowRunnerKind,
+  type WorkflowRunnerNode,
   type WorkflowStepNode,
 } from "../../../engine/workflows/workflow-graph.js";
 import { LEGACY_AGENT_TEMPLATE, NOVEL_SUBAGENT_ROSTER } from "../../../engine/agents/roster.js";
@@ -832,6 +835,178 @@ function StepFields({
   );
 }
 
+function RunnerFields({
+  node,
+  editable,
+  onOps,
+}: {
+  node: WorkflowRunnerNode;
+  editable: boolean;
+  onOps: (ops: WorkflowGraphOp[]) => void;
+}) {
+  const update = (patch: Record<string, unknown>) => onOps([{ op: "update_node", id: node.id, patch }]);
+  const cfg = (node.config ?? {}) as Record<string, unknown>;
+  const updateConfig = (patch: Record<string, unknown>) => {
+    const next = { ...cfg, ...patch };
+    for (const [k, v] of Object.entries(next)) {
+      if (v === "" || v === undefined) delete next[k];
+    }
+    update({ config: next });
+  };
+  return (
+    <>
+      <label className={labelClass}>
+        执行器类型
+        <select
+          aria-label="执行器类型"
+          value={node.runnerKind}
+          disabled={!editable}
+          onChange={(e) => update({ runnerKind: e.target.value as WorkflowRunnerKind })}
+          className={fieldClass}
+        >
+          <option value="multimodal">多模态生成（生图 / 视频 / 提示词蒸馏）</option>
+          <option value="tool">内置工具读取（chapter.visual_context）</option>
+          <option value="script">声明式转换器（安全白名单）</option>
+          <option value="webhook">外部 Webhook</option>
+        </select>
+      </label>
+      <label className={labelClass}>
+        命令 / 动作标识
+        <CommitInput
+          ariaLabel="执行器命令"
+          value={node.commandOrTool ?? ""}
+          disabled={!editable}
+          placeholder={
+            node.runnerKind === "multimodal"
+              ? "prompt-distill / storyboard-batch-image / text-to-image / image-to-video"
+              : node.runnerKind === "script"
+                ? "storyboard.to_markdown / storyboard.extract_prompts / media.manifest_export"
+                : node.runnerKind === "webhook"
+                  ? "https://api.example.com/hook"
+                  : "chapter.visual_context"
+          }
+          onCommit={(text) => update({ commandOrTool: text.trim() || null })}
+        />
+      </label>
+      {node.runnerKind === "multimodal" ? (
+        <>
+          <label className={labelClass}>
+            指定媒体 Provider ID（留空自动匹配）
+            <CommitInput
+              ariaLabel="指定媒体 Provider"
+              value={typeof cfg.providerId === "string" ? cfg.providerId : ""}
+              disabled={!editable}
+              placeholder="如 openai_main / comfyui_local"
+              onCommit={(text) => updateConfig({ providerId: text.trim() })}
+            />
+          </label>
+          <label className={labelClass}>
+            画面风格指引
+            <CommitInput
+              ariaLabel="画面风格指引"
+              value={typeof cfg.style === "string" ? cfg.style : ""}
+              disabled={!editable}
+              placeholder="电影级国风奇幻、精细光影构图"
+              onCommit={(text) => updateConfig({ style: text.trim() })}
+            />
+          </label>
+          <label className={labelClass}>
+            尺寸 / 比例（可选）
+            <CommitInput
+              ariaLabel="生成尺寸"
+              value={typeof cfg.size === "string" ? cfg.size : ""}
+              disabled={!editable}
+              placeholder="1024x1024"
+              onCommit={(text) => updateConfig({ size: text.trim() })}
+            />
+          </label>
+        </>
+      ) : null}
+      <label className={labelClass}>
+        失败策略
+        <select
+          aria-label="执行器失败策略"
+          value={node.onFailure ?? "stop"}
+          disabled={!editable}
+          onChange={(e) => update({ onFailure: e.target.value })}
+          className={fieldClass}
+        >
+          <option value="stop">停止并等待人工处理</option>
+          <option value="retry">自动重试</option>
+          <option value="skip">跳过继续</option>
+        </select>
+      </label>
+      <label className="flex items-center gap-2 text-xs">
+        <input
+          type="checkbox"
+          checked={node.enabled !== false}
+          disabled={!editable}
+          onChange={(e) => update({ enabled: e.target.checked })}
+        />
+        启用该执行器
+      </label>
+    </>
+  );
+}
+
+function GateFields({
+  node,
+  editable,
+  onOps,
+}: {
+  node: WorkflowGateNode;
+  editable: boolean;
+  onOps: (ops: WorkflowGraphOp[]) => void;
+}) {
+  const update = (patch: Record<string, unknown>) => onOps([{ op: "update_node", id: node.id, patch }]);
+  return (
+    <>
+      <label className={labelClass}>
+        把关方式
+        <select
+          aria-label="门禁把关方式"
+          value={node.approver ?? "author"}
+          disabled={!editable}
+          onChange={(e) => update({ approver: e.target.value })}
+          className={fieldClass}
+        >
+          <option value="author">作者人工审阅（可分支决策与打回）</option>
+          <option value="narrator">叙述者确认</option>
+          <option value="auto">自动判定表达式</option>
+        </select>
+      </label>
+      {node.approver === "auto" ? (
+        <label className={labelClass}>
+          判定表达式（conditionExpr）
+          <CommitInput
+            ariaLabel="门禁判定表达式"
+            value={node.conditionExpr ?? ""}
+            disabled={!editable}
+            placeholder="例如 candidate.passed == true"
+            onCommit={(text) => update({ conditionExpr: text.trim() || null })}
+          />
+        </label>
+      ) : null}
+      <label className={labelClass}>
+        可选分支决定（用逗号分隔）
+        <CommitInput
+          ariaLabel="门禁分支决定"
+          value={(node.outcomes ?? []).join(", ")}
+          disabled={!editable}
+          placeholder="例如 确认生图, 仅归档"
+          onCommit={(text) => {
+            const list = parseList(text);
+            update({ outcomes: list.length > 0 ? list : null });
+          }}
+        />
+      </label>
+      <p className="text-xs text-muted-foreground">
+        人工门禁可以从右侧橙色连接点拖出打回线指向上游工序或执行器，审阅不满意时一键打回重做。
+      </p>
+    </>
+  );
+}
+
 export function WorkflowInspector({
   recipe,
   issues,
@@ -851,7 +1026,17 @@ export function WorkflowInspector({
 
   if (node) {
     const nodeIssues = issues.filter((issue) => issue.nodeId === node.id);
-    const typeLabel = node.type === "step" ? "工序" : node.type === "join" ? "汇合" : node.type === "end" ? "终点" : "起点";
+    const typeLabel = node.type === "step"
+      ? "工序"
+      : node.type === "runner"
+        ? "执行器"
+        : node.type === "gate"
+          ? "门禁"
+          : node.type === "join"
+            ? "汇合"
+            : node.type === "end"
+              ? "终点"
+              : "起点";
     return (
       <div className="space-y-3" data-testid="workflow-inspector">
         <div className="flex items-center justify-between text-xs font-semibold">
@@ -886,6 +1071,8 @@ export function WorkflowInspector({
             {...(onEditSubagent ? { onEditSubagent } : {})}
           />
         ) : null}
+        {node.type === "runner" ? <RunnerFields node={node} editable={editable} onOps={onOps} /> : null}
+        {node.type === "gate" ? <GateFields node={node} editable={editable} onOps={onOps} /> : null}
         {node.type === "join" ? <p className="text-xs text-muted-foreground">汇合节点等所有入线都走完（或因分支未选中而作废）后才继续。</p> : null}
         {node.type === "step" && requiresAuthorDecision(node) ? (
           <p className="text-xs text-muted-foreground">从卡片右侧的橙色连接点拖一条线到上游工序，作者打回时就回到那里重做；不连则打回本工序重做。</p>
@@ -897,7 +1084,9 @@ export function WorkflowInspector({
 
   if (edge) {
     const source = recipe.nodes.find((candidate) => candidate.id === edge.source);
-    const outcomes = source?.type === "step" ? source.outcomes ?? [] : [];
+    const outcomes = source && (source.type === "step" || source.type === "runner" || source.type === "gate")
+      ? source.outcomes ?? []
+      : [];
     const edgeIssues = issues.filter((issue) => issue.edgeId === edge.id);
     return (
       <div className="space-y-3" data-testid="workflow-inspector">

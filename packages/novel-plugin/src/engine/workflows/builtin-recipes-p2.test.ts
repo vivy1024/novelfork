@@ -89,7 +89,7 @@ describe("新内置方案的结构", () => {
 });
 
 describe("精修一章：按图推进", () => {
-  it("三路审校并行；不通过也不打回，汇合后交返修；返修需作者确认后才进入落盘", () => {
+  it("三路审校并行；不通过也不打回，汇合后交返修；内置默认顺流进入落盘", () => {
     const r = run(REFINE_CHAPTER_RECIPE);
     r.apply({ type: "submit", stepId: "step-context" });
     expect(["step-reader", "step-style", "step-deai"].map(r.status)).toEqual(["running", "running", "running"]);
@@ -100,9 +100,7 @@ describe("精修一章：按图推进", () => {
     r.apply({ type: "submit", stepId: "step-deai", audit: { passed: false, note: failNote } });
     expect(r.status("step-revise")).toBe("running");
     r.apply({ type: "submit", stepId: "step-revise" });
-    expect(r.status("step-revise")).toBe("awaiting_approval");
-    expect(r.status("step-settlement")).toBe("pending");
-    r.apply({ type: "approve", stepId: "step-revise" });
+    expect(r.status("step-revise")).toBe("done");
     expect(r.status("step-settlement")).toBe("running");
   });
 
@@ -111,7 +109,6 @@ describe("精修一章：按图推进", () => {
     r.apply({ type: "submit", stepId: "step-context" });
     for (const id of ["step-reader", "step-style", "step-deai"]) r.apply({ type: "submit", stepId: id, audit: { passed: true, note: failNote } });
     r.apply({ type: "submit", stepId: "step-revise" });
-    r.apply({ type: "approve", stepId: "step-revise" });
     r.apply({ type: "block", stepId: "step-settlement", explanation: failNote });
     expect(r.state.status).toBe("blocked");
     const skipped = transition(REFINE_CHAPTER_RECIPE, r.state, { type: "skip", stepId: "step-settlement" });
@@ -120,16 +117,14 @@ describe("精修一章：按图推进", () => {
 });
 
 describe("大纲推演：按图推进", () => {
-  it("市场分析做不出来时跳过，不挡大纲推演；大纲候选要作者确认后才进入调整卷纲", () => {
+  it("市场分析做不出来时跳过，不挡大纲推演；内置默认顺流进入调整卷纲", () => {
     const r = run(OUTLINE_FORECAST_RECIPE);
     r.apply({ type: "submit", stepId: "step-context" });
     r.apply({ type: "block", stepId: "step-market", explanation: { what: "没有榜单快照", why: "还没抓过榜单", action: "先抓取榜单" } });
     expect(r.status("step-market")).toBe("skipped");
     expect(r.status("step-outline")).toBe("running");
     r.apply({ type: "submit", stepId: "step-outline" });
-    expect(r.status("step-outline")).toBe("awaiting_approval");
-    expect(r.status("step-apply")).toBe("pending");
-    r.apply({ type: "approve", stepId: "step-outline" });
+    expect(r.status("step-outline")).toBe("done");
     expect(r.status("step-apply")).toBe("running");
   });
 });
@@ -215,11 +210,9 @@ describe("新方案的服务端运行", () => {
     // 不是分给它的工序被拒
     expect(submit("step-outline", "outline", { summary: "x", chapters: [{ chapter: 12 }] }, ["step-market"])).toMatchObject({ ok: false, code: "step-not-delegated" });
     current = ok(submit("step-outline", "outline", { summary: "13 章回收黑戒", chapters: [{ chapter: 12, goal: "铺垫" }, { chapter: 13, goal: "回收" }] }, ["step-outline"]));
-    expect(current.state.status).toBe("awaiting_approval");
-    expect(buildWorkflowRunBrief(current)).toContain("大纲候选已提交");
+    expect(current.state.status).toBe("running");
 
     const scenesBefore = storage.sqlite.prepare<{ count: number }>(`SELECT COUNT(*) AS count FROM narrative_scene`).get()!.count;
-    current = ok(approveWorkflowStep({ storage, runId: current.id, expectedRevision: current.state.revision, stepId: "step-outline" }));
     expect(storage.sqlite.prepare<{ count: number }>(`SELECT COUNT(*) AS count FROM narrative_scene`).get()!.count).toBe(scenesBefore);
     const outline = getWorkflowRunDetail(storage, current.id)!.candidates.find((candidate) => candidate.kind === "outline")!;
     expect(outline.decision).toBe("approved");
@@ -228,7 +221,7 @@ describe("新方案的服务端运行", () => {
     expect(buildWorkflowRunBrief(current)).toContain("outline_volume");
   });
 
-  it("精修一章：三份审校各归其主，返修正文经作者确认后成为落盘版本", async () => {
+  it("精修一章：三份审校各归其主，返修正文提交即顺流成为落盘版本", async () => {
     const { storage, bookRoot } = await setup();
     let current: WorkflowRunRecord = ok(await startWorkflowRun({ storage, bookId: "book-1", bookRoot, recipeId: "refine-chapter", chapterNumber: 3, narratorId: "leader" }));
     const submit = (stepId: string, kind: string, payload: unknown, allowedStepIds: string[]) =>
@@ -241,8 +234,7 @@ describe("新方案的服务端运行", () => {
     expect(delegatedStepIdsFor(current, "nf-reviser")).toEqual(["step-revise"]);
     expect(buildWorkflowRunBrief(current)).toContain('subagent_type="nf-reviser"');
     current = ok(submit("step-revise", "prose", { title: "第三章", content: "改好的正文。" }, ["step-revise"]));
-    expect(current.state.status).toBe("awaiting_approval");
-    current = ok(approveWorkflowStep({ storage, runId: current.id, expectedRevision: current.state.revision, stepId: "step-revise" }));
+    expect(current.state.status).toBe("running");
     expect(getApprovedProse(storage, getActiveWorkflowRunForNarrator(storage, "leader")!)?.content).toBe("改好的正文。");
     const settleBrief = buildWorkflowRunBrief(current)!;
     expect(settleBrief).toContain("chapter_commit");
@@ -251,25 +243,23 @@ describe("新方案的服务端运行", () => {
 });
 
 describe("星月级全链路新增方案与提示词预设库", () => {
-  it("黄金开书流：市场扫榜可跳过，首卷 10 章推演经确认后进入卷纲落盘", () => {
+  it("黄金开书流：市场扫榜可跳过，首卷 10 章推演默认顺流进入卷纲落盘", () => {
     const r = run(GOLDEN_OPENING_LAUNCH_RECIPE);
     r.apply({ type: "submit", stepId: "step-context" });
     r.apply({ type: "block", stepId: "step-market", explanation: failNote });
     expect(r.status("step-market")).toBe("skipped");
     expect(r.status("step-outline")).toBe("running");
     r.apply({ type: "submit", stepId: "step-outline" });
-    expect(r.status("step-outline")).toBe("awaiting_approval");
-    r.apply({ type: "approve", stepId: "step-outline" });
+    expect(r.status("step-outline")).toBe("done");
     expect(r.status("step-apply")).toBe("running");
   });
 
-  it("日更稳健连载流：蓝图 → 起草放行 → 三路并行审校汇合 → 返修（可打回起草）→ 落盘结算不可跳过", () => {
+  it("日更稳健连载流：蓝图 → 起草顺流 → 三路并行审校汇合 → 返修 → 落盘结算不可跳过", () => {
     const r = run(DAILY_SERIAL_PACK_RECIPE);
     r.apply({ type: "submit", stepId: "step-context" });
     r.apply({ type: "submit", stepId: "step-blueprint" });
     r.apply({ type: "submit", stepId: "step-draft" });
-    expect(r.status("step-draft")).toBe("awaiting_approval");
-    r.apply({ type: "approve", stepId: "step-draft" });
+    expect(r.status("step-draft")).toBe("done");
     expect(["step-continuity", "step-pacing", "step-deai"].map(r.status)).toEqual(["running", "running", "running"]);
     r.apply({ type: "submit", stepId: "step-continuity", audit: { passed: false, note: failNote } });
     r.apply({ type: "submit", stepId: "step-pacing", audit: { passed: true, note: failNote } });
@@ -277,12 +267,11 @@ describe("星月级全链路新增方案与提示词预设库", () => {
     r.apply({ type: "submit", stepId: "step-deai", audit: { passed: false, note: failNote } });
     expect(r.status("step-revise")).toBe("running");
     r.apply({ type: "submit", stepId: "step-revise" });
-    expect(r.status("step-revise")).toBe("awaiting_approval");
-    r.apply({ type: "reject", stepId: "step-revise", note: failNote });
-    expect(r.status("step-draft")).toBe("running");
+    expect(r.status("step-revise")).toBe("done");
+    expect(r.status("step-settlement")).toBe("running");
   });
 
-  it("短剧分镜流与多角色有声书流：导演提交后经审校/作者确认归档为版本结果", () => {
+  it("短剧分镜流与多角色有声书流：导演提交后默认顺流归档为版本结果（审校不通过仍自动打回）", () => {
     expect(DRAMA_STORYBOARD_ADAPT_RECIPE.resultStrategy).toBe("version-result");
     const drama = run(DRAMA_STORYBOARD_ADAPT_RECIPE);
     drama.apply({ type: "submit", stepId: "step-context" });
@@ -292,16 +281,14 @@ describe("星月级全链路新增方案与提示词预设库", () => {
     expect(drama.status("step-storyboard")).toBe("running");
     drama.apply({ type: "submit", stepId: "step-storyboard" });
     drama.apply({ type: "submit", stepId: "step-visual-audit", audit: { passed: true, note: failNote } });
-    expect(drama.status("step-visual-audit")).toBe("awaiting_approval");
-    drama.apply({ type: "approve", stepId: "step-visual-audit" });
+    expect(drama.status("step-visual-audit")).toBe("done");
     expect(drama.status("step-archive")).toBe("running");
 
     expect(AUDIOBOOK_SCRIPT_ADAPT_RECIPE.resultStrategy).toBe("version-result");
     const audio = run(AUDIOBOOK_SCRIPT_ADAPT_RECIPE);
     audio.apply({ type: "submit", stepId: "step-context" });
     audio.apply({ type: "submit", stepId: "step-voice-script" });
-    expect(audio.status("step-voice-script")).toBe("awaiting_approval");
-    audio.apply({ type: "approve", stepId: "step-voice-script" });
+    expect(audio.status("step-voice-script")).toBe("done");
     expect(audio.status("step-archive")).toBe("running");
   });
 

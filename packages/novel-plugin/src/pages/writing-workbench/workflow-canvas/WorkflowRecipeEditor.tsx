@@ -478,6 +478,14 @@ export function WorkflowRecipeEditor({
               <Plus className="size-3" />
               工序
             </button>
+            <button type="button" className={toolButton} onClick={() => addNode("runner")} disabled={!editable}>
+              <Plus className="size-3" />
+              执行器
+            </button>
+            <button type="button" className={toolButton} onClick={() => addNode("gate")} disabled={!editable}>
+              <Plus className="size-3" />
+              门禁
+            </button>
             <button type="button" className={toolButton} onClick={() => addNode("join")} disabled={!editable}>
               <GitMerge className="size-3" />
               汇合

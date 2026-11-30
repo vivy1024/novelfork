@@ -31,6 +31,9 @@ import {
   type WorkflowStoreResult,
 } from "../engine/workflows/run-store.js";
 import type { WorkflowExplanation } from "../engine/workflows/run-state-machine.js";
+import { createNoopWorkflowDriver, type WorkflowDriveReport, type WorkflowServerDriver } from "../engine/workflows/server-driver.js";
+
+type WorkflowDriverLike = Pick<WorkflowServerDriver, "driveRun" | "onStepStateChanged" | "startAndDrive">;
 
 export interface CreateWorkflowRunsRouterOptions {
   readonly storage?: () => StorageDatabase;
@@ -40,6 +43,13 @@ export interface CreateWorkflowRunsRouterOptions {
    * 子应用里抛出的错误不会交给宿主的错误处理，只会变成 500。
    */
   readonly authorizeNarrator: (c: Context, bookId: string, narratorId: string) => Promise<boolean>;
+  /**
+   * 可选服务端驱动器：注入后 start / approve / reject / retry / skip / resume 会自动触发
+   * 执行器节点执行与自动门禁放行；省略时用无副作用驱动器（行为与旧版一致）。
+   */
+  readonly driver?: WorkflowDriverLike;
+  /** 可选：运行暂停或取消时级联中断关联的异步媒体任务（Slice 2B）。 */
+  readonly onRunPausedOrCancelled?: (runId: string) => void | Promise<void>;
 }
 
 function errorBody(code: string, explanation: WorkflowExplanation) {
@@ -99,11 +109,28 @@ function expectedRevisionOf(body: Record<string, unknown>): number | null {
 export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOptions): Hono {
   const app = new Hono();
   const storage = options.storage ?? (() => getStorageDatabase());
+  const driver: WorkflowDriverLike = options.driver ?? createNoopWorkflowDriver();
 
   function respond(c: Context, result: WorkflowStoreResult<WorkflowRunRecord>, successStatus: 200 | 201 = 200) {
     if (!result.ok) return c.json(errorBody(result.code, result.explanation), result.status);
     const detail = getWorkflowRunDetail(storage(), result.data.id);
     return c.json(detail ? serializeWorkflowRunDetail(detail) : { run: runSummary(result.data) }, successStatus);
+  }
+
+  /**
+   * 变更后自动驱动（后台异步，不影响本次响应）：执行器节点与自动门禁属于服务端职责，
+   * 每次作者操作完成后立即尝试推进。驱动失败不反向影响已经成功的操作。
+   */
+  function driveInBackground(runId: string): void {
+    if (!options.driver) return;
+    void driver.onStepStateChanged(runId).catch((err: unknown) => {
+      console.warn("[workflow-runs] background drive failed:", err);
+    });
+  }
+
+  async function respondThenDrive(c: Context, result: WorkflowStoreResult<WorkflowRunRecord>, successStatus: 200 | 201 = 200) {
+    if (result.ok) driveInBackground(result.data.id);
+    return respond(c, result, successStatus);
   }
 
   /** 运行必须属于路径上的书。 */
@@ -173,7 +200,7 @@ export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOption
       chapterNumber,
       narratorId,
     });
-    return respond(c, result, 201);
+    return respondThenDrive(c, result, 201);
   });
 
   app.get("/api/books/:bookId/workflow-runs/:runId", (c) => {
@@ -190,12 +217,13 @@ export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOption
     const body = await readJson(c);
     const expectedRevision = expectedRevisionOf(body);
     if (expectedRevision === null) return missingRevision(c);
-    return respond(c, approveWorkflowStep({
+    return respondThenDrive(c, approveWorkflowStep({
       storage: storage(),
       runId: run.id,
       stepId: c.req.param("stepId"),
       expectedRevision,
       ...(typeof body.note === "string" && body.note.trim() ? { note: body.note.trim() } : {}),
+      ...(typeof body.outcome === "string" && body.outcome.trim() ? { outcome: body.outcome.trim() } : {}),
     }));
   });
 
@@ -205,7 +233,7 @@ export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOption
     const body = await readJson(c);
     const expectedRevision = expectedRevisionOf(body);
     if (expectedRevision === null) return missingRevision(c);
-    return respond(c, rejectWorkflowStep({
+    return respondThenDrive(c, rejectWorkflowStep({
       storage: storage(),
       runId: run.id,
       stepId: c.req.param("stepId"),
@@ -227,7 +255,11 @@ export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOption
       const expectedRevision = expectedRevisionOf(body);
       if (expectedRevision === null) return missingRevision(c);
       const stepId = typeof body.stepId === "string" && body.stepId.trim() ? body.stepId.trim() : undefined;
-      return respond(c, handler({ storage: storage(), runId: run.id, expectedRevision, ...(stepId ? { stepId } : {}) }));
+      const result = handler({ storage: storage(), runId: run.id, expectedRevision, ...(stepId ? { stepId } : {}) });
+      if (action === "cancel" && result.ok && options.onRunPausedOrCancelled) {
+        await Promise.resolve(options.onRunPausedOrCancelled(run.id)).catch(() => {});
+      }
+      return respondThenDrive(c, result);
     });
   }
 
@@ -237,12 +269,16 @@ export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOption
     const body = await readJson(c);
     const expectedRevision = expectedRevisionOf(body);
     if (expectedRevision === null) return missingRevision(c);
-    return respond(c, pauseWorkflowRun({
+    const result = pauseWorkflowRun({
       storage: storage(),
       runId: run.id,
       expectedRevision,
       ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
-    }));
+    });
+    if (result.ok && options.onRunPausedOrCancelled) {
+      await Promise.resolve(options.onRunPausedOrCancelled(run.id)).catch(() => {});
+    }
+    return respond(c, result);
   });
 
   app.post("/api/books/:bookId/workflow-runs/:runId/resume", async (c) => {
@@ -251,7 +287,7 @@ export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOption
     const body = await readJson(c);
     const expectedRevision = expectedRevisionOf(body);
     if (expectedRevision === null) return missingRevision(c);
-    return respond(c, resumeWorkflowRun({
+    return respondThenDrive(c, resumeWorkflowRun({
       storage: storage(),
       runId: run.id,
       expectedRevision,
@@ -274,13 +310,39 @@ export function createWorkflowRunsRouter(options: CreateWorkflowRunsRouterOption
         action: "传入目标工序的 stepId 后重试",
       }), 400);
     }
-    return respond(c, jumpWorkflowStep({
+    return respondThenDrive(c, jumpWorkflowStep({
       storage: storage(),
       runId: run.id,
       expectedRevision,
       stepId,
       ...(typeof body.note === "string" && body.note.trim() ? { note: body.note.trim() } : {}),
     }));
+  });
+
+  // 显式触发服务端驱动器：执行器节点执行、自动门禁放行、叙述者派发。
+  // 前端轮询或宿主定时任务可以打它兜底；返回驱动报告与最新运行详情。
+  app.post("/api/books/:bookId/workflow-runs/:runId/drive", async (c) => {
+    const run = runOfBook(c);
+    if (!run) return notFound(c);
+    const body = await readJson(c);
+    const maxAutoSteps = typeof body.maxAutoSteps === "number" && Number.isInteger(body.maxAutoSteps) && body.maxAutoSteps > 0
+      ? Math.min(body.maxAutoSteps, 100)
+      : undefined;
+    let report: WorkflowDriveReport;
+    try {
+      report = await driver.driveRun(run.id, maxAutoSteps !== undefined ? { maxAutoSteps } : {});
+    } catch (error) {
+      return c.json(errorBody("drive-failed", {
+        what: `驱动运行失败：${error instanceof Error ? error.message : String(error)}`,
+        why: "服务端驱动器抛出了未预期的错误",
+        action: "重试；持续失败请反馈",
+      }), 500);
+    }
+    const detail = getWorkflowRunDetail(storage(), run.id);
+    return c.json({
+      drive: report,
+      ...(detail ? serializeWorkflowRunDetail(detail) : { run: runSummary(run) }),
+    });
   });
 
   return app;

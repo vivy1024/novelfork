@@ -290,9 +290,9 @@ export async function resolveWorkflowDelegation(
 	return { narratorId: delegation.parentNarratorId, template: delegation.template, run };
 }
 
-/** 由叙述者本人执行的进行中工序（委派子代理的工序不允许叙述者直接写入）。 */
+/** 由叙述者本人执行的进行中工序（委派子代理与服务端执行器工序不允许叙述者直接写入）。 */
 function directSteps(run: WorkflowRunRecord) {
-	return runningSteps(run.state).filter((step) => step.executorKind !== "subagent");
+	return runningSteps(run.state).filter((step) => step.executorKind !== "subagent" && step.executorKind !== "server-runner");
 }
 
 /** 内置子代理与状态机对话用的运行工具（提交 / 报阻塞在 workflow.step 内，工人可见性默认不露）。 */
@@ -314,11 +314,27 @@ export function isToolVisibleForWorker(gate: WorkerWorkflowGate, canonicalName: 
 }
 
 /**
- * 可见性（每趟开始时生效）：运行中只露本工序允许的写类工具；等待确认 / 受阻时只露读类。
- *
- * 这里只做可见性判定。会话启用了哪些小说工具（套路常驻、/load 手动加载）由 NarraFork 的套路体系
- * 决定，Runtime 把这里的结果当本趟的可见性过滤，不会改写启用集合——所以「高级」写类工具也照常
- * 收窄，运行结束后作者加载过的状态原样还在。调用时的权威约束仍是 explainWorkflowDenial。
+ * 工作流运行期间允许主叙述者随时调用的常规设定/记忆/规划写入工具（无需先 pause 再 resume）。
+ * 正文落盘工具（chapter.commit）与破坏性清理仍按工序及一致性校验受控。
+ */
+const WORKFLOW_FREE_WRITE_TOOLS = new Set([
+	"jingwei.write",
+	"hooks.manage",
+	"outline.volume",
+	"memory.events",
+	"character.inspect",
+	"style.manage",
+	"mechanism.distill",
+	"skills.manage",
+]);
+
+function isFreeWriteDuringRun(canonicalName: string): boolean {
+	return WORKFLOW_FREE_WRITE_TOOLS.has(canonicalName);
+}
+
+/**
+ * 可见性（每趟开始时生效）：运行中允许常规设定/记忆写入随时可见，正文落盘工具仍按当前工序暴露；
+ * 受阻时只露读类与工作流控制工具。
  */
 export function isToolVisibleDuringRun(
 	run: WorkflowRunRecord,
@@ -329,6 +345,7 @@ export function isToolVisibleDuringRun(
 	// 领导者主动暂停运行后自由操作，不再隐藏写入工具。
 	if (run.state.status === "paused") return true;
 	if (run.state.status === "blocked") return false;
+	if (isFreeWriteDuringRun(canonicalName)) return true;
 	return directSteps(run).some((step) => step.tools.includes(canonicalName));
 }
 
@@ -350,6 +367,8 @@ export function explainWorkflowDenial(
 			action: "调用 workflow_step（action=\"retry_step\" / \"pause\" / \"cancel\"）或等作者处理；如需先改设定再恢复，先 pause 再 resume",
 		};
 	}
+	// 运行中/等待确认期间放开主叙述者对设定/伏笔/卷纲/记忆的常规写入，避免每次小修正都被迫 pause/resume。
+	if (isFreeWriteDuringRun(canonicalName)) return null;
 	const running = runningSteps(run.state);
 	if (running.length === 0) {
 		const awaiting = run.state.steps.filter((step) => step.status === "awaiting_approval").map((step) => `「${step.label}」`);
@@ -362,6 +381,13 @@ export function explainWorkflowDenial(
 	const direct = directSteps(run);
 	if (direct.length === 0) {
 		const step = running[0]!;
+		if (step.executorKind === "server-runner") {
+			return {
+				what: `${canonicalName} 被拦下：「${step.label}」正由服务端多模态执行器处理`,
+				why: "服务端执行器正在运行或等待异步媒体任务完成，期间直接写入会破坏工作流一致性",
+				action: "等待服务端执行器完成并推进到下一步；若确需中止或改写设定，请先 pause 或 cancel 本次运行",
+			};
+		}
 		return {
 			what: `${canonicalName} 被拦下：「${step.label}」要求委派子代理完成`,
 			why: "方案把这道工序交给了指定子代理，由你直接写入等于跳过了它",

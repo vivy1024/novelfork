@@ -31,6 +31,11 @@ import {
   type WorkflowRecipeLedgerView,
 } from "../engine/index.js";
 import { BookConfigUnreadableError } from "../engine/book-config/book-config-lock.js";
+import {
+  exportWorkflowRecipePackage,
+  importWorkflowRecipePackage,
+  type WorkflowImportConflictStrategy,
+} from "../engine/workflows/workflow-export.js";
 import type { RouterContext } from "./context.js";
 
 export interface CreateWorkflowsRouterOptions {
@@ -137,6 +142,57 @@ export function createWorkflowsRouter(
       }
       const message = error instanceof Error ? error.message : String(error);
       return c.json({ error: message, code: "SAVE_WORKFLOW_FAILED" }, 500);
+    }
+  });
+
+  // 导出单个方案为自描述 JSON 包（拷到别的书或机器导入）
+  app.get("/api/books/:bookId/workflow-recipes/:recipeId/export", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const pkg = await exportWorkflowRecipePackage(bookRoot, c.req.param("recipeId"));
+      return c.json(pkg);
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error), code: "EXPORT_WORKFLOW_FAILED" }, 500);
+    }
+  });
+
+  // 导入单方案 JSON 包：字段 + 结构校验，冲突策略 rename / overwrite / reject
+  app.post("/api/books/:bookId/workflow-recipes/import", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      // 兼容两种形态：body 本身就是导出包，或 { package, conflictStrategy, expectedRevision, note }。
+      const pkg = body && typeof body.package === "object" && body.package !== null ? body.package : body;
+      if (!pkg || typeof pkg !== "object" || (pkg as Record<string, unknown>).format === undefined) {
+        return c.json({ error: "缺少导出包（format 字段）", code: "INVALID_PACKAGE" }, 400);
+      }
+      const strategyRaw = typeof body?.conflictStrategy === "string" ? body.conflictStrategy : undefined;
+      if (strategyRaw !== undefined && !["rename", "overwrite", "reject"].includes(strategyRaw)) {
+        return c.json({ error: "conflictStrategy 用 rename / overwrite / reject 之一", code: "INVALID_CONFLICT_STRATEGY" }, 400);
+      }
+      const result = await importWorkflowRecipePackage(bookRoot, pkg, {
+        ...(strategyRaw ? { conflictStrategy: strategyRaw as WorkflowImportConflictStrategy } : {}),
+        ...(parseOptionalInt(body?.expectedRevision) !== undefined ? { expectedRevision: parseOptionalInt(body?.expectedRevision) } : {}),
+        ...(typeof body?.note === "string" ? { note: body.note } : {}),
+      });
+      return c.json({
+        ok: true,
+        bookId,
+        renamed: result.renamed,
+        recipe: result.view.current,
+        ledger: result.view,
+        issues: result.issues,
+      }, 201);
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error), code: "IMPORT_WORKFLOW_FAILED" }, 500);
     }
   });
 

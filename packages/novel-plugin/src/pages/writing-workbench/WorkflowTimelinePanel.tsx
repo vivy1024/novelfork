@@ -30,6 +30,8 @@ import { compactedProsePreview } from "../workflows/WorkflowRunsPanel";
 export interface WorkflowTimelinePanelProps {
   bookId: string;
   currentChapter?: number;
+  /** 从画布同步过来的当前选中方案 ID。 */
+  initialRecipeId?: string;
   /** 当前打开的本书叙述者会话；工作流约束作用在它身上。没有时不能启动。 */
   narratorId?: string;
   /** 启动后给叙述者发一句开工提示（工序简报本身由系统注入，不走这里）。 */
@@ -55,12 +57,15 @@ interface RunStepView {
   readonly label: string;
   readonly status: StepStatus;
   readonly attempt: number;
-  readonly executorKind: "narrator" | "subagent" | "domain-tool" | "manual-gate";
+  readonly executorKind: "narrator" | "subagent" | "domain-tool" | "manual-gate" | "server-runner";
   readonly agentId?: string;
   readonly requiresApproval: boolean;
+  readonly approver?: "author" | "narrator" | "auto";
   /** 工序可调用的工具；含落盘工具的工序失败不能跳过（见 writesChapter）。 */
   readonly tools?: readonly string[];
-  readonly expectedOutput: "scene-spec" | "prose" | "audit" | "outline" | "other" | null;
+  readonly expectedOutput: "scene-spec" | "prose" | "audit" | "outline" | "scene-deduction" | "storyboard" | "script" | "media" | "other" | null;
+  /** 门禁或分支工序声明的可选结果。 */
+  readonly outcomes?: readonly string[];
   /** 分支工序本轮提交给出的结果。 */
   readonly outcome?: string;
   readonly note?: Explanation;
@@ -79,7 +84,7 @@ interface RunSummaryView {
 interface CandidateView {
   readonly id: string;
   readonly stepId: string;
-  readonly kind: "scene-spec" | "prose" | "audit" | "outline" | "other";
+  readonly kind: "scene-spec" | "prose" | "audit" | "outline" | "scene-deduction" | "storyboard" | "script" | "media" | "other";
   readonly payload: unknown;
   readonly validation: unknown;
   readonly decision: "pending" | "approved" | "rejected";
@@ -272,10 +277,43 @@ function CandidatePreview({ candidate }: { candidate: CandidateView }) {
       </div>
     );
   }
+  if (candidate.kind === "media" || candidate.kind === "storyboard" || candidate.kind === "script") {
+    const uri = typeof payload.uri === "string" ? payload.uri : "";
+    const mediaType = typeof payload.mediaType === "string" ? payload.mediaType : candidate.kind;
+    const frames = Array.isArray(payload.frames) ? payload.frames.map(record).filter(Boolean) as Record<string, unknown>[] : [];
+    const content = typeof payload.content === "string" ? payload.content : "";
+    return (
+      <div className="space-y-2 text-xs" data-testid={`workflow-candidate-${candidate.kind}`}>
+        {typeof payload.summary === "string" && payload.summary ? (
+          <div className="font-medium text-foreground">{payload.summary}</div>
+        ) : null}
+        {uri && (mediaType === "image" || mediaType === "storyboard-frame") ? (
+          <img src={uri} alt={String(payload.summary ?? "生成预览")} className="max-h-64 rounded border object-contain" />
+        ) : null}
+        {uri && mediaType === "video" ? (
+          <video src={uri} controls className="max-h-64 w-full rounded border bg-black" />
+        ) : null}
+        {frames.length > 0 ? (
+          <ol className="space-y-1.5">
+            {frames.map((frame, index) => (
+              <li key={String(frame.shotId ?? index)} className="rounded border bg-background p-2">
+                <div className="font-medium">
+                  镜头 {String(frame.shotNumber ?? index + 1)} · {String(frame.camera ?? "")}
+                </div>
+                <div className="mt-0.5 text-muted-foreground">{String(frame.visualPrompt ?? frame.prompt ?? "")}</div>
+              </li>
+            ))}
+          </ol>
+        ) : content ? (
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded border bg-background p-2 text-2xs">{content}</pre>
+        ) : null}
+      </div>
+    );
+  }
   return <div className="whitespace-pre-wrap text-xs">{typeof payload.summary === "string" ? payload.summary : ""}</div>;
 }
 
-/** 待确认工序的卡片：产物预览、批准 / 放行、打回（打回目标由流程图上的打回线决定）。 */
+/** 待确认工序的卡片：产物预览、批准 / 放行（支持分支 outcome 按钮）、打回（打回目标由流程图上的打回线决定）。 */
 function ApprovalCard({
   step,
   candidate,
@@ -293,36 +331,54 @@ function ApprovalCard({
   rejectNote: string;
   onRejectNote: (note: string) => void;
   busy: boolean;
-  onApprove: () => void;
+  onApprove: (outcome?: string) => void;
   onReject: () => void;
 }) {
   const isGate = step.executorKind === "manual-gate";
   const canReject = !isGate || rejectTarget !== undefined;
+  const outcomes = Array.isArray(step.outcomes) ? step.outcomes : [];
   return (
     <>
       <div className="text-xs font-medium">
-        {isGate ? `人工门禁「${step.label}」：确认后放行下一道工序` : `「${step.label}」的产物等你确认`}
+        {isGate ? `人工门禁「${step.label}」：请选择分支决定或打回上游` : `「${step.label}」的产物等你确认`}
       </div>
       {candidate ? <CandidatePreview candidate={candidate} /> : null}
       {canReject ? (
         <textarea
           aria-label="打回意见"
-          placeholder={rejectTarget ? `打回后从「${rejectTarget}」重做；写明哪里不行、希望怎么改，意见会原样交给叙述者` : "打回时写明哪里不行、希望怎么改；意见会原样交给叙述者"}
+          placeholder={rejectTarget ? `打回后从「${rejectTarget}」重做；写明哪里不行、希望怎么改，意见会原样交给上游` : "打回时写明哪里不行、希望怎么改；意见会原样交给叙述者"}
           value={rejectNote}
           onChange={(e) => onRejectNote(e.target.value)}
           className="min-h-16 w-full rounded border bg-background p-2 text-xs"
         />
       ) : null}
-      <div className="flex gap-2">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onApprove}
-          className="flex items-center gap-1 rounded bg-primary px-3 py-1 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-        >
-          <CheckCircle2 className="size-3.5" />
-          {isGate ? "放行" : "批准"}
-        </button>
+      <div className="flex flex-wrap gap-2">
+        {outcomes.length > 0 ? (
+          outcomes.map((choice, idx) => (
+            <button
+              key={choice}
+              type="button"
+              disabled={busy}
+              onClick={() => onApprove(choice)}
+              className={idx === 0
+                ? "flex items-center gap-1 rounded bg-primary px-3 py-1 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                : "flex items-center gap-1 rounded border px-3 py-1 text-xs hover:bg-muted disabled:opacity-50"}
+            >
+              <CheckCircle2 className="size-3.5" />
+              {choice}
+            </button>
+          ))
+        ) : (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onApprove()}
+            className="flex items-center gap-1 rounded bg-primary px-3 py-1 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+          >
+            <CheckCircle2 className="size-3.5" />
+            {isGate ? "放行" : "批准"}
+          </button>
+        )}
         {canReject ? (
           <button
             type="button"
@@ -344,13 +400,14 @@ function ApprovalCard({
 export function WorkflowTimelinePanel({
   bookId,
   currentChapter = 1,
+  initialRecipeId,
   narratorId,
   onSendToNarrator,
   hideEmbeddedEditor = false,
 }: WorkflowTimelinePanelProps) {
   const [recipes, setRecipes] = useState<readonly NovelWorkflowRecipe[]>([]);
   const [builtinIds, setBuiltinIds] = useState<ReadonlySet<string>>(new Set());
-  const [activeRecipeId, setActiveRecipeId] = useState("");
+  const [activeRecipeId, setActiveRecipeId] = useState(initialRecipeId ?? "");
   const [bookDefaultId, setBookDefaultId] = useState<string | null>(null);
   const [chapterInput, setChapterInput] = useState(String(currentChapter));
   const [isLoading, setIsLoading] = useState(false);
@@ -374,6 +431,12 @@ export function WorkflowTimelinePanel({
   useEffect(() => {
     setChapterInput(String(currentChapter));
   }, [currentChapter]);
+
+  useEffect(() => {
+    if (initialRecipeId && recipes.some((r) => r.id === initialRecipeId)) {
+      setActiveRecipeId(initialRecipeId);
+    }
+  }, [initialRecipeId, recipes]);
 
   // 方案与运行一起载入；切书时用 AbortController 取消旧请求，避免串书。
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -471,21 +534,45 @@ export function WorkflowTimelinePanel({
   const isUnsavedDraft = (r: NovelWorkflowRecipe | undefined) => Boolean(r && r.revision === 0 && !builtinIds.has(r.id));
   const canRunSelected = selectedRecipe?.status === "published" && !isUnsavedDraft(selectedRecipe);
 
-  // 运行叠加：本次运行所用方案的快照结构 + 各工序状态。
+  // 运行叠加：本次运行所用方案的快照结构 + 各工序状态（含多模态产出缩略图/视频预览）。
   const runGraph = detail?.graph;
   const runSteps: readonly CanvasRunStep[] = useMemo(
-    () => detail?.run.steps.map((step) => ({
-      stepId: step.stepId,
-      status: step.status,
-      attempt: step.attempt,
-      ...(step.outcome ? { outcome: step.outcome } : {}),
-    })) ?? [],
+    () => detail?.run.steps.map((step) => {
+      const latestCand = [...detail.candidates].reverse().find((c) => c.stepId === step.stepId);
+      const payload = latestCand ? record(latestCand.payload) : null;
+      const uri = typeof payload?.uri === "string" && payload.uri.trim() ? payload.uri.trim() : undefined;
+      const rawMediaType = typeof payload?.mediaType === "string" ? payload.mediaType : latestCand?.kind;
+      const mediaType = rawMediaType === "video" || rawMediaType === "audio" || rawMediaType === "storyboard"
+        ? rawMediaType
+        : rawMediaType === "image" || rawMediaType === "storyboard-frame"
+          ? "image"
+          : undefined;
+      return {
+        stepId: step.stepId,
+        status: step.status,
+        attempt: step.attempt,
+        ...(step.outcome ? { outcome: step.outcome } : {}),
+        ...(uri && mediaType
+          ? {
+              mediaPreview: {
+                mediaType,
+                uri,
+                ...(typeof payload?.summary === "string" ? { summary: payload.summary } : {}),
+              },
+            }
+          : {}),
+      };
+    }) ?? [],
     [detail],
   );
   const runningSteps = detail?.run.steps.filter((step) => step.status === "running") ?? [];
-  /** 需要作者处理的工序：受阻的全部、等待确认的全部——并行时会多于一道。 */
+  /** 需要作者处理的工序：受阻的全部、以及由作者把关的待确认工序（不把 approver="narrator" 误报为等作者）。 */
   const attentionSteps = detail
-    ? detail.run.steps.filter((step) => step.status === (detail.run.status === "blocked" ? "failed" : "awaiting_approval"))
+    ? detail.run.steps.filter((step) =>
+        detail.run.status === "blocked"
+          ? step.status === "failed"
+          : step.status === "awaiting_approval" && step.approver !== "narrator",
+      )
     : [];
   const candidateOf = (stepId: string) =>
     detail ? [...detail.candidates].reverse().find((candidate) => candidate.stepId === stepId && candidate.decision === "pending") : undefined;
@@ -494,13 +581,21 @@ export function WorkflowTimelinePanel({
     return edge ? runGraph?.nodes.find((node) => node.id === edge.target)?.label ?? edge.target : undefined;
   };
 
-  const act = async (fn: () => Promise<RunDetailView>) => {
+  const act = async (fn: () => Promise<RunDetailView>, wakeAfter = false) => {
     setBusy(true);
     setActionError(null);
     try {
       const next = await fn();
       setDetail(next);
       setRejectNotes({});
+      window.dispatchEvent(new CustomEvent("novelfork:workflow-run-updated", { detail: { bookId } }));
+      if (wakeAfter && next.run.status === "running" && onSendToNarrator) {
+        try {
+          await onSendToNarrator(buildWorkflowKickoffMessage(next.run.recipeName, next.run.chapterNumber));
+        } catch (err) {
+          setActionError(`操作已生效，但自动唤醒叙述者失败：${err instanceof Error ? err.message : String(err)}。可在右侧对话提醒继续。`);
+        }
+      }
       return next;
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "操作失败");
@@ -860,7 +955,7 @@ export function WorkflowTimelinePanel({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => void act(() => postJson<RunDetailView>(`${runPath}/retry`, { expectedRevision: revision, stepId: step.stepId }))}
+                      onClick={() => void act(() => postJson<RunDetailView>(`${runPath}/retry`, { expectedRevision: revision, stepId: step.stepId }), true)}
                       className="flex items-center gap-1 rounded bg-primary px-3 py-1 text-xs text-primary-foreground disabled:opacity-50"
                     >
                       <RotateCcw className="size-3.5" />
@@ -870,7 +965,7 @@ export function WorkflowTimelinePanel({
                       <button
                         type="button"
                         disabled={busy || !(rejectNotes[step.stepId] ?? "").trim()}
-                        onClick={() => void act(() => postJson<RunDetailView>(`${runPath}/steps/${encodeURIComponent(step.stepId)}/reject`, { expectedRevision: revision, note: rejectNotes[step.stepId] ?? "" }))}
+                        onClick={() => void act(() => postJson<RunDetailView>(`${runPath}/steps/${encodeURIComponent(step.stepId)}/reject`, { expectedRevision: revision, note: rejectNotes[step.stepId] ?? "" }), true)}
                         className="flex items-center gap-1 rounded border px-3 py-1 text-xs hover:bg-muted disabled:opacity-50"
                       >
                         <RotateCcw className="size-3.5" />
@@ -880,7 +975,7 @@ export function WorkflowTimelinePanel({
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => void act(() => postJson<RunDetailView>(`${runPath}/skip`, { expectedRevision: revision, stepId: step.stepId }))}
+                        onClick={() => void act(() => postJson<RunDetailView>(`${runPath}/skip`, { expectedRevision: revision, stepId: step.stepId }), true)}
                         className="flex items-center gap-1 rounded border px-3 py-1 text-xs hover:bg-muted disabled:opacity-50"
                       >
                         <SkipForward className="size-3.5" />
@@ -892,13 +987,13 @@ export function WorkflowTimelinePanel({
               ) : (
                 <ApprovalCard
                   step={step}
-                  candidate={candidateOf(step.stepId)}
+                  candidate={candidateOf(step.stepId) ?? (step.executorKind === "manual-gate" ? detail.candidates.at(-1) : undefined)}
                   rejectTarget={rejectTargetOf(step.stepId)}
                   rejectNote={rejectNotes[step.stepId] ?? ""}
                   onRejectNote={(note) => setRejectNotes((current) => ({ ...current, [step.stepId]: note }))}
                   busy={busy}
-                  onApprove={() => void act(() => postJson<RunDetailView>(`${runPath}/steps/${encodeURIComponent(step.stepId)}/approve`, { expectedRevision: revision }))}
-                  onReject={() => void act(() => postJson<RunDetailView>(`${runPath}/steps/${encodeURIComponent(step.stepId)}/reject`, { expectedRevision: revision, note: rejectNotes[step.stepId] ?? "" }))}
+                  onApprove={(outcome) => void act(() => postJson<RunDetailView>(`${runPath}/steps/${encodeURIComponent(step.stepId)}/approve`, { expectedRevision: revision, ...(outcome ? { outcome } : {}) }), true)}
+                  onReject={() => void act(() => postJson<RunDetailView>(`${runPath}/steps/${encodeURIComponent(step.stepId)}/reject`, { expectedRevision: revision, note: rejectNotes[step.stepId] ?? "" }), true)}
                 />
               )}
             </div>

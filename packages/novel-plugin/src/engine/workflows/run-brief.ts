@@ -23,6 +23,9 @@ const KIND_LABEL: Record<WorkflowCandidateKind, string> = {
   audit: "审查结论",
   outline: "大纲候选",
   "scene-deduction": "演绎产物",
+  storyboard: "分镜产物",
+  script: "剧本产物",
+  media: "媒体产物",
   other: "工序小结",
 };
 
@@ -35,6 +38,9 @@ const PAYLOAD_SHAPE: Record<WorkflowCandidateKind, string> = {
     '{ "summary": "调整思路", "fromChapter": 起始章号, "chapters": [{ "chapter": 章号, "title": "暂定标题", "goal": "本章目标", "conflict": "冲突", "hooks": ["埋设或回收的伏笔"] }], "risks": ["与卷纲或设定的冲突"] }',
   "scene-deduction":
     '{ "deduction": { "premiseRef": "本书前提/母设定一句话", "causalChains": [{ "premise": "设定规则", "consequence": "必然推论", "sceneIdea": "对应的戏" }], "variants": [{ "sceneGoal": "", "skeleton": "premise-derived|borrowed|hybrid", "premiseTrace": "这场戏挂到哪条前提", "rejected": false }], "survivorPick": "保留哪个变体、为什么" } }',
+  storyboard: '{ "summary": "分镜说明", "frames": [{ "shot": 镜头号, "description": "画面", "duration": 时长 }], "mediaType": "storyboard", "uri": "可选的资源地址", "mimeType": "可选", "metadata": { 可选附加信息 } }',
+  script: '{ "summary": "剧本说明", "content": "剧本正文", "mediaType": "script", "uri": "可选的资源地址", "mimeType": "可选", "metadata": { 可选附加信息 } }',
+  media: '{ "summary": "媒体产物说明", "uri": "产物资源地址（image/audio/video 必填其一载体）", "mediaType": "image|audio|video", "mimeType": "image/png 等", "metadata": { 生成参数等 } }',
   other: '{ "summary": "本工序做了什么、结果如何" }',
 };
 
@@ -103,6 +109,7 @@ function executionLine(
     );
   }
   if (step.executorKind === "domain-tool") return "执行方式：只调用本工序列出的工具完成，不要自行发挥。";
+  if (step.executorKind === "server-runner") return "执行方式：本工序是服务端执行器节点，由服务端驱动器自动执行；若长时间停在进行中未推进，调用 workflow_step（action=\"blocker\"）说明情况。";
   const narratorModel = recipeStep?.modelOverride ? `（指定模型：${recipeStep.modelOverride}）` : "";
   return `执行方式：由你本人完成${step.agentId ? `（建议角色：${step.agentId}）` : ""}${narratorModel}。`;
 }
@@ -130,15 +137,17 @@ function runningStepLines(run: WorkflowRunRecord, step: WorkflowStepState, multi
     const outcomeArg = step.outcomes.length > 0 ? `，outcome 取 ${step.outcomes.map((item) => `"${item}"`).join(" / ")} 之一（决定后续走哪条分支）` : "";
     lines.push(
       `必交产物：调用 workflow_step（action="submit"），${stepArg}runRevision=${run.state.revision}，kind="${step.expectedOutput}"${outcomeArg}，payload=${PAYLOAD_SHAPE[step.expectedOutput]}`,
-      step.requiresApproval
+      step.requiresApproval && step.approver === "author"
         ? "提交后需要作者确认才继续。"
-        : step.expectedOutput === "prose"
-          ? "提交后进入审校；正文要等审校与作者确认后才会落盘。"
-          : step.expectedOutput === "audit"
-            ? auditsBeforeRevision(run, step.stepId)
-              ? "审校意见会交给下游的改稿工序落实；不通过（passed=false）也照常往下走，不打回。"
-              : "审校不通过（passed=false）时会自动打回写正文的工序返修，返修轮数用完后交作者决定。"
-            : "提交通过校验后自动继续，返回结果里会给出新的简报。",
+        : step.requiresApproval && step.approver === "narrator"
+          ? "提交后由你（叙述者）复核并调用 workflow_step(action=\"approve\" 或 \"reject\") 决定放行或打回。"
+          : step.expectedOutput === "prose"
+            ? "提交通过校验后自动进入下游工序（审校或落盘）。"
+            : step.expectedOutput === "audit"
+              ? auditsBeforeRevision(run, step.stepId)
+                ? "审校意见会交给下游的改稿工序落实；不通过（passed=false）也照常往下走，不打回。"
+                : "审校不通过（passed=false）时会自动打回写正文的工序返修，返修轮数用完后交作者决定。"
+              : "提交通过校验后自动继续，返回结果里会给出新的简报。",
     );
   }
   if (step.note) {
@@ -242,8 +251,8 @@ export function buildWorkflowRunBrief(run: WorkflowRunRecord): string | null {
     : `当前工序（共 ${run.state.steps.length} 道）：`);
   for (const step of running) lines.push(...runningStepLines(run, step, multiple));
   if (awaiting.length > 0) {
-    lines.push(`另有等待作者确认的工序：${awaiting.map((step) => step.label).join("、")}（不要再提交它们）。`);
+    lines.push(`另有等待确认的工序：${awaiting.map((step) => `${step.label}（${step.approver === "narrator" ? "由你复核" : "等作者确认"}）`).join("、")}。`);
   }
-  lines.push("其他写入工具在工作流运行期间会被拒绝。做不到时调用 workflow_step（action=\"blocker\"，带上 stepId）并写清 what / why / action，不要编造产物。");
+  lines.push("运行期间常规设定/伏笔/卷纲/记忆修订可随时直接写入（不必暂停工作流）；只有正式正文落盘仍按本工序与审批一致性受控。做不到时调用 workflow_step（action=\"blocker\"，带上 stepId）并写清 what / why / action，不要编造产物。");
   return lines.join("\n");
 }
