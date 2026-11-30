@@ -1,9 +1,10 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { load as parseYaml } from "js-yaml";
 import { resolveGlobalConfigDir } from "@vivy1024/novelfork-core";
+import { isPathInsideRoot } from "./path-security.js";
 import {
   BUNDLED_WRITING_SKILLS,
   type BundledWritingSkill,
@@ -15,6 +16,7 @@ import {
   type WritingSkillComplianceCheck,
   type WritingSkillEntry,
   type WritingSkillKind,
+  type WritingSkillParseDiagnostic,
   type WritingSkillProvenance,
   type WritingSkillSource,
 } from "./types.js";
@@ -50,27 +52,49 @@ export function authorWritingSkillsDir(home?: string): string {
     : join(home, ".novelfork", "skills");
 }
 
-function isSafeWritingSkillSlug(value: string): boolean {
-  return Boolean(value)
-    && value === value.trim()
-    && value !== "."
-    && value !== ".."
-    && !value.includes("\0")
-    && !value.includes("/")
-    && !value.includes("\\")
-    && !value.includes(":")
-    && !isAbsolute(value)
-    && !win32.isAbsolute(value)
-    && win32.basename(value) === value;
+const MAX_SKILL_SCAN_DEPTH = 4;
+const SKIP_SCAN_DIRS = new Set(["node_modules", ".git"]);
+
+function isSafeSkillSegment(segment: string): boolean {
+  return Boolean(segment)
+    && segment === segment.trim()
+    && segment !== "."
+    && segment !== ".."
+    && !segment.startsWith(".")
+    && !segment.includes("\0")
+    && !segment.includes("/")
+    && !segment.includes("\\")
+    && !segment.includes(":")
+    && !isAbsolute(segment)
+    && !win32.isAbsolute(segment)
+    && win32.basename(segment) === segment;
+}
+
+/**
+ * 安全的 Writing Skill slug：支持单段目录名（`nf-golden-opening`）或嵌套分组相对路径
+ * （`玄幻/打斗`），每段均为安全目录名，严格禁止 `..`、绝对路径、反斜杠与盘符。
+ */
+export function isSafeWritingSkillSlug(value: string): boolean {
+  if (!value || value !== value.trim() || value.startsWith("/") || value.endsWith("/")) return false;
+  if (value.includes("\\") || value.includes("\0") || value.includes(":")) return false;
+  if (isAbsolute(value) || win32.isAbsolute(value)) return false;
+  const segments = value.split("/");
+  if (segments.length === 0 || segments.length > MAX_SKILL_SCAN_DEPTH) return false;
+  return segments.every(isSafeSkillSegment);
+}
+
+function joinSlugPath(dir: string, slug: string): string | null {
+  return isSafeWritingSkillSlug(slug) ? join(dir, ...slug.split("/")) : null;
 }
 
 function skillFile(dir: string, slug: string): string | null {
-  return isSafeWritingSkillSlug(slug) ? join(dir, slug, "SKILL.md") : null;
+  const skillDir = joinSlugPath(dir, slug);
+  return skillDir ? join(skillDir, "SKILL.md") : null;
 }
 
 function requireSafeWritingSkillSlug(slug: string): void {
   if (!isSafeWritingSkillSlug(slug)) {
-    throw new TypeError("Writing Skill slug 必须是单个安全目录名。");
+    throw new TypeError("Writing Skill slug 必须是安全的相对目录名。");
   }
 }
 
@@ -91,14 +115,68 @@ function tryReadFileSync(path: string | null): string | null {
   }
 }
 
-function listSkillSlugsSync(dir: string): ReadonlyArray<string> {
+function isFileSync(path: string): boolean {
   try {
-    return readdirSync(dir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && isSafeWritingSkillSlug(entry.name))
-      .map((entry) => entry.name);
+    return statSync(path).isFile();
   } catch {
-    return [];
+    return false;
   }
+}
+
+function resolveRealPathSync(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 递归发现目录下的技能 slug（支持子目录分组与根内符号链接，防环，识别 SKILL.md.disabled）。
+ * 一旦某个目录包含 SKILL.md 或 SKILL.md.disabled，即视为技能叶目录，不再递归扫描其 references/ 等附件。
+ *
+ * 符号链接边界：realpath 之后落在扫描根之外的目标（junction/软链指向宿主机其他目录）
+ * 一律跳过——扫描根是作者技能目录，跟随根外链接会让宿主机任意路径被当技能读进上下文。
+ */
+function listSkillSlugsSync(rootDir: string): ReadonlyArray<string> {
+  const found: string[] = [];
+  const visited = new Set<string>();
+  const rootReal = resolveRealPathSync(rootDir);
+  if (rootReal) visited.add(rootReal);
+
+  const walk = (currentDir: string, prefix: string, depth: number): void => {
+    if (depth >= MAX_SKILL_SCAN_DEPTH) return;
+    let entries;
+    try {
+      entries = readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (SKIP_SCAN_DIRS.has(entry.name) || !isSafeSkillSegment(entry.name)) continue;
+      const childDir = join(currentDir, entry.name);
+      if (!isDirectorySync(childDir)) continue;
+      const realChild = resolveRealPathSync(childDir);
+      if (realChild && visited.has(realChild)) continue;
+      // 根内普通子目录 realpath 一定仍在根内；越出根的都是符号链接/junction，整支跳过。
+      if (!realChild || !rootReal || !isPathInsideRoot(rootReal, realChild)) continue;
+      visited.add(realChild);
+
+      const slug = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (isFileSync(join(childDir, "SKILL.md"))) {
+        found.push(slug);
+        continue;
+      }
+      if (isFileSync(join(childDir, "SKILL.md.disabled"))) {
+        continue;
+      }
+      walk(childDir, slug, depth + 1);
+    }
+  };
+
+  walk(rootDir, "", 0);
+  return found;
 }
 
 function asString(value: unknown): string {
@@ -135,9 +213,8 @@ function parseProvenance(value: unknown): WritingSkillProvenance | undefined {
 }
 
 function readProvenanceSync(dir: string, slug: string): WritingSkillProvenance | undefined {
-  const raw = tryReadFileSync(
-    isSafeWritingSkillSlug(slug) ? join(dir, slug, "_source.json") : null,
-  );
+  const skillDir = joinSlugPath(dir, slug);
+  const raw = tryReadFileSync(skillDir ? join(skillDir, "_source.json") : null);
   if (!raw) return undefined;
   try {
     return parseProvenance(JSON.parse(raw));
@@ -222,36 +299,65 @@ function parseComplianceChecks(value: unknown): ReadonlyArray<WritingSkillCompli
   return checks.length > 0 ? checks : undefined;
 }
 
-/** 解析 `---` 包裹的 YAML frontmatter 与 Markdown 正文。 */
-export function splitFrontmatter(raw: string): { data: unknown; body: string } | null {
+/** 解析 `---` 包裹的 YAML frontmatter 与 Markdown 正文（带具体错误原因）。 */
+export function splitFrontmatterDetailed(raw: string):
+  | { readonly ok: true; readonly data: unknown; readonly body: string }
+  | { readonly ok: false; readonly reason: string } {
   const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  if (!normalized.startsWith("---\n")) return null;
+  if (!normalized.startsWith("---\n")) {
+    return { ok: false, reason: "缺少以 --- 开头的 YAML frontmatter。" };
+  }
   const end = normalized.indexOf("\n---", 3);
-  if (end < 0) return null;
+  if (end < 0) {
+    return { ok: false, reason: "YAML frontmatter 缺少闭合的 --- 分隔线。" };
+  }
   try {
     return {
+      ok: true,
       data: parseYaml(normalized.slice(4, end)),
       body: normalized.slice(end + 4).replace(/^\n/, ""),
     };
-  } catch {
-    return null;
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `YAML frontmatter 语法错误：${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 }
 
-/** 将单份 SKILL.md 解析为瞬态 Writing Skill DTO。 */
-export function parseWritingSkill(
+/** 解析 `---` 包裹的 YAML frontmatter 与 Markdown 正文。 */
+export function splitFrontmatter(raw: string): { data: unknown; body: string } | null {
+  const result = splitFrontmatterDetailed(raw);
+  return result.ok ? { data: result.data, body: result.body } : null;
+}
+
+/** 将单份 SKILL.md 解析为瞬态 Writing Skill DTO，并返回精确失败原因供诊断展示。 */
+export function parseWritingSkillDetailed(
   raw: string,
   slug: string,
   source: WritingSkillSource,
-): ParsedWritingSkill | null {
-  if (!isSafeWritingSkillSlug(slug)) return null;
-  const parsed = splitFrontmatter(raw);
-  if (!parsed || !parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) return null;
+):
+  | { readonly ok: true; readonly skill: ParsedWritingSkill }
+  | { readonly ok: false; readonly reason: string } {
+  if (!isSafeWritingSkillSlug(slug)) {
+    return { ok: false, reason: `技能目录路径「${slug}」不合法。` };
+  }
+  const parsed = splitFrontmatterDetailed(raw);
+  if (!parsed.ok) return parsed;
+  if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) {
+    return { ok: false, reason: "YAML frontmatter 必须为键值对象。" };
+  }
   const frontmatter = parsed.data as Record<string, unknown>;
   const name = asString(frontmatter.name);
   const description = asString(frontmatter.description);
   const body = parsed.body.trim();
-  if (!name || !description || !body) return null;
+  const missing: string[] = [];
+  if (!name) missing.push("name");
+  if (!description) missing.push("description");
+  if (!body) missing.push("Markdown 正文");
+  if (missing.length > 0) {
+    return { ok: false, reason: `缺少必填项：${missing.join("、")}。` };
+  }
 
   const rawKind = asString(frontmatter.kind);
   const kind: WritingSkillKind = WRITING_SKILL_KINDS_SET.has(rawKind)
@@ -263,24 +369,56 @@ export function parseWritingSkill(
   const entry = WRITING_SKILL_ENTRIES_SET.has(rawEntry) ? rawEntry as WritingSkillEntry : undefined;
 
   return {
-    id: asString(frontmatter.id) || `writing-skill-${slug}`,
-    slug,
-    name,
-    description,
-    kind,
-    body,
-    source,
-    mode,
-    ...(entry ? { entry } : {}),
-    ...(asStringArray(frontmatter.compatibleGenres) ? { compatibleGenres: asStringArray(frontmatter.compatibleGenres) } : {}),
-    ...(asStringArray(frontmatter.tags) ? { tags: asStringArray(frontmatter.tags) } : {}),
-    ...(asString(frontmatter.conflictGroup) ? { conflictGroup: asString(frontmatter.conflictGroup) } : {}),
-    ...(asString(frontmatter.author) ? { author: asString(frontmatter.author) } : {}),
-    ...(asString(frontmatter.version) ? { version: asString(frontmatter.version) } : {}),
-    ...(asStringArray(frontmatter.references) ? { references: asStringArray(frontmatter.references) } : {}),
-    ...(parseComplianceChecks(frontmatter.checks) ? { checks: parseComplianceChecks(frontmatter.checks) } : {}),
-    ...(parseProvenance(frontmatter.provenance) ? { provenance: parseProvenance(frontmatter.provenance) } : {}),
+    ok: true,
+    skill: {
+      id: asString(frontmatter.id) || `writing-skill-${slug}`,
+      slug,
+      name,
+      description,
+      kind,
+      body,
+      source,
+      mode,
+      ...(entry ? { entry } : {}),
+      ...(asStringArray(frontmatter.compatibleGenres) ? { compatibleGenres: asStringArray(frontmatter.compatibleGenres) } : {}),
+      ...(asStringArray(frontmatter.tags) ? { tags: asStringArray(frontmatter.tags) } : {}),
+      ...(asString(frontmatter.conflictGroup) ? { conflictGroup: asString(frontmatter.conflictGroup) } : {}),
+      ...(asString(frontmatter.author) ? { author: asString(frontmatter.author) } : {}),
+      ...(asString(frontmatter.version) ? { version: asString(frontmatter.version) } : {}),
+      ...(asStringArray(frontmatter.references) ? { references: asStringArray(frontmatter.references) } : {}),
+      ...(parseComplianceChecks(frontmatter.checks) ? { checks: parseComplianceChecks(frontmatter.checks) } : {}),
+      ...(parseProvenance(frontmatter.provenance) ? { provenance: parseProvenance(frontmatter.provenance) } : {}),
+    },
   };
+}
+
+/** 将单份 SKILL.md 解析为瞬态 Writing Skill DTO。 */
+export function parseWritingSkill(
+  raw: string,
+  slug: string,
+  source: WritingSkillSource,
+): ParsedWritingSkill | null {
+  const result = parseWritingSkillDetailed(raw, slug, source);
+  return result.ok ? result.skill : null;
+}
+
+/** 扫描作者技能目录中解析失败的 SKILL.md，供管理页与排错使用。 */
+export function scanAuthorWritingSkillDiagnosticsSync(home?: string): ReadonlyArray<WritingSkillParseDiagnostic> {
+  const authorDir = authorWritingSkillsDir(home);
+  const invalid: WritingSkillParseDiagnostic[] = [];
+  for (const slug of listSkillSlugsSync(authorDir)) {
+    const raw = tryReadFileSync(skillFile(authorDir, slug));
+    if (raw === null) continue;
+    const parsed = parseWritingSkillDetailed(raw, slug, "user");
+    if (!parsed.ok) {
+      invalid.push({
+        slug,
+        relativePath: `${slug}/SKILL.md`,
+        reason: parsed.reason,
+      });
+    }
+  }
+  return invalid;
 }
 
 function loadWritingSkillsFromSources(home?: string): ReadonlyArray<ParsedWritingSkill> {
@@ -346,13 +484,13 @@ function isDirectorySync(path: string): boolean {
 /** 返回当前 catalog skill 的原始来源目录，供项目物化时递归复制附件。 */
 export function getWritingSkillSourceDirSync(slug: string, home?: string): string | null {
   if (!isSafeWritingSkillSlug(slug)) return null;
-  const authorDir = join(authorWritingSkillsDir(home), slug);
-  if (isDirectorySync(authorDir) && tryReadFileSync(skillFile(authorWritingSkillsDir(home), slug))) {
+  const authorDir = joinSlugPath(authorWritingSkillsDir(home), slug);
+  if (authorDir && isDirectorySync(authorDir) && tryReadFileSync(skillFile(authorWritingSkillsDir(home), slug))) {
     return authorDir;
   }
 
-  const builtinDir = join(BUILTIN_WRITING_SKILLS_DIR, slug);
-  if (isDirectorySync(builtinDir) && tryReadFileSync(skillFile(BUILTIN_WRITING_SKILLS_DIR, slug))) {
+  const builtinDir = joinSlugPath(BUILTIN_WRITING_SKILLS_DIR, slug);
+  if (builtinDir && isDirectorySync(builtinDir) && tryReadFileSync(skillFile(BUILTIN_WRITING_SKILLS_DIR, slug))) {
     return builtinDir;
   }
 
@@ -390,8 +528,8 @@ export function isSafeSkillAttachmentPath(relativePath: string): boolean {
 }
 
 export async function forkWritingSkillForEditing(slug: string, home?: string): Promise<string | null> {
-  if (!isSafeWritingSkillSlug(slug)) return null;
-  const targetDir = join(authorWritingSkillsDir(home), slug);
+  const targetDir = joinSlugPath(authorWritingSkillsDir(home), slug);
+  if (!targetDir) return null;
   const targetFile = join(targetDir, "SKILL.md");
   if (await tryReadFile(targetFile)) return targetFile;
 
@@ -408,7 +546,7 @@ export async function writeAuthorWritingSkill(
   home?: string,
 ): Promise<string> {
   requireSafeWritingSkillSlug(slug);
-  const dir = join(authorWritingSkillsDir(home), slug);
+  const dir = joinSlugPath(authorWritingSkillsDir(home), slug)!;
   const file = join(dir, "SKILL.md");
   await mkdir(dir, { recursive: true });
   await writeFile(file, content, "utf8");
@@ -416,9 +554,10 @@ export async function writeAuthorWritingSkill(
 }
 
 export async function removeAuthorWritingSkill(slug: string, home?: string): Promise<boolean> {
-  if (!isSafeWritingSkillSlug(slug)) return false;
+  const dir = joinSlugPath(authorWritingSkillsDir(home), slug);
+  if (!dir) return false;
   try {
-    await rm(join(authorWritingSkillsDir(home), slug), { recursive: true, force: false });
+    await rm(dir, { recursive: true, force: false });
     return true;
   } catch {
     return false;

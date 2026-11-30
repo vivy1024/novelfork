@@ -34,6 +34,7 @@ import {
 import { retiredBuiltinSourceOf } from "../engine/writing-skills/third-party-sources.js";
 import type {
   ParsedWritingSkill,
+  WritingSkillDiscoveryDiagnostics,
 } from "../engine/writing-skills/types.js";
 
 export interface TrustedWritingSkillOptions {
@@ -192,12 +193,14 @@ async function resolveProjectWritingSkillState(
   readonly projectSkills: readonly ParsedWritingSkill[];
   readonly projectSkillSlugs: readonly string[];
   readonly report: WritingSkillProjectReport;
+  readonly diagnostics: WritingSkillDiscoveryDiagnostics;
 }> {
   const loaded = await loadProjectWritingSkills(options.bookRoot, skills);
   return {
     projectSkills: loaded.skills,
     projectSkillSlugs: loaded.projectSkillSlugs,
     report: { migratedSlugs: loaded.migratedSlugs },
+    diagnostics: loaded.diagnostics,
   };
 }
 
@@ -209,6 +212,7 @@ export async function loadActiveWritingSkillsForBook(
   skills: readonly ParsedWritingSkill[];
   projectSkillSlugs: readonly string[];
   migration: WritingSkillProjectReport;
+  diagnostics: WritingSkillDiscoveryDiagnostics;
 }>> {
   const normalizedBookId = normalizeBookId(bookId);
   void normalizedBookId;
@@ -220,6 +224,7 @@ export async function loadActiveWritingSkillsForBook(
     skills: [...always, ...state.projectSkills],
     projectSkillSlugs: state.projectSkillSlugs,
     migration: state.report,
+    diagnostics: state.diagnostics,
   };
 }
 
@@ -320,11 +325,14 @@ export async function handleWritingSkillsRead(
     const loadingMode = shouldIncludeBody ? "full" : "summary";
 
     if (scope === "enabled") {
+      const invalidNote = active.diagnostics.invalidSkills.length > 0
+        ? ` 另有 ${active.diagnostics.invalidSkills.length} 个 SKILL.md 解析失败（详见 diagnostics.invalidSkills）。`
+        : "";
       return {
         ok: true,
         summary: shouldIncludeBody
-          ? `已加载 ${selectedSkills.length} 个项目目录中的生效 Writing Skills（含完整正文）。`
-          : `已列出 ${selectedSkills.length} 个项目目录中的生效 Writing Skills 目录摘要（可用 Skill 工具按需读取对应 SKILL.md）。`,
+          ? `已加载 ${selectedSkills.length} 个项目目录中的生效 Writing Skills（含完整正文）。${invalidNote}`
+          : `已列出 ${selectedSkills.length} 个项目目录中的生效 Writing Skills 目录摘要（可用 Skill 工具按需读取对应 SKILL.md）。${invalidNote}`,
         data: {
           bookId,
           projectSkillSlugs: active.projectSkillSlugs,
@@ -333,15 +341,19 @@ export async function handleWritingSkillsRead(
           ...(shouldIncludeBody ? {} : { onDemandHint: ON_DEMAND_SKILL_LOAD_HINT }),
           skills: selectedSkills.map((skill) => listItem(skill, true)),
           migration: active.migration,
+          diagnostics: active.diagnostics,
         },
       };
     }
 
+    const invalidNote = active.diagnostics.invalidSkills.length > 0
+      ? `（另有 ${active.diagnostics.invalidSkills.length} 个 SKILL.md 解析失败，详见 diagnostics）`
+      : "";
     return {
       ok: true,
       summary: isSingleSkillLookup
         ? `已加载 Writing Skill「${selectedSkills[0]!.name}」。`
-        : `共 ${available.length} 个可用 Writing Skills，其中 ${active.skills.length} 个来自当前项目目录。`,
+        : `共 ${available.length} 个可用 Writing Skills，其中 ${active.skills.length} 个来自当前项目目录${invalidNote}。`,
       data: {
         bookId,
         projectSkillSlugs: active.projectSkillSlugs,
@@ -350,6 +362,7 @@ export async function handleWritingSkillsRead(
         ...(shouldIncludeBody ? {} : { onDemandHint: ON_DEMAND_SKILL_LOAD_HINT }),
         skills: selectedSkills.map((skill) => listItem(skill, skill.mode === "always" || activeSlugs.has(skill.slug))),
         migration: active.migration,
+        diagnostics: active.diagnostics,
       },
     };
   } catch (error) {

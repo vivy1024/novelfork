@@ -1,4 +1,4 @@
-import { NotFoundError, ValidationError } from "@vivy1024/narrafork-runtime-bridge";
+import { NotFoundError, skillService, ValidationError } from "@vivy1024/narrafork-runtime-bridge";
 import { planWorkflowTeam, readWorkflowRecipes, workflowTeamIdForBook } from "@vivy1024/novelfork-novel-plugin/engine";
 import {
 	handleProjectWritingSkillDelete,
@@ -278,6 +278,17 @@ bookDomainRoutes.put("/", async (c) => {
 	return c.json({ book });
 });
 
+async function refreshRuntimeProjectSkillCache(bookRoot: string): Promise<void> {
+	try {
+		await skillService.loadSkillSummariesForContext(
+			{ projectGitPath: bookRoot, cwd: bookRoot },
+			{ forceRefresh: true },
+		);
+	} catch {
+		// 缓存预热失败不影响产品路由写盘结果，Runtime TTL 到期仍会自动重扫。
+	}
+}
+
 // 书籍级 Writing Skills。项目目录 `.novelfork/skills/` 的实际文件是唯一生效来源，
 // 该路由只对指定 catalog Skill 执行增删/刷新，不维护 book.json 选择字段。
 bookDomainRoutes.get("/writing-skills", async (c) => {
@@ -302,28 +313,32 @@ bookDomainRoutes.put("/writing-skills", async (c) => {
 		},
 		{ bookRoot: root },
 	);
+	await refreshRuntimeProjectSkillCache(root);
 	return c.json(handlerData(result));
 });
 
-bookDomainRoutes.put("/writing-skills/:slug", async (c) => {
+bookDomainRoutes.put("/writing-skills/:slug{.+}", async (c) => {
 	const parsed = projectWritingSkillUpdateSchema.safeParse(await c.req.json().catch(() => ({})));
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
 	const bookId = requiredParam(c, "bookId");
 	const { root } = await novelForkProductBookService.getTrustedBookConfiguration(bookId, actor(c));
+	// 嵌套分组 slug（玄幻/打斗）：Hono 已对正则参数解码，安全校验在 handler 内 isSafeWritingSkillSlug 兜底。
 	const result = await handleProjectWritingSkillUpdate(
 		{ bookId, slug: requiredParam(c, "slug"), content: parsed.data.content },
 		{ bookRoot: root },
 	);
+	await refreshRuntimeProjectSkillCache(root);
 	return c.json(handlerData(result));
 });
 
-bookDomainRoutes.delete("/writing-skills/:slug", async (c) => {
+bookDomainRoutes.delete("/writing-skills/:slug{.+}", async (c) => {
 	const bookId = requiredParam(c, "bookId");
 	const { root } = await novelForkProductBookService.getTrustedBookConfiguration(bookId, actor(c));
 	const result = await handleProjectWritingSkillDelete(
 		{ bookId, slug: requiredParam(c, "slug") },
 		{ bookRoot: root },
 	);
+	await refreshRuntimeProjectSkillCache(root);
 	return c.json(handlerData(result));
 });
 

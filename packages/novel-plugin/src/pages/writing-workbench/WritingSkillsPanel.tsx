@@ -56,14 +56,27 @@ export interface WritingSkillItem {
   } | null;
 }
 
+interface WritingSkillParseDiagnosticItem {
+  readonly slug: string;
+  readonly relativePath: string;
+  readonly reason: string;
+}
+
 interface WritingSkillsResponse {
   readonly skills: readonly WritingSkillItem[];
+  readonly diagnostics?: {
+    readonly invalidSkills?: readonly WritingSkillParseDiagnosticItem[];
+  };
 }
 
 interface BookWritingSkillsResponse {
   readonly projectSkillSlugs?: readonly string[];
   readonly projectSkillsDirectory?: string;
   readonly skills?: readonly (WritingSkillItem & { readonly body?: string })[];
+  readonly diagnostics?: {
+    readonly invalidSkills?: readonly WritingSkillParseDiagnosticItem[];
+    readonly disabledSlugs?: readonly string[];
+  };
 }
 
 export interface WritingSkillsPanelProps {
@@ -334,7 +347,13 @@ export function WritingSkillsPanel({ bookId }: WritingSkillsPanelProps) {
   const othersExpanded = showOthers || query.trim().length > 0;
   const enabledNames = new Set(enabledSkills.map((skill) => skill.slug));
 
-  if (allSkills.length === 0) {
+  const invalidSkills = [
+    ...(bookWritingSkills?.diagnostics?.invalidSkills ?? []),
+    ...(data?.diagnostics?.invalidSkills ?? []),
+  ];
+  const disabledSlugs = bookWritingSkills?.diagnostics?.disabledSlugs ?? [];
+
+  if (allSkills.length === 0 && invalidSkills.length === 0) {
     return (
       <div className="text-xs text-muted-foreground py-4 space-y-1" data-testid="writing-skills-empty">
         <p>没有可用的写作技能，可以在「套路 › 项目技能」里新建或安装。</p>
@@ -357,6 +376,30 @@ export function WritingSkillsPanel({ bookId }: WritingSkillsPanelProps) {
       </div>
 
       {notice && <p className="rounded border border-destructive/30 bg-destructive/5 px-2 py-1 text-xs text-destructive">{notice}</p>}
+
+      {invalidSkills.length > 0 && (
+        <div
+          className="rounded border border-amber-500/30 bg-amber-500/5 px-2.5 py-2 text-2xs space-y-1"
+          data-testid="writing-skills-invalid-diagnostics"
+        >
+          <p className="font-medium text-amber-700 dark:text-amber-300">
+            发现 {invalidSkills.length} 个格式有误的 SKILL.md（已跳过加载）
+          </p>
+          <ul className="space-y-0.5 text-muted-foreground">
+            {invalidSkills.map((item) => (
+              <li key={`${item.relativePath}:${item.slug}`}>
+                <span className="font-mono text-foreground">{item.relativePath}</span>：{item.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {disabledSlugs.length > 0 && (
+        <p className="text-2xs text-muted-foreground" data-testid="writing-skills-disabled-note">
+          目录中另有 {disabledSlugs.length} 个已禁用技能（SKILL.md.disabled）：{disabledSlugs.join("、")}。
+        </p>
+      )}
 
       <section className="space-y-1.5" data-testid="writing-skills-enabled">
         <p className="text-xs font-medium text-foreground">本书已启用 {enabledSkills.length}</p>

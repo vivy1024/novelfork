@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -8,6 +8,7 @@ import {
   getWritingSkillRawContentSync,
   loadWritingSkillsSync,
   parseWritingSkill,
+  scanAuthorWritingSkillDiagnosticsSync,
 } from "./loader.js";
 
 const validSkill = (name: string, checks = ""): string => `---
@@ -116,6 +117,48 @@ entry: ${entry}
     } finally {
       if (original === undefined) delete process.env.NOVELFORK_HOME;
       else process.env.NOVELFORK_HOME = original;
+    }
+  });
+
+  it("作者目录支持嵌套分组、根内软链与解析失败诊断；根外软链一律跳过", async () => {
+    const root = await mkdtemp(join(tmpdir(), "novelfork-author-skills-nested-"));
+    const home = join(root, "home");
+    const externalDir = join(root, "ext-skill");
+    try {
+      const nestedDir = join(authorWritingSkillsDir(home), "悬疑", "线索回收");
+      await mkdir(nestedDir, { recursive: true });
+      await writeFile(join(nestedDir, "SKILL.md"), validSkill("悬疑线索回收"), "utf8");
+
+      // 指向扫描根之外的链接：宿主防御要求整支跳过，不得把宿主机目录当技能读进上下文。
+      await mkdir(externalDir, { recursive: true });
+      await writeFile(join(externalDir, "SKILL.md"), validSkill("外部软链技能"), "utf8");
+      await symlink(externalDir, join(authorWritingSkillsDir(home), "ext-linked"), process.platform === "win32" ? "junction" : "dir");
+
+      // 指向根内另一个技能目录的链接：目标没有越出扫描根，照常生效（方便作者做软链共享）。
+      const innerDir = join(authorWritingSkillsDir(home), "inner-real");
+      await mkdir(innerDir, { recursive: true });
+      await writeFile(join(innerDir, "SKILL.md"), validSkill("根内真实技能"), "utf8");
+      await symlink(innerDir, join(authorWritingSkillsDir(home), "inner-linked"), process.platform === "win32" ? "junction" : "dir");
+
+      const brokenDir = join(authorWritingSkillsDir(home), "bad-yaml");
+      await mkdir(brokenDir, { recursive: true });
+      await writeFile(join(brokenDir, "SKILL.md"), "无 frontmatter 的普通 markdown", "utf8");
+
+      const loaded = loadWritingSkillsSync(home);
+      expect(loaded.find((item) => item.slug === "悬疑/线索回收")?.name).toBe("悬疑线索回收");
+      expect(loaded.find((item) => item.slug === "ext-linked")).toBeUndefined();
+      expect(loaded.find((item) => item.slug === "inner-linked")?.name).toBe("根内真实技能");
+      expect(getWritingSkillRawContentSync("悬疑/线索回收", home)).toContain("悬疑线索回收");
+
+      const diagnostics = scanAuthorWritingSkillDiagnosticsSync(home);
+      expect(diagnostics).toEqual([
+        expect.objectContaining({
+          slug: "bad-yaml",
+          reason: expect.stringContaining("frontmatter"),
+        }),
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

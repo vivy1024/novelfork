@@ -1,11 +1,14 @@
 import { Hono } from "hono";
+import type { Context } from "hono";
 
 import {
   forkWritingSkillForEditing,
   getWritingSkillRawContentSync,
+  isSafeWritingSkillSlug,
   loadWritingSkills,
   parseWritingSkill,
   removeAuthorWritingSkill,
+  scanAuthorWritingSkillDiagnosticsSync,
   writeAuthorWritingSkill,
 } from "../engine/writing-skills/loader.js";
 
@@ -38,16 +41,56 @@ function toListItem(skill: Awaited<ReturnType<typeof loadWritingSkills>>[number]
   };
 }
 
+/**
+ * 取出并校验技能 slug（支持嵌套分组 `玄幻/打斗`）。
+ * Hono 对 `:slug{.+}` 正则参数已做 decodeURIComponent（含 %2F 还原成 /），
+ * 所以 `../../evil` 这类越界路径会解码成危险原文——必须在 isSafeWritingSkillSlug 处硬拒。
+ */
+function requireSlugParam(c: Context): { readonly slug: string } | { readonly response: Response } {
+  const raw = c.req.param("slug") ?? "";
+  if (!isSafeWritingSkillSlug(raw)) {
+    return {
+      response: c.json({
+        error: "Writing Skill slug 不合法",
+        explanation: `「${raw}」不是安全的技能路径：只允许安全的相对目录名（可含嵌套分组），不允许 ..、绝对路径或反斜杠。`,
+      }, 400),
+    };
+  }
+  return { slug: raw };
+}
+
 export function createWritingSkillsRouter(options: CreateWritingSkillsRouterOptions = {}): Hono {
   const app = new Hono();
 
   app.get("/api/writing-skills", async (c) => {
     const skills = await loadWritingSkills(options.home);
-    return c.json({ skills: skills.map(toListItem) });
+    const invalidSkills = scanAuthorWritingSkillDiagnosticsSync(options.home);
+    return c.json({
+      skills: skills.map(toListItem),
+      ...(invalidSkills.length > 0 ? { diagnostics: { invalidSkills } } : {}),
+    });
   });
 
-  app.get("/api/writing-skills/:slug", async (c) => {
-    const slug = c.req.param("slug");
+  // 固定后缀的 /fork 注册在通用 :slug{.+} 之前：嵌套 slug（玄幻/打斗）也要能 fork。
+  app.post("/api/writing-skills/:slug{.+}/fork", async (c) => {
+    const resolved = requireSlugParam(c);
+    if ("response" in resolved) return resolved.response;
+    const { slug } = resolved;
+    const path = await forkWritingSkillForEditing(slug, options.home);
+    if (!path) {
+      return c.json({
+        error: "无法创建作者副本",
+        explanation: `找不到「${slug}」的 SKILL.md 原文，无法创建可编辑副本。`,
+      }, 404);
+    }
+    const skill = (await loadWritingSkills(options.home)).find((candidate) => candidate.slug === slug);
+    return c.json({ path, skill: skill ? { ...toListItem(skill), editable: true } : null });
+  });
+
+  app.get("/api/writing-skills/:slug{.+}", async (c) => {
+    const resolved = requireSlugParam(c);
+    if ("response" in resolved) return resolved.response;
+    const { slug } = resolved;
     const skill = (await loadWritingSkills(options.home)).find((candidate) => candidate.slug === slug);
     if (!skill) {
       return c.json({
@@ -64,21 +107,10 @@ export function createWritingSkillsRouter(options: CreateWritingSkillsRouterOpti
     });
   });
 
-  app.post("/api/writing-skills/:slug/fork", async (c) => {
-    const slug = c.req.param("slug");
-    const path = await forkWritingSkillForEditing(slug, options.home);
-    if (!path) {
-      return c.json({
-        error: "无法创建作者副本",
-        explanation: `找不到「${slug}」的 SKILL.md 原文，无法创建可编辑副本。`,
-      }, 404);
-    }
-    const skill = (await loadWritingSkills(options.home)).find((candidate) => candidate.slug === slug);
-    return c.json({ path, skill: skill ? { ...toListItem(skill), editable: true } : null });
-  });
-
-  app.put("/api/writing-skills/:slug", async (c) => {
-    const slug = c.req.param("slug");
+  app.put("/api/writing-skills/:slug{.+}", async (c) => {
+    const resolved = requireSlugParam(c);
+    if ("response" in resolved) return resolved.response;
+    const { slug } = resolved;
     const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
     const content = typeof body?.content === "string" ? body.content : "";
     const parsed = parseWritingSkill(content, slug, "user");
@@ -120,8 +152,10 @@ export function createWritingSkillsRouter(options: CreateWritingSkillsRouterOpti
     return c.json({ ok: true, path, skill: { ...toListItem(parsed), editable: true } }, 201);
   });
 
-  app.delete("/api/writing-skills/:slug", async (c) => {
-    const slug = c.req.param("slug");
+  app.delete("/api/writing-skills/:slug{.+}", async (c) => {
+    const resolved = requireSlugParam(c);
+    if ("response" in resolved) return resolved.response;
+    const { slug } = resolved;
     if (!(await removeAuthorWritingSkill(slug, options.home))) {
       return c.json({
         error: "没有作者副本可恢复",

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -243,5 +243,113 @@ mode: manual
     );
     expect(names).toEqual(["通用-去AI味重写", "通用-创建小说正文"]);
     expect(extractGeneralSkillReferences("没有引用")).toEqual([]);
+  });
+
+  it("递归发现嵌套子目录、跟随根内软链、跳过根外软链、识别 SKILL.md.disabled 并暴露解析失败诊断", async () => {
+    const root = await mkdtemp(join(tmpdir(), "novelfork-project-skills-discover-"));
+    const bookRoot = join(root, "book");
+    const skillsRoot = projectWritingSkillsDir(bookRoot);
+    const externalDir = join(root, "external-linked-skill");
+    try {
+      // 1. 嵌套子目录分组 + 附件子目录（不应把 references 当子技能）
+      const nestedDir = join(skillsRoot, "玄幻", "打斗节奏");
+      await mkdir(join(nestedDir, "references", "extra"), { recursive: true });
+      await writeFile(join(nestedDir, "SKILL.md"), skillContent("xuanhuan-combat", "玄幻打斗节奏"), "utf8");
+      await writeFile(join(nestedDir, "references", "extra", "SKILL.md"), skillContent("should-not-recurse", "附件不应递归"), "utf8");
+
+      // 2. 指向扫描根之外的符号链接（Windows 用 junction 避免管理员权限要求）：防御要求整支跳过。
+      await mkdir(externalDir, { recursive: true });
+      await writeFile(join(externalDir, "SKILL.md"), skillContent("linked-skill", "软链外部技能"), "utf8");
+      await symlink(externalDir, join(skillsRoot, "linked-skill"), process.platform === "win32" ? "junction" : "dir");
+
+      // 2b. 指向根内目录的链接没有越界，照常生效。
+      const innerDir = join(skillsRoot, "inner-real-skill");
+      await mkdir(innerDir, { recursive: true });
+      await writeFile(join(innerDir, "SKILL.md"), skillContent("inner-real-skill", "根内软链目标"), "utf8");
+      await symlink(innerDir, join(skillsRoot, "inner-linked"), process.platform === "win32" ? "junction" : "dir");
+
+      // 3. SKILL.md.disabled 禁用态
+      const disabledDir = join(skillsRoot, "paused-skill");
+      await mkdir(disabledDir, { recursive: true });
+      await writeFile(join(disabledDir, "SKILL.md.disabled"), skillContent("paused-skill", "已禁用技能"), "utf8");
+
+      // 4. 格式损坏的 SKILL.md
+      const brokenDir = join(skillsRoot, "broken-skill");
+      await mkdir(brokenDir, { recursive: true });
+      await writeFile(join(brokenDir, "SKILL.md"), "---\nname: 缺描述技能\n---\n\n正文。\n", "utf8");
+
+      const loaded = await loadProjectWritingSkills(bookRoot, []);
+      expect(loaded.projectSkillSlugs.sort()).toEqual(["inner-linked", "玄幻/打斗节奏"]);
+      expect(loaded.skills.map((skill) => skill.name).sort()).toEqual(["根内软链目标", "玄幻打斗节奏"]);
+      expect(loaded.diagnostics.disabledSlugs).toEqual(["paused-skill"]);
+      expect(loaded.diagnostics.invalidSkills).toEqual([
+        expect.objectContaining({
+          slug: "broken-skill",
+          relativePath: ".novelfork/skills/broken-skill/SKILL.md",
+          reason: expect.stringContaining("description"),
+        }),
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("物化复制跳过源目录里的符号链接，不把宿主机外部目录复制进书籍", async () => {
+    const root = await mkdtemp(join(tmpdir(), "novelfork-project-skills-copy-defense-"));
+    const home = join(root, "home");
+    const bookRoot = join(root, "book");
+    const sourceDir = join(home, ".novelfork", "skills", "copy-defense");
+    const hostSecretDir = join(root, "host-secret");
+    try {
+      await mkdir(join(sourceDir, "references"), { recursive: true });
+      await writeFile(join(sourceDir, "SKILL.md"), skillContent("copy-defense"), "utf8");
+      await writeFile(join(sourceDir, "references", "note.md"), "真实附件\n", "utf8");
+      // 源技能目录里混进一个指向宿主机外部目录的链接：复制时必须跳过，不能把外面内容物化进书。
+      await mkdir(hostSecretDir, { recursive: true });
+      await writeFile(join(hostSecretDir, "secret.md"), "宿主机私密内容\n", "utf8");
+      await symlink(hostSecretDir, join(sourceDir, "references", "linked-out"), process.platform === "win32" ? "junction" : "dir");
+
+      const skill = (await loadWritingSkills(home)).find((candidate) => candidate.slug === "copy-defense");
+      if (!skill) throw new Error("test skill was not loaded");
+      const enabled = await syncProjectWritingSkills(bookRoot, [skill], { addSkillIds: [skill.id] }, { home });
+      expect(enabled.createdSlugs).toEqual(["copy-defense"]);
+
+      const materialized = join(projectWritingSkillsDir(bookRoot), "copy-defense");
+      expect(await readFile(join(materialized, "references", "note.md"), "utf8")).toBe("真实附件\n");
+      expect(await exists(join(materialized, "references", "linked-out"))).toBe(false);
+      // 宿主机的真实内容仍在原地，没被移动或复制。
+      expect(await readFile(join(hostSecretDir, "secret.md"), "utf8")).toBe("宿主机私密内容\n");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("删除技能目录遇到符号链接时只解除链接本身，不递归删除链接指向的外部目录", async () => {
+    const root = await mkdtemp(join(tmpdir(), "novelfork-project-skills-rm-defense-"));
+    const bookRoot = join(root, "book");
+    const hostDir = join(root, "host-important");
+    try {
+      // 宿主机重要目录被软链进了项目技能目录（历史遗留或人为放置）。
+      await mkdir(hostDir, { recursive: true });
+      await writeFile(join(hostDir, "keep.md"), "绝不能被删\n", "utf8");
+      await mkdir(projectWritingSkillsDir(bookRoot), { recursive: true });
+      const linkPath = join(projectWritingSkillsDir(bookRoot), "linked-evil");
+      await symlink(hostDir, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+      const skill = {
+        id: "linked-evil", slug: "linked-evil", name: "链接技能", description: "删除防御测试",
+        kind: "workflow" as const, body: "正文。", source: "builtin" as const, mode: "manual" as const,
+      };
+      // 该 slug 在 canonical 里没有 SKILL.md，removeSkillIds 走不到；直接用 delete 入口等价路径——
+      // 先在链接目标里放 SKILL.md 让清理路径生效。
+      await writeFile(join(hostDir, "SKILL.md"), skillContent("linked-evil", "链接技能"), "utf8");
+      await syncProjectWritingSkills(bookRoot, [skill], { removeSkillIds: [skill.id] });
+
+      // 链接本身被移除，但宿主机目录与其内容原样还在。
+      expect(await exists(linkPath)).toBe(false);
+      expect(await readFile(join(hostDir, "keep.md"), "utf8")).toBe("绝不能被删\n");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

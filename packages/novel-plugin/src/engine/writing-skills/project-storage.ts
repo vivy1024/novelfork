@@ -1,4 +1,4 @@
-import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import {
@@ -6,10 +6,18 @@ import {
   getWritingSkillRawContentSync,
   getWritingSkillSourceDirSync,
   isSafeSkillAttachmentPath,
+  isSafeWritingSkillSlug,
   parseWritingSkill,
+  parseWritingSkillDetailed,
 } from "./loader.js";
+import { isPathInsideRoot } from "./path-security.js";
 import { retiredBuiltinProvenanceOf, retiredBuiltinSourceOf } from "./third-party-sources.js";
-import type { ParsedWritingSkill, WritingSkillProvenance } from "./types.js";
+import type {
+  ParsedWritingSkill,
+  WritingSkillDiscoveryDiagnostics,
+  WritingSkillParseDiagnostic,
+  WritingSkillProvenance,
+} from "./types.js";
 
 /** NovelFork 作品项目 Skill 的唯一 canonical 目录。Runtime 会自动扫描这里。 */
 export const PROJECT_WRITING_SKILLS_RELATIVE_DIR = join(".novelfork", "skills");
@@ -45,17 +53,26 @@ export interface LoadProjectWritingSkillsResult {
   readonly skills: readonly ParsedWritingSkill[];
   readonly projectSkillSlugs: readonly string[];
   readonly migratedSlugs: readonly string[];
+  readonly diagnostics: WritingSkillDiscoveryDiagnostics;
 }
 
+const MAX_PROJECT_SKILL_SCAN_DEPTH = 4;
+const SKIP_PROJECT_SCAN_DIRS = new Set(["node_modules", ".git"]);
+
 function isSafeSkillSlug(value: string): boolean {
-  return Boolean(value)
-    && value === value.trim()
-    && value !== "."
-    && value !== ".."
-    && !value.includes("\0")
-    && !value.includes("/")
-    && !value.includes("\\")
-    && !value.includes(":");
+  return isSafeWritingSkillSlug(value);
+}
+
+function isSafeSegment(name: string): boolean {
+  return Boolean(name)
+    && name === name.trim()
+    && name !== "."
+    && name !== ".."
+    && !name.startsWith(".")
+    && !name.includes("\0")
+    && !name.includes("/")
+    && !name.includes("\\")
+    && !name.includes(":");
 }
 
 export function projectWritingSkillsDir(bookRoot: string): string {
@@ -67,7 +84,7 @@ export function legacyProjectWritingSkillsDir(bookRoot: string): string {
 }
 
 export function projectWritingSkillDir(bookRoot: string, slug: string): string | null {
-  return isSafeSkillSlug(slug) ? join(projectWritingSkillsDir(bookRoot), slug) : null;
+  return isSafeSkillSlug(slug) ? join(projectWritingSkillsDir(bookRoot), ...slug.split("/")) : null;
 }
 
 export function projectWritingSkillFile(bookRoot: string, slug: string): string | null {
@@ -76,7 +93,7 @@ export function projectWritingSkillFile(bookRoot: string, slug: string): string 
 }
 
 function legacyProjectWritingSkillDir(bookRoot: string, slug: string): string | null {
-  return isSafeSkillSlug(slug) ? join(legacyProjectWritingSkillsDir(bookRoot), slug) : null;
+  return isSafeSkillSlug(slug) ? join(legacyProjectWritingSkillsDir(bookRoot), ...slug.split("/")) : null;
 }
 
 function legacyProjectWritingSkillFile(bookRoot: string, slug: string): string | null {
@@ -93,24 +110,125 @@ async function pathIsFile(path: string | null): Promise<boolean> {
   }
 }
 
-async function listSkillSlugs(root: string): Promise<Set<string>> {
-  const result = new Set<string>();
-  let entries;
+async function pathIsDirectory(path: string): Promise<boolean> {
   try {
-    entries = await readdir(root, { withFileTypes: true });
+    return (await stat(path)).isDirectory();
   } catch {
-    return result;
+    return false;
   }
-
-  await Promise.all(entries.map(async (entry) => {
-    if (!entry.isDirectory() || !isSafeSkillSlug(entry.name)) return;
-    if (await pathIsFile(join(root, entry.name, "SKILL.md"))) result.add(entry.name);
-  }));
-  return result;
 }
 
+async function resolveRealPath(path: string): Promise<string | null> {
+  try {
+    return await realpath(path);
+  } catch {
+    return null;
+  }
+}
+
+interface DiscoveredProjectSkills {
+  readonly enabledSlugs: Set<string>;
+  readonly disabledSlugs: Set<string>;
+}
+
+/**
+ * 递归扫描技能目录（支持嵌套分组与根内符号链接，自动防环，识别 SKILL.md.disabled）。
+ * 一旦目录内存在 SKILL.md 或 SKILL.md.disabled，即作为叶节点停止向 references/ 等附件子目录递归。
+ *
+ * 符号链接边界：realpath 之后落在扫描根之外的目标（junction/软链指向宿主机其他目录）
+ * 一律跳过——扫描根是本书 `.novelfork/skills`，跟随根外链接会把宿主机任意目录当技能扫描。
+ */
+async function discoverSkillSlugs(root: string): Promise<DiscoveredProjectSkills> {
+  const enabledSlugs = new Set<string>();
+  const disabledSlugs = new Set<string>();
+  const visited = new Set<string>();
+  const rootReal = await resolveRealPath(root);
+  if (rootReal) visited.add(rootReal);
+
+  const walk = async (currentDir: string, prefix: string, depth: number): Promise<void> => {
+    if (depth >= MAX_PROJECT_SKILL_SCAN_DEPTH) return;
+    let entries;
+    try {
+      entries = await readdir(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (SKIP_PROJECT_SCAN_DIRS.has(entry.name) || !isSafeSegment(entry.name)) continue;
+      const childDir = join(currentDir, entry.name);
+      if (!(await pathIsDirectory(childDir))) continue;
+      const realChild = await resolveRealPath(childDir);
+      if (realChild && visited.has(realChild)) continue;
+      // 根内普通子目录 realpath 一定仍在根内；越出根的都是符号链接/junction，整支跳过。
+      if (!realChild || !rootReal || !isPathInsideRoot(rootReal, realChild)) continue;
+      visited.add(realChild);
+
+      const slug = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (await pathIsFile(join(childDir, "SKILL.md"))) {
+        enabledSlugs.add(slug);
+        continue;
+      }
+      if (await pathIsFile(join(childDir, "SKILL.md.disabled"))) {
+        disabledSlugs.add(slug);
+        continue;
+      }
+      await walk(childDir, slug, depth + 1);
+    }
+  };
+
+  await walk(root, "", 0);
+  return { enabledSlugs, disabledSlugs };
+}
+
+async function listSkillSlugs(root: string): Promise<Set<string>> {
+  return (await discoverSkillSlugs(root)).enabledSlugs;
+}
+
+/**
+ * 递归安全复制：逐项 lstat，符号链接整支跳过（不解引用、不复制指向内容）。
+ * fs.cp 会跟随源目录里的符号链接；作者技能目录是宿主机可写区域，
+ * 其中的链接可指向任意路径——物化必须只复制真实文件与目录。
+ */
+async function copyDirectorySkippingSymlinks(sourceDir: string, targetDir: string): Promise<void> {
+  await mkdir(targetDir, { recursive: true });
+  let entries;
+  try {
+    entries = await readdir(sourceDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const sourcePath = join(sourceDir, entry.name);
+    const targetPath = join(targetDir, entry.name);
+    // withFileTypes 在多数文件系统上已带类型，但 Windows/网络盘上可能退化，用 lstat 复核。
+    const info = await lstat(sourcePath);
+    if (info.isSymbolicLink()) continue;
+    if (info.isDirectory()) {
+      await copyDirectorySkippingSymlinks(sourcePath, targetPath);
+      continue;
+    }
+    if (!info.isFile()) continue;
+    await mkdir(dirname(targetPath), { recursive: true });
+    await writeFile(targetPath, new Uint8Array(await readFile(sourcePath)));
+  }
+}
+
+/**
+ * 删除技能目录：目标本身是符号链接/junction 时只 unlink 链接本身，
+ * 绝不递归删除它指向的外部目录。
+ */
 async function removeSkillDir(path: string | null): Promise<void> {
   if (!path) return;
+  try {
+    const info = await lstat(path);
+    if (info.isSymbolicLink()) {
+      await unlink(path);
+      return;
+    }
+  } catch {
+    return;
+  }
   await rm(path, { recursive: true, force: true });
 }
 
@@ -125,11 +243,11 @@ async function moveLegacySkillToCanonical(bookRoot: string, slug: string): Promi
     return true;
   }
 
-  await mkdir(projectWritingSkillsDir(bookRoot), { recursive: true });
+  await mkdir(dirname(canonicalDir), { recursive: true });
   try {
     await rename(legacyDir, canonicalDir);
   } catch {
-    await cp(legacyDir, canonicalDir, { recursive: true, force: false });
+    await copyDirectorySkippingSymlinks(legacyDir, canonicalDir);
     await removeSkillDir(legacyDir);
   }
   return true;
@@ -247,21 +365,34 @@ export async function loadProjectWritingSkill(
   };
 }
 
-/** 扫描当前作品 `.novelfork/skills`，项目文件不要求先存在于 catalog。 */
+/** 扫描当前作品 `.novelfork/skills`，支持递归子目录与软链，项目文件不要求先存在于 catalog。 */
 export async function loadProjectWritingSkills(
   bookRoot: string,
   catalogSkills: readonly ParsedWritingSkill[] = [],
 ): Promise<LoadProjectWritingSkillsResult> {
   const migratedSlugs = await migrateLegacyProjectWritingSkills(bookRoot, catalogSkills);
-  const slugs = await listSkillSlugs(projectWritingSkillsDir(bookRoot));
+  const discovered = await discoverSkillSlugs(projectWritingSkillsDir(bookRoot));
   const skills: ParsedWritingSkill[] = [];
+  const invalidSkills: WritingSkillParseDiagnostic[] = [];
+  const validSlugs: string[] = [];
   const catalogBySlug = new Map(catalogSkills.map((skill) => [skill.slug, skill]));
 
-  for (const slug of slugs) {
-    const raw = await readFile(join(projectWritingSkillsDir(bookRoot), slug, "SKILL.md"), "utf8").catch(() => null);
-    if (!raw) continue;
-    const parsed = parseWritingSkill(raw, slug, "project");
-    if (!parsed) continue;
+  for (const slug of discovered.enabledSlugs) {
+    const filePath = projectWritingSkillFile(bookRoot, slug);
+    if (!filePath) continue;
+    const raw = await readFile(filePath, "utf8").catch(() => null);
+    if (raw === null) continue;
+    const parsedResult = parseWritingSkillDetailed(raw, slug, "project");
+    if (!parsedResult.ok) {
+      invalidSkills.push({
+        slug,
+        relativePath: `.novelfork/skills/${slug}/SKILL.md`,
+        reason: parsedResult.reason,
+      });
+      continue;
+    }
+    const parsed = parsedResult.skill;
+    validSlugs.push(slug);
     const catalog = catalogBySlug.get(slug);
     if (catalog) {
       skills.push({
@@ -284,8 +415,12 @@ export async function loadProjectWritingSkills(
 
   return {
     skills,
-    projectSkillSlugs: [...slugs],
+    projectSkillSlugs: validSlugs,
     migratedSlugs,
+    diagnostics: {
+      invalidSkills,
+      disabledSlugs: [...discovered.disabledSlugs],
+    },
   };
 }
 
@@ -313,8 +448,9 @@ async function materializeCatalogSkill(
   if (!canonicalDir || !canonicalFile) return;
   const sourceDir = getWritingSkillSourceDirSync(skill.slug, home);
   if (sourceDir) {
-    // 内置/作者 Skill 可能带 references、templates 等附件，必须完整递归物化。
-    await cp(sourceDir, canonicalDir, { recursive: true, force: true });
+    // 内置/作者 Skill 可能带 references、templates 等附件，必须完整递归物化；
+    // 源目录里的符号链接不解引用复制（可指向宿主机任意路径），整支跳过。
+    await copyDirectorySkippingSymlinks(sourceDir, canonicalDir);
     return;
   }
 

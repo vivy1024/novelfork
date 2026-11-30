@@ -103,6 +103,17 @@ export type WritingSkillComplianceCheck =
   | WritingSkillForbiddenTermsCheck
   | WritingSkillPatternCheck;
 
+export interface WritingSkillParseDiagnostic {
+  readonly slug: string;
+  readonly relativePath: string;
+  readonly reason: string;
+}
+
+export interface WritingSkillDiscoveryDiagnostics {
+  readonly invalidSkills: ReadonlyArray<WritingSkillParseDiagnostic>;
+  readonly disabledSlugs: ReadonlyArray<string>;
+}
+
 export interface ParsedWritingSkill {
   readonly id: string;
   readonly slug: string;
