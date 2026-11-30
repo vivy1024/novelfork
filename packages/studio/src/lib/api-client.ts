@@ -158,6 +158,27 @@ export async function fetchJson<T>(
   return await res.json() as T;
 }
 
+/**
+ * 带 Bearer 鉴权拉取受保护的二进制媒体资源并返回 Object URL。
+ * 供 `<img>` / `<video>` 使用，避免浏览器原生资源标签不带 Authorization 头而触发 401。
+ */
+export async function fetchAuthorizedMediaBlobUrl(
+  path: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const url = buildApiUrl(path);
+  if (!url) return null;
+  const headers = new Headers();
+  const token = getRuntimeToken();
+  if (token) {
+    headers.set("authorization", `Bearer ${token}`);
+  }
+  const res = await fetch(url, { headers, signal });
+  if (!res.ok) return null;
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
 /** react-query 缓存键：`["api", "/api/..."]`。前缀 ["api"] 可整树失效。 */
 export function apiQueryKey(url: string): readonly ["api", string] {
   return ["api", url] as const;

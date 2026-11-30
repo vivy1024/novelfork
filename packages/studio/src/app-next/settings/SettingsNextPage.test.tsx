@@ -55,14 +55,14 @@ describe("设置页：只有一层导航，Runtime 原页是唯一的设置界�
     expect(isEmbeddedPath("/routines")).toBe(false);
   });
 
-  it("把「小说」分组（向量模型）并入 Runtime 侧栏，而不是另起一排页签", async () => {
+  it("把「小说」分组（向量模型、多模态生图/视频）并入 Runtime 侧栏，而不是另起一排页签", async () => {
     renderPage();
     await screen.findByTestId("runtime-page-host-mock");
 
     expect(hostMocks.hostProps.at(-1)!.hostExtension).toBe(NOVELFORK_SETTINGS_EXTENSION);
     const groups = NOVELFORK_SETTINGS_EXTENSION.groups ?? [];
     expect(groups.map((group) => group.label)).toEqual(["小说"]);
-    expect(groups[0]!.pages.map((page) => page.label)).toEqual(["向量模型"]);
+    expect(groups[0]!.pages.map((page) => page.label)).toEqual(["向量模型", "多模态生图/视频"]);
   });
 
   it("原页内跳转同步进 Studio 地址，跳出范围的链接交给外壳", async () => {

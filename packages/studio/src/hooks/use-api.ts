@@ -1,10 +1,11 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ApiRequestError,
   apiQueryKey,
   buildApiUrl,
   deriveInvalidationPaths,
+  fetchAuthorizedMediaBlobUrl,
   fetchJson,
 } from "@/lib/api-client";
 import { queryClient } from "@/lib/query-client";
@@ -13,8 +14,47 @@ export {
   ApiRequestError,
   buildApiUrl,
   deriveInvalidationPaths,
+  fetchAuthorizedMediaBlobUrl,
   fetchJson,
 } from "@/lib/api-client";
+
+/**
+ * 为 `<img>` / `<video>` 加载受鉴权保护的 `/api/...` 媒体资源，自动带 Authorization 头并管理 Object URL 生命周期。
+ * 外部 URL（http/https/blob/data）直接透传。
+ */
+export function useAuthorizedMediaUrl(src: string | null | undefined): string | null {
+  const normalized = src?.trim() || null;
+  const isProtectedApi = Boolean(normalized && (normalized.startsWith("/api/") || normalized.startsWith("api/")));
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!normalized || !isProtectedApi) {
+      setBlobUrl(null);
+      return;
+    }
+    const controller = new AbortController();
+    let created: string | null = null;
+    void fetchAuthorizedMediaBlobUrl(normalized, controller.signal)
+      .then((url) => {
+        if (controller.signal.aborted) {
+          if (url) URL.revokeObjectURL(url);
+          return;
+        }
+        created = url;
+        setBlobUrl(url);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setBlobUrl(null);
+      });
+    return () => {
+      controller.abort();
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [normalized, isProtectedApi]);
+
+  if (!normalized) return null;
+  return isProtectedApi ? blobUrl : normalized;
+}
 
 /**
  * 失效指定 API 路径的缓存并触发重新拉取。

@@ -321,6 +321,43 @@ describe("T-04 global market writes are admin-only", () => {
 	});
 });
 
+describe("Slice 2A global media-providers writes are admin-only", () => {
+	const sampleProvider = {
+		id: "test_oai_img",
+		name: "OpenAI Test",
+		protocol: "openai-image",
+		enabled: true,
+		baseUrl: "https://api.openai.com/v1",
+		model: "gpt-image-1",
+		capabilities: ["text-to-image"],
+		apiKey: "sk-secret-media-key",
+	};
+
+	test("a non-admin gets 403 for PUT / DELETE / POST test on /api/media-providers/*", async () => {
+		await expectAdminDenied(await send(appFor(USER), "PUT", "/api/media-providers", sampleProvider));
+		await expectAdminDenied(await send(appFor(USER), "DELETE", "/api/media-providers/test_oai_img"));
+		await expectAdminDenied(await send(appFor(USER), "POST", "/api/media-providers/test_oai_img/test", {}));
+	});
+
+	test("an admin can write, keys are masked on GET, and non-admin can read masked list", async () => {
+		const saved = await send(appFor(ADMIN), "PUT", "/api/media-providers", sampleProvider);
+		expect(saved.status).toBe(200);
+		const body = (await saved.json()) as { provider: { apiKeyMasked: string; hasApiKey: boolean } };
+		expect(body.provider.hasApiKey).toBe(true);
+		expect(body.provider.apiKeyMasked.startsWith("********")).toBe(true);
+		expect(body.provider.apiKeyMasked).not.toContain("sk-secret");
+
+		const readRes = await send(appFor(USER), "GET", "/api/media-providers");
+		expect(readRes.status).toBe(200);
+		const readBody = (await readRes.json()) as { providers: Array<{ id: string; apiKeyMasked: string }> };
+		expect(readBody.providers.some((p) => p.id === "test_oai_img")).toBe(true);
+		expect(JSON.stringify(readBody)).not.toContain("sk-secret-media-key");
+
+		const deleted = await send(appFor(ADMIN), "DELETE", "/api/media-providers/test_oai_img");
+		expect(deleted.status).toBe(200);
+	});
+});
+
 describe("T-04 bundled narrator-team install is admin-only", () => {
 	class FakeManager {
 		installs = 0;

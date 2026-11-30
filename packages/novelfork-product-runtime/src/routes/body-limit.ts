@@ -38,6 +38,7 @@ export const PRODUCT_PATH_PREFIXES = [
 	"/api/writing-skills",
 	"/api/market",
 	"/api/embedding",
+	"/api/media-providers",
 	"/api/settings/zhuque",
 	"/api/works",
 	"/api/style",
@@ -49,6 +50,8 @@ const LONG_TEXT_PATHS: readonly RegExp[] = [
 	/^\/api\/books\/[^/]+\/style-distillations(?:\/|$)/u,
 	/^\/api\/books\/[^/]+\/style\/distill$/u,
 	/^\/api\/books\/[^/]+\/jingwei\/import$/u,
+	// 媒体资产人工上传（高清世界地图底图、立绘参考图或短视频）放宽至 64 MiB。
+	/^\/api\/books\/[^/]+\/media-assets$/u,
 	// 旧稿导入（T4.2）：只有建任务这一次上传原文（multipart），其余步骤都是小 JSON。
 	/^\/api\/books\/[^/]+\/manuscript-import\/jobs$/u,
 	/^\/api\/writing-skills\/import$/u,

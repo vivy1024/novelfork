@@ -23,6 +23,7 @@ export const access = unavailable("fs/promises.access");
 export const appendFile = unavailable("fs/promises.appendFile");
 export const copyFile = unavailable("fs/promises.copyFile");
 export const cp = unavailable("fs/promises.cp");
+export const lstat = unavailable("fs/promises.lstat");
 export const mkdir = unavailable("fs/promises.mkdir");
 export const open = unavailable("fs/promises.open");
 export const readdir = unavailable("fs/promises.readdir");

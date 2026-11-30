@@ -24,6 +24,7 @@ export const ADMIN_ONLY_WRITE_PATHS = [
 	"/api/compliance/*",
 	"/api/market/*",
 	"/api/embedding/*",
+	"/api/media-providers/*",
 	"/api/writing-skills/*",
 ] as const;
 
