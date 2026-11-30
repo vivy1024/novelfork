@@ -21,6 +21,7 @@ import {
   ClipboardList,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Search,
   X,
 } from "lucide-react";
@@ -35,6 +36,7 @@ import {
   type PendingReviewKind,
   type PendingReviewSummary,
   type PendingReviewTarget,
+  type RecentAppliedChange,
 } from "../../routes/pending-review-contract.js";
 
 export type { PendingReviewSummary };
@@ -308,6 +310,7 @@ export function PendingReviewPanel(props: PendingReviewPanelProps) {
   useEffect(() => { void load(); }, [load]);
 
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [undoBusyId, setUndoBusyId] = useState<string | null>(null);
   const reviewFn = props.reviewStorylineFn;
   const reviewStoryline = useCallback(async (storylineId: string, decision: "confirmed" | "rejected") => {
     if (reviewBusy) return;
@@ -323,6 +326,34 @@ export function PendingReviewPanel(props: PendingReviewPanelProps) {
       setReviewBusy(false);
     }
   }, [bookId, load, reviewBusy, reviewFn]);
+
+  const undoRecentChange = useCallback(async (change: RecentAppliedChange) => {
+    if (undoBusyId) return;
+    setUndoBusyId(change.id);
+    setError(null);
+    try {
+      if (change.kind === "fact" && change.factId) {
+        await fetchJson(
+          `/api/books/${encodeURIComponent(bookId)}/narrative-memory/facts/${encodeURIComponent(change.factId)}`,
+          { method: "DELETE" },
+        );
+      } else if (change.kind === "jingwei" && change.entryId && change.revisionId) {
+        await fetchJson(
+          `/api/books/${encodeURIComponent(bookId)}/jingwei/entries/${encodeURIComponent(change.entryId)}/revert`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ revisionId: change.revisionId }),
+          },
+        );
+      }
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "撤销改动失败");
+    } finally {
+      setUndoBusyId(null);
+    }
+  }, [bookId, load, undoBusyId]);
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -607,6 +638,50 @@ export function PendingReviewPanel(props: PendingReviewPanelProps) {
 
         {data && total > 0 && (
           <p className="px-0.5 text-2xs leading-relaxed text-muted-foreground">{data.explanation}</p>
+        )}
+
+        {data && Array.isArray(data.recentApplied) && data.recentApplied.length > 0 && (
+          <div className="rounded-md border border-border/60 bg-card/40" data-testid="recent-applied-section">
+            <div className="flex items-center justify-between gap-2 border-b border-border/40 px-2 py-1.5">
+              <span className="text-2xs font-semibold text-foreground/85">最近 AI 已生效改动</span>
+              <Badge variant="outline" className="h-4 px-1.5 text-2xs tabular-nums">
+                {data.recentApplied.length}
+              </Badge>
+            </div>
+            <ul className="space-y-1.5 p-2">
+              {data.recentApplied.map((change) => (
+                <li
+                  key={change.id}
+                  className="flex items-start justify-between gap-2 rounded-md border border-border/60 bg-background/80 p-2"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant="secondary" className="h-4 px-1.5 text-2xs font-normal">
+                        {change.kind === "fact" ? "已生效事实" : "经纬改动"}
+                      </Badge>
+                      {typeof change.chapterNumber === "number" && (
+                        <span className="text-2xs text-muted-foreground tabular-nums">第 {change.chapterNumber} 章</span>
+                      )}
+                      <span className="truncate font-medium text-foreground">{change.title}</span>
+                    </div>
+                    <p className="text-xs leading-snug text-muted-foreground">{change.detail}</p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={undoBusyId === change.id}
+                    aria-label={`撤销 ${change.title}`}
+                    className="mt-0.5 h-6 shrink-0 gap-1 px-2 text-2xs"
+                    onClick={() => void undoRecentChange(change)}
+                  >
+                    <RotateCcw className="size-3" strokeWidth={1.65} />
+                    {change.kind === "fact" ? "撤销" : "回滚"}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
       </div>
     </section>

@@ -856,6 +856,11 @@ export function StoryProgressBoard({
     });
   }, [state, currentChapter]);
 
+  const visibleLanes = useMemo(
+    () => (board ? board.lanes.filter((lane) => lane.kind !== "foreshadow") : []),
+    [board],
+  );
+
   if (state.status === "loading") {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground" data-testid="story-progress-loading">
@@ -886,19 +891,6 @@ export function StoryProgressBoard({
         <p className="rounded-md border border-warning/40 bg-warning/[0.06] px-2 py-1 text-xs text-warning" data-testid="story-progress-degraded">
           这些数据没读到：{state.data.degraded.join(" / ")}。下面只画读到的部分。
         </p>
-      ) : null}
-
-      {board.explanation ? (
-        <div className="rounded-md border border-info/30 bg-info/[0.05] p-2 text-xs space-y-1" data-testid="story-progress-explanation">
-          <div className="flex items-center justify-between font-medium text-info">
-            <span>{board.explanation.title}</span>
-            <span className="text-2xs text-muted-foreground font-normal">兼容提示</span>
-          </div>
-          <p className="text-xs text-muted-foreground">{board.explanation.what}</p>
-          <p className="text-xs text-muted-foreground">
-            <strong className="font-semibold text-foreground">建议：</strong>{board.explanation.action}
-          </p>
-        </div>
       ) : null}
 
       <TensionCurveStrip chapters={board.chapters} currentChapter={board.currentChapter} />
@@ -1033,7 +1025,7 @@ export function StoryProgressBoard({
               );
             })}
 
-            {board.lanes.map((lane) => (
+            {visibleLanes.map((lane) => (
               <LaneRow
                 key={lane.id}
                 lane={lane}
@@ -1061,7 +1053,7 @@ export function StoryProgressBoard({
       <div className="flex shrink-0 items-center gap-2 px-1 pb-1">
         <BookOpen className="size-3 text-muted-foreground" />
         <span className="text-2xs text-muted-foreground">
-          第 {board.currentChapter} 章 · {board.lanes.length} 条线
+          第 {board.currentChapter} 章 · {visibleLanes.length} 条剧情线
         </span>
         <Button size="xs" variant="ghost" className="ml-auto h-6 gap-1 px-1.5 text-2xs" onClick={reload}>
           <RefreshCw className="size-3" /> 刷新

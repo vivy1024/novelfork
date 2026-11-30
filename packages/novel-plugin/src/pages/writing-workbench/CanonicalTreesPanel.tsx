@@ -30,10 +30,10 @@ import {
 } from "../../engine/narrative-taxonomy/canonical-trees";
 import type { TreeEntryInput } from "../../engine/narrative-taxonomy/story-tree";
 import type { NarrativeStructurePayload } from "../../engine/narrative-taxonomy/narrative-structure";
-import { CausalCanvas } from "./causal-canvas/CausalCanvas";
 import { ChronicleEditorialTimeline } from "./ChronicleEditorialTimeline";
 import { RelationNetworkPanel } from "./relation-network/RelationNetworkPanel";
 import { TidyTreeCanvas } from "./TidyTreeCanvas";
+import { WorldMapStudio } from "./world-studio/WorldMapStudio";
 
 export interface CanonicalTreesPanelProps {
   readonly bookId: string;
@@ -42,7 +42,9 @@ export interface CanonicalTreesPanelProps {
   readonly onOpenEntity?: (name: string, entryId?: string) => void;
   readonly onOpenChapter?: (chapterNumber: number) => void;
   readonly onSendToNarrator?: (message: string) => Promise<void> | void;
-  readonly initialKind?: CanonicalTreeKind;
+  readonly initialKind?: CanonicalTreeKind | "world-map";
+  /** 打开世界地图页签后要自动聚焦的经纬条目 ID（来自设定页「在世界地图定位」）。 */
+  readonly focusMapEntryId?: string | null;
   /** 只展示指定的子视图集合（如理镜头传 worldview+relations，推镜头传 chapters+causal+chronicle+timeline）。 */
   readonly kinds?: readonly CanonicalTreeKind[];
   /** false 时只画这一张树，给发展历程 / 章节脉络 / 关系网当独立入口。 */
@@ -325,6 +327,7 @@ export function CanonicalTreesPanel({
   onOpenChapter,
   onSendToNarrator,
   initialKind = "worldview",
+  focusMapEntryId = null,
   kinds,
   showSwitcher = true,
 }: CanonicalTreesPanelProps) {
@@ -336,23 +339,34 @@ export function CanonicalTreesPanel({
     return CANONICAL_TREE_VIEWS.filter((view) => allowed.has(view.id));
   }, [kinds]);
 
-  const defaultKind = useMemo(() => {
+  const supportsWorldMap = availableViews.some((v) => v.id === "worldview") && availableViews.some((v) => v.id === "relations");
+  const showWorldMapTab = showSwitcher && supportsWorldMap;
+
+  const defaultKind = useMemo<CanonicalTreeKind | "world-map">(() => {
+    if (initialKind === "world-map" && supportsWorldMap) return "world-map";
     const normalizedInitial = initialKind === "timeline" || initialKind === "chapters" ? "chronicle" : initialKind;
-    if (normalizedInitial && availableViews.some((v) => v.id === normalizedInitial)) return normalizedInitial;
+    if (normalizedInitial && normalizedInitial !== "world-map" && availableViews.some((v) => v.id === normalizedInitial)) return normalizedInitial;
     if (initialKind === "timeline" && availableViews.some((v) => v.id === "timeline")) return "timeline";
     return availableViews[0]?.id ?? "worldview";
-  }, [initialKind, availableViews]);
+  }, [initialKind, availableViews, supportsWorldMap]);
 
-  const [kind, setKind] = useState<CanonicalTreeKind>(defaultKind);
+  const [kind, setKind] = useState<CanonicalTreeKind | "world-map">(defaultKind);
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [expandedByKind, setExpandedByKind] = useState<Partial<Record<CanonicalTreeKind, Set<string>>>>({});
   const [nonce, setNonce] = useState(0);
   const generationRef = useRef(0);
+  const worldMapView = kind === "world-map";
 
   useEffect(() => {
     setKind(defaultKind);
   }, [defaultKind]);
+
+  useEffect(() => {
+    if (focusMapEntryId && supportsWorldMap) {
+      setKind("world-map");
+    }
+  }, [focusMapEntryId, supportsWorldMap]);
 
   useEffect(() => {
     if (!bookId.trim()) {
@@ -450,12 +464,13 @@ export function CanonicalTreesPanel({
   }, [bookId, nonce]);
 
   const networkView = kind === "relations";
-  const forest: CanonicalForest | null = state.status === "ready" && !networkView ? state.trees[kind as CanonicalForestKind] : null;
+  const selfFetchingView = networkView || worldMapView;
+  const forest: CanonicalForest | null = state.status === "ready" && !selfFetchingView ? state.trees[kind as CanonicalForestKind] : null;
 
   const expanded = useMemo(() => {
-    if (!forest) return new Set<string>();
+    if (!forest || worldMapView) return new Set<string>();
     return expandedByKind[kind] ?? collectDefaultExpanded(forest.root);
-  }, [expandedByKind, forest, kind]);
+  }, [expandedByKind, forest, kind, worldMapView]);
 
   const matched = useMemo(
     () => (forest ? matchingIds(forest.root, query) : new Set<string>()),
@@ -486,16 +501,16 @@ export function CanonicalTreesPanel({
   }, [allExpandableIds, effectiveExpanded]);
 
   const toggleExpandAll = useCallback(() => {
-    if (!forest) return;
+    if (!forest || worldMapView) return;
     setExpandedByKind((current) => ({
       ...current,
       [kind]: allExpanded ? collectDefaultExpanded(forest.root) : collectExpandableNodeIds(forest.root),
     }));
-  }, [allExpanded, forest, kind]);
+  }, [allExpanded, forest, kind, worldMapView]);
 
   const focusAndExpandNode = useCallback(
     (target: CanonicalTreeNode) => {
-      if (!forest) return;
+      if (!forest || worldMapView) return;
       setSelectedId(target.id);
       setExpandedByKind((current) => {
         const baseline = current[kind] ?? collectDefaultExpanded(forest.root);
@@ -516,10 +531,11 @@ export function CanonicalTreesPanel({
         return { ...current, [kind]: next };
       });
     },
-    [forest, kind],
+    [forest, kind, worldMapView],
   );
 
   const toggle = useCallback((id: string) => {
+    if (worldMapView) return;
     setExpandedByKind((current) => {
       const baseline = forest
         ? (current[kind] ?? collectDefaultExpanded(forest.root))
@@ -529,7 +545,7 @@ export function CanonicalTreesPanel({
       else next.add(id);
       return { ...current, [kind]: next };
     });
-  }, [forest, kind]);
+  }, [forest, kind, worldMapView]);
 
   const select = useCallback((node: CanonicalTreeNode) => {
     setSelectedId(node.id);
@@ -537,16 +553,16 @@ export function CanonicalTreesPanel({
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
 
-  // 人物关系网自己取数，不等树数据。
-  if (state.status === "loading" && !networkView) {
+  // 人物关系网与世界地图自己取数，不等树数据。
+  if (state.status === "loading" && !selfFetchingView) {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground" data-testid="canonical-trees-loading">
-        <Loader2 className="size-4 animate-spin" /> 正在铺开正图…
+        <Loader2 className="size-4 animate-spin" /> 正在加载视图…
       </div>
     );
   }
 
-  if (state.status === "error" && !networkView) {
+  if (state.status === "error" && !selfFetchingView) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center" data-testid="canonical-trees-error">
         <AlertCircle className="size-6 text-destructive" />
@@ -558,38 +574,37 @@ export function CanonicalTreesPanel({
     );
   }
 
-  if (!forest && !networkView) return null;
+  if (!forest && !selfFetchingView) return null;
 
-  const editorialTimelineView = kind === "chronicle" || kind === "timeline";
-  const causalStructure = kind === "causal" && state.status === "ready" && state.structure ? state.structure : null;
-  // 发展历程（书卷编年史）、因果画布与人物关系网都不是 tidy-tree：不显示「N 项」与右上角树节点搜索框。
-  const treeView = !causalStructure && !networkView && !editorialTimelineView;
+  const editorialTimelineView = kind === "chronicle" || kind === "timeline" || kind === "causal";
+  const treeView = !selfFetchingView && !editorialTimelineView;
   const activeForestForEmpty = editorialTimelineView && state.status === "ready"
     ? state.trees.timeline
     : forest;
   const emptyPrompt = (treeView || editorialTimelineView) && activeForestForEmpty?.emptyReason
-    ? `正图「${editorialTimelineView ? "发展历程" : activeForestForEmpty.root.label}」还是空的。${activeForestForEmpty.emptyReason}请基于已有正文补齐对应经纬条目，并保持 needs-review 待我确认。`
+    ? `「${editorialTimelineView ? "编年史时间线" : activeForestForEmpty.root.label}」目前为空。${activeForestForEmpty.emptyReason}请基于已有正文补齐对应设定条目，并保持待确认状态。`
     : undefined;
+
+  const showHeaderBar = showSwitcher || treeView;
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-1.5" data-testid="canonical-trees-panel">
-      {state.status === "ready" && state.degraded && !networkView ? (
+      {state.status === "ready" && state.degraded && !selfFetchingView ? (
         <p className="rounded-md border border-warning/40 bg-warning/[0.06] px-2 py-1 text-xs text-warning" data-testid="canonical-trees-degraded">
-          部分数据没读到（动态记忆或条目）：发展历程、章节脉络可能缺事件；结构部分照常可用。
+          部分动态数据未读到，时间线可能缺少近期事件；基础结构仍可正常查看。
         </p>
       ) : null}
 
+      {showHeaderBar ? (
       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
         <FolderTree className="size-3.5 text-primary" strokeWidth={1.65} />
         <span className="text-xs font-semibold">
           {showSwitcher && availableViews.length > 1
-            ? kinds?.length === 2 && kinds.includes("worldview") && kinds.includes("relations")
-              ? "设定图谱"
-              : "正图"
-            : (availableViews.find((view) => view.id === kind)?.label ?? "正图")}
+            ? "设定图谱"
+            : (availableViews.find((view) => view.id === kind)?.label ?? "设定图谱")}
         </span>
         {showSwitcher && availableViews.length > 1 ? (
-        <nav className="flex items-center gap-0.5 rounded-md bg-muted/60 p-0.5" role="tablist" aria-label="正图切换">
+        <nav className="flex items-center gap-0.5 rounded-md bg-muted/60 p-0.5" role="tablist" aria-label="图谱视图切换">
           {availableViews.map((view) => {
             const active = kind === view.id;
             return (
@@ -614,6 +629,26 @@ export function CanonicalTreesPanel({
               </button>
             );
           })}
+          {showWorldMapTab ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={worldMapView}
+              title="地理舆图、阵营关系、测距寻路与空间一致性检查"
+              data-testid="canonical-tree-tab-world-map"
+              onClick={() => {
+                setKind("world-map");
+                setSelectedId(null);
+                setQuery("");
+              }}
+              className={
+                "shrink-0 whitespace-nowrap rounded px-2 py-1 text-2xs transition-colors "
+                + (worldMapView ? "bg-background font-medium shadow-sm" : "text-muted-foreground hover:text-foreground")
+              }
+            >
+              世界地图与阵营
+            </button>
+          ) : null}
         </nav>
         ) : null}
         {treeView && forest ? <span className="text-2xs text-muted-foreground">{forest.root.count} 项</span> : null}
@@ -629,7 +664,7 @@ export function CanonicalTreesPanel({
             {allExpanded ? "收起分类" : "展开全部条目"}
           </Button>
         ) : null}
-        {networkView || editorialTimelineView ? null : (
+        {selfFetchingView || editorialTimelineView ? null : (
         <div className="ml-auto flex items-center gap-1">
           <div className="relative">
             <Search className="pointer-events-none absolute left-1.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
@@ -637,7 +672,7 @@ export function CanonicalTreesPanel({
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="搜索节点"
-              aria-label="搜索正图"
+              aria-label="搜索节点"
               className="h-6 w-32 pl-6 text-xs"
             />
           </div>
@@ -649,12 +684,20 @@ export function CanonicalTreesPanel({
         </div>
         )}
       </div>
+      ) : null}
 
       {query && treeView && matched.size === 0 ? (
         <p className="px-1 text-xs text-muted-foreground">没有匹配「{query}」的节点。</p>
       ) : null}
 
-      {networkView ? (
+      {worldMapView ? (
+        <WorldMapStudio
+          bookId={bookId}
+          className="min-h-0 flex-1"
+          {...(focusMapEntryId ? { focusEntryId: focusMapEntryId } : {})}
+          {...(onOpenEntry ? { onOpenEntry } : {})}
+        />
+      ) : networkView ? (
         <RelationNetworkPanel
           bookId={bookId}
           className="flex min-h-0 flex-1 flex-col gap-1.5"
@@ -670,14 +713,6 @@ export function CanonicalTreesPanel({
           {...(onOpenChapter ? { onOpenChapter } : {})}
           {...(onOpenEntry ? { onOpenEntry } : {})}
           className="min-h-0 flex-1"
-        />
-      ) : causalStructure ? (
-        <CausalCanvas
-          bookId={bookId}
-          structure={causalStructure}
-          query={query}
-          {...(onOpenChapter ? { onOpenChapter } : {})}
-          className="flex min-h-0 flex-1 gap-2"
         />
       ) : forest ? (
       <div className="flex min-h-0 flex-1 gap-2">

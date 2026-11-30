@@ -27,9 +27,6 @@ const DRAWING_FILES = [
   "packages/novel-plugin/src/pages/writing-workbench/StoryProgressBoard.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/TensionCurveStrip.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/TidyTreeCanvas.tsx",
-  "packages/novel-plugin/src/pages/writing-workbench/causal-canvas/causal-canvas-layout.ts",
-  "packages/novel-plugin/src/pages/writing-workbench/causal-canvas/CausalCanvas.tsx",
-  "packages/novel-plugin/src/pages/writing-workbench/causal-canvas/CausalCanvasNodes.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/WorkflowCanvas.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/WorkflowCanvasNodes.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/workflow-canvas-model.ts",
@@ -95,6 +92,10 @@ function drawingFiles(): string[] {
   for (const root of SCAN_ROOTS) {
     for (const file of walk(path.join(workspaceRoot, root))) {
       if (!file.endsWith(".tsx") && !file.endsWith(".ts")) continue;
+      // 世界地图制图渲染层（羊皮纸/水墨/现代舆图调色板、SVG <mask> 黑白战争迷雾、手绘颜料盘）
+      // 属于物理地图渲染资产而非应用 UI 主题，显式豁免 UI 主题色令牌检查。
+      const rel = path.relative(workspaceRoot, file).replaceAll("\\", "/");
+      if (rel.startsWith("packages/novel-plugin/src/pages/writing-workbench/world-studio/")) continue;
       const source = fs.readFileSync(file, "utf8");
       if (DRAWING_MARKERS.some((marker) => marker.test(source))) files.add(file);
     }

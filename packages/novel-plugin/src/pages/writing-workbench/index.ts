@@ -2,8 +2,6 @@ export * from "./ChapterActionsBar";
 export * from "./ResourceHistoryPanel";
 export * from "./JingweiEntryEditor";
 export * from "./CharacterCardPage";
-export * from "./WorldCardPage";
-export * from "./GovernanceCockpitPanel";
 export * from "./NewBookGuide";
 export { buildOnboardingRequestMessage } from "./onboarding-request";
 export type { OnboardingRecommendedSkill, OnboardingRequestPayload } from "./onboarding-request";
@@ -14,8 +12,6 @@ export * from "./WorkbenchCanvas";
 export * from "./WorkbenchResourceTree";
 export * from "./resource-viewers";
 export * from "./useWorkbenchResources";
-export * from "./RuntimeStatePanel";
-export * from "./CoreShiftPanel";
 export * from "./CreativeCompassPanel";
 export * from "./StoryTreeView";
 export * from "./CanonicalTreesPanel";
@@ -33,4 +29,6 @@ export {
 } from "./writing-progress-event";
 export * from "./WorkflowTimelinePanel";
 export * from "./ChapterToolbar";
+export { UnifiedLoreDetailPage, type UnifiedLoreDetailPageProps } from "./world-studio/UnifiedLoreDetailPage";
+export { WorldMapStudio, type WorldMapStudioProps } from "./world-studio/WorldMapStudio";
 

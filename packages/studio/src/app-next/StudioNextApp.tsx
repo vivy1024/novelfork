@@ -554,9 +554,10 @@ function RouteMountPoint({
           </Suspense>
         </LazyErrorBoundary>
       );
+    case "home":
     case "books":
       return (
-        <LazyErrorBoundary fallbackLabel="作品管理">
+        <LazyErrorBoundary fallbackLabel="作品书架">
           <Suspense fallback={<LazyFallback />}>
             <BookManagementPageLazy
               books={books}
@@ -700,25 +701,11 @@ function RouteMountPoint({
           </Suspense>
         </LazyErrorBoundary>
       );
-    case "home":
-      return (
-        <HomeRouteLive
-          books={books}
-          sessions={sessions}
-          providerSummary={providerSummary}
-          providerStatus={providerStatus}
-          loading={loading}
-          error={error}
-          onNavigate={onNavigate}
-          runtimeProductMode
-          onCreateRuntimeBook={onCreateRuntimeBook}
-        />
-      );
     default:
       return (
         <ShellPlaceholder
-          title="Agent Shell"
-          description="选择左侧叙事线、叙述者或全局入口开始。"
+          title="NovelFork 书房"
+          description="请从左侧选择一部作品或工具开始创作。"
         />
       );
   }

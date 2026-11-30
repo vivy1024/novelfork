@@ -56,15 +56,15 @@ describe("套路页：只剩 Runtime 原页一层", () => {
     expect(isEmbeddedPath("/settings")).toBe(false);
   });
 
-  it("不再有「本书设置」页签：按书设置只有写作台一个入口", async () => {
+  it("不再有「本书设置」或重复的「工作流」页签：套路页只保留 Runtime 原页", async () => {
     renderPage();
     await screen.findByTestId("runtime-page-host-mock");
 
     expect(screen.queryByRole("tablist", { name: "套路页签" })).toBeNull();
     expect(screen.queryByText("本书设置")).toBeNull();
-    // 页面不再挂自我介绍横幅，只保留读屏用的标题。
+    expect(screen.queryByRole("button", { name: "工作流" })).toBeNull();
     expect(screen.queryByText(/写作台 › 本书设置/)).toBeNull();
-    expect(screen.getByRole("heading", { level: 1, name: "套路" })).not.toBeNull();
+    expect(screen.getByRole("heading", { level: 1, name: "通用套路" })).not.toBeNull();
   });
 
   it("Runtime 原页内跳转同步进 Studio 地址，跳出范围的链接交给外壳", async () => {
@@ -98,23 +98,10 @@ describe("套路页：只剩 Runtime 原页一层", () => {
   });
 });
 
-describe("套路页：工作流分区", () => {
-  it("顶部可切到「工作流」，路由带 panel", async () => {
-    const onNavigate = vi.fn();
-    renderPage({ onNavigate });
-    await screen.findByTestId("runtime-page-host-mock");
-    fireEvent.click(screen.getByRole("button", { name: "工作流" }));
-    expect(onNavigate).toHaveBeenCalledWith({ kind: "routines", panel: "workflows" });
-  });
-
-  it("panel=workflows 时不挂 Runtime 原页，改挂工作流页；可切回通用套路", async () => {
-    const onNavigate = vi.fn();
-    renderPage({ route: { kind: "routines", panel: "workflows" }, onNavigate, books: [{ id: "b1", title: "书一" }], selectedBookId: "b1" });
-    expect(await screen.findByTestId("workflows-page-mock")).toBeTruthy();
-    expect(screen.queryByTestId("runtime-page-host-mock")).toBeNull();
-    expect(screen.getByRole("button", { name: "工作流" }).getAttribute("aria-current")).toBe("page");
-    fireEvent.click(screen.getByRole("button", { name: "通用套路" }));
-    expect(onNavigate).toHaveBeenCalledWith({ kind: "routines", path: "/routines" });
+describe("套路页：历史 panel=workflows 路由平滑回退到 Runtime 原页", () => {
+  it("旧路由 panel=workflows 不再白屏，直接渲染 Runtime 套路原页", async () => {
+    renderPage({ route: { kind: "routines", panel: "workflows" }, books: [{ id: "b1", title: "书一" }], selectedBookId: "b1" });
+    expect((await screen.findByTestId("runtime-page-host-mock")).getAttribute("data-path")).toBe("/routines");
   });
 });
 

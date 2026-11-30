@@ -69,8 +69,6 @@ const TOOL_ICONS_BY_NAME: Record<ToolIconName, LucideIcon> = {
   activity: Activity,
   "sliders-horizontal": SlidersHorizontal,
   "file-check-2": FileCheck2,
-  stethoscope: Stethoscope,
-  layers: Layers,
   history: History,
 };
 
@@ -79,8 +77,6 @@ const TOOL_ICONS_BY_PANEL: Partial<Record<ToolPanelId, LucideIcon>> = {
   tension: Activity,
   quality: SlidersHorizontal,
   compliance: FileCheck2,
-  governance: Stethoscope,
-  runtime: Layers,
   "collaboration-version": History,
 };
 

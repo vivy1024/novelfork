@@ -111,7 +111,7 @@ export function useWorkbenchResources(nodes: readonly ContractResourceNode[]) {
 // Tool section — 工具分区节点（供资源树使用）
 // ---------------------------------------------------------------------------
 
-export type ToolPanelId = "quality" | "arcs" | "compliance" | "runtime" | "coreshift" | "collaboration-version" | "governance" | "tension";
+export type ToolPanelId = "quality" | "arcs" | "compliance" | "collaboration-version" | "tension";
 
 /**
  * 分析工具的语义图标名（界面规范只用单色细线 lucide 图标、不用 emoji 或统一小扳手）。
@@ -122,8 +122,6 @@ export type ToolIconName =
   | "activity"
   | "sliders-horizontal"
   | "file-check-2"
-  | "stethoscope"
-  | "layers"
   | "history";
 
 export interface ToolNodeDef {
@@ -141,34 +139,19 @@ interface ToolGroupDef {
 
 const TOOL_GROUPS: ToolGroupDef[] = [
   {
-    id: "tool-group:pre-writing",
-    title: "写前筹备",
-    tools: [
-      { id: "tool:arcs", title: "角色弧线", toolPanel: "arcs", icon: "waypoints" },
-      { id: "tool:tension", title: "张力曲线", toolPanel: "tension", icon: "activity" },
-    ],
-  },
-  {
     id: "tool-group:in-writing",
-    title: "写中质检",
+    title: "质量与节奏",
     tools: [
-      { id: "tool:quality", title: "质量中心", toolPanel: "quality", icon: "sliders-horizontal" },
+      { id: "tool:quality", title: "全书体检", toolPanel: "quality", icon: "sliders-horizontal" },
+      { id: "tool:tension", title: "节奏张力", toolPanel: "tension", icon: "activity" },
     ],
   },
   {
     id: "tool-group:pre-publish",
-    title: "发布前风控",
+    title: "发布自检与版本",
     tools: [
-      { id: "tool:compliance", title: "投稿风险自检", toolPanel: "compliance", icon: "file-check-2" },
-      { id: "tool:governance", title: "全书体检", toolPanel: "governance", icon: "stethoscope" },
-    ],
-  },
-  {
-    id: "tool-group:runtime",
-    title: "运行与协同",
-    tools: [
-      { id: "tool:runtime", title: "故事状态总览", toolPanel: "runtime", icon: "layers" },
-      { id: "tool:collaboration-version", title: "协作与版本", toolPanel: "collaboration-version", icon: "history" },
+      { id: "tool:compliance", title: "投稿自检", toolPanel: "compliance", icon: "file-check-2" },
+      { id: "tool:collaboration-version", title: "历史与备份", toolPanel: "collaboration-version", icon: "history" },
     ],
   },
 ];
@@ -304,7 +287,10 @@ export function createWorkflowNode(bookId: string): WorkbenchResourceNode {
  * 章节 / 因果 / 脉络 / 发展历程。两处共用 CanonicalTreesPanel，靠 kinds 分家，
  * 互相看不到对方的树，不构成重复入口。
  */
-export function createLoreTreesNode(bookId: string): WorkbenchResourceNode {
+export function createLoreTreesNode(
+  bookId: string,
+  options?: { readonly initialKind?: "worldview" | "relations" | "world-map"; readonly focusMapEntryId?: string },
+): WorkbenchResourceNode {
   return {
     id: `lore-trees:${bookId}`,
     kind: "group",
@@ -320,6 +306,8 @@ export function createLoreTreesNode(bookId: string): WorkbenchResourceNode {
     metadata: {
       isLoreTrees: true,
       bookId,
+      ...(options?.initialKind ? { initialKind: options.initialKind } : {}),
+      ...(options?.focusMapEntryId ? { focusMapEntryId: options.focusMapEntryId } : {}),
     },
   };
 }

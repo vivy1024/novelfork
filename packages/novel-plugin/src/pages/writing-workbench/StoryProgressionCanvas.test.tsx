@@ -1,24 +1,17 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("./StoryProgressBoard", () => ({
-  StoryProgressBoard: ({
+vi.mock("./ForeshadowCenterPanel", () => ({
+  ForeshadowCenterPanel: ({
     bookId,
     currentChapter,
-    hideNextChapterCard,
     onOpenChapter,
   }: {
     bookId: string;
     currentChapter?: number;
-    hideNextChapterCard?: boolean;
     onOpenChapter?: (chapterNumber: number) => void;
   }) => (
-    <div
-      data-testid="mock-progress-board"
-      data-book={bookId}
-      data-chapter={currentChapter ?? ""}
-      data-hide-next={hideNextChapterCard ? "true" : "false"}
-    >
+    <div data-testid="mock-foreshadow-center" data-book={bookId} data-chapter={currentChapter ?? ""}>
       <button type="button" onClick={() => onOpenChapter?.(30)}>打开第 30 章</button>
     </div>
   ),
@@ -37,8 +30,8 @@ vi.mock("./OutlineOverviewPanel", () => ({
     onOpenStoryTree?: () => void;
   }) => (
     <div data-testid="mock-outline-overview" data-book={bookId} data-chapter={String(currentChapter ?? "")}>
-      <button type="button" onClick={() => onOpenBoardProgress?.()}>看推进网格</button>
-      <button type="button" onClick={() => onOpenStoryTree?.()}>看故事树</button>
+      <button type="button" onClick={() => onOpenBoardProgress?.()}>看伏笔中心</button>
+      <button type="button" onClick={() => onOpenStoryTree?.()}>看编年史</button>
     </div>
   ),
 }));
@@ -58,24 +51,18 @@ vi.mock("./CanonicalTreesPanel", () => ({
     onOpenEntry?: (entryId: string, label: string) => void;
   }) => (
     <div
-      data-testid={
-        initialKind === "chronicle" ? "mock-chronicle"
-          : initialKind === "causal" || initialKind === "relations" ? "mock-network"
-            : initialKind === "timeline" ? "mock-timeline"
-              : "mock-story-tree"
-      }
+      data-testid="mock-chronicle"
       data-book={bookId}
-      data-kind={initialKind ?? "worldview"}
+      data-kind={initialKind ?? "chronicle"}
       data-kinds={kinds?.join(",") ?? ""}
       data-switcher={showSwitcher === false ? "off" : "on"}
     >
       <button type="button" onClick={() => onOpenEntry?.("entry-9", "薛行之")}>打开条目</button>
-      <button type="button" onClick={() => onOpenEntry?.("entry-1", "薛行之")}>打开实体</button>
     </div>
   ),
 }));
 
-import { StoryProgressionCanvas, normalizeStoryProgressionView } from "./StoryProgressionCanvas";
+import { StoryProgressionCanvas, normalizeStoryProgressionView, resolveInitialTreeKind } from "./StoryProgressionCanvas";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -85,158 +72,65 @@ afterEach(() => {
   cleanup();
 });
 
-describe("StoryProgressionCanvas 故事画布外壳", () => {
-  it("默认打开「大纲总览」，已移除与写作台重复的「下一章」页签", async () => {
+describe("StoryProgressionCanvas 大纲与脉络三视图", () => {
+  it("默认打开「大纲总览」，提供大纲总览 / 伏笔中心 / 编年史时间线三个平级页签", async () => {
     render(<StoryProgressionCanvas bookId="book-1" currentChapter={29} />);
 
     expect(screen.getByTestId("story-progression-canvas")).toBeTruthy();
-    expect(screen.getByText("故事画布")).toBeTruthy();
+    expect(screen.getByText("大纲与脉络")).toBeTruthy();
     expect(screen.getByTestId("story-progression-chapter-badge").textContent).toContain("第 29 章");
 
     await waitFor(() => expect(screen.getByTestId("mock-outline-overview")).toBeTruthy());
-    expect(screen.getByRole("tab", { name: /大纲总览/ }).getAttribute("aria-selected")).toBe("true");
-
-    expect(screen.queryByRole("tab", { name: /下一章/ })).toBeNull();
-    expect(screen.queryByRole("tab", { name: /故事地图/ })).toBeNull();
-    expect(screen.queryByRole("tab", { name: /双螺旋/ })).toBeNull();
-
-    expect(screen.getByRole("tab", { name: /推进网格/ })).toBeTruthy();
-    expect(screen.getByRole("tab", { name: /故事树/ })).toBeTruthy();
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent?.trim())).toEqual([
+      "大纲总览",
+      "伏笔中心",
+      "编年史时间线",
+    ]);
   });
 
-  it("可切到推进网格并透传章节号且隐藏重复的下一章焦点卡", async () => {
-    render(<StoryProgressionCanvas bookId="book-1" currentChapter={29} />);
-    fireEvent.click(screen.getByRole("tab", { name: /推进网格/ }));
-    await waitFor(() => expect(screen.getByTestId("mock-progress-board")).toBeTruthy());
-    expect(screen.getByTestId("mock-progress-board").getAttribute("data-chapter")).toBe("29");
-    expect(screen.getByTestId("mock-progress-board").getAttribute("data-hide-next")).toBe("true");
-  });
-
-  it("画布只提供大纲总览 / 推进网格 / 故事树；旧的 next/workflow 取值平滑落到大纲总览不白屏", async () => {
-    render(<StoryProgressionCanvas bookId="book-1" currentChapter={12} initialView="next" />);
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent?.trim())).toEqual(["大纲总览", "推进网格", "故事树"]);
-    expect(screen.queryByRole("tab", { name: /执行/ })).toBeNull();
-    expect(screen.queryByRole("tab", { name: /下一章/ })).toBeNull();
-    await waitFor(() => expect(screen.getByTestId("mock-outline-overview")).toBeTruthy());
-    expect(screen.getByRole("tab", { name: /大纲总览/ }).getAttribute("aria-selected")).toBe("true");
-    expect(normalizeStoryProgressionView("workflow")).toBe("overview");
-    expect(normalizeStoryProgressionView("next")).toBe("overview");
-  });
-
-  it("故事树只保留发展历程与因果脉络", async () => {
-    render(<StoryProgressionCanvas bookId="book-1" initialView="tree" />);
-    await waitFor(() => expect(screen.getByTestId("mock-chronicle")).toBeTruthy());
-    const kinds = screen.getByTestId("mock-chronicle").getAttribute("data-kinds") ?? "";
-    expect(kinds.split(",")).toEqual(["chronicle", "causal"]);
-    expect(kinds).not.toContain("chapters");
-    expect(screen.getByTestId("mock-chronicle").getAttribute("data-kind")).toBe("chronicle");
-  });
-
-  it("故事树里打开条目转成实体详情回调", async () => {
-    const onOpenEntityDetail = vi.fn();
-    render(<StoryProgressionCanvas bookId="book-1" initialView="tree" onOpenEntityDetail={onOpenEntityDetail} />);
-    fireEvent.click(await waitFor(() => screen.getByRole("button", { name: "打开条目" })));
-    expect(onOpenEntityDetail).toHaveBeenCalledWith("薛行之", "entry-9");
-  });
-
-  it("全景模式接管整屏并可退出", async () => {
-    render(<StoryProgressionCanvas bookId="book-1" currentChapter={29} />);
-
-    const canvas = screen.getByTestId("story-progression-canvas");
-    expect(canvas.getAttribute("data-fullscreen")).toBe("false");
-
-    fireEvent.click(screen.getByTestId("story-progression-fullscreen"));
-    expect(screen.getByTestId("story-progression-canvas").getAttribute("data-fullscreen")).toBe("true");
-    expect(screen.getByText("退出全景")).toBeTruthy();
-
-    fireEvent.keyDown(window, { key: "Escape" });
-    await waitFor(() => {
-      expect(screen.getByTestId("story-progression-canvas").getAttribute("data-fullscreen")).toBe("false");
-    });
-
-    fireEvent.click(screen.getByTestId("story-progression-fullscreen"));
-    fireEvent.click(screen.getByText("退出全景"));
-    await waitFor(() => {
-      expect(screen.getByTestId("story-progression-canvas").getAttribute("data-fullscreen")).toBe("false");
-    });
-  });
-
-  it("大纲总览内的视图切换入口可切到推进网格与故事树", async () => {
-    render(<StoryProgressionCanvas bookId="book-1" />);
-    await waitFor(() => expect(screen.getByTestId("mock-outline-overview")).toBeTruthy());
-
-    fireEvent.click(screen.getByRole("button", { name: "看推进网格" }));
-    await waitFor(() => {
-      expect(screen.getByTestId("mock-progress-board")).toBeTruthy();
-      expect(screen.getByRole("tab", { name: /推进网格/ }).getAttribute("aria-selected")).toBe("true");
-    });
-
-    fireEvent.click(screen.getByRole("tab", { name: /大纲总览/ }));
-    await waitFor(() => screen.getByTestId("mock-outline-overview"));
-    fireEvent.click(screen.getByRole("button", { name: "看故事树" }));
-    await waitFor(() => {
-      expect(screen.getByTestId("mock-chronicle")).toBeTruthy();
-      expect(screen.getByRole("tab", { name: /故事树/ }).getAttribute("aria-selected")).toBe("true");
-    });
-  });
-
-  it("旧 initialView 别名正确映射到故事树的对应子树", async () => {
-    const { rerender } = render(<StoryProgressionCanvas bookId="book-1" initialView="map" />);
-    await waitFor(() => expect(screen.getByTestId("mock-network")).toBeTruthy());
-    expect(screen.getByTestId("mock-network").getAttribute("data-kind")).toBe("causal");
-
-    rerender(<StoryProgressionCanvas bookId="book-1" initialView="evolution" />);
-    await waitFor(() => expect(screen.getByTestId("mock-chronicle")).toBeTruthy());
-    expect(screen.getByTestId("mock-chronicle").getAttribute("data-kind")).toBe("chronicle");
-
-    rerender(<StoryProgressionCanvas bookId="book-1" initialView="chronicle" />);
-    await waitFor(() => expect(screen.getByTestId("mock-chronicle")).toBeTruthy());
-    expect(screen.getByTestId("mock-chronicle").getAttribute("data-kind")).toBe("chronicle");
-
-    rerender(<StoryProgressionCanvas bookId="book-1" initialView="outline" />);
-    await waitFor(() => expect(screen.getByTestId("mock-chronicle")).toBeTruthy());
-    expect(screen.getByTestId("mock-chronicle").getAttribute("data-kind")).toBe("chronicle");
-  });
-
-  it("章节跳转回调透传给推进网格", async () => {
+  it("可切换到独立伏笔中心并透传章节号与跳转回调", async () => {
     const onOpenChapter = vi.fn();
-    render(<StoryProgressionCanvas bookId="book-1" onOpenChapter={onOpenChapter} />);
-    fireEvent.click(screen.getByRole("tab", { name: /推进网格/ }));
-    fireEvent.click(await waitFor(() => screen.getByRole("button", { name: "打开第 30 章" })));
+    render(<StoryProgressionCanvas bookId="book-1" currentChapter={29} onOpenChapter={onOpenChapter} />);
+    fireEvent.click(screen.getByRole("tab", { name: /伏笔中心/ }));
+    await waitFor(() => expect(screen.getByTestId("mock-foreshadow-center")).toBeTruthy());
+    expect(screen.getByTestId("mock-foreshadow-center").getAttribute("data-chapter")).toBe("29");
+    fireEvent.click(screen.getByRole("button", { name: "打开第 30 章" }));
     expect(onOpenChapter).toHaveBeenCalledWith(30);
   });
 
-  it("实体详情回调在故事树内可透传", async () => {
+  it("编年史时间线只渲染统一 chronicle 视图，不再嵌套重复正图切换器与因果画布", async () => {
     const onOpenEntityDetail = vi.fn();
-    render(<StoryProgressionCanvas bookId="book-1" initialView="network" onOpenEntityDetail={onOpenEntityDetail} />);
-
-    fireEvent.click(await waitFor(() => screen.getByRole("button", { name: "打开实体" })));
-    expect(onOpenEntityDetail).toHaveBeenCalledWith("薛行之", "entry-1");
+    render(<StoryProgressionCanvas bookId="book-1" initialView="timeline" onOpenEntityDetail={onOpenEntityDetail} />);
+    await waitFor(() => expect(screen.getByTestId("mock-chronicle")).toBeTruthy());
+    expect(screen.getByTestId("mock-chronicle").getAttribute("data-kinds")).toBe("chronicle");
+    expect(screen.getByTestId("mock-chronicle").getAttribute("data-switcher")).toBe("off");
+    fireEvent.click(screen.getByRole("button", { name: "打开条目" }));
+    expect(onOpenEntityDetail).toHaveBeenCalledWith("薛行之", "entry-9");
   });
 
-  it("未绑定书籍时展示明确 fallback", () => {
+  it("全屏模式接管整屏并可通过 Esc 退出", async () => {
+    render(<StoryProgressionCanvas bookId="book-1" currentChapter={12} />);
+    fireEvent.click(screen.getByTestId("story-progression-fullscreen"));
+    expect(screen.getByTestId("story-progression-canvas").getAttribute("data-fullscreen")).toBe("true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("story-progression-canvas").getAttribute("data-fullscreen")).toBe("false");
+  });
+
+  it("未绑定书籍时展示明确提示", () => {
     render(<StoryProgressionCanvas bookId="" />);
-    expect(screen.getByText(/尚未绑定书籍/)).toBeTruthy();
+    expect(screen.getByText(/请先在左侧选择一本书籍/)).toBeTruthy();
   });
 });
 
 describe("normalizeStoryProgressionView 与 resolveInitialTreeKind", () => {
-  it("保留合法主视图取值", () => {
+  it("保留合法主视图取值并兼容历史别名", () => {
     expect(normalizeStoryProgressionView("overview")).toBe("overview");
-    expect(normalizeStoryProgressionView("tree")).toBe("tree");
-    expect(normalizeStoryProgressionView("board")).toBe("board");
-  });
-
-  it("旧取值映射到对应视图，非法值回落到大纲总览", () => {
+    expect(normalizeStoryProgressionView("clues")).toBe("clues");
+    expect(normalizeStoryProgressionView("timeline")).toBe("timeline");
+    expect(normalizeStoryProgressionView("board")).toBe("clues");
+    expect(normalizeStoryProgressionView("tree")).toBe("timeline");
     expect(normalizeStoryProgressionView("next")).toBe("overview");
-    expect(normalizeStoryProgressionView("workflow")).toBe("overview");
-    expect(normalizeStoryProgressionView("chronicle")).toBe("tree");
-    expect(normalizeStoryProgressionView("network")).toBe("tree");
-    expect(normalizeStoryProgressionView("timeline")).toBe("tree");
-    expect(normalizeStoryProgressionView("map")).toBe("tree");
-    expect(normalizeStoryProgressionView("evolution")).toBe("tree");
-    expect(normalizeStoryProgressionView("outline")).toBe("tree");
-    expect(normalizeStoryProgressionView(undefined)).toBe("overview");
-    expect(normalizeStoryProgressionView(42)).toBe("overview");
+    expect(normalizeStoryProgressionView("unknown")).toBe("overview");
+    expect(resolveInitialTreeKind("tree")).toBe("chronicle");
   });
 });

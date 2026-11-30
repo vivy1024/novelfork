@@ -29,8 +29,6 @@ import {
   type StorylineSubTab,
   type StorylineThreadTab,
 } from "./sidebar-tabs-model";
-import { ChapterTimelinePanel } from "../ChapterTimelinePanel";
-import { StoryTimeAxisPanel } from "../StoryTimeAxisPanel";
 import { useNarrativeStructure } from "../useNarrativeStructure";
 import { StaleSettlementList, freshnessPath, useStaleSettlementCount } from "./StaleSettlementList";
 import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
@@ -87,14 +85,29 @@ function isPositiveChapterNumber(value: unknown): boolean {
   return Number.isInteger(number) && number > 0;
 }
 
+function isDiscardedChapterNode(node: WorkbenchResourceNode): boolean {
+  const title = node.title.trim().toLowerCase();
+  if (title === "_discarded" || title.startsWith("_discarded/")) return true;
+  const pathCandidates = [
+    node.metadata?.path,
+    node.metadata?.filePath,
+    node.metadata?.relativePath,
+    node.id,
+  ];
+  return pathCandidates.some(
+    (v) => typeof v === "string" && /(?:^|[\\/])_discarded(?:[\\/]|$)/iu.test(v),
+  );
+}
+
 /**
- * 章节树只放章节。chapters/ 下不是章节文件的笔记（例如「作者说清单.md」）认不出章号，
- * 此前被当成章节挂在树上、点开进了章节编辑器；没有章节的空卷目录点了也没有反应。
- * 两者都不进这棵树——它们在「资源」的文件树里照常可见、可编辑。
+ * 章节树只放正式章节：
+ * - 过滤掉回收站目录 `_discarded`（废稿归档）与无法识别章号的普通笔记；
+ * - 过滤掉没有有效章节的空卷目录。
  */
 export function pruneStoryChapterTree(nodes: readonly WorkbenchResourceNode[]): WorkbenchResourceNode[] {
   const result: WorkbenchResourceNode[] = [];
   for (const node of nodes) {
+    if (isDiscardedChapterNode(node)) continue;
     if (node.kind === "chapter") {
       if (isPositiveChapterNumber(node.metadata?.chapterNumber)) result.push(node);
       continue;
@@ -525,7 +538,6 @@ export function resolveNextAction(input: {
        setActiveThread(focusTab);
      }
    }, [focusSeq, focusTab]);
-   const [timelineMode, setTimelineMode] = useState<"entries" | "story-time" | "chapters">("entries");
 
    // 推进类条目：从宿主分好的「推进」分区按分类取叶子。
    const progressEntries = useMemo(() => ({
@@ -556,19 +568,19 @@ export function resolveNextAction(input: {
    const orderedOutlineNodes = useMemo(() => orderOutlineTree(outlineTreeNodes), [outlineTreeNodes]);
    const outlineEntryCount = useMemo(() => countOutlineEntries(outlineTreeNodes), [outlineTreeNodes]);
 
-   const draftedChapters = useMemo(() => {
-     const out = new Set<number>();
-     const walk = (node: WorkbenchResourceNode): void => {
-       const num = Number(node.metadata?.chapterNumber);
-       if (Number.isInteger(num) && num > 0) out.add(num);
-       node.children?.forEach(walk);
-     };
-     chapterTreeNodes.forEach(walk);
-     return out;
-   }, [chapterTreeNodes]);
+  const draftedChapters = useMemo(() => {
+    const out = new Set<number>();
+    const walk = (node: WorkbenchResourceNode): void => {
+      const num = Number(node.metadata?.chapterNumber);
+      if (Number.isInteger(num) && num > 0) out.add(num);
+      node.children?.forEach(walk);
+    };
+    storyChapterNodes.forEach(walk);
+    return out;
+  }, [storyChapterNodes]);
 
-   // ── 驾驶舱数据 ──
-   const currentChapter = useMemo(() => maxChapterFromTree(chapterTreeNodes), [chapterTreeNodes]);
+  // ── 驾驶舱数据 ──
+  const currentChapter = useMemo(() => maxChapterFromTree(storyChapterNodes), [storyChapterNodes]);
    const pendingCount = usePendingEventCount(bookId);
    const staleCount = useStaleSettlementCount(bookId);
    useWritingProgressRefresh(bookId, () => {
@@ -970,35 +982,25 @@ export function resolveNextAction(input: {
                    )}
                    <p className="px-1 text-2xs text-muted-foreground">点一条剧情线，在故事画布「推进」页查看和调整。</p>
                  </div>
-               ) : activeThread === "timeline" ? (
-                 <div className="flex h-full min-h-0 flex-col gap-1.5">
-                   <SidebarTabs<"entries" | "story-time" | "chapters">
-                     ariaLabel="时间线视图"
-                     idPrefix="storyline-timeline"
-                     size="sm"
-                     active={timelineMode}
-                     onChange={setTimelineMode}
-                     tabs={[
-                       { id: "entries", label: "时间线条目", count: progressEntries.timeline.length },
-                       { id: "story-time", label: "故事时间" },
-                       { id: "chapters", label: "按章走势" },
-                     ]}
-                   />
-                   <div className="min-h-0 flex-1" {...sidebarTabPanelProps("storyline-timeline", timelineMode)}>
-                     {timelineMode === "entries" ? (
-                       <ProgressEntryList
-                         testId="storyline-timeline-list"
-                         emptyLabel={PROGRESS_EMPTY_COPY.timeline}
-                         items={timelineEntryItems}
-                       />
-                     ) : timelineMode === "story-time" ? (
-                       <StoryTimeAxisPanel bookId={bookId} />
-                     ) : (
-                       <ChapterTimelinePanel bookId={bookId} {...(currentChapter > 0 ? { currentChapter } : {})} />
-                     )}
-                   </div>
-                 </div>
-               ) : (
+              ) : activeThread === "timeline" ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-2xs text-muted-foreground">时间线条目</span>
+                    <button
+                      type="button"
+                      onClick={() => onOpen(createStoryProgressionNode(bookId, "timeline"))}
+                      className="text-2xs text-primary hover:underline"
+                    >
+                      在中央展开编年史 →
+                    </button>
+                  </div>
+                  <ProgressEntryList
+                    testId="storyline-timeline-list"
+                    emptyLabel={PROGRESS_EMPTY_COPY.timeline}
+                    items={timelineEntryItems}
+                  />
+                </div>
+              ) : (
                  <ProgressEntryList
                    testId="storyline-chapter-summaries-list"
                    emptyLabel={PROGRESS_EMPTY_COPY["chapter-summaries"]}

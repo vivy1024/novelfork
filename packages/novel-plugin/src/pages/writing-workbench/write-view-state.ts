@@ -33,6 +33,7 @@ export type WriteFixActionId =
   | "review-hooks"
   | "set-volume"
   | "review-pending"
+  | "review-world-map"
   | "adjust-word-target"
   | "open-focus";
 
@@ -130,6 +131,7 @@ const CHECK_META: Record<string, { label: string; fixAction?: WriteFixActionId }
   "volume-focus-missing": { label: "卷纲", fixAction: "set-volume" },
   "volume-range-drift": { label: "章号不在本卷" },
   "platform-target-mismatch": { label: "平台字数", fixAction: "adjust-word-target" },
+  "spatial-continuity": { label: "空间连续性", fixAction: "review-world-map" },
   "audit-stale": { label: "审计已过期" },
   "book-not-found": { label: "书籍绑定" },
 };
@@ -323,7 +325,7 @@ function resolveOnboarding(
  * preflight 却发现问题还在。参见 CHECK_META 上方注释。
  */
 export interface FixActionPlan {
-  readonly kind: "narrator" | "view" | "settings" | "lore-panel" | "write-compass" | "story-canvas";
+  readonly kind: "narrator" | "view" | "settings" | "lore-panel" | "write-compass" | "story-canvas" | "world-map";
   /** kind=narrator 时发给叙述者的请求文本 */
   readonly message?: string;
   /** kind=view 时要切到的侧栏视图 */
@@ -359,6 +361,9 @@ export function planFixAction(
     // 待确认事件属于故事脉络工作区的章后事实队列。
     case "review-pending":
       return { kind: "view", view: "storyline", label: "去处理待确认事件" };
+    // 空间连续性提醒：直达世界地图画布查看路线耗时与跨章锚点冲突。
+    case "review-world-map":
+      return { kind: "world-map", label: "打开世界地图核对空间路径" };
     // 伏笔账本只在故事画布「下一章」页（侧栏的「进度账本」已下线），一键修直接打开画布并落在「下一章」。
     case "review-hooks":
       return { kind: "story-canvas", label: "打开故事画布看伏笔账本" };

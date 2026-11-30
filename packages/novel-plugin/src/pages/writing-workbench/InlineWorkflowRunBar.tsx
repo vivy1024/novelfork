@@ -50,6 +50,7 @@ interface RunStepView {
   readonly executorKind: "narrator" | "subagent" | "domain-tool" | "manual-gate";
   readonly agentId?: string;
   readonly requiresApproval: boolean;
+  readonly approver?: "author" | "narrator" | "auto";
   readonly tools?: readonly string[];
   readonly expectedOutput: "scene-spec" | "prose" | "audit" | "outline" | "other" | null;
   readonly outcome?: string;
@@ -274,7 +275,7 @@ export function InlineWorkflowRunBar({
             .catch(() => null) as Promise<{ recipeId?: string | null } | null>,
         ]);
         if (signal?.aborted) return;
-        const published = (recipesData?.recipes ?? []).filter((r) => r.status === "published" && r.revision > 0);
+        const published = (recipesData?.recipes ?? []).filter((r) => r.status === "published");
         const preferred =
           (defData?.recipeId ? published.find((r) => r.id === defData.recipeId) : undefined) ?? published[0] ?? null;
         setDefaultRecipe(preferred);
@@ -286,8 +287,18 @@ export function InlineWorkflowRunBar({
   useEffect(() => {
     const controller = new AbortController();
     void loadActiveRun(controller.signal);
-    return () => controller.abort();
-  }, [loadActiveRun]);
+    const onRunUpdated = (event: Event) => {
+      const custom = (event as CustomEvent<{ bookId?: string }>).detail;
+      if (!custom?.bookId || custom.bookId === bookId) {
+        void loadActiveRun();
+      }
+    };
+    window.addEventListener("novelfork:workflow-run-updated", onRunUpdated);
+    return () => {
+      controller.abort();
+      window.removeEventListener("novelfork:workflow-run-updated", onRunUpdated);
+    };
+  }, [bookId, loadActiveRun]);
 
   // 当活跃运行存在时，每 3 秒轮询一次最新详情
   const activeRunId = detail && ACTIVE_STATUSES.includes(detail.run.status) ? detail.run.id : null;
@@ -321,8 +332,10 @@ export function InlineWorkflowRunBar({
 
   const attentionSteps = useMemo(() => {
     if (!detail) return [];
-    return detail.run.steps.filter(
-      (step) => step.status === (detail.run.status === "blocked" ? "failed" : "awaiting_approval"),
+    return detail.run.steps.filter((step) =>
+      detail.run.status === "blocked"
+        ? step.status === "failed"
+        : step.status === "awaiting_approval" && step.approver !== "narrator",
     );
   }, [detail]);
 

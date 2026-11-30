@@ -105,6 +105,8 @@ export interface WriteViewPanelProps {
   readonly onOpenWorkflow?: () => void;
   /** 在中央打开故事画布并落在「下一章」（「伏笔到期」一键修的落点：伏笔账本在那里）。 */
   readonly onOpenStoryCanvas?: () => void;
+  /** 在中央打开设定图谱 › 世界地图与阵营画布（「空间连续性」一键修落点）。 */
+  readonly onOpenWorldMap?: () => void;
 }
 
 const LIGHT_STYLE: Record<WriteViewModel["light"], { bar: string; text: string; icon: typeof CheckCircle2 }> = {
@@ -136,6 +138,7 @@ export function WriteViewPanel({
   onOpenNewBookGuide,
   onOpenWorkflow,
   onOpenStoryCanvas,
+  onOpenWorldMap,
 }: WriteViewPanelProps) {
   const [raw, setRaw] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
@@ -284,6 +287,14 @@ export function WriteViewPanel({
       setFixNote("请在上方创作罗盘填写本章目标；保存后写章会按它推进。");
       return;
     }
+    if (plan.kind === "world-map") {
+      if (!onOpenWorldMap) {
+        setFixNote(`当前环境无法直达世界地图，请点「作品基础」侧栏的「世界地图」处理「${plan.label}」。`);
+        return;
+      }
+      onOpenWorldMap();
+      return;
+    }
     if (plan.kind === "story-canvas") {
       if (!onOpenStoryCanvas) {
         setFixNote(`当前环境无法打开故事画布，请点活动栏「故事推进」，再点「打开故事画布」处理「${plan.label}」。`);
@@ -314,7 +325,7 @@ export function WriteViewPanel({
     } finally {
       setFixBusy(null);
     }
-  }, [formalChapterCount, model.chapterNumber, onOpenLorePanel, onOpenSettings, onOpenStoryCanvas, onSendToNarrator, onSwitchView]);
+  }, [formalChapterCount, model.chapterNumber, onOpenLorePanel, onOpenSettings, onOpenStoryCanvas, onOpenWorldMap, onSendToNarrator, onSwitchView]);
 
   /** 起书引导卡的按钮：没答十一问 → 打开作品总览的十一问；答过 → 定位创作罗盘。 */
   const handleOnboardingAction = useCallback(() => {

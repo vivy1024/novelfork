@@ -12,6 +12,7 @@ export interface JingweiEntry {
   participatesInAi?: boolean;
   aliases?: string[];
   relatedEntryIds?: string[];
+  rumoredFromChapter?: number | null;
   visibleAfterChapter?: number | null;
   visibleUntilChapter?: number | null;
   createdAt?: string;
@@ -27,7 +28,7 @@ interface UseJingweiEntriesResult {
   error: string | null;
   refresh: () => void;
   createEntry: (title: string, fields?: Record<string, unknown>, parentId?: string) => Promise<JingweiEntry | null>;
-  updateEntry: (entryId: string, payload: Partial<Pick<JingweiEntry, "title" | "contentMd" | "fields" | "visibility" | "aliases" | "relatedEntryIds" | "visibleAfterChapter" | "visibleUntilChapter">>) => Promise<boolean>;
+  updateEntry: (entryId: string, payload: Partial<Pick<JingweiEntry, "title" | "contentMd" | "fields" | "visibility" | "aliases" | "relatedEntryIds" | "rumoredFromChapter" | "visibleAfterChapter" | "visibleUntilChapter">>) => Promise<boolean>;
   deleteEntry: (entryId: string) => Promise<boolean>;
 }
 
@@ -61,7 +62,7 @@ export function useJingweiEntries(bookId: string, category: string): UseJingweiE
     }
   }, [bookId, category]);
 
-  const updateEntry = useCallback(async (entryId: string, payload: Partial<Pick<JingweiEntry, "title" | "contentMd" | "fields" | "visibility" | "aliases" | "relatedEntryIds" | "visibleAfterChapter" | "visibleUntilChapter">>): Promise<boolean> => {
+  const updateEntry = useCallback(async (entryId: string, payload: Partial<Pick<JingweiEntry, "title" | "contentMd" | "fields" | "visibility" | "aliases" | "relatedEntryIds" | "rumoredFromChapter" | "visibleAfterChapter" | "visibleUntilChapter">>): Promise<boolean> => {
     try {
       // Transform frontend fields to backend format
       const body: Record<string, unknown> = {};
@@ -70,9 +71,15 @@ export function useJingweiEntries(bookId: string, category: string): UseJingweiE
       if (payload.fields !== undefined) body.customFields = payload.fields;
       if (payload.aliases !== undefined) body.aliases = payload.aliases;
       if (payload.relatedEntryIds !== undefined) body.relatedEntryIds = payload.relatedEntryIds;
-      if (payload.visibility !== undefined || payload.visibleAfterChapter !== undefined || payload.visibleUntilChapter !== undefined) {
+      if (
+        payload.visibility !== undefined
+        || payload.rumoredFromChapter !== undefined
+        || payload.visibleAfterChapter !== undefined
+        || payload.visibleUntilChapter !== undefined
+      ) {
         body.visibilityRule = {
           type: payload.visibility ?? "tracked",
+          ...(payload.rumoredFromChapter != null ? { rumoredFromChapter: payload.rumoredFromChapter } : {}),
           ...(payload.visibleAfterChapter != null ? { visibleAfterChapter: payload.visibleAfterChapter } : {}),
           ...(payload.visibleUntilChapter != null ? { visibleUntilChapter: payload.visibleUntilChapter } : {}),
         };

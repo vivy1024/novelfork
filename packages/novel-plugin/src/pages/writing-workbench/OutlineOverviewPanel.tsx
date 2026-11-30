@@ -76,20 +76,20 @@ export function OutlineOverviewPanel({
             </Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            点击已落稿章节可直接打开正文复盘，或切到「推进网格」「故事树」核查剧情线与因果脉络。
+            点击已落稿章节可直接打开正文复盘，或切到「伏笔中心」「编年史时间线」核查伏笔与全书历程。
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           {onOpenBoardProgress ? (
             <Button size="xs" variant="outline" className="h-7 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs" onClick={onOpenBoardProgress}>
               <LayoutGrid className="size-3" />
-              <span>推进网格</span>
+              <span>伏笔中心</span>
             </Button>
           ) : null}
           {onOpenStoryTree ? (
             <Button size="xs" variant="outline" className="h-7 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs" onClick={onOpenStoryTree}>
               <FolderTree className="size-3" />
-              <span>故事树</span>
+              <span>编年史时间线</span>
             </Button>
           ) : null}
           <Button size="xs" variant="ghost" className="h-7 shrink-0 px-2" onClick={reload} aria-label="刷新大纲总览">
@@ -130,7 +130,7 @@ export function OutlineOverviewPanel({
             {data.chapters.length > 0 && onOpenBoardProgress ? (
               <Button size="sm" variant="outline" className="h-8 shrink-0 gap-1 whitespace-nowrap px-3 text-xs" onClick={onOpenBoardProgress}>
                 <LayoutGrid className="size-3.5" />
-                <span>查看推进网格</span>
+                <span>查看伏笔中心</span>
               </Button>
             ) : null}
           </div>

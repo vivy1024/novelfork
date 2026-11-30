@@ -1442,26 +1442,23 @@ function BookStyleDistillationWorkspace({
             <div className="flex flex-wrap items-center gap-2">
               <BookOpenCheck className="size-5 text-primary" />
               <h1 className="text-lg font-semibold text-foreground" style={{ fontFamily: "var(--font-display)" }}>
-                拆书与文风蒸馏工作台
+                拆书与文风提炼
               </h1>
-              <Badge variant="outline" className="text-2xs">
-                双轨隔离 · 靶向采样
-              </Badge>
             </div>
             <p className="max-w-3xl text-xs text-muted-foreground">
-              从百万字本地书稿或精选样文中靶向采样高能代表章，提炼唯一主文风、场景触发语域插件与中观可迁移机制卡。
+              从参考书稿或样文中选取代表章节，提炼本书主文风、场景风格规则与可复用写法卡。
             </p>
           </div>
 
           {activeModule === "sampling" && (
-            <div className="flex flex-wrap gap-1.5" aria-label="蒸馏阶段">
+            <div className="flex flex-wrap gap-1.5" aria-label="提炼阶段">
               {(["input", "preview", "review"] as const).map((item, index) => (
                 <Badge
                   key={item}
                   variant={stage === item || (stage === "processing" && item === "review") ? "default" : "outline"}
                   className="text-2xs"
                 >
-                  {index + 1}. {item === "input" ? "输入采样" : item === "preview" ? "范围确认" : "审阅采纳"}
+                  {index + 1}. {item === "input" ? "选稿输入" : item === "preview" ? "范围确认" : "审阅采纳"}
                 </Badge>
               ))}
             </div>
@@ -1488,8 +1485,8 @@ function BookStyleDistillationWorkspace({
             <div className="flex items-center gap-2 min-w-0">
               <ScrollText className={`size-4 shrink-0 ${activeModule === "sampling" ? "text-primary" : "text-muted-foreground"}`} />
               <div className="min-w-0">
-                <span className="block truncate text-xs font-semibold">1. 拆书与蒸馏采样</span>
-                <span className="block truncate text-2xs text-muted-foreground">机械索引选章 · 规则与锚点审阅</span>
+                <span className="block truncate text-xs font-semibold">1. 选章分析与提炼</span>
+                <span className="block truncate text-2xs text-muted-foreground">选代表章 · 审阅风格规则</span>
               </div>
             </div>
             {pendingReviewCount > 0 && !adopted && (
@@ -1513,8 +1510,8 @@ function BookStyleDistillationWorkspace({
             <div className="flex items-center gap-2 min-w-0">
               <Scale className={`size-4 shrink-0 ${activeModule === "dna" ? "text-primary" : "text-muted-foreground"}`} />
               <div className="min-w-0">
-                <span className="block truncate text-xs font-semibold">2. 本书文风 DNA 与语域护栏</span>
-                <span className="block truncate text-2xs text-muted-foreground">主副双轨 · DO/DON&apos;T 铁律 · 禁词</span>
+                <span className="block truncate text-xs font-semibold">2. 本书文风与禁词</span>
+                <span className="block truncate text-2xs text-muted-foreground">主文风 · 写作铁律 · 禁用词</span>
               </div>
             </div>
           </button>
@@ -1533,8 +1530,8 @@ function BookStyleDistillationWorkspace({
             <div className="flex items-center gap-2 min-w-0">
               <Layers className={`size-4 shrink-0 ${activeModule === "mechanisms" ? "text-primary" : "text-muted-foreground"}`} />
               <div className="min-w-0">
-                <span className="block truncate text-xs font-semibold">3. 可迁移机制卡库</span>
-                <span className="block truncate text-2xs text-muted-foreground">细纲弹药库 · 去专名冲突闭环</span>
+                <span className="block truncate text-xs font-semibold">3. 可复用写法卡</span>
+                <span className="block truncate text-2xs text-muted-foreground">剧情技巧与桥段参考</span>
               </div>
             </div>
             {mechanismCount > 0 && (

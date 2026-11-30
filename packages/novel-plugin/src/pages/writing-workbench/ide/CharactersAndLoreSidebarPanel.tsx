@@ -22,6 +22,7 @@ import {
   Eye,
   Layers,
   Loader2,
+  Map as MapIcon,
   Network,
   Plus,
   Search,
@@ -652,17 +653,6 @@ export function CharactersAndLoreSidebarPanel({
           >
             <Eye className="size-3" />
             AI注入预览
-          </Button>
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() => onOpen(createLoreTreesNode(bookId))}
-            className="h-6 text-xs gap-1"
-            title="在中央打开世界观树与人物关系网"
-            data-testid="characters-lore-open-trees"
-          >
-            <Network className="size-3" />
-            设定图谱
           </Button>
           <Button
             size="xs"

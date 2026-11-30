@@ -14,7 +14,6 @@ import {
   Save, Trash2, Loader2, FileText, Link2, History, Eye, Pencil, RotateCcw, X, GitBranch, Network, Plus,
 } from "lucide-react";
 import { CATEGORY_SCHEMAS, getCategorySchema, type CategoryFieldSchema } from "./jingwei/category-schemas";
-import { WorldCardPage, isWorldCardCategory } from "./WorldCardPage";
 import { Textarea } from "@/components/ui/textarea";
 import { parseChapterWindowInput } from "./JingweiCanonPanel";
 
@@ -37,6 +36,7 @@ export interface JingweiEntryData {
   relatedEntryIds?: string[];
   aliases?: string[];
   visibility?: "global" | "tracked" | "nested";
+  rumoredFromChapter?: number | null;
   visibleAfterChapter?: number | null;
   visibleUntilChapter?: number | null;
   parentId?: string | null;
@@ -118,6 +118,7 @@ export interface JingweiEntrySavePayload {
   aliases?: string[];
   relatedEntryIds?: string[];
   visibility?: "global" | "tracked" | "nested";
+  rumoredFromChapter?: number | null;
   visibleAfterChapter?: number | null;
   visibleUntilChapter?: number | null;
   fields?: Record<string, unknown>;
@@ -415,9 +416,6 @@ function DependencyColumn({
  * 同一实例内 category 变化时，提前 return 会改变 hook 调用数直接崩溃。
  */
 export function JingweiEntryEditor(props: JingweiEntryEditorProps) {
-  if (isWorldCardCategory(props.entry.category)) {
-    return <WorldCardPage {...props} />;
-  }
   return <JingweiEntryEditorForm {...props} />;
 }
 
@@ -441,8 +439,10 @@ function JingweiEntryEditorForm({
   const [layer, setLayer] = useState<string>(entry.layer ?? "dynamic");
   const [visibility, setVisibility] = useState<"global" | "tracked" | "nested">(entry.visibility ?? "tracked");
   // 章节窗口：之前只是把原值透传回服务端，作者改不了；现在可编辑并计入 dirty。
+  const [rumoredFromChapter, setRumoredFromChapter] = useState<number | null>(entry.rumoredFromChapter ?? null);
   const [visibleAfterChapter, setVisibleAfterChapter] = useState<number | null>(entry.visibleAfterChapter ?? null);
   const [visibleUntilChapter, setVisibleUntilChapter] = useState<number | null>(entry.visibleUntilChapter ?? null);
+  const [rumoredChapterInput, setRumoredChapterInput] = useState(() => chapterInputText(entry.rumoredFromChapter));
   const [afterChapterInput, setAfterChapterInput] = useState(() => chapterInputText(entry.visibleAfterChapter));
   const [untilChapterInput, setUntilChapterInput] = useState(() => chapterInputText(entry.visibleUntilChapter));
   const [status, setStatus] = useState<string>(entry.status ?? "confirmed");
@@ -454,6 +454,7 @@ function JingweiEntryEditorForm({
   const [savedPriorityTier, setSavedPriorityTier] = useState<JingweiPriorityTier>(entry.priorityTier ?? "auto");
   const [savedLayer, setSavedLayer] = useState<string>(entry.layer ?? "dynamic");
   const [savedVisibility, setSavedVisibility] = useState<"global" | "tracked" | "nested">(entry.visibility ?? "tracked");
+  const [savedRumoredFromChapter, setSavedRumoredFromChapter] = useState<number | null>(entry.rumoredFromChapter ?? null);
   const [savedVisibleAfterChapter, setSavedVisibleAfterChapter] = useState<number | null>(entry.visibleAfterChapter ?? null);
   const [savedVisibleUntilChapter, setSavedVisibleUntilChapter] = useState<number | null>(entry.visibleUntilChapter ?? null);
   const [savedStatus, setSavedStatus] = useState<string>(entry.status ?? "confirmed");
@@ -521,6 +522,7 @@ function JingweiEntryEditorForm({
     || layer !== savedLayer || visibility !== savedVisibility || status !== savedStatus
     || category !== savedCategory || aliases.join("\u0000") !== savedAliases.join("\u0000")
     || relatedEntryIds.join("\u0000") !== savedRelatedEntryIds.join("\u0000")
+    || (rumoredFromChapter ?? null) !== (savedRumoredFromChapter ?? null)
     || (visibleAfterChapter ?? null) !== (savedVisibleAfterChapter ?? null)
     || (visibleUntilChapter ?? null) !== (savedVisibleUntilChapter ?? null)
     || JSON.stringify(fields) !== JSON.stringify(savedFields);
@@ -581,8 +583,10 @@ function JingweiEntryEditorForm({
     setPriorityTier(entry.priorityTier ?? "auto");
     setLayer(entry.layer ?? "dynamic");
     setVisibility(entry.visibility ?? "tracked");
+    setRumoredFromChapter(entry.rumoredFromChapter ?? null);
     setVisibleAfterChapter(entry.visibleAfterChapter ?? null);
     setVisibleUntilChapter(entry.visibleUntilChapter ?? null);
+    setRumoredChapterInput(chapterInputText(entry.rumoredFromChapter));
     setAfterChapterInput(chapterInputText(entry.visibleAfterChapter));
     setUntilChapterInput(chapterInputText(entry.visibleUntilChapter));
     setStatus(entry.status ?? "confirmed");
@@ -596,6 +600,7 @@ function JingweiEntryEditorForm({
     setSavedPriorityTier(entry.priorityTier ?? "auto");
     setSavedLayer(entry.layer ?? "dynamic");
     setSavedVisibility(entry.visibility ?? "tracked");
+    setSavedRumoredFromChapter(entry.rumoredFromChapter ?? null);
     setSavedVisibleAfterChapter(entry.visibleAfterChapter ?? null);
     setSavedVisibleUntilChapter(entry.visibleUntilChapter ?? null);
     setSavedStatus(entry.status ?? "confirmed");
@@ -750,6 +755,14 @@ function JingweiEntryEditorForm({
 
   async function handleSave() {
     if (!dirty || saving) return;
+    if (
+      rumoredFromChapter != null
+      && visibleAfterChapter != null
+      && rumoredFromChapter >= visibleAfterChapter
+    ) {
+      setError(`传闻起始章（第 ${rumoredFromChapter} 章）必须早于揭示起始章（第 ${visibleAfterChapter} 章）。`);
+      return;
+    }
     setSaving(true);
     setError(null);
     setSaveNotice(null);
@@ -770,6 +783,7 @@ function JingweiEntryEditorForm({
         visibility,
         fields: nextFields,
         // 章节窗口由作者直接编辑；空值显式传 null，服务端整体重写 visibilityRule 时不会留下旧窗口。
+        rumoredFromChapter: rumoredFromChapter ?? null,
         visibleAfterChapter: visibleAfterChapter ?? null,
         visibleUntilChapter: visibleUntilChapter ?? null,
         // 乐观并发：只有拿到有效版本时才带上；缺失则走原有无版本路径，不传非法值。
@@ -780,6 +794,7 @@ function JingweiEntryEditorForm({
       setSavedPriorityTier(priorityTier);
       setSavedLayer(layer);
       setSavedVisibility(visibility);
+      setSavedRumoredFromChapter(rumoredFromChapter ?? null);
       setSavedVisibleAfterChapter(visibleAfterChapter ?? null);
       setSavedVisibleUntilChapter(visibleUntilChapter ?? null);
       setSavedStatus(status);
@@ -1680,11 +1695,31 @@ function JingweiEntryEditorForm({
                 </div>
               </div>
 
-              {/* 章节可见性窗口：作者直接填「第 N 章起 / 至第 M 章」，留空 = 不限 */}
+              {/* 章节可见性窗口：传闻起始章 / 揭示起始章 / 退场截止章 */}
               <fieldset className="space-y-2 rounded-md border border-border/60 px-3 py-2" data-testid="jingwei-chapter-window">
-                <legend className="px-1 text-xs text-muted-foreground">章节可见性窗口</legend>
-                <p className="text-2xs text-muted-foreground">留空表示不限；只有「可见性 = 追踪（按章节窗口）」时才影响注入。</p>
-                <div className="grid grid-cols-2 gap-3">
+                <legend className="px-1 text-xs text-muted-foreground">章节披露与可见性窗口</legend>
+                <p className="text-2xs text-muted-foreground">留空表示不限；传闻起始章至揭示起始章之间仅注入标题与一句话摘要，隐藏期物理隔离不剧透。</p>
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <label htmlFor="jingwei-editor-rumored-from" className="text-xs text-muted-foreground mb-1 block">传闻起始章</label>
+                    <Input
+                      id="jingwei-editor-rumored-from"
+                      type="number"
+                      min={1}
+                      inputMode="numeric"
+                      value={rumoredChapterInput}
+                      onChange={(event) => {
+                        const raw = event.target.value;
+                        setRumoredChapterInput(raw);
+                        const parsed = parseChapterWindowInput(raw);
+                        if (parsed === undefined) return;
+                        setRumoredFromChapter(parsed);
+                      }}
+                      onBlur={() => setRumoredChapterInput(chapterInputText(rumoredFromChapter))}
+                      placeholder="第 K 章起传闻"
+                      className="h-8 text-xs"
+                    />
+                  </div>
                   <div>
                     <label htmlFor="jingwei-editor-visible-after" className="text-xs text-muted-foreground mb-1 block">生效起始章</label>
                     <Input

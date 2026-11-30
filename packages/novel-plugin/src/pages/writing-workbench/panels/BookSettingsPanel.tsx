@@ -6,6 +6,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ArrowLeft, Loader2, AlertCircle } from "lucide-react";
 import { fetchJson } from "@/hooks/use-api";
 import { NarrativeMemorySettingsSection } from "./NarrativeMemorySettingsPanel";
+import { WritingSkillsPanel } from "../WritingSkillsPanel";
+import { CollaborationVersionPanel } from "../CollaborationVersionPanel";
 import type { ForeshadowDebtThresholds } from "../../../engine/narrative-taxonomy/foreshadow-debts";
 import { dispatchWritingProgress } from "../writing-progress-event";
 import { ForeshadowThresholdField } from "./ForeshadowThresholdField";
@@ -85,13 +87,27 @@ function readNotices(value: unknown): LayerNotice[] {
 }
 
 /** 可被外部直接定位的分区（写作视图一键修用）。 */
-export type BookSettingsSection = "basic" | "writing-skills" | "narrative-memory" | "writing-layers" | "runtime-project";
+export type BookSettingsSection =
+  | "basic"
+  | "writing-skills"
+  | "narrative-memory"
+  | "writing-layers"
+  | "runtime-project"
+  | "version-history";
 
 /** 本面板实际存在的、可被滚动定位的分区。 */
-const KNOWN_SECTIONS: readonly BookSettingsSection[] = ["basic", "writing-layers", "narrative-memory", "runtime-project"];
+const KNOWN_SECTIONS: readonly BookSettingsSection[] = [
+  "basic",
+  "writing-layers",
+  "writing-skills",
+  "narrative-memory",
+  "runtime-project",
+  "version-history",
+];
 
 export interface BookSettingsPanelProps {
   bookId: string;
+  repositoryPath?: string;
   onBack: () => void;
   /** 打开时滚动定位到指定分区；缺省停在顶部。 */
   initialSection?: BookSettingsSection;
@@ -135,7 +151,7 @@ function useDebounce<T extends (...args: never[]) => unknown>(fn: T, delay: numb
   }, [delay]) as unknown as T;
 }
 
-export function BookSettingsPanel({ bookId, onBack, initialSection, projectSettingsSlot, onOpenCompass, onOpenBookRules, onOpenWorkflows }: BookSettingsPanelProps) {
+export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSection, projectSettingsSlot, onOpenCompass, onOpenBookRules, onOpenWorkflows }: BookSettingsPanelProps) {
   // 本书默认工作流：读取当前默认与本书方案列表，直接在这里切换并保存（book.json 的 defaultWorkflowRecipeId）。
   const [defaultWorkflow, setDefaultWorkflow] = useState<{
     recipeId: string | null;
@@ -535,6 +551,20 @@ export function BookSettingsPanel({ bookId, onBack, initialSection, projectSetti
           </div>
         </section>
 
+        <section
+          className="space-y-3"
+          data-settings-section="writing-skills"
+          ref={(node) => { sectionRefs.current["writing-skills"] = node; }}
+        >
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">本书写作技能</h2>
+            <p className="text-xs text-muted-foreground">按书启用或停用写作技能与风格规则包。</p>
+          </div>
+          <div className="rounded-lg border border-border p-4">
+            <WritingSkillsPanel bookId={bookId} />
+          </div>
+        </section>
+
         {projectSettingsSlot ? (
           <section
             className="space-y-3"
@@ -542,9 +572,9 @@ export function BookSettingsPanel({ bookId, onBack, initialSection, projectSetti
             ref={(node) => { sectionRefs.current["runtime-project"] = node; }}
           >
             <div>
-              <h2 className="text-sm font-semibold text-foreground">本书技能与工具</h2>
+              <h2 className="text-sm font-semibold text-foreground">工具与权限</h2>
               <p className="text-xs text-muted-foreground">
-                MCP 权限、钩子与规则文件只能在「套路」里统一设置，本书暂不能单独改。
+                MCP 权限、钩子与规则文件统一在「工具与插件」里配置。
               </p>
             </div>
             {projectSettingsSlot}
@@ -552,12 +582,26 @@ export function BookSettingsPanel({ bookId, onBack, initialSection, projectSetti
         ) : null}
 
         <section
-          className="space-y-3 pb-6"
+          className="space-y-3"
           data-settings-section="narrative-memory"
           ref={(node) => { sectionRefs.current["narrative-memory"] = node; }}
         >
-          <div><h2 className="text-sm font-semibold text-foreground">章后事实</h2><p className="text-xs text-muted-foreground">设置章后怎么结算、写作前带上哪些。</p></div>
+          <div><h2 className="text-sm font-semibold text-foreground">章后记忆与结算</h2><p className="text-xs text-muted-foreground">设置章后如何更新设定与事件记忆、写作前自动带入哪些内容。</p></div>
           <NarrativeMemorySettingsSection bookId={bookId} />
+        </section>
+
+        <section
+          className="space-y-3 pb-6"
+          data-settings-section="version-history"
+          ref={(node) => { sectionRefs.current["version-history"] = node; }}
+        >
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">版本与历史记录</h2>
+            <p className="text-xs text-muted-foreground">查看本书 Git 版本提交与会话变更轨迹。</p>
+          </div>
+          <div className="rounded-lg border border-border p-3">
+            <CollaborationVersionPanel bookId={bookId} {...(repositoryPath ? { repositoryPath } : {})} />
+          </div>
         </section>
       </div>
     </div>

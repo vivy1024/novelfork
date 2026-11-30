@@ -143,10 +143,18 @@ function noteKindBadge(node: WorkbenchResourceNode): string {
   return "附注";
 }
 
+function isDiscardedNode(node: WorkbenchResourceNode): boolean {
+  const title = node.title.trim().toLowerCase();
+  if (title === "_discarded" || title.startsWith("_discarded/")) return true;
+  const candidates = [node.metadata?.filePath, node.metadata?.path, node.path, node.id];
+  return candidates.some((v) => typeof v === "string" && /(?:^|[\\/])_discarded(?:[\\/]|$)/iu.test(v));
+}
+
 function flattenChapterNodes(nodes: readonly WorkbenchResourceNode[]): WorkbenchResourceNode[] {
   const list: WorkbenchResourceNode[] = [];
   const visit = (items: readonly WorkbenchResourceNode[]) => {
     for (const item of items) {
+      if (isDiscardedNode(item)) continue;
       if (item.kind === "chapter") {
         list.push(item);
       }

@@ -27,7 +27,6 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { WritingSkillsPanel } from "../WritingSkillsPanel";
 import { SidebarPageHead } from "./SidebarPageHead";
-import { StylePresetEditor } from "./StylePresetEditor";
 import { PendingReviewPanel } from "../PendingReviewPanel";
 import { ApiRequestError, fetchJson, putApi } from "@/hooks/use-api";
 import { toast } from "@/components/ui/toast";
@@ -161,9 +160,8 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
   const [distillNotice, setDistillNotice] = useState<string | null>(null);
   const [distillError, setDistillError] = useState<string | null>(null);
   const [showTavernImport, setShowTavernImport] = useState(false);
-  const [presetRefreshKey, setPresetRefreshKey] = useState(0);
-  const [presetBusy, setPresetBusy] = useState(false);
   const [pendingReviewTotal, setPendingReviewTotal] = useState<number | null>(null);
+  const [conflictCount, setConflictCount] = useState<number>(0);
   /**
    * 读取待确认合计失败。必须与 `total === 0` 区分开（D4）：
    * 原先 catch 只把 total 置回 null，而横幅的显示条件是 `total !== null && total > 0`——
@@ -186,14 +184,14 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
   const loadPendingReviewTotal = useCallback(async () => {
     const request = ++pendingReviewRequest.current;
     try {
-      const data = await fetchJson<{ total?: unknown }>(
+      const data = await fetchJson<{ total?: unknown; conflictCount?: unknown }>(
         `/api/books/${encodeURIComponent(bookId)}/pending-review?limit=1`,
       );
       if (mounted.current && request === pendingReviewRequest.current) {
-        // 成功响应但 total 不是数字，说明接口返回了异常结构：与「确实没有待确认」不同，
-        // 必须标明读不到并保留重试入口，不能把异常伪装成 0。
         const total = typeof data.total === "number" ? data.total : null;
+        const conflicts = typeof data.conflictCount === "number" ? data.conflictCount : 0;
         setPendingReviewTotal(total);
+        setConflictCount(conflicts);
         setPendingReviewUnavailable(total === null);
       }
     } catch {
@@ -239,7 +237,7 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
   }, [activeTab, loadProfile]);
 
   const handleDistill = useCallback(async () => {
-    if (distilling || presetBusy || !sampleText.trim()) return;
+    if (distilling || !sampleText.trim()) return;
     profileRequest.current += 1;
     setProfileLoading(false);
     setDistilling(true);
@@ -262,7 +260,6 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
       setProfileLoading(false);
       setProfileError(null);
       if (data.profile) setProfile(data.profile);
-      if (data.persisted) setPresetRefreshKey((value) => value + 1);
       setDistillNotice(
         data.persisted
           ? "已更新统计基线，节奏分析与漂移检测已使用新基线。"
@@ -274,7 +271,7 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
     } finally {
       if (mounted.current) setDistilling(false);
     }
-  }, [bookId, sampleText, distilling, presetBusy]);
+  }, [bookId, sampleText, distilling]);
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-card text-xs">
@@ -332,15 +329,21 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
         />
       )}
 
-      {/* 待确认入口：「不确认就没生效」的产物的唯一汇总口。只在确有需要处理时提示。 */}
+      {/* 最近改动与冲突入口：仅真实存在作者手改冲突时亮黄色提醒，其余情况以中性轻量入口呈现，不刺眼打扰。 */}
       {pendingReviewTotal !== null && pendingReviewTotal > 0 && !showPendingReview && (
         <button
           type="button"
           onClick={() => setShowPendingReview(true)}
-          className="mx-2 mt-2 flex shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2 py-1.5 text-left text-xs text-warning transition-colors hover:bg-warning/15"
+          className={conflictCount > 0
+            ? "mx-2 mt-2 flex shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2 py-1.5 text-left text-xs text-warning transition-colors hover:bg-warning/15"
+            : "mx-2 mt-2 flex shrink-0 items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"}
         >
           <ClipboardList className="size-3.5 shrink-0" />
-          <span className="flex-1">待确认 {pendingReviewTotal} 项，确认后才生效。</span>
+          <span className="flex-1">
+            {conflictCount > 0
+              ? `发现 ${conflictCount} 项作者手改冲突待裁决（共 ${pendingReviewTotal} 项）`
+              : `最近改动与待核对 ${pendingReviewTotal} 项（已生效或可随时核对）`}
+          </span>
         </button>
       )}
 
@@ -385,7 +388,6 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
 
         {activeTab === "style" && (
           <div className="space-y-3 p-3">
-            <StylePresetEditor bookId={bookId} refreshKey={presetRefreshKey} disabled={distilling} onBusyChange={setPresetBusy} />
             <div className="space-y-2 rounded-lg border border-border/80 p-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5 font-medium">
@@ -434,8 +436,8 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
 
             <StyleMemorySection
               bookId={bookId}
-              disabled={distilling || presetBusy}
-              onWritten={() => setPresetRefreshKey((value) => value + 1)}
+              disabled={distilling}
+              onWritten={() => {}}
             />
 
             <div className="space-y-2 rounded-lg border border-border/80 p-3">
@@ -456,7 +458,7 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
               <Button
                 size="xs"
                 className="w-full gap-1"
-                disabled={distilling || presetBusy || !sampleText.trim()}
+                disabled={distilling || !sampleText.trim()}
                 onClick={() => void handleDistill()}
               >
                 {distilling ? <Loader2 className="size-3 animate-spin" /> : <Wand2 className="size-3" />}

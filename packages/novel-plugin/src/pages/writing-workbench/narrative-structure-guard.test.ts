@@ -36,16 +36,16 @@ function scanTsxFiles(dir: string): string[] {
 const KNOWN_LEGACY_FETCH_WHITELIST = new Set([
   "ChapterContextRail.tsx",
   "CreativeCompassPanel.tsx",
-  "GovernanceCockpitPanel.tsx",
   "IdeWorkbench.tsx",
   "JingweiCanonPanel.tsx",
   "JingweiEntryEditor.tsx",
   "StoryProgressBoard.tsx",
   "TensionCurvePanel.tsx",
-  "WorldCardPage.tsx",
   "CharactersAndLoreSidebarPanel.tsx",
   "StorylineAndPlanningSidebarPanel.tsx",
   "CanonicalTreesPanel.tsx",
+  // 独立伏笔中心：读取走 useNarrativeStructure，仅写操作（新建/标记回收）调 jingwei/entries
+  "ForeshadowCenterPanel.tsx",
 ]);
 
 describe("writing-workbench 叙事结构取数守卫", () => {

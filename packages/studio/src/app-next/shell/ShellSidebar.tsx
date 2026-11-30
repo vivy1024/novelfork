@@ -84,12 +84,12 @@ const BOOK_ZONE_ITEMS: readonly {
   readonly shortLabel: string;
   readonly icon: LucideIcon;
 }[] = [
-  { id: "write", label: "写正文 & 伴随大纲", shortLabel: "写正文", icon: PenLine },
-  { id: "outline", label: "大纲总览 & 故事推进", shortLabel: "大纲推进", icon: Route },
-  { id: "workflow", label: "工作流无限画布 & 日志", shortLabel: "工作流", icon: Workflow },
-  { id: "lore", label: "作品基础（设定/知识卡）", shortLabel: "作品基础", icon: BookOpen },
-  { id: "dissect", label: "拆书库 & 双轨文风", shortLabel: "拆书文风", icon: Feather },
-  { id: "settings", label: "本书独立写作设置", shortLabel: "本书设置", icon: Settings },
+  { id: "write", label: "写正文", shortLabel: "写正文", icon: PenLine },
+  { id: "outline", label: "大纲与脉络", shortLabel: "大纲脉络", icon: Route },
+  { id: "workflow", label: "工作流", shortLabel: "工作流", icon: Workflow },
+  { id: "lore", label: "设定与地图", shortLabel: "设定地图", icon: BookOpen },
+  { id: "dissect", label: "拆书与文风", shortLabel: "拆书文风", icon: Feather },
+  { id: "settings", label: "本书设置", shortLabel: "本书设置", icon: Settings },
 ];
 
 function railIcon(Icon: LucideIcon) {
@@ -328,9 +328,9 @@ export function ShellSidebar({
     setDropTargetRecentTabKey(null);
   };
 
-  // 全局折叠抽屉收纳的系统级入口（市场扫榜已提升为书房一级入口，设置常驻底栏）。
+  // 全局折叠抽屉收纳的系统级入口（市场扫榜与学习中心已提升为书房一级入口，设置常驻底栏）。
   const systemGlobalItems = items.filter(
-    (item) => item.group === "global" && item.route.kind !== "market" && item.route.kind !== "settings",
+    (item) => item.group === "global" && item.route.kind !== "market" && item.route.kind !== "learn" && item.route.kind !== "settings",
   );
 
   // 当前上下文焦点书籍：处于某本书路由时取该书，否则默认取书架第一本书以展开 6 大创作区快捷入口。
@@ -580,31 +580,56 @@ export function ShellSidebar({
 
           <div className="border-t border-border/80" />
 
-          {/* 3. 一级常驻入口：AI 扫榜 & 创意起书工具 */}
-          <section className={cn("flex flex-col", isCollapsed ? "items-center" : "")} aria-label="扫榜与起书">
+          {/* 3. 一级常驻入口：AI 扫榜 & 创意起书工具 + 创作手册 */}
+          <section className={cn("flex flex-col", isCollapsed ? "items-center gap-0.5" : "gap-0.5")} aria-label="扫榜与学习">
             {isCollapsed ? (
-              <ShellRailItem
-                icon={railIcon(Sparkles)}
-                label="扫榜起书"
-                active={route.kind === "market"}
-                onClick={() => onNavigate({ kind: "market" })}
-              />
+              <>
+                <ShellRailItem
+                  icon={railIcon(Sparkles)}
+                  label="扫榜起书"
+                  active={route.kind === "market"}
+                  onClick={() => onNavigate({ kind: "market" })}
+                />
+                <ShellRailItem
+                  icon={railIcon(BookOpen)}
+                  label="学习中心"
+                  active={route.kind === "learn"}
+                  onClick={() => onNavigate({ kind: "learn" })}
+                />
+              </>
             ) : (
-              <button
-                type="button"
-                data-testid="sidebar-ideation-market"
-                aria-current={route.kind === "market" ? "page" : undefined}
-                onClick={() => onNavigate({ kind: "market" })}
-                className={cn(
-                  "flex w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
-                  route.kind === "market"
-                    ? "border-primary bg-card font-semibold text-primary shadow-2xs"
-                    : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
-                )}
-              >
-                <Compass className={cn("size-3.5 shrink-0", route.kind === "market" ? "text-primary" : "text-muted-foreground")} strokeWidth={1.75} />
-                <span className="truncate">AI 扫榜 & 创意起书工具</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  data-testid="sidebar-ideation-market"
+                  aria-current={route.kind === "market" ? "page" : undefined}
+                  onClick={() => onNavigate({ kind: "market" })}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
+                    route.kind === "market"
+                      ? "border-primary bg-card font-semibold text-primary shadow-2xs"
+                      : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
+                  )}
+                >
+                  <Compass className={cn("size-3.5 shrink-0", route.kind === "market" ? "text-primary" : "text-muted-foreground")} strokeWidth={1.75} />
+                  <span className="truncate">扫榜与开书</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="sidebar-learn-center"
+                  aria-current={route.kind === "learn" ? "page" : undefined}
+                  onClick={() => onNavigate({ kind: "learn" })}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
+                    route.kind === "learn"
+                      ? "border-primary bg-card font-semibold text-primary shadow-2xs"
+                      : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
+                  )}
+                >
+                  <BookOpen className={cn("size-3.5 shrink-0", route.kind === "learn" ? "text-primary" : "text-muted-foreground")} strokeWidth={1.75} />
+                  <span className="truncate">使用指南</span>
+                </button>
+              </>
             )}
           </section>
         </div>
@@ -663,7 +688,7 @@ export function ShellSidebar({
               >
                 <span className="inline-flex items-center gap-1.5">
                   <PackageMinus className="size-3.5" />
-                  <span>NarraFork 全局区</span>
+                  <span>更多工具</span>
                 </span>
                 {systemFoldOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
               </button>

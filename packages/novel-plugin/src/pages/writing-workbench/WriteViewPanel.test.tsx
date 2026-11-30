@@ -92,6 +92,26 @@ describe("WriteViewPanel 一键修落点", () => {
     expect(onOpenSettings).not.toHaveBeenCalled();
   });
 
+  it("空间连续性提醒 → 一键修直达世界地图", async () => {
+    const { fireEvent, render, screen, waitFor } = await import("@testing-library/react");
+    const { WriteViewPanel } = await import("./WriteViewPanel");
+    const onOpenWorldMap = vi.fn();
+
+    render(
+      <WriteViewPanel
+        bookId={BOOK_ID}
+        callTool={async () => preflightWith({
+          warningItems: [{ code: "spatial-continuity", message: "薛行之第 5→6 章疑似瞬移", kind: "advisory" }],
+        })}
+        onOpenWorldMap={onOpenWorldMap}
+      />,
+    );
+
+    const fix = await waitFor(() => screen.getByTestId("write-fix-spatial-continuity"));
+    fireEvent.click(fix);
+    expect(onOpenWorldMap).toHaveBeenCalledTimes(1);
+  });
+
   it("缺本章焦点（书里已有章节）→ 引导卡「补全本章焦点」，点按钮滚动到创作罗盘，而不是跳去经纬大纲", async () => {
     const { fireEvent, render, screen, waitFor } = await import("@testing-library/react");
     const { WriteViewPanel } = await import("./WriteViewPanel");

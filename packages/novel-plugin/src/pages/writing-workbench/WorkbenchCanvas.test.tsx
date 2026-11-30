@@ -72,6 +72,12 @@ vi.mock("./ChapterContextRail", () => ({
 vi.mock("./ChapterOutlineBoard", () => ({
   ChapterOutlineBoard: () => <div data-testid="mock-outline-board">大纲板</div>,
 }));
+vi.mock("./ChapterMemoryDiffBoard", () => ({
+  ChapterMemoryDiffBoard: () => <div data-testid="mock-memory-diff">记忆改动</div>,
+}));
+vi.mock("./ChapterQualityRail", () => ({
+  ChapterQualityRail: () => <div data-testid="mock-quality-rail">本章质检</div>,
+}));
 
 import { WorkbenchCanvas } from "./WorkbenchCanvas";
 import type { WorkbenchResourceNode } from "./useWorkbenchResources";
@@ -144,13 +150,13 @@ describe("WorkbenchCanvas 本章上下文栏", () => {
     expect(rail.style.width).toBe("264px");
   });
 
-  it("伴随画板支持在大纲板与资料栏之间切换并记住偏好", async () => {
+  it("伴随画板支持在大纲与资料、质检与记忆之间切换并记住偏好", async () => {
     render(<WorkbenchCanvas node={chapterNode()} bookId="book-rail" onSave={vi.fn()} />);
     await screen.findByTestId("chapter-context-rail-pane");
     expect(screen.getByTestId("mock-outline-board")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("companion-tab-context"));
     expect(screen.getByTestId("mock-context-rail")).toBeTruthy();
-    expect(localStorage.getItem("novelfork:chapter-companion-tab")).toBe("context");
+    fireEvent.click(screen.getByTestId("companion-tab-quality"));
+    expect(localStorage.getItem("novelfork:chapter-companion-tab")).toBe("quality");
   });
 });
 
@@ -622,5 +628,33 @@ describe("WorkbenchCanvas", () => {
     expect(bar.textContent).toContain("伏笔");
     expect(bar.textContent).toContain("深吸一口气");
     expect(bar.textContent).toContain("目光");
+  });
+
+  it("地点条目默认打开统一设定详情页，点击「在世界地图定位」触发视觉锚点回调", async () => {
+    const onLocateEntryOnWorldMap = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ groups: [], events: [], counterparts: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })));
+
+    render(
+      <WorkbenchCanvas
+        node={node({
+          id: "jingwei-entry:loc-1",
+          kind: "jingwei-entry",
+          title: "苍山剑阁",
+          content: "剑修古地",
+          metadata: { entryId: "loc-1", category: "locations" },
+        })}
+        bookId="book-1"
+        onSave={vi.fn()}
+        jingweiActions={{ onSave: vi.fn().mockResolvedValue(undefined) }}
+        onLocateEntryOnWorldMap={onLocateEntryOnWorldMap}
+      />,
+    );
+
+    const locateBtn = await screen.findByRole("button", { name: /在世界地图定位/ });
+    fireEvent.click(locateBtn);
+    expect(onLocateEntryOnWorldMap).toHaveBeenCalledWith("loc-1");
   });
 });

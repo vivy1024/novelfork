@@ -9,7 +9,7 @@ import {
   resolveLengthCountingMode,
   type LengthLanguage,
 } from "@vivy1024/novelfork-core/utils/length-metrics";
-import { Loader2, ScanSearch, Smartphone, Star, Sparkles } from "lucide-react";
+import { History, Loader2, RotateCcw, ScanSearch, Smartphone, Star, Sparkles } from "lucide-react";
 import { fetchJson } from "@/hooks/use-api";
 import { SearchExtension, scrollToCurrentMatch } from "../ide/SearchExtension";
 import { ENTITY_MENTION_REFRESH, EntityMentionExtension, type MentionEntity } from "../ide/EntityMentionExtension";
@@ -621,11 +621,104 @@ export function ChapterEditor({
   const languageRef = useRef(language);
   languageRef.current = language;
 
-  // 零 Token 本地规则清理条与词频/穿帮词透镜抽屉
+  // 零 Token 本地规则清理条、词频/穿帮词透镜抽屉与章节 Git 版本历史抽屉
   const [cleaning, setCleaning] = useState(false);
   const [cleanResult, setCleanResult] = useState<ZeroTokenCleanResult | null>(null);
   const [cleanNotice, setCleanNotice] = useState<string | null>(null);
   const [lensOpen, setLensOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyCommits, setHistoryCommits] = useState<readonly {
+    readonly sha: string;
+    readonly shortSha: string;
+    readonly message: string;
+    readonly committedAt: string;
+    readonly author: string;
+  }[]>([]);
+  const [historyPreview, setHistoryPreview] = useState<{ readonly sha: string; readonly content: string } | null>(null);
+  const [historyRestoring, setHistoryRestoring] = useState<string | null>(null);
+  const [confirmRestoreSha, setConfirmRestoreSha] = useState<string | null>(null);
+
+  const loadChapterHistory = useCallback(async () => {
+    if (!bookId || !chapterNumber) return;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const data = await fetchJson<{
+        ok?: boolean;
+        isGitRepo?: boolean;
+        commits?: Array<{ sha: string; shortSha: string; message: string; committedAt: string; author: string }>;
+        reason?: string;
+      }>(`/api/books/${encodeURIComponent(bookId)}/chapters/${chapterNumber}/history?limit=20`);
+      setHistoryCommits(Array.isArray(data.commits) ? data.commits : []);
+      if (data.isGitRepo === false) {
+        setHistoryError("本书目录尚未初始化 Git 历史仓库，暂无历史版本。");
+      }
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : "读取章节版本历史失败");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [bookId, chapterNumber]);
+
+  const toggleHistoryDrawer = useCallback(() => {
+    setHistoryOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setHistoryPreview(null);
+        setConfirmRestoreSha(null);
+        void loadChapterHistory();
+      }
+      return next;
+    });
+  }, [loadChapterHistory]);
+
+  const previewChapterCommit = useCallback(async (sha: string) => {
+    if (!bookId || !chapterNumber) return;
+    setHistoryError(null);
+    try {
+      const data = await fetchJson<{ ok?: boolean; commitSha?: string; content?: string }>(
+        `/api/books/${encodeURIComponent(bookId)}/chapters/${chapterNumber}/history?commitSha=${encodeURIComponent(sha)}`,
+      );
+      setHistoryPreview({ sha: data.commitSha ?? sha.slice(0, 7), content: data.content ?? "" });
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : "读取该版本内容失败");
+    }
+  }, [bookId, chapterNumber]);
+
+  const editorInstanceRef = useRef<Editor | null>(null);
+
+  const restoreChapterCommit = useCallback(async (sha: string) => {
+    const activeEditor = editorInstanceRef.current;
+    if (!bookId || !chapterNumber || !activeEditor) return;
+    setHistoryRestoring(sha);
+    setHistoryError(null);
+    try {
+      const data = await fetchJson<{ ok?: boolean; content?: string; restoredFromSha?: string; summary?: string }>(
+        `/api/books/${encodeURIComponent(bookId)}/chapters/${chapterNumber}/restore`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ commitSha: sha }),
+        },
+      );
+      if (typeof data.content === "string") {
+        isExternalUpdate.current = true;
+        activeEditor.commands.setContent(data.content);
+        isExternalUpdate.current = false;
+        onContentChange?.(data.content);
+        setCleanNotice(data.summary ?? `已恢复至历史版本 ${data.restoredFromSha ?? sha.slice(0, 7)}（已生成新恢复记录，可随时切回）。`);
+      }
+      setHistoryPreview(null);
+      setConfirmRestoreSha(null);
+      void loadChapterHistory();
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : "恢复历史版本失败");
+    } finally {
+      setHistoryRestoring(null);
+    }
+  }, [bookId, chapterNumber, onContentChange, loadChapterHistory]);
 
   const metaLeakHits = useMemo(() => (showPaperBar ? scanMetaLeaks(liveText || content) : []), [showPaperBar, liveText, content]);
   const wordFreqItems = useMemo(
@@ -747,6 +840,7 @@ export function ChapterEditor({
       onContentChange?.(markdown);
     },
   });
+  editorInstanceRef.current = editor;
 
   // 名单或审稿意见变化时重算高亮
   const mentionSignature = (mentionEntities ?? []).map((entity) => `${entity.name}:${(entity.aliases ?? []).join("/")}`).join("|");
@@ -1027,17 +1121,15 @@ export function ChapterEditor({
             <div className="inline-flex items-center rounded border border-border/80 bg-background/70 p-0.5" role="group" aria-label="伴随画板模式">
               {(
                 [
-                  { id: "outline", label: "大纲经纬" },
-                  { id: "memory", label: "记忆改动" },
-                  { id: "quality", label: "本章质检" },
-                  { id: "context", label: "资料栏" },
-                  { id: "closed", label: "关" },
+                  { id: "outline", label: "大纲与资料", match: (m: string) => m === "outline" || m === "context" },
+                  { id: "quality", label: "质检与记忆", match: (m: string) => m === "quality" || m === "memory" },
+                  { id: "closed", label: "关", match: (m: string) => m === "closed" },
                 ] as const
               ).map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
-                  aria-pressed={companionMode === tab.id}
+                  aria-pressed={tab.match(companionMode)}
                   onClick={() => onCompanionModeChange(tab.id)}
                   className="rounded px-1.5 py-0.5 text-2xs transition-colors hover:bg-muted aria-pressed:bg-primary/12 aria-pressed:font-semibold aria-pressed:text-primary"
                 >
@@ -1047,8 +1139,126 @@ export function ChapterEditor({
             </div>
           ) : null}
           <button type="button" aria-pressed={reading} className="rounded px-2 py-0.5 text-2xs hover:bg-muted aria-pressed:font-semibold aria-pressed:text-primary" onClick={() => setReading(!reading)}>{reading ? "返回码字" : "阅读本章"}</button>
+          {bookId && chapterNumber ? (
+            <button
+              type="button"
+              aria-pressed={historyOpen}
+              data-testid="chapter-history-btn"
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-2xs hover:bg-muted aria-pressed:bg-primary/12 aria-pressed:font-semibold aria-pressed:text-primary"
+              onClick={toggleHistoryDrawer}
+              title="查看本章 Git 版本历史并一键恢复任意旧版"
+            >
+              <History className="size-3" strokeWidth={1.65} />
+              <span>版本历史</span>
+            </button>
+          ) : null}
         </div>
       </div>}
+      {showPaperBar && historyOpen && bookId && chapterNumber ? (
+        <div
+          className="space-y-2 border-b border-border bg-card/85 px-3 py-2 text-xs"
+          data-testid="chapter-history-drawer"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-foreground">第 {chapterNumber} 章版本历史（恢复会生成新版本，原版本不丢失）</span>
+            <div className="flex items-center gap-1.5">
+              <button type="button" className="rounded px-2 py-0.5 text-2xs text-muted-foreground hover:bg-muted" onClick={() => void loadChapterHistory()} disabled={historyLoading}>
+                刷新
+              </button>
+              <button type="button" className="rounded px-2 py-0.5 text-2xs text-muted-foreground hover:bg-muted" onClick={() => setHistoryOpen(false)}>
+                收起
+              </button>
+            </div>
+          </div>
+          {historyError ? <p className="text-2xs text-destructive">{historyError}</p> : null}
+          {historyLoading ? (
+            <div className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+              <Loader2 className="size-3 animate-spin" />
+              <span>正在读取版本历史…</span>
+            </div>
+          ) : historyCommits.length === 0 ? (
+            <p className="text-2xs text-muted-foreground">本章尚无历史提交，入库或修订后会自动留痕。</p>
+          ) : (
+            <div className="max-h-48 space-y-1 overflow-y-auto">
+              {historyCommits.map((commit, index) => (
+                <div key={commit.sha} className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/70 px-2 py-1 text-2xs">
+                  <div className="min-w-0 flex-1">
+                    <span className="font-mono text-muted-foreground">{commit.shortSha}</span>
+                    {index === 0 ? <span className="ml-1 rounded bg-primary/10 px-1 py-0 text-primary">最新</span> : null}
+                    <span className="ml-1.5 text-foreground">{commit.message}</span>
+                    <span className="ml-2 text-muted-foreground">
+                      {(() => {
+                        const parsed = new Date(commit.committedAt);
+                        if (Number.isNaN(parsed.getTime())) return commit.committedAt.slice(0, 16).replace("T", " ");
+                        const pad = (n: number) => String(n).padStart(2, "0");
+                        return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+                      })()}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      className="rounded border border-border px-1.5 py-0.5 hover:bg-muted"
+                      onClick={() => void previewChapterCommit(commit.sha)}
+                    >
+                      预览
+                    </button>
+                    {index > 0 ? (
+                      confirmRestoreSha === commit.sha ? (
+                        <span className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={readonly || historyRestoring !== null}
+                            data-testid={`chapter-history-restore-confirm-${commit.shortSha}`}
+                            className="inline-flex items-center gap-0.5 rounded bg-destructive px-1.5 py-0.5 text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50"
+                            onClick={() => void restoreChapterCommit(commit.sha)}
+                          >
+                            <RotateCcw className="size-2.5" />
+                            <span>
+                              {historyRestoring === commit.sha
+                                ? "恢复中…"
+                                : liveText !== content
+                                  ? "覆盖未保存并恢复"
+                                  : "确认恢复"}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded border border-border px-1.5 py-0.5 hover:bg-muted"
+                            onClick={() => setConfirmRestoreSha(null)}
+                          >
+                            取消
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={readonly || historyRestoring !== null}
+                          data-testid={`chapter-history-restore-${commit.shortSha}`}
+                          className="inline-flex items-center gap-0.5 rounded bg-primary px-1.5 py-0.5 text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                          onClick={() => setConfirmRestoreSha(commit.sha)}
+                        >
+                          <RotateCcw className="size-2.5" />
+                          <span>恢复此版</span>
+                        </button>
+                      )
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {historyPreview ? (
+            <div className="space-y-1 rounded border border-border bg-background p-2">
+              <div className="flex items-center justify-between text-2xs text-muted-foreground">
+                <span>历史版本预览 · {historyPreview.sha}（{historyPreview.content.replace(/\s+/gu, "").length} 字）</span>
+                <button type="button" className="hover:text-foreground" onClick={() => setHistoryPreview(null)}>关闭预览</button>
+              </div>
+              <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-sans text-xs text-foreground/90">{historyPreview.content.slice(0, 2000)}{historyPreview.content.length > 2000 ? "\n……（仅预览前 2000 字）" : ""}</pre>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       {showPaperBar && cleanResult ? (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/70 px-3 py-1.5 text-xs" data-testid="zero-token-clean-bar">
           <div className="min-w-0 flex-1">

@@ -300,20 +300,17 @@ describe("StorylineAndPlanningSidebarPanel 聚合脉络追踪（无横滚 3 主�
     }));
   });
 
-  it("「时间线」芯片可切到按章走势，复用走势组件", () => {
-    renderProgress(entries);
+  it("「时间线」芯片提供展开中央编年史入口并列出时间线条目", () => {
+    const onOpen = vi.fn();
+    renderProgress(entries, { onOpen });
     fireEvent.click(screen.getByRole("tab", { name: /^脉络追踪/ }));
     fireEvent.click(screen.getByTestId("storyline-thread-chip-timeline"));
-    fireEvent.click(screen.getByRole("tab", { name: "按章走势" }));
-    expect(screen.getByTestId("mock-chapter-timeline").textContent).toBe("book-1·");
-  });
-
-  it("「时间线」芯片可切到故事时间轴", () => {
-    renderProgress(entries);
-    fireEvent.click(screen.getByRole("tab", { name: /^脉络追踪/ }));
-    fireEvent.click(screen.getByTestId("storyline-thread-chip-timeline"));
-    fireEvent.click(screen.getByRole("tab", { name: "故事时间" }));
-    expect(screen.getByTestId("mock-story-time").textContent).toBe("book-1");
+    expect(screen.getByTestId("storyline-timeline-list").textContent).toContain("前史：天灵务局成立");
+    fireEvent.click(screen.getByRole("button", { name: /在中央展开编年史/ }));
+    expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({
+      id: "story-progression:book-1",
+      metadata: expect.objectContaining({ preferredView: "timeline" }),
+    }));
   });
 
   it("空脉络聚合页与空分类芯片给出清晰引导提示", () => {

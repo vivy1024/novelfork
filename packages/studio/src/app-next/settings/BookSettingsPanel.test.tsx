@@ -7,6 +7,7 @@ const apiFetchMock = vi.fn();
 
 vi.mock("@/hooks/use-api", () => ({
   fetchJson: (...args: unknown[]) => apiFetchMock(...args),
+  useApi: () => ({ data: { skills: [], enabledIds: [] }, loading: false, error: null, refetch: vi.fn() }),
 }));
 
 vi.mock("../../../../novel-plugin/src/pages/writing-workbench/panels/NarrativeMemorySettingsPanel", () => ({

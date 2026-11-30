@@ -5,11 +5,18 @@ const fetchJson = vi.fn();
 
 vi.mock("@/hooks/use-api", () => ({
   fetchJson: (...args: unknown[]) => fetchJson(...args),
+  useApi: () => ({ data: null, loading: false, error: null, refetch: vi.fn() }),
 }));
 
-// 叙事记忆分区有自己的保存链路，本文件只测书籍设置三条保存路径。
+// 叙事记忆、写作技能与版本历史分区有各自独立单测，本文件专注书籍设置主链路。
 vi.mock("./NarrativeMemorySettingsPanel", () => ({
   NarrativeMemorySettingsSection: () => null,
+}));
+vi.mock("../WritingSkillsPanel", () => ({
+  WritingSkillsPanel: () => <div data-testid="mock-writing-skills">写作技能</div>,
+}));
+vi.mock("../CollaborationVersionPanel", () => ({
+  CollaborationVersionPanel: () => <div data-testid="mock-version-history">版本历史</div>,
 }));
 
 import { BookSettingsPanel } from "./BookSettingsPanel";

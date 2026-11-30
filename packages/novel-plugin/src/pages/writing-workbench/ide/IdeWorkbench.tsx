@@ -43,6 +43,7 @@ import { storylineTabForCategory, type SidebarFocusRequest, type StorylineSubTab
 import { EntityDetailDrawer } from "../EntityDetailDrawer";
 import { JingweiSidebarToolbar } from "../jingwei/JingweiSidebarToolbar";
 import { WriteViewPanel } from "../WriteViewPanel";
+import { StoryProgressionCanvas } from "../StoryProgressionCanvas";
 import { dispatchWritingProgress } from "../writing-progress-event";
 import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
 import { useChapterReconcile } from "../use-chapter-reconcile";
@@ -170,12 +171,12 @@ export type SidebarView = ViewId;
 export type StudioWorkbenchZone = "write" | "outline" | "workflow" | "lore" | "dissect" | "settings";
 
 const STUDIO_ZONE_TITLES: Readonly<Record<StudioWorkbenchZone, string>> = {
-  write: "写正文 & 伴随大纲",
-  outline: "大纲总览 & 故事推进",
-  workflow: "工作流无限画布 & 日志",
-  lore: "作品基础（设定/知识卡）",
-  dissect: "拆书库 & 双轨文风",
-  settings: "本书独立写作设置",
+  write: "写正文",
+  outline: "大纲与脉络",
+  workflow: "工作流",
+  lore: "设定与地图",
+  dissect: "拆书与文风",
+  settings: "本书设置",
 };
 
 export interface WorkbenchOpenRequest {
@@ -1082,9 +1083,18 @@ export function IdeWorkbench({
       node.kind === "jingwei-entry" ||
       // 故事画布节点不在静态资源树中（preferredView 随点击变化），必须缓存完整节点：
       // 否则同一 tab 二次跳转时 activeNode 解析回 resourceMap 默认视图，视图切换失效。
-      node.metadata?.isStoryProgression === true
+      node.metadata?.isStoryProgression === true ||
+      // 设定图谱节点带 initialKind / focusMapEntryId，同样需要缓存以保留从「世界地图」或「定位」带来的目标视角。
+      node.metadata?.isLoreTrees === true
     ) {
       setLoadedFiles((previous) => new Map(previous).set(loadedFileKey(bookId, node.id), node));
+    }
+    if (node.metadata?.isLoreTrees === true) {
+      const nextKind = node.metadata.initialKind;
+      setLoreTreesPreferredKind(
+        nextKind === "world-map" || nextKind === "relations" || nextKind === "worldview" ? nextKind : undefined,
+      );
+      setWorldMapFocusEntryId(typeof node.metadata.focusMapEntryId === "string" ? node.metadata.focusMapEntryId : null);
     }
     // 章节同上：留在点开它的工作区（资源树里的章节点开时当前视图本就是资源，行为不变）。
     if (node.capabilities.open) revealTab(toTabKind(node), node.kind === "chapter" ? activeViewRef.current : toTabView(node));
@@ -1110,6 +1120,7 @@ export function IdeWorkbench({
     };
     const target = findEntry(jingweiSections);
     if (!target) return false;
+    setLoreSubMode("entry-detail");
     handleOpen(target);
     return true;
   }, [handleOpen, jingweiSections]);
@@ -1127,6 +1138,18 @@ export function IdeWorkbench({
     setEntityDetailEntryId(entryId);
     setEntityDetailEntity(entity);
   }, []);
+
+  // 视觉锚点：从设定详情页点「在世界地图定位」→ 打开设定图谱的「世界地图与阵营」页签并自动聚焦该条目。
+  const [worldMapFocusEntryId, setWorldMapFocusEntryId] = useState<string | null>(null);
+  const [loreSubMode, setLoreSubMode] = useState<"entries" | "entry-detail" | "worldview" | "relations" | "world-map">("entries");
+  const [loreTreesPreferredKind, setLoreTreesPreferredKind] = useState<"worldview" | "relations" | "world-map" | undefined>(undefined);
+  const handleLocateEntryOnWorldMap = useCallback((entryId: string) => {
+    if (!bookId) return;
+    setWorldMapFocusEntryId(entryId);
+    setLoreSubMode("world-map");
+    setLoreTreesPreferredKind("world-map");
+    handleOpen(createLoreTreesNode(bookId, { initialKind: "world-map", focusMapEntryId: entryId }));
+  }, [bookId, handleOpen]);
 
   // 按章节号跳转（下一章页、推进板、章后事实等的来源章）：在资源/文件树中找到章节节点并打开
   // 写作台占比徽标 → 「技能文风」中央区的文风金库，展开该章。
@@ -1241,6 +1264,9 @@ export function IdeWorkbench({
           method: "DELETE",
         });
         if (!response.ok) throw new Error(`经纬删除失败（${response.status}）`);
+        void loadLoreSections();
+      },
+      onReverted: () => {
         void loadLoreSections();
       },
     };
@@ -2092,8 +2118,7 @@ export function IdeWorkbench({
     }
     if (effectiveStudioZone === "lore") {
       revealPanel("characters-lore");
-      if (!idePanesUseOverlay(layoutModeRef.current)) setSidebarVisible(true);
-      if (bookId && loreTreesNode && !ideTabsRef.current.tabs.some((t) => t.view === "characters-lore")) {
+      if (bookId && loreTreesNode && loreSubMode !== "entries" && !ideTabsRef.current.tabs.some((t) => t.view === "characters-lore")) {
         ideTabsRef.current.openTab(loreTreesNode.id, loreTreesNode.title, toTabKind(loreTreesNode), "characters-lore");
         onOpen(loreTreesNode);
       }
@@ -2206,10 +2231,26 @@ export function IdeWorkbench({
     };
   }, [narrativeStructureState, outlineTreeNodes]);
 
+  // 仅「写正文」保留纯章节目录栏；大纲与脉络、工作流、设定与地图、拆书与文风、本书设置全部释放中央大屏，不再挂内层 215px 窄栏承接功能。
   const studioHideInnerSidebar =
-    studioUnifiedSidebar && (effectiveStudioZone === "workflow" || effectiveStudioZone === "settings");
+    studioUnifiedSidebar && effectiveStudioZone !== "write";
+  // 工作流区保留右侧对话栏以便同屏指挥叙述者与审阅，仅设置页隐藏对话栏。
   const studioHideChatPane =
-    studioUnifiedSidebar && (effectiveStudioZone === "workflow" || effectiveStudioZone === "settings");
+    studioUnifiedSidebar && effectiveStudioZone === "settings";
+
+  const derivedWorkflowChapter = useMemo(() => {
+    const activeNum = activeNode?.metadata?.chapterNumber;
+    if (typeof activeNum === "number" && Number.isInteger(activeNum) && activeNum > 0) {
+      return activeNum;
+    }
+    const existingNums = Object.keys(chapterWordCounts)
+      .map((k) => Number(k))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (existingNums.length > 0) {
+      return Math.max(...existingNums) + 1;
+    }
+    return 1;
+  }, [activeNode, chapterWordCounts]);
 
   const bookOverviewCanvas = (
     <WorkbenchCanvas
@@ -2294,14 +2335,14 @@ export function IdeWorkbench({
               <div
                 className="ml-1 inline-flex items-stretch rounded-md border border-border bg-muted/40 p-0.5 text-2xs"
                 role="tablist"
-                aria-label="写正文中心工作台模式"
+                aria-label="写正文工作台模式"
                 data-testid="write-zone-mode-switcher"
               >
                 {(
                   [
-                    { id: "draft", label: "写正文" },
-                    { id: "prep", label: "AI 写章筹备" },
-                    { id: "quality", label: "质检与分析大盘" },
+                    { id: "draft", label: "正文稿纸" },
+                    { id: "prep", label: "写前筹备" },
+                    { id: "quality", label: "全书质检" },
                   ] as const
                 ).map((mode) => (
                   <button
@@ -2311,7 +2352,7 @@ export function IdeWorkbench({
                     aria-selected={writeCenterMode === mode.id}
                     data-testid={`write-mode-tab-${mode.id}`}
                     onClick={() => setWriteCenterMode(mode.id)}
-                    className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1.5 font-medium ${
+                    className={`nf-card-transition inline-flex min-h-7 items-center rounded px-2.5 py-1 font-medium ${
                       writeCenterMode === mode.id
                         ? "bg-card text-foreground shadow-2xs"
                         : "text-muted-foreground hover:text-foreground"
@@ -2320,6 +2361,47 @@ export function IdeWorkbench({
                     {mode.label}
                   </button>
                 ))}
+              </div>
+            ) : null}
+            {effectiveStudioZone === "lore" && bookId ? (
+              <div
+                className="ml-1 inline-flex items-stretch rounded-md border border-border bg-muted/40 p-0.5 text-2xs"
+                role="tablist"
+                aria-label="设定与地图视角切换"
+                data-testid="lore-zone-view-switcher"
+              >
+                {(
+                  [
+                    { id: "entries", label: "角色与设定" },
+                    { id: "worldview", label: "世界观树" },
+                    { id: "relations", label: "人物关系网" },
+                    { id: "world-map", label: "世界地图" },
+                  ] as const
+                ).map((item) => {
+                  const active = item.id === "entries"
+                    ? loreSubMode === "entries"
+                    : loreSubMode === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-testid={`lore-zone-tab-${item.id}`}
+                      onClick={() => {
+                        setLoreSubMode(item.id);
+                        if (item.id !== "entries") {
+                          handleOpen(createLoreTreesNode(bookId, { initialKind: item.id }));
+                        }
+                      }}
+                      className={`nf-card-transition inline-flex min-h-7 items-center rounded px-2.5 py-1 font-medium ${
+                        active ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
               </div>
             ) : null}
             {effectiveStudioZone === "dissect" ? (
@@ -2336,7 +2418,7 @@ export function IdeWorkbench({
                     setDissectSubMode("dissect");
                     setDissectOpen(true);
                   }}
-                  className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1.5 font-medium ${
+                  className={`nf-card-transition inline-flex min-h-7 items-center rounded px-2.5 py-1 font-medium ${
                     dissectSubMode === "dissect" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
@@ -2351,45 +2433,37 @@ export function IdeWorkbench({
                     setDissectOpen(false);
                     revealPanel("skills-style");
                   }}
-                  className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1.5 font-medium ${
+                  className={`nf-card-transition inline-flex min-h-7 items-center rounded px-2.5 py-1 font-medium ${
                     dissectSubMode === "style" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  双轨文风与金库
+                  文风提炼
                 </button>
               </div>
             ) : null}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {/* 五套书房风格主题一键切换（联动色彩、字体、圆角、材质与侧栏搭配） */}
-            <div
-              className="inline-flex items-stretch rounded-[var(--nf-control-radius,var(--radius-md))] border border-border bg-muted/45 p-0.5 text-2xs"
-              role="radiogroup"
-              aria-label="书房和纸主题"
+            {/* 主题选择器收拢为紧凑下拉，不再横铺占满顶栏 */}
+            <label
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border/80 bg-background px-2 text-2xs text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+              title="切换书房纸面主题"
               data-testid="studio-style-theme-switcher"
             >
-              {STYLE_THEMES.map((meta) => {
-                const active = styleTheme === meta.id;
-                return (
-                  <button
-                    key={meta.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    title={`${meta.label} · ${meta.tag}：${meta.description}`}
-                    onClick={() => setStyleTheme(meta.id)}
-                    className={`nf-card-transition inline-flex min-h-8 items-center rounded-[var(--radius-sm)] px-2 py-1 font-medium whitespace-nowrap ${
-                      active
-                        ? "bg-primary text-primary-foreground shadow-2xs"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
+              <span className="sr-only">书房主题</span>
+              <select
+                aria-label="书房和纸主题"
+                value={styleTheme}
+                onChange={(e) => setStyleTheme(e.target.value as (typeof STYLE_THEMES)[number]["id"])}
+                className="h-full cursor-pointer bg-transparent text-2xs font-medium text-foreground outline-none"
+              >
+                {STYLE_THEMES.map((meta) => (
+                  <option key={meta.id} value={meta.id}>
                     {meta.label}
-                  </button>
-                );
-              })}
-            </div>
+                  </option>
+                ))}
+              </select>
+            </label>
 
             <button
               type="button"
@@ -2531,6 +2605,7 @@ export function IdeWorkbench({
                   onOpenNewBookGuide={handleShowBookOverview}
                   {...(workflowNode ? { onOpenWorkflow: () => handleOpen(workflowNode) } : {})}
                   {...(bookId ? { onOpenStoryCanvas: () => handleOpen(createStoryProgressionNode(bookId, "overview")) } : {})}
+                  {...(bookId ? { onOpenWorldMap: () => handleOpen(createLoreTreesNode(bookId, { initialKind: "world-map" })) } : {})}
                 />,
                 getContainer("write")!
               )}
@@ -2676,7 +2751,7 @@ export function IdeWorkbench({
               {/* 主编辑区 */}
               <Allotment.Pane minSize={200}>
                 <div className="flex h-full flex-col overflow-hidden">
-                  {!showSettings && !dissectOpen && !(studioUnifiedSidebar && effectiveStudioZone === "workflow") && !(studioUnifiedSidebar && effectiveStudioZone === "write" && writeCenterMode !== "draft") && (
+                  {!showSettings && !dissectOpen && !(studioUnifiedSidebar && effectiveStudioZone === "workflow") && !(studioUnifiedSidebar && effectiveStudioZone === "outline") && !(studioUnifiedSidebar && effectiveStudioZone === "lore" && loreSubMode !== "entry-detail") && !(studioUnifiedSidebar && effectiveStudioZone === "write" && writeCenterMode !== "draft") && (
                     <EditorTabs
                       tabs={ideTabs.tabs}
                       activeTabId={ideTabs.activeTabId}
@@ -2700,13 +2775,39 @@ export function IdeWorkbench({
                       <BookWorkflowStudio
                         bookId={bookId}
                         bookTitle={bookRoot?.title}
+                        currentChapter={derivedWorkflowChapter}
                         {...(activeSessionId ? { narratorId: activeSessionId } : {})}
+                        onSendToNarrator={onSendToNarrator}
+                      />
+                    ) : studioUnifiedSidebar && effectiveStudioZone === "outline" && bookId ? (
+                      <StoryProgressionCanvas
+                        bookId={bookId}
+                        initialView="overview"
+                        currentChapter={derivedWorkflowChapter}
+                        onOpenChapter={(ch) => {
+                          setWriteCenterMode("draft");
+                          onZoneChange?.("write");
+                          handleJumpToChapter(ch);
+                        }}
+                        onOpenWriteView={() => {
+                          setWriteCenterMode("prep");
+                          onZoneChange?.("write");
+                        }}
+                        onOpenEntityDetail={(entity, entryId) => {
+                          if (entryId) {
+                            onZoneChange?.("lore");
+                            handleOpenJingweiEntry(entryId);
+                          } else {
+                            handleOpenEntityFromGraph(entity);
+                          }
+                        }}
                         onSendToNarrator={onSendToNarrator}
                       />
                     ) : showSettings && bookId ? (
                       <div className="h-full overflow-y-auto">
                         <BookSettingsPanel
                           bookId={bookId}
+                          {...(repositoryPath ? { repositoryPath } : {})}
                           onBack={() => {
                             setShowSettings(false);
                             setSettingsSection(undefined);
@@ -2729,7 +2830,27 @@ export function IdeWorkbench({
                         />
                       </div>
                     ) : dissectOpen && bookId ? (
-                      <DissectLibraryPanel key={bookId} bookId={bookId} sidebarHost={overlayPanes ? null : dissectSidebarHost} fetchJson={styleDistillationFetch} onSendToNarrator={onSendToNarrator} onDirtyChange={handleDissectDirty} />
+                      <DissectLibraryPanel key={bookId} bookId={bookId} sidebarHost={(overlayPanes || studioHideInnerSidebar) ? null : dissectSidebarHost} fetchJson={styleDistillationFetch} onSendToNarrator={onSendToNarrator} onDirtyChange={handleDissectDirty} />
+                    ) : studioUnifiedSidebar && effectiveStudioZone === "lore" && loreSubMode === "entries" && bookId ? (
+                      <div className="h-full min-h-0 overflow-hidden" data-testid="lore-center-workspace">
+                        <CharactersAndLoreSidebarPanel
+                          bookId={bookId}
+                          nodes={jingweiSections}
+                          facts={entityFacts}
+                          selectedNodeId={activeNode?.id ?? null}
+                          onOpen={(openedNode) => {
+                            if (openedNode.metadata?.isLoreTrees) {
+                              const k = openedNode.metadata?.initialKind;
+                              if (k === "worldview" || k === "relations" || k === "world-map") setLoreSubMode(k);
+                            } else {
+                              setLoreSubMode("entry-detail");
+                            }
+                            handleOpen(openedNode);
+                          }}
+                          onAction={handleResourceAction}
+                          onChanged={() => void loadLoreSections()}
+                        />
+                      </div>
                     ) : studioUnifiedSidebar && effectiveStudioZone === "write" && writeCenterMode === "prep" && bookId ? (
                       <ChapterPrepWorkspace
                         bookId={bookId}
@@ -2826,6 +2947,9 @@ export function IdeWorkbench({
                               onOpenJingweiEntry={handleOpenJingweiEntry}
                               onOpenEntityDetail={handleOpenEntityFromGraph}
                               onOpenEntityDrawer={handleOpenEntityDrawer}
+                              onLocateEntryOnWorldMap={handleLocateEntryOnWorldMap}
+                              worldMapFocusEntryId={worldMapFocusEntryId}
+                              loreTreesPreferredKind={loreTreesPreferredKind}
                               onSendToNarrator={onSendToNarrator}
                               {...(activeSessionId ? { narratorId: activeSessionId } : {})}
                               selectionCandidate={selectionCandidate}
@@ -2890,6 +3014,9 @@ export function IdeWorkbench({
                         onOpenJingweiEntry={handleOpenJingweiEntry}
                         onOpenEntityDetail={handleOpenEntityFromGraph}
                         onOpenEntityDrawer={handleOpenEntityDrawer}
+                        onLocateEntryOnWorldMap={handleLocateEntryOnWorldMap}
+                        worldMapFocusEntryId={worldMapFocusEntryId}
+                        loreTreesPreferredKind={loreTreesPreferredKind}
                         onSendToNarrator={onSendToNarrator}
                         {...(activeSessionId ? { narratorId: activeSessionId } : {})}
                         selectionCandidate={selectionCandidate}
