@@ -34,11 +34,13 @@ const LEDGER_CATEGORIES = new Set(["outline", "foreshadowing", "chapter-summarie
 export interface JingweiWriteInput {
   bookId: string;
   /**
-   * create | update | delete | retire
+   * create | update | delete | retire | revert
    * retire：作者/Agent 退役错误或过期条目（含 canon）。不改 layer、不改正文，
    * 只将条目退出 AI 可读集合（participates_in_ai=0 + soft-delete/archived）。
+   * revert：将条目回滚到指定历史修订（revisionId），自动留存当前快照。
    */
-  action?: "create" | "update" | "delete" | "retire";
+  action?: "create" | "update" | "delete" | "retire" | "revert";
+  revisionId?: string;
   title?: string;
   contentMd?: string;
   summaryMd?: string;
@@ -78,7 +80,7 @@ export interface JingweiWriteInput {
 }
 
 export interface JingweiWriteItemResult {
-  action: "created" | "updated" | "deleted" | "retired";
+  action: "created" | "updated" | "deleted" | "retired" | "reverted";
   entryId: string;
   bookId: string;
   category?: string;
@@ -392,7 +394,9 @@ export async function handleJingweiWrite(
           ? "update"
           : input.action === "retire"
             ? "retire"
-            : undefined;
+            : input.action === "revert"
+              ? "revert"
+              : undefined;
 
   const stagingId = typeof input.stagingId === "string" ? input.stagingId.trim() : "";
   const stagingDecision = input.stagingDecision === "reject" ? "reject" : input.stagingDecision === "promote" ? "promote" : undefined;
@@ -438,6 +442,39 @@ export async function handleJingweiWrite(
   if (!bookExists) {
     const available = (storage.sqlite.prepare("SELECT id FROM book LIMIT 5").all() as Array<{ id: string }>).map(r => r.id).join(", ");
     return { ok: false, error: "book-not-found", summary: `bookId "${bookId}" 在数据库中不存在。可用的书籍：${available}` };
+  }
+
+  // ─── REVERT action（将条目回滚到指定历史修订） ───
+  if (action === "revert") {
+    const entryId = input.entryId ? String(input.entryId).trim() : "";
+    const revisionId = input.revisionId ? String(input.revisionId).trim() : "";
+    if (!entryId || !revisionId) {
+      return { ok: false, error: "invalid-input", summary: "action=revert 必须同时提供 entryId 与 revisionId（可先用 jingwei.read scope=history 查看）。" };
+    }
+    try {
+      const reverted = await entryRepo.revertToRevision(bookId, entryId, revisionId, {
+        changedBy: "agent-revert",
+        reason: String(input.reason || "agent revert").trim(),
+        updatedAt: new Date(),
+      });
+      if (!reverted) {
+        return { ok: false, error: "revision-not-found", summary: `找不到条目 ${entryId} 的历史修订 ${revisionId}。` };
+      }
+      return {
+        ok: true,
+        summary: `已将条目「${reverted.title}」回滚至历史修订 ${revisionId}（当前版本 v${reverted.version}）。`,
+        data: {
+          action: "reverted",
+          entryId: reverted.id,
+          bookId,
+          category: reverted.category,
+          title: reverted.title,
+          layer: reverted.layer,
+        },
+      };
+    } catch (error) {
+      return { ok: false, error: "revert-failed", summary: `回滚失败：${error instanceof Error ? error.message : String(error)}` };
+    }
   }
 
   // ─── DELETE action ───
@@ -590,7 +627,7 @@ export async function handleJingweiWrite(
   let layer: JingweiLayer = explicitLayer ?? getCategoryDefaultLayer(category);
   const isRulesCategory = /(^|[-_])(rules?|rule|platform|book-rules)([-_]|$)|规则/.test(category) || /平台规则|书籍规则|规则/.test(title);
   const writesProtectedLore = layer === "canon" || isRulesCategory;
-  const reason = String(input.reason || (staging && stagingDecision === "promote" ? staging.classificationReason : "")).trim();
+  const reason = String(input.reason || (staging && stagingDecision === "promote" ? staging.classificationReason : "") || "agent 更新设定").trim();
   const sourceOrEvidence = String(input.source || input.evidence || (staging && stagingDecision === "promote" ? staging.sourceRefs[0]?.excerpt : "")).trim();
 
   // 1) 分类不允许 canon 时，禁止把随剧情推进的对象写成不可变真相。
@@ -614,14 +651,6 @@ export async function handleJingweiWrite(
       ok: false,
       error: "dynamic-memory-boundary",
       summary: "内容像章后动态变化（关系/状态/伏笔/时间线），请进入 Narrative Memory，而不是经纬。结构性账本请用 outline / foreshadowing / chapter-summaries 分类；静态参考可改用 layer=reference。",
-    };
-  }
-
-  if (writesProtectedLore && (!reason || !sourceOrEvidence)) {
-    return {
-      ok: false,
-      error: "lore-write-gate-required",
-      summary: "写入 canon 或 rules 类 Lore 静态设定时，必须提供 reason，并提供 source 或 evidence。动态事实请进入 memory.events / Narrative Memory 流程。",
     };
   }
 
@@ -697,17 +726,9 @@ export async function handleJingweiWrite(
       const existing = existingRows[0]!;
       const existingLayer = (existing.layer as JingweiLayer) || "dynamic";
 
-      // Canon write protection: requires explicit confirmation
+      // Canon 条目：放宽修改摩擦（自动记录修订历史，随时可用 action=revert 回退），
+      // 但仍禁止把 canon 降级成其他层绕过审计。
       if (existingLayer === "canon") {
-        if (input.confirmCanonEdit !== true) {
-          return {
-            ok: false,
-            error: "canon-confirm-required",
-            summary: `Canon 条目「${title}」需要确认后才能修改：加 confirmCanonEdit: true，并按新写 canon 一样提供 reason 与 source/evidence。`,
-          };
-        }
-        // Critical fix: Canon 条目的 layer 不能被降级（防止先降级再删除的绕过攻击）。
-        // 未显式传 layer 时保持 canon，不当作降级；显式传非 canon 才拒绝。
         if (explicitLayer && explicitLayer !== "canon") {
           return {
             ok: false,
@@ -716,19 +737,6 @@ export async function handleJingweiWrite(
           };
         }
         if (!explicitLayer) layer = "canon";
-        // 覆盖 canon 正文必须写明 reason（进修订历史，作者可在面板回退）；
-        // 追加、元数据修改不需要。判断依据是传入正文是否以旧正文开头。
-        const oldContent = existing.content_md;
-        if (
-          contentMd && oldContent && oldContent.length > 0 && !contentMd.startsWith(oldContent)
-          && input.mode !== "append" && !input.reason
-        ) {
-          return {
-            ok: false,
-            error: "canon-reason-required",
-            summary: `覆盖 Canon 条目「${title}」的正文必须填写 reason 说明修改原因（会记入修订历史，作者可回退）；只追加内容时不需要。`,
-          };
-        }
       }
 
       // Append mode: concatenate new content to existing content
@@ -756,7 +764,7 @@ export async function handleJingweiWrite(
         status: entryStatus,
         source: "agent-write",
         changedBy: "agent",
-        revisionReason: input.reason,
+        revisionReason: reason,
         updatedAt: now,
       });
       if (!updated) throw new Error(`条目不存在：${entryId}`);

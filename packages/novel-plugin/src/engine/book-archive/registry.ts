@@ -123,6 +123,8 @@ export const NOT_ARCHIVED_TABLES: readonly NotArchivedSpec[] = [
   { name: "workflow_run_steps", explanation: "随工作流运行记录一起不迁移。", parent: { table: "workflow_runs", column: "run_id" } },
   { name: "workflow_run_candidates", explanation: "随工作流运行记录一起不迁移。", parent: { table: "workflow_runs", column: "run_id" } },
   { name: "workflow_run_events", explanation: "随工作流运行记录一起不迁移。", parent: { table: "workflow_runs", column: "run_id" } },
+  { name: "workflow_run_step_claims", explanation: "工作流运行态并发认领租约，绑定本机进程，不随档案迁移。", parent: { table: "workflow_runs", column: "run_id" } },
+  { name: "media_jobs", explanation: "多模态异步生成任务日志绑定源机器 Provider 端点与外部任务 ID，不随档案迁移；实际落盘的图片/视频文件随 story/media-assets/ 迁移。" },
   ...entityIndexNotArchived(),
 ];
 
@@ -253,6 +255,7 @@ export function classifyBookFile(relativePath: string): BookFileClass {
   if (relativePath.startsWith("story/style-distillations/")) {
     return last.endsWith(".source.json") ? { kind: "module", module: "references" } : { kind: "module", module: "style" };
   }
+  if (relativePath.startsWith("story/media-assets/")) return { kind: "module", module: "chapters" };
   if (STYLE_FILES.has(relativePath)) return { kind: "module", module: "style" };
   // 文风金库：每章的 AI 原稿（story/style-vault/chapter-NNNN.json），是作者数据，随「文风」迁移。
   if (relativePath.startsWith("story/style-vault/")) return { kind: "module", module: "style" };
