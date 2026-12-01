@@ -58,7 +58,7 @@ export function buildOnboardingRequestMessage(payload: OnboardingRequestPayload 
     `1. 调用 ${toWireToolName("skills.manage")}（action=recommend）与 action=list（scope=enabled）对照查看推荐清单和已启用状态。`,
     `2. 用 AskUserQuestion 让我确认要启用哪些写作技能（推荐项默认勾选，我可以增删）；我确认后直接调用 ${toWireToolName("skills.manage")}（action=enable）替我启用到本书。`,
     `3. 再用 AskUserQuestion 就以下方面追问我，每次一组、问完等我回答：${FOLLOW_UP_TOPICS.map((topic, index) => `\n   ${index + 1}) ${topic}`).join("")}`,
-    `4. 把我的回答用 ${toWireToolName("jingwei.write")} 写进经纬，统一 layer=dynamic、status=needs-review；等我确认后再升 canon。`,
+    `4. 把我的回答用 ${toWireToolName("jingwei.write")} 写进经纬，写入即生效（layer=dynamic）；我原话没给的不要替我补。`,
     "",
     "不要跳过第 2 步，也不要在我没回答前替我编造设定。",
   );

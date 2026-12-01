@@ -29,8 +29,8 @@ describe("toTabView：侧栏每种入口节点的 tab 归属工作区", () => {
     ["经纬分区", node("jingwei-section"), "characters-lore"],
     ["经纬入口", node("jingwei"), "characters-lore"],
     ["故事画布（story-progression）", node("story-progression"), "storyline"],
-    // 工作流（按工序写这一章）从写作侧栏打开，标签留在写作视图；不再挂在故事画布的「执行」页。
-    ["工作流", node("file", { isWorkflowRun: true }), "write"],
+    // 工作流标签并入写正文分区承载标签的「资源」视图（旧写作侧栏已随统一侧栏收口删除）。
+    ["工作流", node("file", { isWorkflowRun: true }), "resources"],
     ["全景图谱（叙事记忆）", node("file", { isNarrativeMemoryEntry: true }), "storyline"],
     ["章后事实", node("file", { isNarrativeMemoryEntry: true, predicate: "位置" }), "storyline"],
     // 从故事推进侧栏「在中央打开章后事实」，侧栏要留在故事推进。

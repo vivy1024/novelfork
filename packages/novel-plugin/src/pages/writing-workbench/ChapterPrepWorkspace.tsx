@@ -13,16 +13,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  ClipboardCheck,
   Compass,
   FilePlus2,
   Flame,
   Layers,
-  Loader2,
   PenLine,
   RefreshCw,
   Sparkles,
@@ -36,15 +33,10 @@ import { Button } from "@/components/ui/button";
 import { fetchJson } from "@/hooks/use-api";
 import { cn } from "@/lib/utils";
 import type { BeatBudgetItem } from "../../handlers/beat-budget";
-import type {
-  PendingReviewItem,
-  PendingReviewSummary,
-} from "../../routes/pending-review-contract";
 import { toWireToolName } from "../../engine/workflows/run-brief";
 import { BeatBudgetEditor } from "./BeatBudgetEditor";
 import { CreativeCompassPanel } from "./CreativeCompassPanel";
 import { InlineWorkflowRunBar } from "./InlineWorkflowRunBar";
-import { mutatePendingEvent } from "./narrative-pending-events";
 import { PrepInjectionPreviewCard } from "./PrepInjectionPreviewCard";
 import { useNarrativeStructure } from "./useNarrativeStructure";
 import { buildWriteRequestMessage } from "./write-request";
@@ -141,9 +133,6 @@ export function ChapterPrepWorkspace({
   const [mechanisms, setMechanisms] = useState<readonly MechanismCardLite[]>([]);
   const [styleSamples, setStyleSamples] = useState<readonly StyleSampleLite[]>([]);
   const [primaryStyleTitle, setPrimaryStyleTitle] = useState<string | null>(null);
-  const [pendingSummary, setPendingSummary] = useState<PendingReviewSummary | null>(null);
-  const [pendingExpanded, setPendingExpanded] = useState(false);
-  const [approvingId, setApprovingId] = useState<string | null>(null);
   const [confirmingCardId, setConfirmingCardId] = useState<string | null>(null);
   const [fixBusy, setFixBusy] = useState<WriteFixActionId | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
@@ -211,7 +200,7 @@ export function ChapterPrepWorkspace({
 
   const loadSupplies = useCallback(async () => {
     try {
-      const [cardsPayload, presetPayload, pendingPayload] = await Promise.all([
+      const [cardsPayload, presetPayload] = await Promise.all([
         fetchJson<{ cards?: readonly MechanismCardLite[] }>(
           `/api/books/${encodeURIComponent(bookId)}/mechanism-cards`,
         ).catch(() => ({ cards: [] })),
@@ -230,13 +219,9 @@ export function ChapterPrepWorkspace({
             }>;
           };
         }>(`/api/books/${encodeURIComponent(bookId)}/style/preset`).catch(() => ({ preset: undefined })),
-        fetchJson<PendingReviewSummary>(
-          `/api/books/${encodeURIComponent(bookId)}/pending-review?limit=20`,
-        ).catch(() => null),
       ]);
 
       setMechanisms(Array.isArray(cardsPayload?.cards) ? cardsPayload.cards.slice(0, 12) : []);
-      setPendingSummary(pendingPayload);
 
       const sources = presetPayload?.preset?.sources ?? [];
       const primary = sources.find((s) => s.role === "primary_voice") ?? sources[0];
@@ -414,53 +399,14 @@ export function ChapterPrepWorkspace({
     }
   };
 
-  const handleInlinePendingApprove = async (item: PendingReviewItem) => {
-    setApprovingId(item.id);
-    try {
-      if (item.target.kind === "storyline") {
-        await fetchJson(
-          `/api/books/${encodeURIComponent(bookId)}/narrative-memory/storylines/${encodeURIComponent(item.target.storylineId)}/review`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ decision: "confirmed" }),
-          },
-        );
-        setActionFeedback(`已就地确认剧情线：${item.summary}`);
-      } else if (item.kind === "event" || item.kind === "fact") {
-        const rawEventId = item.id.replace(/^(?:event|fact):/u, "");
-        await mutatePendingEvent(bookId, rawEventId, "approve", {
-          reason: "AI写章筹备台一键就地确认待审事件",
-        });
-        setActionFeedback(`已就地批准章后事实：${item.summary}`);
-      }
-      await Promise.all([loadSupplies(), runPreflight()]);
-      reloadStructure();
-    } catch (err) {
-      setActionFeedback(err instanceof Error ? err.message : "就地确认失败");
-    } finally {
-      setApprovingId(null);
-    }
-  };
-
-  const handlePendingNavigate = (item: PendingReviewItem) => {
-    if (item.target.kind === "style-panel" || item.target.kind === "vault") {
-      onOpenDissectZone?.();
-      return;
-    }
-    if (item.target.kind === "jingwei-entry" || item.target.kind === "ledger-conflict") {
-      onOpenLoreZone?.();
-      return;
-    }
-    if (item.target.kind === "events") {
-      onOpenOutlineZone?.();
-    }
-  };
 
   const handleFixAction = async (action: WriteFixActionId) => {
     const plan = planFixAction(action, { chapterNumber: effectiveChapterNumber });
     if (plan.kind === "view") {
-      onOpenDissectZone?.();
+      // 旧写作侧栏的「切视图」落点映射到书房分区：待确认事件在大纲与脉络，写作技能在拆书与文风，其余（章字数目标等）在本书设置。
+      if (plan.view === "storyline") onOpenOutlineZone?.();
+      else if (plan.view === "skills-style") onOpenDissectZone?.();
+      else onOpenSettingsZone?.();
       return;
     }
     if (plan.kind === "settings") {
@@ -471,7 +417,7 @@ export function ChapterPrepWorkspace({
       onOpenOutlineZone?.();
       return;
     }
-    if (plan.kind === "lore-panel") {
+    if (plan.kind === "lore-panel" || plan.kind === "world-map") {
       onOpenLoreZone?.();
       return;
     }
@@ -617,111 +563,6 @@ export function ChapterPrepWorkspace({
           </div>
         ) : null}
 
-        {/* 待确认资产积压提醒条（未确认前不进入 AI 写章上下文） */}
-        {pendingSummary && pendingSummary.total > 0 ? (
-          <div
-            className="rounded-xl border border-warning/40 bg-warning/8 px-3.5 py-2.5 space-y-2"
-            data-testid="prep-pending-review-banner"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-1 items-center gap-2 text-xs">
-                <ClipboardCheck className="size-4 shrink-0 text-warning" />
-                <span className="font-medium text-foreground">
-                  当前有 {pendingSummary.total} 项资产（
-                  {pendingSummary.groups
-                    .filter((g) => g.count > 0)
-                    .map((g) => `${g.label} ${g.count}`)
-                    .join(" / ") || "含声线/文风规则/剧情线"}
-                  ）处于「待确认」状态，未确认前不会注入 AI 写章。
-                </span>
-              </div>
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => setPendingExpanded((prev) => !prev)}
-                  className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-2xs"
-                  data-testid="prep-pending-toggle-btn"
-                >
-                  {pendingExpanded ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
-                  <span>{pendingExpanded ? "收起待审项" : "查看与就地放行"}</span>
-                </Button>
-                {onOpenLoreZone ? (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    onClick={onOpenLoreZone}
-                    className="h-7 shrink-0 whitespace-nowrap px-2 text-2xs"
-                  >
-                    去设定/声线
-                  </Button>
-                ) : null}
-                {onOpenDissectZone ? (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    onClick={onOpenDissectZone}
-                    className="h-7 shrink-0 whitespace-nowrap px-2 text-2xs"
-                  >
-                    去文风规则
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-
-            {pendingExpanded ? (
-              <ul className="max-h-44 space-y-1 overflow-y-auto border-t border-warning/25 pt-2">
-                {pendingSummary.groups
-                  .flatMap((g) => g.items)
-                  .slice(0, 12)
-                  .map((item) => {
-                    const canInlineApprove =
-                      item.target.kind === "storyline" || item.kind === "event" || item.kind === "fact";
-                    const isBusy = approvingId === item.id;
-                    return (
-                      <li
-                        key={item.id}
-                        className="flex items-center justify-between gap-2 rounded border border-border/60 bg-card px-2.5 py-1.5 text-2xs"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <span className="font-medium text-warning">[{item.typeLabel}]</span>{" "}
-                          <span className="text-muted-foreground">{item.location} · </span>
-                          <span className="text-foreground">{item.summary}</span>
-                        </div>
-                        {canInlineApprove ? (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            disabled={approvingId !== null}
-                            onClick={() => void handleInlinePendingApprove(item)}
-                            className="h-6 shrink-0 gap-1 whitespace-nowrap border-success/40 px-2 text-2xs text-success hover:bg-success/10"
-                            data-testid={`prep-inline-approve-${item.id}`}
-                          >
-                            {isBusy ? <Loader2 className="size-3 animate-spin" /> : <Check className="size-3" />}
-                            <span>一键确认</span>
-                          </Button>
-                        ) : (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            onClick={() => handlePendingNavigate(item)}
-                            className="h-6 shrink-0 whitespace-nowrap px-2 text-2xs"
-                          >
-                            去确认 →
-                          </Button>
-                        )}
-                      </li>
-                    );
-                  })}
-              </ul>
-            ) : null}
-          </div>
-        ) : null}
 
         {/* ════════════════════════════════════════════════════════════════
             步骤 1 · 确认本章目标与大纲承接

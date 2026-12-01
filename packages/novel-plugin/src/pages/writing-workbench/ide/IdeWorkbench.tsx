@@ -1,24 +1,23 @@
 /**
- * IdeWorkbench — IDE 模式写作工作台
+ * IdeWorkbench — 书房写作工作台
  *
- * 三栏布局：ActivityBar + Sidebar + Editor(含 Tabs) + ChatPanel
- * 参考 VS Code：ActivityBar 图标切换 Sidebar 内容，底部只有全局操作。
+ * 统一侧栏布局：外层书房侧栏切换 6 大创作分区，本组件渲染书名顶栏 +（写正文分区的）章节目录栏
+ * + 中央工作区（含 Tabs）+ 右侧叙述者对话栏。
  */
-import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Allotment } from "allotment";
 import "allotment/dist/style.css";
 import {
-  FolderTree, Settings, X,
-  Clock, PlusCircle, Search, Feather, Lightbulb, ChevronRight, ChevronDown, MessageSquare, PenLine,
-  BookOpen, BookMarked, Route, TriangleAlert, Maximize2, Minimize2,
+  FolderTree, X,
+  Clock, PlusCircle, Search, Feather, Lightbulb, MessageSquare, PenLine,
+  BookOpen, Route, TriangleAlert, Maximize2, Minimize2,
   type LucideIcon,
 } from "lucide-react";
 import { WorkbenchCanvas, type WorkbenchCanvasContext } from "../WorkbenchCanvas";
 import { WorkbenchResourceTree, type ChapterAuditBadgeInfo } from "../WorkbenchResourceTree";
 import type { WorkbenchResourceNode } from "../useWorkbenchResources";
 import { createLoreTreesNode, createMemoryCenterNode, createStoryProgressionNode, createToolSectionNodes, createWorkflowNode } from "../useWorkbenchResources";
-import { CATEGORY_META, normalizeCategory } from "../../../engine/jingwei/unified-categories";
 import { groupEntriesByCategory, memoryFactLabel, workspaceForCategory } from "../lore-workspace-split";
 import type { ChapterActionHandlers } from "../WorkbenchCanvas";
 import type { LiveChapterStreamInfo, SelectionCandidate } from "../resource-viewers/ChapterEditor";
@@ -42,16 +41,12 @@ import { StorylineAndPlanningSidebarPanel } from "./StorylineAndPlanningSidebarP
 import { storylineTabForCategory, type SidebarFocusRequest, type StorylineSubTab } from "./sidebar-tabs-model";
 import { EntityDetailDrawer } from "../EntityDetailDrawer";
 import { JingweiSidebarToolbar } from "../jingwei/JingweiSidebarToolbar";
-import { WriteViewPanel } from "../WriteViewPanel";
 import { StoryProgressionCanvas } from "../StoryProgressionCanvas";
 import { dispatchWritingProgress } from "../writing-progress-event";
 import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
 import { useChapterReconcile } from "../use-chapter-reconcile";
 import type { GuidedSetupOutcome } from "../NewBookGuide";
-import { containsChapterNode } from "../new-book-guide-state";
-import { fileBreadcrumbParts, resourceDisplayTitle } from "../chapter-display-title";
-import { buildWriteRequestMessage } from "../write-request";
-import type { BeatBudgetItem } from "../../../handlers/beat-budget";
+import { resourceDisplayTitle } from "../chapter-display-title";
 import { buildOnboardingRequestMessage } from "../onboarding-request";
 import { useIdeKeybindings } from "./use-ide-keybindings";
 import { usePanelManager, VIEW_IDS, type ViewId } from "./use-panel-manager";
@@ -62,8 +57,6 @@ import { clearEditorState } from "./editor-state-cache";
 import { useWorkbenchDialogs } from "./use-workbench-dialogs";
 import { useWorkbenchLeaveGuard } from "../use-workbench-leave-guard";
 import { toast } from "@/components/ui/toast";
-import { useStyleTheme } from "@/hooks/use-style-theme";
-import { STYLE_THEMES } from "@/styles/style-themes";
 import {
   defaultIdePaneVisibility,
   IDE_CHAT_PANE_MIN_WIDTH,
@@ -113,9 +106,8 @@ export function buildTargetChapterFields(
 
 /** WorkbenchResourceNode → 归属的 ActivityBar 视图（决定 Tab 落在哪个工作区；导出仅供测试核对映射表） */
 export function toTabView(node: WorkbenchResourceNode): TabView {
-  // 工作流（按工序写这一章）的入口在写作侧栏，标签归写作视图。
-  if (node.metadata?.isWorkflowRun) return "write";
-  // 分析工具与文件树同属「资源」视图（同一侧栏的两个分区）。
+  // 工作流标签与分析工具、文件树同属「资源」视图（写正文分区承载标签的视图）。
+  if (node.metadata?.isWorkflowRun) return "resources";
   if (node.kind === "tool" || node.kind === "tool-group") return "resources";
   // 设定图谱是作品基础的中央视图（从作品基础侧栏打开），不能落到资源：
   // 否则打开时活动栏会跳到资源，作者找不回作品基础。
@@ -239,8 +231,7 @@ export interface IdeWorkbenchProps {
   selectionCandidate?: SelectionCandidate | null;
   onDismissSelectionCandidate?: () => void;
   liveChapterStream?: LiveChapterStreamInfo | null;
-  /** v6 书房单栏模式：拆除内层 64px ActivityBar，与外层唯一书房侧栏的 6 大创作分区直接联动。 */
-  studioUnifiedSidebar?: boolean;
+  /** 外层书房侧栏当前选中的创作分区（缺省为「写正文」）。 */
   activeZone?: StudioWorkbenchZone;
   onZoneChange?: (zone: StudioWorkbenchZone) => void;
   /** 新建章节等资源落盘后通知上层静默重载工作区。 */
@@ -249,16 +240,13 @@ export interface IdeWorkbenchProps {
 
 // ── ViewContainer 定义（VS Code 风格：每个 Sidebar 视图的元数据） ──
 
-// hasPageHead：面板自带 SidebarPageHead 页头，侧栏顶部不再叠 35px 公共标题条，避免双标题。
-const SIDEBAR_VIEWS: { id: SidebarView; icon: LucideIcon; label: string; title: string; hasPageHead?: boolean }[] = [
-  { id: "write", icon: PenLine, label: "写作", title: "写作", hasPageHead: true },
-  // 资源 = 书里的文件 + 分析工具（原「资源管理器」「分析工具」两个入口，本是同一棵资源树的两组节点）。
-  { id: "resources", icon: FolderTree, label: "资源", title: "文件与分析工具" },
-  { id: "search", icon: Search, label: "搜索", title: "全局搜索" },
+const SIDEBAR_VIEWS: { id: SidebarView; icon: LucideIcon; label: string; title: string }[] = [
+  // 资源：写正文分区的章节目录（含原始文件），章节/文件/工具标签都落在这里。
+  { id: "resources", icon: FolderTree, label: "资源", title: "章节目录" },
   // 作者语言入口：作品基础统一角色册与世界录，故事推进统一章节/语境/演进。
-  { id: "characters-lore", icon: BookOpen, label: "作品基础", title: "角色册、人物表与设定条目", hasPageHead: true },
-  { id: "storyline", icon: Route, label: "故事推进", title: "章节、语境与故事演进", hasPageHead: true },
-  { id: "skills-style", icon: Feather, label: "技能文风", title: "写作技能与文风", hasPageHead: true },
+  { id: "characters-lore", icon: BookOpen, label: "作品基础", title: "角色册、人物表与设定条目" },
+  { id: "storyline", icon: Route, label: "故事推进", title: "章节、语境与故事演进" },
+  { id: "skills-style", icon: Feather, label: "技能文风", title: "写作技能与文风" },
 ];
 
 function filePathOf(node: WorkbenchResourceNode): string {
@@ -323,20 +311,6 @@ function collectCategoryNodes(
   return result;
 }
 
-/** 面包屑中段按路径前缀定位目录节点：目录嵌在树里，必须递归找，只查顶层会静默落空。 */
-function findFileNodeBySubPath(
-  nodes: readonly WorkbenchResourceNode[],
-  subPath: string,
-): WorkbenchResourceNode | null {
-  for (const node of nodes) {
-    const fp = node.metadata?.filePath;
-    if (typeof fp === "string" && (fp === subPath || fp.endsWith("/" + subPath) || fp.endsWith("\\" + subPath))) return node;
-    const nested = node.children ? findFileNodeBySubPath(node.children, subPath) : null;
-    if (nested) return nested;
-  }
-  return null;
-}
-
 // ── Main Component ──────────────────────────────────────
 
 /**
@@ -395,12 +369,10 @@ export function IdeWorkbench({
   selectionCandidate,
   onDismissSelectionCandidate,
   liveChapterStream,
-  studioUnifiedSidebar = false,
   activeZone,
   onZoneChange,
   onResourceCreated,
 }: IdeWorkbenchProps) {
-  const { styleTheme, setStyleTheme } = useStyleTheme();
   const [creatingChapter, setCreatingChapter] = useState(false);
   const [creatingNote, setCreatingNote] = useState(false);
   const [dissectSubMode, setDissectSubMode] = useState<"dissect" | "style">("dissect");
@@ -409,16 +381,13 @@ export function IdeWorkbench({
   const [prepTargetChapter, setPrepTargetChapter] = useState<PrepTargetChapter | null>(null);
   const [qualityDashboardTab, setQualityDashboardTab] = useState<QualityDashboardTabId>("quality");
   // --- Layout state ---
-  const resolveLayoutMode = useCallback(
-    (width: number): IdeLayoutMode => {
-      if (studioUnifiedSidebar && Number.isFinite(width) && width >= 1000) return "comfortable";
-      return ideLayoutModeFromWidth(width);
-    },
-    [studioUnifiedSidebar],
-  );
-  const initialMode = studioUnifiedSidebar
-    ? (typeof window === "undefined" || window.innerWidth >= 1220 ? "comfortable" : initialIdeLayoutMode(window.innerWidth, 212))
-    : initialIdeLayoutMode();
+  const resolveLayoutMode = useCallback((width: number): IdeLayoutMode => {
+    if (Number.isFinite(width) && width >= 1000) return "comfortable";
+    return ideLayoutModeFromWidth(width);
+  }, []);
+  const initialMode = typeof window === "undefined" || window.innerWidth >= 1220
+    ? "comfortable"
+    : initialIdeLayoutMode(window.innerWidth, 212);
   const [layoutMode, setLayoutMode] = useState<IdeLayoutMode>(initialMode);
   const [sidebarVisible, setSidebarVisible] = useState(() => defaultIdePaneVisibility(initialMode).sidebar);
   const [chatVisible, setChatVisible] = useState(() => defaultIdePaneVisibility(initialMode).chat);
@@ -466,7 +435,6 @@ export function IdeWorkbench({
   const [settingsSection, setSettingsSection] = useState<BookSettingsSection | undefined>(undefined);
   const [dissectOpen, setDissectOpen] = useState(false);
   const dissectOpenRef = useRef(dissectOpen); dissectOpenRef.current = dissectOpen;
-  const [dissectSidebarHost, setDissectSidebarHost] = useState<HTMLDivElement | null>(null);
   const dissectDirtyRef = useRef<string | null>(null);
   const handleDissectDirty = useCallback((title: string | null) => { dissectDirtyRef.current = title; }, []);
   const [splitNodeId, updateSplitNodeId] = useState<string | null>(null);
@@ -1023,7 +991,7 @@ export function IdeWorkbench({
     // Write 刚提取路径时文件还不存在，不能等文件读取后才打开流式稿纸。
     if (node.kind === "chapter" && node.metadata?.livePreview === true) {
       setWriteCenterMode("draft");
-      revealTab("chapter", studioUnifiedSidebar ? "resources" : activeViewRef.current);
+      revealTab("chapter", "resources");
       onOpen(node);
       return;
     }
@@ -1099,7 +1067,7 @@ export function IdeWorkbench({
     // 章节同上：留在点开它的工作区（资源树里的章节点开时当前视图本就是资源，行为不变）。
     if (node.capabilities.open) revealTab(toTabKind(node), node.kind === "chapter" ? activeViewRef.current : toTabView(node));
     onOpen(node);
-  }, [onOpen, bookId, showPanel, resourceMap, runtimeFetch, studioUnifiedSidebar]);
+  }, [onOpen, bookId, showPanel, resourceMap, runtimeFetch]);
 
   // 不看 selectedNode：它在后台刷新、保存后都会换成新对象，据它重开会把侧栏拽回资源所在视图。
   const handledOpenRequestRef = useRef<number | null>(null);
@@ -1152,14 +1120,29 @@ export function IdeWorkbench({
   }, [bookId, handleOpen]);
 
   // 按章节号跳转（下一章页、推进板、章后事实等的来源章）：在资源/文件树中找到章节节点并打开
-  // 写作台占比徽标 → 「技能文风」中央区的文风金库，展开该章。
+  // 写作台占比徽标 → 「拆书与文风 › 文风提炼」中央区的文风金库，展开该章。
   const [styleVaultFocusChapter, setStyleVaultFocusChapter] = useState<number | null>(null);
-  // keybindingActions 定义在后面（依赖更多回调）；这里经 ref 调它的 switchView。
-  const keybindingActionsRef = useRef<{ switchView: (view: SidebarView) => void } | null>(null);
   const handleOpenStyleVault = useCallback((chapterNumber: number) => {
     setStyleVaultFocusChapter(chapterNumber);
-    keybindingActionsRef.current?.switchView("skills-style");
-  }, []);
+    setDissectSubMode("style");
+    setDissectOpen(false);
+    revealPanel("skills-style");
+    onZoneChange?.("dissect");
+  }, [onZoneChange, revealPanel]);
+
+  /** 「准备下一章」类入口统一落到写正文分区的写前筹备台。 */
+  const handleOpenPrepWorkspace = useCallback(() => {
+    setShowSettings(false);
+    setWriteCenterMode("prep");
+    onZoneChange?.("write");
+  }, [onZoneChange, setShowSettings]);
+
+  /** 全书质检入口：写正文分区的质检大盘。 */
+  const handleOpenQualityDashboard = useCallback(() => {
+    setQualityDashboardTab("quality");
+    setWriteCenterMode("quality");
+    onZoneChange?.("write");
+  }, [onZoneChange]);
 
   const handleJumpToChapter = useCallback((chapterNumber: number) => {
     // 章节节点来源有二：资源树（metadata.chapterNumber）与文件树（chapters/NNNN_*.md）
@@ -1272,44 +1255,7 @@ export function IdeWorkbench({
     };
   }, [bookId, loadLoreSections]);
 
-  // ── 面包屑导航 ──
-  // 解析某段面包屑的可导航目标：解析不到就回 null，渲染侧据此把该段画成不可点，
-  // 不再保留「看着能点、点了没反应」的死段。
-  const resolveBreadcrumbTarget = useCallback((segment: string, index: number): WorkbenchResourceNode | "close-all" | null => {
-    if (index === 0) return "close-all"; // 书名 → 关闭所有 tab 回到驾驶舱
-    if (!activeNode) return null;
-
-    // 文件节点：尝试拼接路径段找到对应资源
-    if (activeNode.metadata?.isFile) {
-      const filePath = activeNode.metadata?.filePath;
-      if (typeof filePath !== "string") return null;
-      const parts = filePath.split(/[\\/]/).filter(Boolean);
-      const subPath = parts.slice(0, index).join("/");
-      return subPath ? findFileNodeBySubPath(fileTree.nodes, subPath) : null;
-    }
-
-    // 经纬条目：分类段 → 分类节点（节点嵌在「设定 / 推进」工作区分组里，递归找）
-    if (activeNode.kind === "jingwei-entry" || activeNode.kind === "jingwei") {
-      const catMeta = CATEGORY_META.find(m => m.name === segment);
-      if (!catMeta) return null;
-      return collectCategoryNodes(jingweiSections, catMeta.id)[0] ?? null;
-    }
-    return null;
-  }, [activeNode, fileTree.nodes, jingweiSections]);
-
-  const handleBreadcrumbNavigate = useCallback((segment: string, index: number) => {
-    const target = resolveBreadcrumbTarget(segment, index);
-    if (target === "close-all") { void handleCloseAllTabs(); return; }
-    if (target) handleOpen(target);
-  }, [resolveBreadcrumbTarget, handleOpen, handleCloseAllTabs]);
-
-  const canNavigateBreadcrumb = useCallback(
-    (segment: string, index: number) => resolveBreadcrumbTarget(segment, index) !== null,
-    [resolveBreadcrumbTarget],
-  );
-
-  // ActivityBar click: VS Code 行为 — 同一个图标折叠，不同图标切换
-  // ActivityBar click: 命令式切换面板
+  // 空态「展开左侧栏」：同一视图再点折叠，不同视图切换
   const handleViewClick = useCallback((view: SidebarView) => {
     if (activeView === view && sidebarVisible && !dissectOpenRef.current) {
       setSidebarVisible(false);
@@ -1379,18 +1325,8 @@ export function IdeWorkbench({
     }
   }, [bookId, runtimeFetch]);
 
-  const handleRunWrite = useCallback((payload: {
-    mode: "blueprint" | "chapter";
-    chapterNumber: number;
-    directive: string;
-    acceptFocusDefault: boolean;
-    beatBudget?: readonly BeatBudgetItem[];
-  }) => {
-    void onSendToNarrator?.(buildWriteRequestMessage(payload));
-  }, [onSendToNarrator]);
-
   /**
-   * 章节保存包装：保存落盘后派发写作进度事件，写作视图据此自动刷新就绪、
+   * 章节保存包装：保存落盘后派发写作进度事件，筹备台等面板据此自动刷新就绪、
    * 卷驾驶舱与本章提议，去掉「保存后必须手动点刷新」。用一次性 DOM 事件而非
    * 轮询定时器：只在真正保存成功时触发一次。
    */
@@ -1434,17 +1370,7 @@ export function IdeWorkbench({
   }, [bookRoot?.title, onGuideComplete, onSendToNarrator]);
 
   /**
-   * 写作视图「一键修」→ 打开写作设置并定位分区。
-   * `style-disabled` 的判据是当前项目 `.novelfork/skills/` 的实际文件，
-   * 唯一能改它的界面是这里的 Writing Skills 面板。
-   */
-  const handleOpenSettingsSection = useCallback((section?: BookSettingsSection) => {
-    setSettingsSection(section);
-    setShowSettings(true);
-  }, [setShowSettings]);
-
-  /**
-   * 写作视图「一键修」→ 切到角色与设定视图并定位分类。
+   * 切到故事推进侧栏并定位页签（命令面板、对话结果卡「去故事推进看」）。
    *
    * 角色与设定树分「设定」「推进」两个顶层分区（见 loadLoreSections），
    * 动态分类（outline 卷纲等）在「推进」分区下，同样可定位。
@@ -1489,28 +1415,6 @@ export function IdeWorkbench({
     handledFocusRequestRef.current = focusRequest.seq;
     handleOpenStorylineTab(focusRequest.tab);
   }, [focusRequest, bookId, handleOpenStorylineTab]);
-
-  /**
-   * 回到作品总览：「资源」侧栏顶部的「作品总览」，以及写作视图起书引导卡的「先回答建书十一问」。
-   *
-   * 作品总览（新书时是十一问）长在「资源」视图没有激活标签时的中央画布上。这里切到
-   * 「资源」并让它的标签暂时不激活（标签保留，作者的未保存内容不受影响）。
-   * 窄屏下侧栏是浮层，会盖住画布，所以顺手收起。
-   */
-  const handleShowBookOverview = useCallback(() => {
-    setShowSettings(false);
-    ideTabsRef.current.deactivateView?.("resources");
-    showPanel("resources");
-    if (idePanesUseOverlay(layoutModeRef.current)) {
-      setSidebarVisible(false);
-      setChatVisible(false);
-    } else {
-      setSidebarVisible(true);
-    }
-  }, [showPanel, setShowSettings]);
-
-  // 与作品总览同一判据：资源树里已有章节的书不再显示十一问。
-  const bookHasChapters = useMemo(() => containsChapterNode(nodes), [nodes]);
 
   // ── 快捷键系统 ──
   const keybindingActions = useMemo(() => ({
@@ -1558,12 +1462,12 @@ export function IdeWorkbench({
       setPaletteOpen(true);
     },
   }), [handleChatToggle, handleCloseTab, leaveFocusModeWithoutRestore, setShowSettings, showPanel, toggleFocusMode]);
-  keybindingActionsRef.current = keybindingActions;
   useIdeKeybindings(keybindingActions);
 
   // ── 命令面板 ──
   const ideCommandOptions = useMemo(() => ({
     switchView: keybindingActions.switchView,
+    openPrepWorkspace: handleOpenPrepWorkspace,
     toggleSidebar: keybindingActions.toggleSidebar,
     toggleChat: keybindingActions.toggleChat,
     setShowSettings,
@@ -1577,7 +1481,7 @@ export function IdeWorkbench({
       : () => { void alertDialog({ title: "导入旧书", description: "先在对话里开启叙述者会话，再导入旧书。" }); },
     sendToNarrator: (message: string) => { void onSendToNarrator?.(message); },
     openStorylineTab: handleOpenStorylineTab,
-  }), [onSendToNarrator, alertDialog, keybindingActions, setShowSettings, handleCloseAllTabs, handleOpenStorylineTab]);
+  }), [onSendToNarrator, alertDialog, keybindingActions, setShowSettings, handleCloseAllTabs, handleOpenStorylineTab, handleOpenPrepWorkspace]);
   const ideCommands = useIdeCommands(ideCommandOptions);
 
   // Quick Open: flatten file tree + jingwei entries into palette commands
@@ -1870,9 +1774,9 @@ export function IdeWorkbench({
           }
         }
 
-        // 自动定位并切到写作视图
+        // 自动定位并切到写正文分区
         onZoneChange?.("write");
-        showPanel(studioUnifiedSidebar ? "resources" : "write");
+        showPanel("resources");
         setSidebarVisible(true);
         if (createdChapter?.id) {
           const normalizedId = createdChapter.id.startsWith("chapter:") ? createdChapter.id : `chapter:${createdChapter.id}`;
@@ -1898,7 +1802,7 @@ export function IdeWorkbench({
         });
       }
     }
-  }, [bookId, fileClipboard, refreshFileTree, onResourceCreated, onZoneChange, studioUnifiedSidebar, setSplitNodeId, handleOpen, showPanel, confirmDialog, promptDialog, alertDialog]);
+  }, [bookId, fileClipboard, refreshFileTree, onResourceCreated, onZoneChange, setSplitNodeId, handleOpen, showPanel, confirmDialog, promptDialog, alertDialog]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2076,10 +1980,9 @@ export function IdeWorkbench({
     }
   }, [bookId, creatingNote, promptDialog, runtimeFetch, refreshFileTree, onZoneChange, showPanel, handleOpen]);
 
-  // 书房单栏模式：将外层 ShellSidebar 的 6 大创作分区映射到内部侧栏与主工作区
+  // 外层书房侧栏的 6 大创作分区映射到内部侧栏与主工作区
   const appliedZoneKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!studioUnifiedSidebar) return;
     const zoneKey = `${bookId ?? "global"}:${effectiveStudioZone}`;
     if (appliedZoneKeyRef.current === zoneKey) return;
     appliedZoneKeyRef.current = zoneKey;
@@ -2127,7 +2030,7 @@ export function IdeWorkbench({
     // write 分区：使用 resources 承载章节标签，左二栏渲染纯正文章节目录 ChapterDirectorySidebar
     revealPanel("resources");
     if (!idePanesUseOverlay(layoutModeRef.current)) setSidebarVisible(true);
-  }, [studioUnifiedSidebar, effectiveStudioZone, dissectSubMode, bookId, loreTreesNode, onOpen, revealPanel]);
+  }, [effectiveStudioZone, dissectSubMode, bookId, loreTreesNode, onOpen, revealPanel]);
 
   const pureChapterNodes = useMemo(() => {
     const fromFileTree = collectChapterTreeNodes(fileTree.nodes);
@@ -2232,11 +2135,9 @@ export function IdeWorkbench({
   }, [narrativeStructureState, outlineTreeNodes]);
 
   // 仅「写正文」保留纯章节目录栏；大纲与脉络、工作流、设定与地图、拆书与文风、本书设置全部释放中央大屏，不再挂内层 215px 窄栏承接功能。
-  const studioHideInnerSidebar =
-    studioUnifiedSidebar && effectiveStudioZone !== "write";
+  const studioHideInnerSidebar = effectiveStudioZone !== "write";
   // 工作流区保留右侧对话栏以便同屏指挥叙述者与审阅，仅设置页隐藏对话栏。
-  const studioHideChatPane =
-    studioUnifiedSidebar && effectiveStudioZone === "settings";
+  const studioHideChatPane = effectiveStudioZone === "settings";
 
   const derivedWorkflowChapter = useMemo(() => {
     const activeNum = activeNode?.metadata?.chapterNumber;
@@ -2266,30 +2167,9 @@ export function IdeWorkbench({
       jingweiActions={jingweiActions}
       toolbarSlotRef={toolbarSlotRef}
       onJumpToChapter={handleJumpToChapter}
-      onOpenWriteView={() => {
-        if (studioUnifiedSidebar) {
-          setWriteCenterMode("prep");
-          onZoneChange?.("write");
-        } else {
-          keybindingActions.switchView("write");
-        }
-      }}
-      onOpenQualityDashboard={studioUnifiedSidebar ? () => {
-        setQualityDashboardTab("quality");
-        setWriteCenterMode("quality");
-        onZoneChange?.("write");
-      } : undefined}
-      onOpenStyleVault={(ch) => {
-        if (studioUnifiedSidebar) {
-          setStyleVaultFocusChapter(ch);
-          setDissectSubMode("style");
-          setDissectOpen(false);
-          revealPanel("skills-style");
-          onZoneChange?.("dissect");
-        } else {
-          handleOpenStyleVault(ch);
-        }
-      }}
+      onOpenWriteView={handleOpenPrepWorkspace}
+      onOpenQualityDashboard={handleOpenQualityDashboard}
+      onOpenStyleVault={handleOpenStyleVault}
       onOpenJingweiEntry={handleOpenJingweiEntry}
       onOpenEntityDetail={handleOpenEntityFromGraph}
       onOpenEntityDrawer={handleOpenEntityDrawer}
@@ -2298,7 +2178,7 @@ export function IdeWorkbench({
       selectionCandidate={selectionCandidate}
       onDismissSelectionCandidate={onDismissSelectionCandidate}
       liveChapterStream={liveChapterStream}
-      studioCleanChrome={studioUnifiedSidebar}
+      studioCleanChrome
       {...(bookId ? { onCreateFirstChapter: () => void handleQuickCreateChapter() } : {})}
       onPromoteOutline={(outlineNode) => {
         void handleResourceAction({ type: "promote-outline", node: outlineNode });
@@ -2309,17 +2189,16 @@ export function IdeWorkbench({
   return (
     <>
       <div
-        className={`flex h-full w-full ${studioUnifiedSidebar ? "flex-col" : ""} bg-background`}
+        className="flex h-full w-full flex-col bg-background"
         style={{ minHeight: 0 }}
         data-testid="ide-workbench"
         data-layout-mode={layoutMode}
         data-pane-overlay={overlayPanes ? "true" : "false"}
         data-sidebar-visible={sidebarVisible ? "true" : "false"}
         data-chat-visible={chatVisible ? "true" : "false"}
-        data-studio-unified={studioUnifiedSidebar ? "true" : undefined}
-        data-studio-zone={studioUnifiedSidebar ? effectiveStudioZone : undefined}
+        data-studio-unified="true"
+        data-studio-zone={effectiveStudioZone}
       >
-      {studioUnifiedSidebar ? (
         <header
           className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/85 px-3 py-1"
           data-testid="studio-book-topbar"
@@ -2444,27 +2323,6 @@ export function IdeWorkbench({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {/* 主题选择器收拢为紧凑下拉，不再横铺占满顶栏 */}
-            <label
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-border/80 bg-background px-2 text-2xs text-muted-foreground hover:bg-muted/60 hover:text-foreground"
-              title="切换书房纸面主题"
-              data-testid="studio-style-theme-switcher"
-            >
-              <span className="sr-only">书房主题</span>
-              <select
-                aria-label="书房和纸主题"
-                value={styleTheme}
-                onChange={(e) => setStyleTheme(e.target.value as (typeof STYLE_THEMES)[number]["id"])}
-                className="h-full cursor-pointer bg-transparent text-2xs font-medium text-foreground outline-none"
-              >
-                {STYLE_THEMES.map((meta) => (
-                  <option key={meta.id} value={meta.id}>
-                    {meta.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-
             <button
               type="button"
               onClick={() => {
@@ -2522,48 +2380,9 @@ export function IdeWorkbench({
             )}
           </div>
         </header>
-      ) : (
-        /* ── ActivityBar：非单栏模式下保留 64px 入口栏（兼容独立 IDE 单测） ── */
-        <div className="flex h-full w-16 shrink-0 flex-col justify-between items-center border-r border-border bg-secondary" data-nf-surface="rail">
-          <div className="flex flex-col items-center gap-0.5 pt-2">
-            {SIDEBAR_VIEWS.map(v => (
-              <ActivityBarItem
-                key={v.id}
-                icon={v.icon}
-                label={v.label}
-                active={activeView === v.id && !dissectOpen && sidebarVisible && !showSettings}
-                onClick={() => { setShowSettings(false); handleViewClick(v.id); }}
-              />
-            ))}
-            <ActivityBarItem icon={BookMarked} label="拆书库" active={dissectOpen && !showSettings} onClick={() => {
-              void guardLeave(dirtyTabTitles(), () => { setShowSettings(false); setDissectOpen(true); setSidebarVisible(true); });
-            }} />
-          </div>
-          <div className="flex flex-col items-center gap-0.5 pb-2">
-            <ActivityBarItem
-              icon={focusMode.active ? Minimize2 : Maximize2}
-              label={focusMode.active ? "退出专注" : "专注"}
-              active={focusMode.active}
-              onClick={toggleFocusMode}
-            />
-            <ActivityBarItem
-              icon={MessageSquare}
-              label="AI 对话"
-              active={chatVisible && !showSettings}
-              onClick={handleChatToggle}
-            />
-            <ActivityBarItem
-              icon={Settings}
-              label="写作设置"
-              active={showSettings}
-              onClick={() => { setSettingsSection(undefined); setShowSettings(v => !v); }}
-            />
-          </div>
-        </div>
-      )}
 
       {/* ── Main Area（Sidebar + Editor + Chat） ── */}
-      <div ref={layoutHostRef} className="relative flex-1 min-h-0" style={{ minWidth: 0, minHeight: 0, height: studioUnifiedSidebar ? undefined : "100%" }}>
+      <div ref={layoutHostRef} className="relative flex-1 min-h-0" style={{ minWidth: 0, minHeight: 0 }}>
         <Allotment
           key={`outer-layout:${layoutStorageId}`}
           proportionalLayout={false}
@@ -2571,47 +2390,17 @@ export function IdeWorkbench({
           onDragEnd={handleOuterLayoutDragEnd}
         >
           {/* Sidebar — 纯 DOM 面板管理,React 通过 portal 渲染内容 */}
-          <Allotment.Pane minSize={150} preferredSize={studioUnifiedSidebar ? 215 : 260} visible={!overlayPanes && sidebarVisible && !studioHideInnerSidebar}>
+          <Allotment.Pane minSize={150} preferredSize={215} visible={!overlayPanes && sidebarVisible && !studioHideInnerSidebar}>
             <div className="flex h-full flex-col border-r border-border bg-card">
-              {/* Sidebar 标题：只给未接 SidebarPageHead 的面板兜底（资源、搜索）；书房单栏写正文使用 ChapterDirectorySidebar 自带页头。 */}
-              {!dissectOpen && !(studioUnifiedSidebar && effectiveStudioZone === "write") && !SIDEBAR_VIEWS.find(v => v.id === activeView)?.hasPageHead && (
-                <div className="flex h-[35px] shrink-0 items-center border-b border-border px-2" data-testid="sidebar-view-title">
-                  <span className="text-2xs font-semibold text-foreground uppercase tracking-wide pl-3">
-                      {SIDEBAR_VIEWS.find(v => v.id === activeView)?.title ?? "资源"}
-                  </span>
-                </div>
-              )}
               {/* PanelManager 宿主:面板容器由 React 渲染(归 React 所有),PanelManager 只切换显隐,React 通过 portal 往里渲染 */}
-              <div ref={setDissectSidebarHost} className="min-h-0 flex-1" style={{ display: dissectOpen && !overlayPanes ? undefined : "none" }} />
               <div ref={overlayPanes ? undefined : hostRef} className="flex-1 relative" style={{ display: dissectOpen ? "none" : undefined }}>
                 {VIEW_IDS.map((id) => (
                   <div key={id} data-panel-id={id} style={{ position: "absolute", inset: 0, overflow: "auto", display: "none" }} aria-hidden="true" />
                 ))}
               </div>
               {/* Portal 渲染各面板内容到上述 React 容器 */}
-              {panelsReady && getContainer("write") && createPortal(
-                <WriteViewPanel
-                  bookId={bookId}
-                  callTool={writeViewCallTool}
-                  onSwitchView={(view) => keybindingActions.switchView(view)}
-                  onOpenSettings={handleOpenSettingsSection}
-                  onOpenLorePanel={handleOpenLorePanel}
-                  onSendToNarrator={onSendToNarrator}
-                  onRunWrite={handleRunWrite}
-                  chapterWordTarget={bookChapterWordTarget}
-                  onJumpToChapter={handleJumpToChapter}
-                  visible={activeView === "write" && sidebarVisible && !showSettings}
-                  hasChapters={bookHasChapters}
-                  onOpenNewBookGuide={handleShowBookOverview}
-                  {...(workflowNode ? { onOpenWorkflow: () => handleOpen(workflowNode) } : {})}
-                  {...(bookId ? { onOpenStoryCanvas: () => handleOpen(createStoryProgressionNode(bookId, "overview")) } : {})}
-                  {...(bookId ? { onOpenWorldMap: () => handleOpen(createLoreTreesNode(bookId, { initialKind: "world-map" })) } : {})}
-                />,
-                getContainer("write")!
-              )}
-              {/* 资源：书房单栏「写正文」使用纯正文章节目录 ChapterDirectorySidebar；独立 IDE 模式仍保留 ResourcesSidebarPanel */}
+              {/* 资源：写正文分区的纯正文章节目录 ChapterDirectorySidebar（原始文件树收在其中） */}
               {panelsReady && getContainer("resources") && createPortal(
-                studioUnifiedSidebar ? (
                   <ChapterDirectorySidebar
                     bookId={bookId}
                     chapterNodes={pureChapterNodes}
@@ -2660,22 +2449,7 @@ export function IdeWorkbench({
                         />
                       ) : null
                     }
-                  />
-                ) : (
-                  <ResourcesSidebarPanel
-                    overviewActive={activeView === "resources" && !ideTabs.activeTabId && !showSettings}
-                    onShowOverview={handleShowBookOverview}
-                    files={resourceFileNodes.length > 0
-                      // 排序偏好沿用原资源管理器的存储键，作者选过的排序不丢。
-                      ? <WorkbenchResourceTree nodes={resourceFileNodes} selectedNodeId={activeNode?.id ?? null} onOpen={handleOpen} onAction={handleResourceAction} cutNodeIds={fileClipboard?.mode === "cut" ? [fileClipboard.node.id] : []} chapterAuditSummary={chapterAuditSummary} sortStorageKey={`novelfork:resource-tree-sort:${bookId ?? "global"}:explorer`} />
-                      : fileTree.loading
-                        ? <div className="flex items-center justify-center px-4 py-6"><span role="status" aria-live="polite" className="text-xs text-muted-foreground">正在扫描文件…</span></div>
-                        : fileTree.error
-                          ? <div className="flex items-center justify-center px-4 py-6 text-center"><span role="alert" className="break-words text-xs text-destructive">{fileTree.error}</span></div>
-                          : <div className="flex items-center justify-center px-4 py-6"><span className="text-xs text-muted-foreground">暂无文件</span></div>}
-                    tools={<WorkbenchResourceTree nodes={toolNodes} selectedNodeId={activeNode?.id ?? null} onOpen={handleOpen} onAction={handleResourceAction} toolbar={false} ariaLabel="分析工具" />}
-                  />
-                ),
+                  />,
                 getContainer("resources")!
               )}
               {/* 角色与设定：彻底统一经纬设定与角色当前时态 */}
@@ -2706,7 +2480,6 @@ export function IdeWorkbench({
                       focusRequest={storylineFocus}
                       selectedNodeId={activeNode?.id ?? null}
                       onOpen={handleOpen}
-                      onSwitchView={(view) => keybindingActions.switchView(view)}
                       onAction={handleResourceAction}
                       onOpenEntityDetail={handleOpenEntityFromGraph}
                       onSendToNarrator={onSendToNarrator}
@@ -2720,26 +2493,11 @@ export function IdeWorkbench({
               )}
               {panelsReady && getContainer("skills-style") && createPortal(
                 bookId
-                  ? <SkillsAndStyleSidebarPanel
-                      bookId={bookId}
-                      onOpenJingweiEntry={(entryId) => handleOpenJingweiEntry(entryId)}
-                      onOpenChapter={handleJumpToChapter}
-                      onOpenEvents={() => keybindingActions.switchView("storyline")}
-                    />
+                  ? <SkillsAndStyleSidebarPanel bookId={bookId} />
                   : <div className="flex h-full items-center justify-center p-4 text-center">
                       <span className="text-xs text-muted-foreground">先打开一本书，再查看技能与文风。</span>
                     </div>,
                 getContainer("skills-style")!
-              )}
-              {panelsReady && getContainer("search") && createPortal(
-                <SearchPanel
-                  nodes={nodes}
-                  fileNodes={fileTree.nodes}
-                  jingweiSections={jingweiSections}
-                  memorySections={narrativeMemorySections}
-                  onOpen={handleOpen}
-                />,
-                getContainer("search")!
               )}
 
             </div>
@@ -2751,7 +2509,7 @@ export function IdeWorkbench({
               {/* 主编辑区 */}
               <Allotment.Pane minSize={200}>
                 <div className="flex h-full flex-col overflow-hidden">
-                  {!showSettings && !dissectOpen && !(studioUnifiedSidebar && effectiveStudioZone === "workflow") && !(studioUnifiedSidebar && effectiveStudioZone === "outline") && !(studioUnifiedSidebar && effectiveStudioZone === "lore" && loreSubMode !== "entry-detail") && !(studioUnifiedSidebar && effectiveStudioZone === "write" && writeCenterMode !== "draft") && (
+                  {!showSettings && !dissectOpen && effectiveStudioZone !== "workflow" && effectiveStudioZone !== "outline" && !(effectiveStudioZone === "lore" && loreSubMode !== "entry-detail") && !(effectiveStudioZone === "write" && writeCenterMode !== "draft") && (
                     <EditorTabs
                       tabs={ideTabs.tabs}
                       activeTabId={ideTabs.activeTabId}
@@ -2768,10 +2526,9 @@ export function IdeWorkbench({
                       onSplitRight={(tabId) => setSplitNodeId(tabId)}
                     />
                   )}
-                  {studioUnifiedSidebar ? null : dissectOpen && !showSettings ? <div className="border-b border-border px-3 py-1 text-2xs text-muted-foreground">{bookRoot?.title} › 拆书库</div> : <EditorBreadcrumbs bookTitle={bookRoot?.title} node={activeNode} view={activeView} showSettings={showSettings} onNavigate={handleBreadcrumbNavigate} canNavigate={canNavigateBreadcrumb} />}
                   <div className="flex-1 min-h-0">
                   <EditorErrorBoundary>
-                    {studioUnifiedSidebar && effectiveStudioZone === "workflow" && bookId ? (
+                    {effectiveStudioZone === "workflow" && bookId ? (
                       <BookWorkflowStudio
                         bookId={bookId}
                         bookTitle={bookRoot?.title}
@@ -2779,7 +2536,7 @@ export function IdeWorkbench({
                         {...(activeSessionId ? { narratorId: activeSessionId } : {})}
                         onSendToNarrator={onSendToNarrator}
                       />
-                    ) : studioUnifiedSidebar && effectiveStudioZone === "outline" && bookId ? (
+                    ) : effectiveStudioZone === "outline" && bookId ? (
                       <StoryProgressionCanvas
                         bookId={bookId}
                         initialView="overview"
@@ -2811,27 +2568,26 @@ export function IdeWorkbench({
                           onBack={() => {
                             setShowSettings(false);
                             setSettingsSection(undefined);
-                            if (studioUnifiedSidebar) onZoneChange?.("write");
+                            onZoneChange?.("write");
                           }}
                           {...(settingsSection ? { initialSection: settingsSection } : {})}
                           {...(bookSettingsSlot ? { projectSettingsSlot: bookSettingsSlot } : {})}
                           // 当前聚焦 / 本书规则各只有一处能改：设置页只显示，按钮跳到唯一的编辑处。
                           onOpenCompass={() => {
                             setSettingsSection(undefined);
-                            if (studioUnifiedSidebar) onZoneChange?.("write");
-                            else keybindingActions.switchView("write");
+                            onZoneChange?.("write");
                           }}
                           onOpenBookRules={() => {
                             setSettingsSection(undefined);
-                            if (studioUnifiedSidebar) onZoneChange?.("lore");
+                            onZoneChange?.("lore");
                             handleOpenLorePanel("rules");
                           }}
                           {...(onOpenWorkflows ? { onOpenWorkflows } : {})}
                         />
                       </div>
                     ) : dissectOpen && bookId ? (
-                      <DissectLibraryPanel key={bookId} bookId={bookId} sidebarHost={(overlayPanes || studioHideInnerSidebar) ? null : dissectSidebarHost} fetchJson={styleDistillationFetch} onSendToNarrator={onSendToNarrator} onDirtyChange={handleDissectDirty} />
-                    ) : studioUnifiedSidebar && effectiveStudioZone === "lore" && loreSubMode === "entries" && bookId ? (
+                      <DissectLibraryPanel key={bookId} bookId={bookId} fetchJson={styleDistillationFetch} onSendToNarrator={onSendToNarrator} onDirtyChange={handleDissectDirty} />
+                    ) : effectiveStudioZone === "lore" && loreSubMode === "entries" && bookId ? (
                       <div className="h-full min-h-0 overflow-hidden" data-testid="lore-center-workspace">
                         <CharactersAndLoreSidebarPanel
                           bookId={bookId}
@@ -2851,7 +2607,7 @@ export function IdeWorkbench({
                           onChanged={() => void loadLoreSections()}
                         />
                       </div>
-                    ) : studioUnifiedSidebar && effectiveStudioZone === "write" && writeCenterMode === "prep" && bookId ? (
+                    ) : effectiveStudioZone === "write" && writeCenterMode === "prep" && bookId ? (
                       <ChapterPrepWorkspace
                         bookId={bookId}
                         callTool={writeViewCallTool}
@@ -2873,7 +2629,7 @@ export function IdeWorkbench({
                         onOpenLoreZone={() => onZoneChange?.("lore")}
                         onOpenDissectZone={() => onZoneChange?.("dissect")}
                       />
-                    ) : studioUnifiedSidebar && effectiveStudioZone === "write" && writeCenterMode === "quality" && bookId ? (
+                    ) : effectiveStudioZone === "write" && writeCenterMode === "quality" && bookId ? (
                       <QualityDashboardWorkspace
                         bookId={bookId}
                         initialTab={qualityDashboardTab}
@@ -2913,37 +2669,10 @@ export function IdeWorkbench({
                               toolbarSlotRef={toolbarSlotRef}
                               isActive={tabId === ideTabs.activeTabId}
                               onJumpToChapter={handleJumpToChapter}
-                              onOpenWriteView={() => {
-                                if (studioUnifiedSidebar) {
-                                  setWriteCenterMode("prep");
-                                  onZoneChange?.("write");
-                                } else {
-                                  keybindingActions.switchView("write");
-                                }
-                              }}
-                              onOpenQualityDashboard={studioUnifiedSidebar ? () => {
-                                setQualityDashboardTab("quality");
-                                setWriteCenterMode("quality");
-                                onZoneChange?.("write");
-                              } : undefined}
-                              onOpenWorkflowStudio={() => {
-                                if (studioUnifiedSidebar) {
-                                  onZoneChange?.("workflow");
-                                } else if (workflowNode) {
-                                  handleOpen(workflowNode);
-                                }
-                              }}
-                              onOpenStyleVault={(ch) => {
-                                if (studioUnifiedSidebar) {
-                                  setStyleVaultFocusChapter(ch);
-                                  setDissectSubMode("style");
-                                  setDissectOpen(false);
-                                  revealPanel("skills-style");
-                                  onZoneChange?.("dissect");
-                                } else {
-                                  handleOpenStyleVault(ch);
-                                }
-                              }}
+                              onOpenWriteView={handleOpenPrepWorkspace}
+                              onOpenQualityDashboard={handleOpenQualityDashboard}
+                              onOpenWorkflowStudio={() => onZoneChange?.("workflow")}
+                              onOpenStyleVault={handleOpenStyleVault}
                               onOpenJingweiEntry={handleOpenJingweiEntry}
                               onOpenEntityDetail={handleOpenEntityFromGraph}
                               onOpenEntityDrawer={handleOpenEntityDrawer}
@@ -2957,7 +2686,7 @@ export function IdeWorkbench({
                               liveChapterStream={liveChapterStream}
                               chapterStageSummary={chapterStageSummary}
                               onOpenResourceNode={handleOpen}
-                              studioCleanChrome={studioUnifiedSidebar}
+                              studioCleanChrome
                               {...(bookId ? { onCreateFirstChapter: () => void handleQuickCreateChapter() } : {})}
                               onPromoteOutline={(outlineNode) => {
                                 void handleResourceAction({ type: "promote-outline", node: outlineNode });
@@ -3009,8 +2738,8 @@ export function IdeWorkbench({
                         chapterActions={chapterActions}
                         jingweiActions={jingweiActions}
                         onJumpToChapter={handleJumpToChapter}
-                        onOpenWriteView={() => keybindingActions.switchView("write")}
-      onOpenStyleVault={handleOpenStyleVault}
+                        onOpenWriteView={handleOpenPrepWorkspace}
+                        onOpenStyleVault={handleOpenStyleVault}
                         onOpenJingweiEntry={handleOpenJingweiEntry}
                         onOpenEntityDetail={handleOpenEntityFromGraph}
                         onOpenEntityDrawer={handleOpenEntityDrawer}
@@ -3039,7 +2768,6 @@ export function IdeWorkbench({
           <Allotment.Pane minSize={IDE_CHAT_PANE_MIN_WIDTH} preferredSize={310} visible={!overlayPanes && chatVisible && !studioHideChatPane}>
             <div className="flex h-full flex-col border-l border-border bg-card" data-testid="ide-chat-pane">
               <ChatHeader
-                studioClean={studioUnifiedSidebar}
                 sessions={bookSessions}
                 activeSessionId={activeSessionId}
                 onSwitchSession={onSwitchSession}
@@ -3104,7 +2832,6 @@ export function IdeWorkbench({
         {overlayPanes && chatVisible && !studioHideChatPane ? (
           <div className="absolute inset-y-0 right-0 z-30 flex w-[min(22rem,calc(100%_-_3rem))] flex-col border-l border-border bg-card shadow-lg" data-testid="ide-chat-overlay">
             <ChatHeader
-              studioClean={studioUnifiedSidebar}
               sessions={bookSessions}
               activeSessionId={activeSessionId}
               onSwitchSession={onSwitchSession}
@@ -3159,98 +2886,9 @@ export function IdeWorkbench({
   );
 }
 
-// ── ActivityBarItem ──────────────────────────────────────
-
-function ActivityBarItem({ icon: Icon, label, active, onClick }: {
-  icon: LucideIcon;
-  label: string;
-  active: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={label}
-      aria-pressed={active}
-      className={`relative flex h-14 w-14 flex-col items-center justify-center gap-1 rounded-md transition-colors ${
-        active
-          ? "bg-primary/10 text-primary"
-          : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
-      }`}
-    >
-      {active && <span className="absolute left-0 top-2 bottom-2 w-[2px] rounded-r bg-primary" />}
-      <Icon className="size-5" strokeWidth={1.65} />
-      <span className={`whitespace-nowrap text-2xs leading-none ${active ? "font-semibold" : "font-medium"}`}>{label}</span>
-    </button>
-  );
-}
-
-// ── ResourcesSidebarPanel（「资源」侧栏：作品总览入口 + 文件 + 分析工具） ──
-// 文件树与分析工具本是同一棵资源树的两组节点，合成一个视图分两个分区；
-// 作品总览原先只能靠「资源管理器里关掉全部标签」进入，这里给一个常驻入口。
-
-/** 导出仅供测试。 */
-export function ResourcesSidebarPanel({ overviewActive, onShowOverview, files, tools }: {
-  /** 中央正显示作品总览（「资源」视图没有激活标签）。 */
-  overviewActive: boolean;
-  onShowOverview: () => void;
-  files: ReactNode;
-  tools: ReactNode;
-}) {
-  return (
-    <div className="flex flex-col pb-2" data-testid="resources-sidebar">
-      <div className="px-2 py-1">
-        <button
-          type="button"
-          onClick={onShowOverview}
-          aria-current={overviewActive ? "page" : undefined}
-          className={`group/overview relative flex h-7 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors ${
-            overviewActive
-              ? "bg-muted/70 font-medium text-primary"
-              : "text-foreground/90 hover:bg-muted/60 hover:text-foreground"
-          }`}
-        >
-          {overviewActive && <span aria-hidden="true" className="absolute bottom-1.5 left-0.5 top-1.5 w-[2px] rounded-full bg-primary" />}
-          <BookMarked
-            className={`size-4 shrink-0 transition-colors ${overviewActive ? "text-primary" : "text-muted-foreground group-hover/overview:text-foreground"}`}
-            strokeWidth={1.6}
-          />
-          <span className="truncate">作品总览</span>
-        </button>
-      </div>
-      <ResourcesSection title="文件">{files}</ResourcesSection>
-      <ResourcesSection title="分析工具">{tools}</ResourcesSection>
-    </div>
-  );
-}
-
-function ResourcesSection({ title, children }: { title: string; children: ReactNode }) {
-  const [open, setOpen] = useState(true);
-  const contentId = useId();
-  const Chevron = open ? ChevronDown : ChevronRight;
-  return (
-    <section aria-label={title} className="border-t border-border/60">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={contentId}
-        onClick={() => setOpen((value) => !value)}
-        className="flex h-7 w-full items-center gap-1.5 px-2 text-xs font-medium tracking-wide text-muted-foreground transition-colors hover:text-foreground"
-      >
-        <Chevron className="size-3.5 shrink-0" strokeWidth={1.6} />
-        <span>{title}</span>
-      </button>
-      {/* 收起只隐藏不卸载：保留树里的展开状态与搜索词。 */}
-      <div id={contentId} hidden={!open} className="pb-1.5">{children}</div>
-    </section>
-  );
-}
-
 // ── ChatHeader ──────────────────────────────────────────
 
 function ChatHeader({
-  studioClean = false,
   sessions,
   activeSessionId,
   onSwitchSession,
@@ -3258,7 +2896,6 @@ function ChatHeader({
   onSwitchToAgent,
   onClose,
 }: {
-  studioClean?: boolean;
   sessions?: readonly { id: string; title: string; updatedAt?: string }[];
   activeSessionId?: string | null;
   onSwitchSession?: (id: string) => void;
@@ -3268,7 +2905,6 @@ function ChatHeader({
 }) {
   const [showHistory, setShowHistory] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const activeTitle = sessions?.find((s) => s.id === activeSessionId)?.title ?? "Untitled";
 
   const filtered = useMemo(() => {
     if (!sessions) return [];
@@ -3279,17 +2915,13 @@ function ChatHeader({
 
   return (
     <div className="relative shrink-0" data-testid="ide-chat-header">
-      <div className={`flex h-9 items-center border-b border-border px-3 ${studioClean ? "bg-secondary/50" : ""}`}>
-        {studioClean ? (
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <span className="truncate text-xs font-bold text-foreground">叙述者对话</span>
-            <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary">
-              纯聊天 + 工具卡片
-            </span>
-          </div>
-        ) : (
-          <span className="flex-1 truncate text-sm text-muted-foreground">{activeTitle}</span>
-        )}
+      <div className="flex h-9 items-center border-b border-border bg-secondary/50 px-3">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="truncate text-xs font-bold text-foreground">叙述者对话</span>
+          <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary">
+            纯聊天 + 工具卡片
+          </span>
+        </div>
         <div className="flex items-center gap-1">
           <button type="button" title="会话历史" aria-label="会话历史" onClick={() => { setShowHistory(v => !v); setSearchQuery(""); }}
             className="flex size-7 items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted/50">
@@ -3381,108 +3013,12 @@ function ChatEmptyTip() {
   );
 }
 
-// ── EditorBreadcrumbs（编辑器路径导航，VS Code 22px 面包屑） ──
-
-const KIND_LABEL: Record<string, string> = {
-  chapter: "章节",
-  "jingwei-entry": "作品设定",
-  jingwei: "作品基础",
-  tool: "分析工具",
-  "tool-result": "工具",
-  book: "书籍",
-};
-
-function breadcrumbSegments(bookTitle: string | undefined, node: WorkbenchResourceNode): string[] {
-  const segments: string[] = [bookTitle || "NovelFork"];
-
-  // 文件树节点：按真实文件路径分段；章节显示为「正文 › 卷01 › 第 1 章 标题」，段数不变，
-  // 点击某段仍按路径前缀定位（见 handleBreadcrumbNavigate）。
-  const filePath = node.metadata?.filePath;
-  if (node.metadata?.isFile && typeof filePath === "string") {
-    return [bookTitle || "NovelFork", ...fileBreadcrumbParts(node)];
-  }
-
-  // 作品设定条目：书 › 作品基础 › 分类 › 条目
-  const category = node.metadata?.category;
-  if (node.kind === "jingwei-entry" || node.kind === "jingwei") {
-    segments.push("作品基础");
-    if (typeof category === "string" && category) {
-      segments.push(CATEGORY_META.find(m => m.id === normalizeCategory(category).category)?.name ?? category);
-    }
-    segments.push(node.title);
-    return segments;
-  }
-
-  // 章节等：书 › 类型 › 标题
-  if (node.metadata?.isNarrativeMemoryEntry) {
-    segments.push("故事推进");
-    segments.push(node.title);
-    return segments;
-  }
-  const kindLabel = KIND_LABEL[node.kind];
-  if (kindLabel) segments.push(kindLabel);
-  segments.push(node.title);
-  return segments;
-}
-
-const VIEW_LABEL: Record<SidebarView, string> = {
-  write: "写作",
-  resources: "资源",
-  "characters-lore": "作品基础",
-  storyline: "故事推进",
-  "skills-style": "技能与文风",
-  search: "搜索",
-};
-
-function EditorBreadcrumbs({ bookTitle, node, view, showSettings, onNavigate, canNavigate }: {
-  bookTitle?: string;
-  node: WorkbenchResourceNode | null;
-  view: SidebarView;
-  showSettings?: boolean;
-  /** 点击面包屑段时回调（segment 文本 + index） */
-  onNavigate?: (segment: string, index: number) => void;
-  /** 该段是否有可解析的导航目标；没有目标的段渲染成不可点（缺省视为全部可点）。 */
-  canNavigate?: (segment: string, index: number) => boolean;
-}) {
-  // 写作设置 → 书 › 写作设置；有激活节点 → 节点路径；否则 → 书 › 视图名
-  const segments = showSettings
-    ? [bookTitle || "NovelFork", "写作设置"]
-    : node
-    ? breadcrumbSegments(bookTitle, node)
-    : [bookTitle || "NovelFork", VIEW_LABEL[view]];
-  return (
-    <div style={{ height: 24, minHeight: 24 }} className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border bg-card/50 px-3 [&::-webkit-scrollbar]:hidden">
-      {segments.map((seg, i) => {
-        const isLast = i === segments.length - 1;
-        const clickable = !!onNavigate && !isLast && (canNavigate ? canNavigate(seg, i) : true);
-        return (
-          <span key={`${seg}-${i}`} className="flex items-center gap-0.5 shrink-0">
-            {i > 0 && <ChevronRight className="size-3 text-muted-foreground/50" />}
-            <span
-              className={`text-2xs truncate max-w-[180px] ${isLast ? "text-foreground" : "text-muted-foreground"} ${clickable ? "cursor-pointer hover:text-foreground hover:underline underline-offset-2 transition-colors" : ""}`}
-              onClick={clickable ? () => onNavigate(seg, i) : undefined}
-            >
-              {seg}
-            </span>
-          </span>
-        );
-      })}
-    </div>
-  );
-}
-
 // ── ViewEmptyState（无激活 Tab 时的编辑区空态） ──
 // 空态模板：只说第一步点哪；侧栏收起时给一个展开按钮，免得「看左侧」指向一块看不见的地方。
 
 const VIEW_EMPTY_COPY: Record<SidebarView, { steps: readonly string[] }> = {
-  write: {
-    steps: ["在左侧「写」里点「写第 N 章」，交给叙述者起草", "或在「改」里打开刚写完的一章继续修"],
-  },
   resources: {
-    steps: ["在左侧「文件」里点开任意文件", "或在「分析工具」里选一个工具，结果在这里打开"],
-  },
-  search: {
-    steps: ["在左侧搜索框输入关键词，点结果直接打开"],
+    steps: ["在左侧章节目录里点开一章继续写", "或点「新建章节」铺开新稿纸"],
   },
   "characters-lore": {
     steps: ["在左侧「角色册」「人物表」或「设定条目」点开一项即可编辑", "「草案」里是拆书抽出、等你确认的条目"],
@@ -3532,170 +3068,6 @@ function ViewEmptyState({ view, sidebarVisible, onShowSidebar }: {
       </div>
     </div>
   );
-}
-
-// ── SearchPanel（全局搜索面板） ──────────────────────────────
-
-interface SearchResultNode extends WorkbenchResourceNode {
-  matchType: "title" | "content";
-  matchedLine?: string;
-  /** 分组标签 */
-  group: string;
-}
-
-function SearchPanel({ nodes, fileNodes, jingweiSections, memorySections, onOpen }: {
-  nodes: readonly WorkbenchResourceNode[];
-  fileNodes: readonly WorkbenchResourceNode[];
-  jingweiSections: WorkbenchResourceNode[];
-  memorySections: WorkbenchResourceNode[];
-  onOpen: (node: WorkbenchResourceNode) => void;
-}) {
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<SearchResultNode[]>([]);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const resultsRef = useRef<HTMLDivElement>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-
-  // 收集当前书籍所有可搜索节点。文件树只有路径元数据，语义资源才带正文；
-  // 同一 ID 出现两次时优先保留内容更完整的节点。
-  const allNodes = useMemo(() => {
-    const byId = new Map<string, WorkbenchResourceNode>();
-    const walk = (ns: readonly WorkbenchResourceNode[]) => {
-      for (const node of ns) {
-        const previous = byId.get(node.id);
-        if (!previous || (!previous.content && node.content)) byId.set(node.id, node);
-        if (node.children) walk(node.children);
-      }
-    };
-    walk(fileNodes);
-    walk(nodes);
-    walk(jingweiSections);
-    walk(memorySections);
-    return [...byId.values()];
-  }, [fileNodes, nodes, jingweiSections, memorySections]);
-
-  // 搜索逻辑（debounce 150ms）
-  const doSearch = useCallback((q: string) => {
-    if (!q.trim()) { setResults([]); return; }
-    const lower = q.toLowerCase();
-    const matched: SearchResultNode[] = [];
-    for (const node of allNodes) {
-      const title = node.title ?? "";
-      const path = node.path ?? (typeof node.metadata?.filePath === "string" ? node.metadata.filePath : "");
-      const metadataText = Object.values(node.metadata ?? {})
-        .filter((value): value is string | number => typeof value === "string" || typeof value === "number")
-        .join(" ");
-      const content = [node.content ?? "", path, metadataText].filter(Boolean).join("\n");
-      if (title.toLowerCase().includes(lower)) {
-        matched.push({ ...node, matchType: "title", group: nodeKindToGroup(node) });
-      } else if (content && content.toLowerCase().includes(lower)) {
-        const idx = content.toLowerCase().indexOf(lower);
-        const start = Math.max(0, idx - 30);
-        const end = Math.min(content.length, idx + q.length + 30);
-        const matchedLine = (start > 0 ? "..." : "") + content.slice(start, end) + (end < content.length ? "..." : "");
-        matched.push({ ...node, matchType: "content", matchedLine, group: nodeKindToGroup(node) });
-      }
-    }
-    setResults(matched);
-  }, [allNodes]);
-
-  // Debounced search
-  useEffect(() => {
-    clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(() => doSearch(query), 150);
-    return () => clearTimeout(debounceRef.current);
-  }, [query, doSearch]);
-
-  // 按分组聚合
-  const grouped = useMemo(() => {
-    const map = new Map<string, SearchResultNode[]>();
-    for (const r of results) {
-      const arr = map.get(r.group) ?? [];
-      arr.push(r);
-      map.set(r.group, arr);
-    }
-    return map;
-  }, [results]);
-
-  // 高亮匹配文本
-  const highlight = useCallback((text: string, q: string) => {
-    if (!q.trim()) return text;
-    const lower = text.toLowerCase();
-    const ql = q.toLowerCase();
-    const idx = lower.indexOf(ql);
-    if (idx === -1) return text;
-    return <>{text.slice(0, idx)}<mark className="bg-primary/20 text-foreground rounded-sm px-px">{text.slice(idx, idx + q.length)}</mark>{text.slice(idx + q.length)}</>;
-  }, []);
-
-  return (
-    <div className="flex h-full flex-col">
-      {/* 搜索输入框 */}
-      <div className="shrink-0 border-b border-border px-2 py-1.5">
-        <div className="flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-1">
-          <Search className="size-3.5 shrink-0 text-muted-foreground" />
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索当前书籍..."
-            autoFocus
-            className="flex-1 bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none min-w-0"
-          />
-        </div>
-        <p className="mt-1 px-1 text-xs leading-relaxed text-muted-foreground">
-          搜索章节正文、文件、作品基础和故事推进
-        </p>
-      </div>
-      {/* 搜索结果列表 */}
-      <div ref={resultsRef} className="flex-1 overflow-y-auto px-1 py-1">
-        {query.trim() && results.length === 0 && (
-          <p className="px-2 py-4 text-center text-xs leading-relaxed text-muted-foreground">
-            当前书籍的章节正文、工作区资源、作品基础和故事推进中没有匹配结果
-          </p>
-        )}
-        {[...grouped.entries()].map(([group, items]) => (
-          <div key={group} className="mb-1">
-            <div className="flex items-center gap-1 px-2 py-1 text-2xs font-semibold text-muted-foreground uppercase tracking-wide">
-              <span>{group}</span>
-              <span className="text-muted-foreground/50">({items.length})</span>
-            </div>
-            {items.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className="flex w-full flex-col gap-0.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-muted/50"
-                onClick={() => onOpen(item)}
-              >
-                <span className="text-xs text-foreground truncate">
-                  {item.matchType === "title" ? highlight(item.title, query) : item.title}
-                </span>
-                {item.matchType === "content" && item.matchedLine && (
-                  <span className="text-2xs text-muted-foreground truncate leading-snug">
-                    {highlight(item.matchedLine, query)}
-                  </span>
-                )}
-              </button>
-            ))}
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/** 节点 → 搜索结果分组名 */
-function nodeKindToGroup(node: WorkbenchResourceNode): string {
-  if (node.metadata?.isNarrativeMemoryEntry === true) return "故事推进";
-  switch (node.kind) {
-    case "chapter": return "章节";
-    case "jingwei-entry": return "设定条目";
-    case "jingwei-section":
-    case "jingwei": return "作品基础";
-    case "file":
-    case "story": return "工作区资源";
-    default: return "其他";
-  }
 }
 
 // ── ErrorBoundary（防止 lazy 面板加载失败崩溃整个编辑器） ──

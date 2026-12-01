@@ -10,7 +10,6 @@ import {
   BookOpen,
   Scroll,
   Globe,
-  Layers,
   BookMarked,
   Route,
   FolderOpen,
@@ -20,7 +19,6 @@ import {
   Activity,
   SlidersHorizontal,
   FileCheck2,
-  Stethoscope,
   History,
   Compass,
   type LucideIcon,
@@ -73,7 +71,6 @@ const TOOL_ICONS_BY_NAME: Record<ToolIconName, LucideIcon> = {
 };
 
 const TOOL_ICONS_BY_PANEL: Partial<Record<ToolPanelId, LucideIcon>> = {
-  arcs: Waypoints,
   tension: Activity,
   quality: SlidersHorizontal,
   compliance: FileCheck2,
@@ -89,12 +86,9 @@ function resolveToolIcon(node: WorkbenchResourceNode): LucideIcon {
   if (typeof panel === "string" && Object.prototype.hasOwnProperty.call(TOOL_ICONS_BY_PANEL, panel)) {
     return TOOL_ICONS_BY_PANEL[panel as ToolPanelId]!;
   }
-  if (node.id === "tool:arcs") return Waypoints;
   if (node.id === "tool:tension") return Activity;
   if (node.id === "tool:quality") return SlidersHorizontal;
   if (node.id === "tool:compliance") return FileCheck2;
-  if (node.id === "tool:governance") return Stethoscope;
-  if (node.id === "tool:runtime") return Layers;
   if (node.id === "tool:collaboration-version") return History;
   return Compass;
 }

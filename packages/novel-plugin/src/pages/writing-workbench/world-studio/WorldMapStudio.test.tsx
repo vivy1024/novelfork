@@ -8,6 +8,7 @@ const mockFetchJson = vi.fn();
 
 vi.mock("@/hooks/use-api", () => ({
   fetchJson: (...args: unknown[]) => mockFetchJson(...args),
+  useAuthorizedMediaUrl: (src: string | null | undefined) => src ?? null,
   ApiRequestError: class ApiRequestError extends Error {
     status?: number;
     constructor(message: string, status?: number) {

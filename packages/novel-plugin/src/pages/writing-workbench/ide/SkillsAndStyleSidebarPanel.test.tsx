@@ -201,55 +201,14 @@ describe("技能与文风侧栏", () => {
     expect(screen.getByText("技能列表")).toBeTruthy();
   });
 
-  it("待确认横幅：有总数才提示，点开聚合面板，文风规则的「去处理」切回文风页签", async () => {
-    const pendingReview = {
-      bookId: "book-a",
-      total: 2,
-      groups: [
-        {
-          kind: "styleRule",
-          label: "文风规则",
-          count: 1,
-          items: [{ id: "styleRule:ref-1:0", kind: "styleRule", typeLabel: "文风规则", location: "来源包「某参考作品」", summary: "短句收在动作前", resolveAt: "文风自动蒸馏 › 审阅", target: { kind: "style-panel" } }],
-        },
-        {
-          kind: "voice",
-          label: "声线",
-          count: 1,
-          items: [{ id: "voice:e1", kind: "voice", typeLabel: "声线", location: "角色「陆沉」", summary: "1 项待审", resolveAt: "角色卡 › 声线", target: { kind: "jingwei-entry", entryId: "e1" } }],
-        },
-      ],
-      explanation: "逐项确认。",
-      warnings: [],
-    };
+  it("待审已下线：侧栏不再请求 pending-review，也不显示待确认横幅", async () => {
     request.mockImplementation(async (path) => {
-      if (path.includes("/pending-review")) return pendingReview;
       if (path.endsWith("/profile")) return { profile: null };
       return { total: 0 };
     });
-
     render(<SkillsAndStyleSidebarPanel bookId="book-a" />);
-    const banner = await screen.findByRole("button", { name: /最近改动与待核对 2 项/ });
-    fireEvent.click(banner);
-    const goButtons = await screen.findAllByRole("button", { name: /去处理/ });
-    expect(goButtons).toHaveLength(1);
-    expect(screen.getByText("角色卡 › 声线")).toBeTruthy();
-    fireEvent.click(goButtons[0]!);
-    await screen.findByLabelText("参考样文");
-    expect(screen.queryByRole("button", { name: "收起" })).toBeNull();
-  });
-
-  it("待确认合计拿不到时如实说明读不到，不伪装成「没有待确认」，也不打扰原功能", async () => {
-    request.mockImplementation(async (path) => {
-      if (path.includes("/pending-review")) throw new Error("接口不可用");
-      return { total: 0 };
-    });
-    render(<SkillsAndStyleSidebarPanel bookId="book-a" />);
-    await waitFor(() => expect(request.mock.calls.some(([path]) => path.includes("/pending-review"))).toBe(true));
-
-    const failure = await screen.findByRole("button", { name: /待确认清单读取失败/ });
-    expect(failure.textContent).toContain("无法确认");
-    expect(screen.queryByRole("button", { name: /待确认 \d+ 项/ })).toBeNull();
-    expect(screen.getByText("技能列表")).toBeTruthy();
+    expect(await screen.findByText("技能列表")).toBeTruthy();
+    expect(request.mock.calls.some(([path]) => String(path).includes("/pending-review"))).toBe(false);
+    expect(screen.queryByRole("button", { name: /待确认|待核对/ })).toBeNull();
   });
 });

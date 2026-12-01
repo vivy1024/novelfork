@@ -9,6 +9,8 @@ import { STORYLINE_SUB_TAB_LABELS, STORYLINE_SUB_TABS, type StorylineSubTab } fr
 
 export interface IdeCommandOptions {
   switchView: (view: ViewId) => void;
+  /** 打开写正文分区的写前筹备台（预检、红绿灯、写作指令都在这里）。 */
+  openPrepWorkspace?: () => void;
   toggleSidebar: () => void;
   toggleChat: () => void;
   setShowSettings: (v: boolean) => void;
@@ -64,12 +66,6 @@ export function useIdeCommands(options: IdeCommandOptions): PaletteCommand[] {
         label: "显示: 技能与文风",
         category: "视图",
         execute: () => options.switchView("skills-style"),
-      },
-      {
-        id: "view.search",
-        label: "显示: 搜索",
-        category: "视图",
-        execute: () => options.switchView("search"),
       },
       {
         id: "view.sidebar.toggle",
@@ -145,15 +141,15 @@ export function useIdeCommands(options: IdeCommandOptions): PaletteCommand[] {
       },
       {
         id: "view.write",
-        label: "显示: 写作",
+        label: "显示: 写前筹备",
         category: "视图",
-        execute: () => options.switchView("write"),
+        execute: () => options.openPrepWorkspace?.(),
       },
       {
         id: "chapter.preflight",
         label: "写章预检（就绪度检查）",
         category: "写作",
-        execute: () => options.switchView("write"),
+        execute: () => options.openPrepWorkspace?.(),
       },
       {
         id: "write.import",

@@ -4,32 +4,33 @@ import { chapterTabTitle } from "../chapter-display-title";
 
 export type TabKind = "chapter" | "jingwei-entry" | "memory-entry" | "file" | "story-map" | "tool" | "other";
 
-/** ActivityBar 视图 —— 每个视图是独立工作区，各自维护一组 Tab。 */
+/** 侧栏视图 —— 每个视图是独立工作区，各自维护一组 Tab。 */
 /**
- * 写作视图和没有编辑器内容的侧栏也作为合法归属值参与切换。
- * TabView 只允许当前 ActivityBar 的六个 ViewId；旧名称仅在读取旧持久化数据时处理。
+ * 没有编辑器内容的侧栏也作为合法归属值参与切换。
+ * TabView 只允许当前的四个 ViewId；旧名称仅在读取旧持久化数据时处理。
  */
 export type TabView = ViewId;
 
 const TAB_VIEWS: readonly TabView[] = [
-  "write",
   "resources",
   "characters-lore",
   "storyline",
   "skills-style",
-  "search",
 ];
 
 /**
  * 已废弃视图名 → 现视图。
  * - `jingwei` / `narrative-memory`：早期经纬与叙事记忆视图；
- * - `explorer`（资源管理器）/ `tools`（分析工具）：同一棵资源树的两组节点，已合并为「资源」。
+ * - `explorer`（资源管理器）/ `tools`（分析工具）：同一棵资源树的两组节点，已合并为「资源」；
+ * - `write`（旧写作侧栏，工作流标签曾落在这里）/ `search`（旧全局搜索侧栏）：随旧布局删除，标签并入「资源」。
  */
 const LEGACY_VIEW_TARGETS: Readonly<Record<string, TabView>> = {
   jingwei: "characters-lore",
   "narrative-memory": "storyline",
   explorer: "resources",
   tools: "resources",
+  write: "resources",
+  search: "resources",
 };
 
 function isLegacyPersistedView(value: unknown): boolean {
@@ -90,12 +91,10 @@ interface IdeTabsState {
 }
 
 const EMPTY_ACTIVE: Record<TabView, string | null> = {
-  write: null,
   resources: null,
   "characters-lore": null,
   storyline: null,
   "skills-style": null,
-  search: null,
 };
 
 /**

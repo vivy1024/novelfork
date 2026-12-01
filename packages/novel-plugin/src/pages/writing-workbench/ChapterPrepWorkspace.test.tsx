@@ -133,51 +133,6 @@ describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点
           },
         };
       }
-      if (url.includes("/pending-review")) {
-        return {
-          bookId: "book-1",
-          total: 2,
-          explanation: "存在待确认资产",
-          warnings: [],
-          groups: [
-            {
-              kind: "storyline",
-              label: "剧情线",
-              count: 1,
-              items: [
-                {
-                  id: "storyline:sl-1",
-                  kind: "storyline",
-                  typeLabel: "剧情线",
-                  location: "主线",
-                  summary: "剧情线草稿「外门清账暗线」",
-                  resolveAt: "本面板就地确认",
-                  target: { kind: "storyline", storylineId: "sl-1" },
-                },
-              ],
-            },
-            {
-              kind: "voice",
-              label: "声线",
-              count: 1,
-              items: [
-                {
-                  id: "voice:char-2",
-                  kind: "voice",
-                  typeLabel: "声线",
-                  location: "角色「刘管事」",
-                  summary: "声线 2 项待确认",
-                  resolveAt: "角色卡 › 声线",
-                  target: { kind: "jingwei-entry", entryId: "char-2" },
-                },
-              ],
-            },
-          ],
-        };
-      }
-      if (url.includes("/storylines/sl-1/review")) {
-        return { ok: true };
-      }
       return {};
     });
   });
@@ -203,7 +158,7 @@ describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点
     expect(screen.getByText("章节起草规范")).toBeTruthy();
   });
 
-  it("展示待确认资产提醒条并支持剧情线一键就地确认、机制卡一键确认与结构化派单参数", async () => {
+  it("不再显示待确认资产提醒条；机制卡一键确认与结构化派单参数照常", async () => {
     const onSendToNarrator = vi.fn();
     render(
       <ChapterPrepWorkspace
@@ -213,18 +168,10 @@ describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点
       />,
     );
 
-    // 1. 待确认提示条展示并展开一键就地确认剧情线
-    const banner = await screen.findByTestId("prep-pending-review-banner");
-    expect(banner.textContent).toContain("当前有 2 项资产");
-    fireEvent.click(screen.getByTestId("prep-pending-toggle-btn"));
-    const approveStorylineBtn = await screen.findByTestId("prep-inline-approve-storyline:sl-1");
-    fireEvent.click(approveStorylineBtn);
-    await waitFor(() => {
-      expect(fetchJsonMock).toHaveBeenCalledWith(
-        "/api/books/book-1/narrative-memory/storylines/sl-1/review",
-        expect.objectContaining({ method: "POST" }),
-      );
-    });
+    // 1. 待审已下线：筹备台不请求 pending-review，也不渲染提醒条
+    await screen.findByTestId("prep-confirm-mech-mech-pending");
+    expect(screen.queryByTestId("prep-pending-review-banner")).toBeNull();
+    expect(fetchJsonMock.mock.calls.some(([url]) => String(url).includes("/pending-review"))).toBe(false);
 
     // 2. 机制卡 needs-review 标签与一键确认（调用 PATCH /api/books/:bookId/mechanism-cards/:cardId）
     const confirmMechBtn = await screen.findByTestId("prep-confirm-mech-mech-pending");

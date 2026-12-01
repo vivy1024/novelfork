@@ -687,7 +687,6 @@ export function RuntimeWritingWorkbenchRoute({
       {!loading && !error ? (
         <IdeWorkbench
           bookId={bookId}
-          studioUnifiedSidebar
           {...(activeZone ? { activeZone } : {})}
           {...(onZoneChange ? { onZoneChange } : {})}
           nodes={liveOverlay?.nodes ?? nodes}

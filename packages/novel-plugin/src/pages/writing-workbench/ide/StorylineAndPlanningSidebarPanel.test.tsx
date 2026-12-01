@@ -69,52 +69,12 @@ vi.mock("@/hooks/use-api", () => ({
   },
 }));
 
-// 下一章计划：侧栏只引用画布「下一章」页的同一份计划；这里给一份固定计划。
-const planHarness = vi.hoisted(() => ({
-  plan: null as import("../next-chapter-plan").NextChapterPlan | null,
-  reload: vi.fn(),
-  calls: [] as Array<{ bookId: string; currentChapter: number | undefined }>,
-}));
-
-vi.mock("../use-next-chapter-plan", () => ({
-  useNextChapterPlan: (bookId: string, currentChapter: number | undefined) => {
-    planHarness.calls.push({ bookId, currentChapter });
-    return { state: { status: "loading" }, reload: planHarness.reload, plan: planHarness.plan };
-  },
-}));
-
-function fixturePlan(): import("../next-chapter-plan").NextChapterPlan {
-  const debt = { id: "d1", entryId: "d1", title: "青铜戒指之谜", status: "planted", plantedChapter: 1, chaptersPending: 13, urgency: "overdue" as const, reason: "已悬置 13 章" };
-  return {
-    nextChapter: 13,
-    focus: { goal: "让主线退一档" },
-    hasStorylines: true,
-    suggestions: [{ id: "focus:main", storylineId: "main", laneKind: "main", laneTitle: "夺回师门", reason: "focus-named", reasonText: "焦点点名" }],
-    hookPlan: [{ debt, pendingChapters: 13, headline: "已悬置 13 章" }],
-    overdue: [debt],
-    watch: [],
-    healthy: [],
-    narrativeSummary: "共 1 条剧情线 · 0 个场景 · 1 条伏笔",
-  };
-}
-
 // 全书叙事结构：伏笔债务与剧情线来自同一份快照。
 const structureHarness = vi.hoisted(() => ({
   state: { status: "loading" } as import("../useNarrativeStructure").NarrativeStructureState,
 }));
 vi.mock("../useNarrativeStructure", () => ({
   useNarrativeStructure: () => ({ state: structureHarness.state, reload: vi.fn() }),
-}));
-
-// 按章走势复用画布「下一章」页的同一个组件，这里只验它被挂上。
-vi.mock("../ChapterTimelinePanel", () => ({
-  ChapterTimelinePanel: ({ bookId, currentChapter }: { bookId: string; currentChapter?: number }) => (
-    <div data-testid="mock-chapter-timeline">{bookId}·{currentChapter}</div>
-  ),
-}));
-
-vi.mock("../StoryTimeAxisPanel", () => ({
-  StoryTimeAxisPanel: ({ bookId }: { bookId: string }) => <div data-testid="mock-story-time">{bookId}</div>,
 }));
 
 vi.mock("../NarrativeMemoryPanel", () => ({
@@ -145,7 +105,6 @@ function renderPanel(options: {
   outlineTreeNodes?: WorkbenchResourceNode[];
 } = {}) {
   const onOpen = vi.fn();
-  const onSwitchView = vi.fn();
   const onSendToNarrator = options.onSendToNarrator ?? vi.fn();
   const chapter = node("chapter:12", "第 12 章", "chapter");
   (chapter as WorkbenchResourceNode & { metadata?: Record<string, unknown> }).metadata = { chapterNumber: 12 };
@@ -157,20 +116,17 @@ function renderPanel(options: {
       outlineTreeNodes={options.outlineTreeNodes ?? [node("outline", "卷纲", "group", [outline, ...(options.extraOutlineNodes ?? [])])]}
       selectedNodeId={null}
       onOpen={onOpen}
-      onSwitchView={onSwitchView}
       onAction={options.onAction}
       onSendToNarrator={onSendToNarrator}
       bookTargetChapters={options.bookTargetChapters}
     />,
   );
-  return { onOpen, onSwitchView, onSendToNarrator, chapter, outline };
+  return { onOpen, onSendToNarrator, chapter, outline };
 }
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
-  planHarness.plan = null;
-  planHarness.calls = [];
   structureHarness.state = { status: "loading" };
 });
 
@@ -398,7 +354,6 @@ describe("StorylineAndPlanningSidebarPanel 故事推进入口（IA 收敛后）"
         outlineTreeNodes={[]}
         selectedNodeId={null}
         onOpen={onOpen}
-        onSwitchView={vi.fn()}
       />,
     );
 
@@ -513,7 +468,6 @@ describe("StorylineAndPlanningSidebarPanel 故事推进入口（IA 收敛后）"
         outlineTreeNodes={[draftedOutline, plannedOutline]}
         selectedNodeId={null}
         onOpen={vi.fn()}
-        onSwitchView={vi.fn()}
         onAction={onAction}
       />,
     );

@@ -111,7 +111,7 @@ export function useWorkbenchResources(nodes: readonly ContractResourceNode[]) {
 // Tool section — 工具分区节点（供资源树使用）
 // ---------------------------------------------------------------------------
 
-export type ToolPanelId = "quality" | "arcs" | "compliance" | "collaboration-version" | "tension";
+export type ToolPanelId = "quality" | "compliance" | "collaboration-version" | "tension";
 
 /**
  * 分析工具的语义图标名（界面规范只用单色细线 lucide 图标、不用 emoji 或统一小扳手）。

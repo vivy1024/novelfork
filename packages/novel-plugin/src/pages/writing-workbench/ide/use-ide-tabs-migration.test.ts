@@ -41,8 +41,13 @@ describe("normalizePersistedTabView", () => {
     expect(normalizePersistedTabView("tools")).toBe("resources");
   });
 
+  it("旧布局的写作 / 搜索侧栏视图并入「资源」", () => {
+    expect(normalizePersistedTabView("write")).toBe("resources");
+    expect(normalizePersistedTabView("search")).toBe("resources");
+  });
+
   it("保留现存视图", () => {
-    for (const view of ["write", "resources", "characters-lore", "storyline", "skills-style", "search"]) {
+    for (const view of ["resources", "characters-lore", "storyline", "skills-style"]) {
       expect(normalizePersistedTabView(view)).toBe(view);
     }
   });
@@ -192,7 +197,7 @@ describe("loadState 迁移", () => {
 
     const persisted = JSON.parse(localStorage.getItem(KEY)!);
     expect(persisted.tabs.map((t: { view: string }) => t.view)).toEqual(["resources", "resources"]);
-    expect(Object.keys(persisted.activeByView).sort()).toEqual(["characters-lore", "resources", "search", "skills-style", "storyline", "write"]);
+    expect(Object.keys(persisted.activeByView).sort()).toEqual(["characters-lore", "resources", "skills-style", "storyline"]);
     expect(persisted.activeByView.resources).toBe("tool:runtime");
   });
 });

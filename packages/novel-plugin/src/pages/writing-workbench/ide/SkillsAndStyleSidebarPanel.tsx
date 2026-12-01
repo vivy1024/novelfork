@@ -17,7 +17,6 @@ import {
   AlertTriangle,
   Loader2,
   FileCode2,
-  ClipboardList,
   BookMarked,
   X,
 } from "lucide-react";
@@ -27,7 +26,6 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { WritingSkillsPanel } from "../WritingSkillsPanel";
 import { SidebarPageHead } from "./SidebarPageHead";
-import { PendingReviewPanel } from "../PendingReviewPanel";
 import { ApiRequestError, fetchJson, putApi } from "@/hooks/use-api";
 import { toast } from "@/components/ui/toast";
 import {
@@ -38,13 +36,6 @@ import {
 
 export interface SkillsAndStyleSidebarPanelProps {
   bookId?: string;
-  /** 「待确认」跳转回调（聚合面板用）；宿主未注入的入口只显示去哪决定的文案。 */
-  onOpenJingweiEntry?: (entryId: string) => void;
-  onOpenVoiceReview?: (entryId: string) => void;
-  onOpenDistill?: () => void;
-  onOpenEvents?: () => void;
-  onOpenVault?: () => void;
-  onOpenChapter?: (chapterNumber: number) => void;
 }
 
 type TabKey = "skills" | "style";
@@ -116,7 +107,7 @@ function SentenceLengthHistogram({ buckets }: { buckets: readonly number[] }) {
   );
 }
 
-export function SkillsAndStyleSidebarPanel({ bookId, onOpenJingweiEntry, onOpenVoiceReview, onOpenDistill, onOpenEvents, onOpenVault, onOpenChapter }: SkillsAndStyleSidebarPanelProps) {
+export function SkillsAndStyleSidebarPanel({ bookId }: SkillsAndStyleSidebarPanelProps) {
   const [activeTab, setActiveTab] = useState<TabKey>("skills");
   if (!bookId) {
     return (
@@ -131,26 +122,14 @@ export function SkillsAndStyleSidebarPanel({ bookId, onOpenJingweiEntry, onOpenV
       bookId={bookId}
       activeTab={activeTab}
       setActiveTab={setActiveTab}
-      onOpenJingweiEntry={onOpenJingweiEntry}
-      onOpenVoiceReview={onOpenVoiceReview}
-      onOpenDistill={onOpenDistill}
-      onOpenEvents={onOpenEvents}
-      onOpenVault={onOpenVault}
-      onOpenChapter={onOpenChapter}
     />
   );
 }
 
-function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpenJingweiEntry, onOpenVoiceReview, onOpenDistill, onOpenEvents, onOpenVault, onOpenChapter }: {
+function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab }: {
   bookId: string;
   activeTab: TabKey;
   setActiveTab: (tab: TabKey) => void;
-  onOpenJingweiEntry?: (entryId: string) => void;
-  onOpenVoiceReview?: (entryId: string) => void;
-  onOpenDistill?: () => void;
-  onOpenEvents?: () => void;
-  onOpenVault?: () => void;
-  onOpenChapter?: (chapterNumber: number) => void;
 }) {
   const [profile, setProfile] = useState<StyleProfile | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
@@ -160,59 +139,13 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
   const [distillNotice, setDistillNotice] = useState<string | null>(null);
   const [distillError, setDistillError] = useState<string | null>(null);
   const [showTavernImport, setShowTavernImport] = useState(false);
-  const [pendingReviewTotal, setPendingReviewTotal] = useState<number | null>(null);
-  const [conflictCount, setConflictCount] = useState<number>(0);
-  /**
-   * 读取待确认合计失败。必须与 `total === 0` 区分开（D4）：
-   * 原先 catch 只把 total 置回 null，而横幅的显示条件是 `total !== null && total > 0`——
-   * 于是「读失败」与「确实没有待确认」在界面上完全一样，都是什么都不显示。
-   * 作者刚经历了接口故障，却被界面告知一切正常。
-   */
-  const [pendingReviewUnavailable, setPendingReviewUnavailable] = useState(false);
-  const [showPendingReview, setShowPendingReview] = useState(false);
   const mounted = useRef(false);
   const profileRequest = useRef(0);
-  const pendingReviewRequest = useRef(0);
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; profileRequest.current += 1; pendingReviewRequest.current += 1; };
+    return () => { mounted.current = false; profileRequest.current += 1; };
   }, []);
-
-  // 「待确认」横幅：聚合各类待处理来源的合计（类别集合见 PENDING_REVIEW_KINDS）。
-  // 只读计数；点开看清单。接口或书籍环境给不出合计时如实说明读不到，不伪装成「没有待确认」。
-  const loadPendingReviewTotal = useCallback(async () => {
-    const request = ++pendingReviewRequest.current;
-    try {
-      const data = await fetchJson<{ total?: unknown; conflictCount?: unknown }>(
-        `/api/books/${encodeURIComponent(bookId)}/pending-review?limit=1`,
-      );
-      if (mounted.current && request === pendingReviewRequest.current) {
-        const total = typeof data.total === "number" ? data.total : null;
-        const conflicts = typeof data.conflictCount === "number" ? data.conflictCount : 0;
-        setPendingReviewTotal(total);
-        setConflictCount(conflicts);
-        setPendingReviewUnavailable(total === null);
-      }
-    } catch {
-      if (mounted.current && request === pendingReviewRequest.current) {
-        setPendingReviewTotal(null);
-        setPendingReviewUnavailable(true);
-      }
-    }
-  }, [bookId]);
-
-  useEffect(() => { void loadPendingReviewTotal(); }, [loadPendingReviewTotal]);
-
-  // 文风预设或金库采纳保存后刷新合计；面板自身也监听同一事件做逐项刷新。
-  useEffect(() => {
-    const handler = (event: Event) => {
-      const detail = (event as CustomEvent<{ bookId?: string }>).detail;
-      if (!detail?.bookId || detail.bookId === bookId) void loadPendingReviewTotal();
-    };
-    window.addEventListener("novelfork:style-preset-updated", handler);
-    return () => window.removeEventListener("novelfork:style-preset-updated", handler);
-  }, [bookId, loadPendingReviewTotal]);
 
   const loadProfile = useCallback(async () => {
     const request = ++profileRequest.current;
@@ -329,57 +262,7 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab, onOpe
         />
       )}
 
-      {/* 最近改动与冲突入口：仅真实存在作者手改冲突时亮黄色提醒，其余情况以中性轻量入口呈现，不刺眼打扰。 */}
-      {pendingReviewTotal !== null && pendingReviewTotal > 0 && !showPendingReview && (
-        <button
-          type="button"
-          onClick={() => setShowPendingReview(true)}
-          className={conflictCount > 0
-            ? "mx-2 mt-2 flex shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2 py-1.5 text-left text-xs text-warning transition-colors hover:bg-warning/15"
-            : "mx-2 mt-2 flex shrink-0 items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"}
-        >
-          <ClipboardList className="size-3.5 shrink-0" />
-          <span className="flex-1">
-            {conflictCount > 0
-              ? `发现 ${conflictCount} 项作者手改冲突待裁决（共 ${pendingReviewTotal} 项）`
-              : `最近改动与待核对 ${pendingReviewTotal} 项（已生效或可随时核对）`}
-          </span>
-        </button>
-      )}
-
-      {/* 读取失败：明确说「读不到」，而不是静默得像「没有待确认」。
-          仍然给「重试」，但不自动跳进面板——计数没拿到，进去也可能是空列表。 */}
-      {pendingReviewUnavailable && !showPendingReview && (
-        <button
-          type="button"
-          onClick={() => void loadPendingReviewTotal()}
-          className="mx-2 mt-2 flex shrink-0 items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1.5 text-left text-xs text-destructive transition-colors hover:bg-destructive/10"
-        >
-          <AlertTriangle className="size-3.5 shrink-0" />
-          <span className="flex-1">待确认清单读取失败：无法确认是否还有待你决定的产物。点此重试。</span>
-        </button>
-      )}
-
-      {showPendingReview && (
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <PendingReviewPanel
-            bookId={bookId}
-            onClose={() => setShowPendingReview(false)}
-            onOpenStylePanel={() => {
-              setActiveTab("style");
-              setShowPendingReview(false);
-            }}
-            onOpenJingweiEntry={onOpenJingweiEntry}
-            onOpenVoiceReview={onOpenVoiceReview}
-            onOpenDistill={onOpenDistill}
-            onOpenEvents={onOpenEvents}
-            onOpenVault={onOpenVault}
-            onOpenChapter={onOpenChapter}
-          />
-        </div>
-      )}
-
-      <div className={`min-h-0 flex-1 overflow-y-auto ${showPendingReview ? "hidden" : ""}`}>
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {activeTab === "skills" && (
           <div className="p-3">
             <WritingSkillsPanel bookId={bookId} />

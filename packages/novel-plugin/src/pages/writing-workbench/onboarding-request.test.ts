@@ -15,9 +15,10 @@ describe("buildOnboardingRequestMessage", () => {
     expect(message).toContain("jingwei_write");
     expect(message).not.toContain("skills.read");
     expect(message).not.toContain("skills.write");
-    // 落经纬必须先进 needs-review，作者确认后才升 canon
+    // 待审已下线：作者原话写进经纬即生效，不再要求 needs-review 等确认
     expect(message).toContain("layer=dynamic");
-    expect(message).toContain("needs-review");
+    expect(message).toContain("写入即生效");
+    expect(message).not.toContain("needs-review");
   });
 
   it("追问覆盖四个关键设定方面", () => {

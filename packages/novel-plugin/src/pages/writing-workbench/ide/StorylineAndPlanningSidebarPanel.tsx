@@ -3,7 +3,7 @@
  *
  * 顶部是所有 tab 共享的「推进驾驶舱」：
  * 1. 位置锚定条：当前第 N 章 / 目标 M 章 · 进度%（打开即见，无需切 tab）；
- * 2. NEXT 维护引导条：缺卷纲 / 提拔规划中的纲 / 待审事件 / 记忆过期优先；全部就绪时直达故事画布。
+ * 2. NEXT 维护引导条：缺卷纲 / 提拔规划中的纲 / 待确认事件 / 记忆过期优先；全部就绪时直达故事画布。
  *
  * 3 个固定主聚合页签（无横向滚动、热区 ≥ 32px）：
  * 1. 「大纲与章」：章节树 + 大纲树 + 一键提拔（★大纲唯一权威入口）；
@@ -52,11 +52,6 @@ export interface StorylineAndPlanningSidebarPanelProps {
   focusRequest?: SidebarFocusRequest<StorylineSubTab> | null;
   selectedNodeId: string | null;
   onOpen: (node: WorkbenchResourceNode) => void;
-  /**
-   * 已不再使用：侧栏头部的「当前语境」按钮只是切到写作视图，与活动栏「写作」完全重复、名不副实，已下线。
-   * 保留可选字段只为不打断宿主的现有传参。
-   */
-  onSwitchView?: (view: "write") => void;
   onAction?: (action: ResourceTreeAction) => void;
   onOpenEntityDetail?: (entity: string, entryId?: string) => void;
   /** 叙述者通道：NEXT 卡的「让叙述者生成卷纲」等 seed 动作经由它一键发送。 */
@@ -428,7 +423,7 @@ interface NextAction {
   readonly tab?: StorylineSubTab;
 }
 
-/** 待审事件计数 hook：取服务端全量 stats.pendingEvents；列表默认只取 50 条，不能用来计数。 */
+/** 待确认事件计数 hook：取服务端全量 stats.pendingEvents；列表默认只取 50 条，不能用来计数。 */
 function usePendingEventCount(bookId: string) {
   const base = `/api/books/${encodeURIComponent(bookId)}/narrative-memory`;
   const { data: statsPayload } = useApi<{ stats?: { pendingEvents?: number } }>(`${base}/stats`);
@@ -441,7 +436,7 @@ const OUTLINE_SEED_MESSAGE =
 
 /**
  * NEXT 规则：按序取第一个命中，永远只给一条建议。
- * 前四级是维护提醒：1 缺纲 → 叙述者 seed；2 有规划未落稿 → 提拔；3 有待审 → 章后事实；
+ * 前四级是维护提醒：1 缺纲 → 叙述者 seed；2 有规划未落稿 → 提拔；3 有待确认事件（低置信或本书配置）→ 章后事实；
  * 4 有记忆过期的章 → 章后事实重新结算；都就绪时引导直达故事画布。
  */
 export function resolveNextAction(input: {
@@ -455,7 +450,7 @@ export function resolveNextAction(input: {
  }): NextAction {
    if (!input.hasOutline) return { key: "outline-empty", label: "让叙述者生成第一卷卷纲" };
    if (input.plannedCount > 0) return { key: "promote-outline", tab: "outline", label: `提拔规划中的大纲落稿（${input.plannedCount} 条）` };
-   if (input.pendingCount > 0) return { key: "review-pending", tab: "memory", label: `处理章后待审事件（${input.pendingCount} 条）` };
+   if (input.pendingCount > 0) return { key: "review-pending", tab: "memory", label: `核对章后待确认事件（${input.pendingCount} 条）` };
    if ((input.staleCount ?? 0) > 0) return { key: "resettle-stale", tab: "memory", label: `重新结算记忆过期的章节（${input.staleCount} 章）` };
    return { key: "next-chapter", label: input.nextChapterSuggestion ?? "打开故事画布，查看全书大纲与推进" };
  }

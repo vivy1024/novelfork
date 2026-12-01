@@ -1,7 +1,7 @@
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { X, FileText, Scroll, File as FileIcon, Pin, MoreHorizontal, Brain, GitFork, Waypoints, Activity, SlidersHorizontal, FileCheck2, Stethoscope, Layers, History, Compass } from "lucide-react";
+import { X, FileText, Scroll, File as FileIcon, Pin, MoreHorizontal, Brain, GitFork, Activity, SlidersHorizontal, FileCheck2, History, Compass } from "lucide-react";
 import { useEffect, useRef, type RefObject } from "react";
 import {
   ContextMenu,
@@ -47,12 +47,9 @@ interface EditorTabsProps {
 }
 
 function toolTabIcon(nodeId: string) {
-  if (nodeId === "tool:arcs") return Waypoints;
   if (nodeId === "tool:tension") return Activity;
   if (nodeId === "tool:quality") return SlidersHorizontal;
   if (nodeId === "tool:compliance") return FileCheck2;
-  if (nodeId === "tool:governance") return Stethoscope;
-  if (nodeId === "tool:runtime") return Layers;
   if (nodeId === "tool:collaboration-version") return History;
   return Compass;
 }

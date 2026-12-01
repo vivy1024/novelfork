@@ -115,7 +115,8 @@ describe("InlineWorkflowRunBar 写正文/筹备台内嵌工作流实时状态条
 
     const bar = await screen.findByTestId("inline-workflow-run-bar");
     expect(bar.textContent).toContain("串行日更 · 第 3 章");
-    expect(bar.textContent).toContain("待你确认");
+    // 待确认卡在自动展开后才渲染，要等展开完成。
+    await waitFor(() => expect(bar.textContent).toContain("待你原地确认"));
     await waitFor(() => expect(bar.textContent).toContain("藏书楼三层"));
 
     fireEvent.click(screen.getByTestId("inline-workflow-approve-btn"));

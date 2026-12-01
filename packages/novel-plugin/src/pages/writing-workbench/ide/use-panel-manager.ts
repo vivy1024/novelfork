@@ -18,24 +18,21 @@ import { PanelManager, type PanelId } from "./panel-manager";
  * - `storyline`：故事推进（章节与大纲、伏笔 / 矛盾 / 剧情线 / 关系 / 时间线 / 章摘要、章后事实；顶部打开故事画布）
  *
  * 旧版的 `explorer`（资源管理器）与 `tools`（分析工具）已合并为 `resources`；
+ * 旧布局的 `write`（写作侧栏）与 `search`（全局搜索侧栏）已随统一侧栏收口删除。
  * 落盘的旧值只在 use-ide-tabs 的读取边界归一，运行时不再出现。
  */
 export type ViewId =
-  | "write"
   | "resources"
   | "characters-lore"
   | "storyline"
-  | "skills-style"
-  | "search";
+  | "skills-style";
 
 /** 供 host 内 React 渲染容器与 PanelManager 查找共用,保证两边一致。 */
 export const VIEW_IDS: readonly ViewId[] = [
-  "write",
   "resources",
   "characters-lore",
   "storyline",
   "skills-style",
-  "search",
 ];
 
 export interface UsePanelManagerReturn {

@@ -54,7 +54,6 @@ const LORE_TREE_KINDS = ["worldview", "relations"] as const;
 const StoryProgressionCanvas = lazy(() => import("./StoryProgressionCanvas").then(m => ({ default: m.StoryProgressionCanvas })));
 const CanonicalTreesPanel = lazy(() => import("./CanonicalTreesPanel").then(m => ({ default: m.CanonicalTreesPanel })));
 const NarrativeMemoryPanel = lazy(() => import("./NarrativeMemoryPanel").then(m => ({ default: m.NarrativeMemoryPanel })));
-const CharacterArcsPanel = lazy(() => import("./CharacterArcsPanel").then(m => ({ default: m.CharacterArcsPanel })));
 const TensionCurvePanel = lazy(() => import("./TensionCurvePanel").then(m => ({ default: m.TensionCurvePanel })));
 const ChapterSettlementBanner = lazy(() => import("./ChapterSettlementBanner").then(m => ({ default: m.ChapterSettlementBanner })));
 const CompliancePanel = lazy(() => import("./CompliancePanel").then(m => ({ default: m.CompliancePanel })));
@@ -70,6 +69,7 @@ import type { CanvasContext, OpenResourceTab, WorkspaceResourceRef, WorkspaceRes
 import { createStoryProgressionNode, type WorkbenchResourceKind, type WorkbenchResourceNode } from "./useWorkbenchResources";
 import { toWireToolName } from "../../engine/workflows/run-brief";
 import { RESOURCE_TYPE_TONE, toneIconClass } from "./category-tones";
+import { buildTabCompleteRequestBody } from "./tab-complete-request";
 
 export interface WorkbenchCanvasContext extends CanvasContext {
   activeResourceId: string | null;
@@ -315,8 +315,6 @@ function ToolPanelView({ toolPanel, bookId, bookPlatform, repositoryPath, curren
       );
     case "tension":
       return <Suspense fallback={<ToolPanelLoading />}><TensionCurvePanel bookId={bookId} onJumpToChapter={onJumpToChapter} /></Suspense>;
-    case "arcs":
-      return <Suspense fallback={<ToolPanelLoading />}><CharacterArcsPanel bookId={bookId} /></Suspense>;
     case "compliance":
       return <Suspense fallback={<ToolPanelLoading />}><CompliancePanel bookId={bookId} bookPlatform={bookPlatform} /></Suspense>;
     case "collaboration-version":
@@ -1045,14 +1043,14 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
                 }
               } : undefined}
               onTabComplete={bookId && isChapterWorkflowNode(node) ? async (currentContent, cursorPosition) => {
-              const contextBefore = currentContent.slice(Math.max(0, cursorPosition - 500), cursorPosition);
+              const chapterNumber = typeof node.metadata?.chapterNumber === "number" ? node.metadata.chapterNumber : undefined;
               try {
                 const data = await fetchJson<{ text?: string; content?: string }>(
                   `/api/books/${encodeURIComponent(bookId)}/inline-write`,
                   {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ mode: "continuation", context: contextBefore, maxTokens: 80 }),
+                    body: JSON.stringify(buildTabCompleteRequestBody(currentContent, cursorPosition, chapterNumber)),
                   },
                 );
                 return data.text ?? data.content ?? null;

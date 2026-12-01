@@ -206,7 +206,7 @@ function GapNotice({
   if (tree.emptyFeatures.length === 0) return null;
   const labels = tree.emptyFeatures.map((item) => item.label).join(" / ");
   const prompt = `经纬里这些叙事维度还没有任何条目：${labels}。`
-    + `请基于已有正文补齐（视角/文风这类可以从已写章节里归纳作者习惯），写入经纬对应类目并保持 needs-review 待我确认。`;
+    + `请基于已有正文补齐（视角/文风这类可以从已写章节里归纳作者习惯），写入经纬对应类目（直接生效，拿不准的先用 AskUserQuestion 问我）。`;
   return (
     <div
       className="flex flex-wrap items-center gap-2 rounded-md border border-dashed px-2 py-1.5"
