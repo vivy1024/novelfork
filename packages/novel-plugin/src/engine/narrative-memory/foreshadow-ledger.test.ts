@@ -9,8 +9,9 @@ import {
   scoreHookRelevance,
   targetRangeStatus,
 } from "./foreshadow-ledger.js";
-import { renderDueForeshadowSection, selectDueForeshadows } from "./foreshadow-due.js";
+import { dueApproachWindowChapters, renderDueForeshadowSection, selectDueForeshadows } from "./foreshadow-due.js";
 import { selectDormantHooks, type DormantHookInput } from "./foreshadow-phase.js";
+import { resolvePacingProfile } from "../pacing-profile/profile.js";
 
 describe("伏笔结构化字段解析", () => {
   it("老条目没有新字段：全部为空，不报错", () => {
@@ -101,6 +102,15 @@ describe("相关度打分", () => {
   it("区间状态", () => {
     expect(targetRangeStatus(undefined, 10)).toEqual({ status: "none", overdueBy: 0 });
     expect(targetRangeStatus({ from: 10, to: 12 }, 13)).toEqual({ status: "overdue", overdueBy: 1 });
+    // 缺省提前量来自默认节奏档案（2 章）；调用方可传本书换算值
+    expect(targetRangeStatus({ from: 15, to: 20 }, 12).status).toBe("future");
+    expect(targetRangeStatus({ from: 15, to: 20 }, 12, 3).status).toBe("approaching");
+  });
+
+  it("打分的到期判定接受调用方传入的提前量", () => {
+    const ledger = parseForeshadowLedgerFields({ targetRange: "105-110" });
+    expect(scoreHookRelevance({ ledger, currentChapter: 100, query, textScore: 0 }).rangeStatus).toBe("future");
+    expect(scoreHookRelevance({ ledger, currentChapter: 100, query, textScore: 0, approachWindowChapters: 5 }).rangeStatus).toBe("approaching");
   });
 });
 
@@ -124,6 +134,25 @@ describe("本章到期伏笔筛选", () => {
     expect(text).toContain("「已过」预定第 80–90 章回收，已超出 10 章");
     expect(text).toContain("回收要求：必须由师父亲口说出");
     expect(renderDueForeshadowSection([])).toBe("");
+  });
+
+  it("本书节奏档案覆写改变到期提前量与条数上限", () => {
+    const entries = [
+      entry("区间内", { targetRange: "95-105" }),
+      entry("快到", { targetRange: "102-110" }),
+      entry("稍远", { targetRange: "105-110" }),
+    ];
+    // 默认 6000 字 ÷ 3000 字/章 = 2 章提前量：「稍远」（起点差 5 章）不进
+    expect(selectDueForeshadows(entries, 100).map((hook) => hook.title)).toEqual(["区间内", "快到"]);
+    // 作者把提前量调到 1.5 万字（5 章）、条数上限调到 2：「稍远」进入即将到期，但被上限截掉一条
+    const widened = resolvePacingProfile({ bookId: "b", bookConfig: { pacingOverrides: { foreshadowDueWindowWords: 15_000, dueForeshadowLimit: 2 } } });
+    expect(dueApproachWindowChapters(widened)).toBe(5);
+    const due = selectDueForeshadows(entries, 100, { profile: widened });
+    expect(due).toHaveLength(2);
+    expect(selectDueForeshadows(entries, 100, { profile: widened, limit: 10 }).map((hook) => hook.title)).toEqual(["区间内", "快到", "稍远"]);
+    // 每章字数变大时同样字数换算成更少章数：每章 6000 字 → 默认提前量 1 章，「快到」（差 2 章）不进
+    const longChapters = resolvePacingProfile({ bookId: "b", bookConfig: { chapterWordCount: 6000 } });
+    expect(selectDueForeshadows(entries, 100, { profile: longChapters }).map((hook) => hook.title)).toEqual(["区间内"]);
   });
 });
 

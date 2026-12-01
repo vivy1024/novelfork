@@ -55,8 +55,10 @@ export interface BuildStoryProgressBoardInput {
   readonly events?: readonly ProgressMemoryEvent[];
   /** 作者当前所在章；缺省时取数据中的最大章号。 */
   readonly currentChapter?: number;
-  /** 本书的伏笔阈值；缺省用默认值。 */
+  /** 本书的伏笔阈值；缺省按 pacingProfile 换算（无档案时用规则默认）。 */
   readonly foreshadowThresholds?: ForeshadowDebtThresholds;
+  /** 本书节奏档案（剧情线断档 = localStallWords 换算章数）；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
   /** 角色泳道上限，超出折叠。默认 4。 */
   readonly maxCharacterLanes?: number;
 
@@ -103,7 +105,7 @@ export interface StoryProgressLane {
   readonly cellsByChapter: Readonly<Record<number, readonly StoryProgressCell[]>>;
   /** 距今多少章没有节拍；无任何节拍时为 undefined。 */
   readonly chaptersSinceLastBeat?: number;
-  /** 断档（连续 >= STALLED_LANE_GAP 章没推进）。 */
+  /** 断档（连续 >= 节奏档案 localStallWords 换算章数没推进）。 */
   readonly stalled: boolean;
   /** 泳道来源：真实剧情线为 storyline，自动推导派生为 derived。 */
   readonly source?: "storyline" | "derived";
@@ -130,8 +132,11 @@ import {
   type ForeshadowDebt,
   type ForeshadowDebtThresholds,
   buildForeshadowDebts,
+  foreshadowDebtThresholdsFromProfile,
   trimTitle,
 } from "../../engine/narrative-taxonomy/foreshadow-debts.js";
+import { pacingChapters } from "../../engine/pacing-profile/profile.js";
+import type { PacingProfile } from "../../engine/pacing-profile/types.js";
 
 export interface NextChapterFocus {
   readonly chapterNumber: number;
@@ -172,8 +177,13 @@ export interface StoryProgressBoardModel {
 
 // ─── 常量 ───
 
-/** 剧情线断档判定：连续这么多章没有节拍就算停滞。 */
-export const STALLED_LANE_GAP = 3;
+/** 剧情线断档线（章）：连续这么多章没有节拍就算停滞（节奏档案 localStallWords 换算）。 */
+export function stalledLaneGap(profile?: PacingProfile): number {
+  return pacingChapters(profile, "localStallWords");
+}
+
+/** @deprecated 规则默认（每章 3000 字）派生的兼容别名；按书取值用 `stalledLaneGap(profile)`。 */
+export const STALLED_LANE_GAP = stalledLaneGap();
 /** 未来章预留列数。 */
 export const FUTURE_CHAPTER_COLUMNS = 2;
 
@@ -268,8 +278,10 @@ function laneFromCells(
     source?: "storyline" | "derived";
     storylineId?: string;
     lifecycle?: string;
+    stalledGap?: number;
   },
 ): StoryProgressLane {
+  const stalledGap = options?.stalledGap ?? STALLED_LANE_GAP;
   const cellsByChapter: Record<number, StoryProgressCell[]> = {};
   for (const cell of cells) {
     (cellsByChapter[cell.chapterNumber] ??= []).push(cell);
@@ -286,7 +298,7 @@ function laneFromCells(
     ...(chaptersSinceLastBeat !== undefined ? { chaptersSinceLastBeat } : {}),
     // 完全没有节拍不算「断档」（那是还没开始），只有推进过又停下才算。
     // 「未收伏笔」行的格子是埋设章，不是推进节拍；它的催收归「该收的债」，不能算一条断档的线。
-    stalled: kind !== "foreshadow" && chaptersSinceLastBeat !== undefined && chaptersSinceLastBeat >= STALLED_LANE_GAP,
+    stalled: kind !== "foreshadow" && chaptersSinceLastBeat !== undefined && chaptersSinceLastBeat >= stalledGap,
     source: options?.source ?? "derived",
     ...(options?.storylineId ? { storylineId: options.storylineId } : {}),
     ...(options?.lifecycle ? { lifecycle: options.lifecycle } : {}),
@@ -298,6 +310,7 @@ export function buildCharacterLanes(
   events: readonly ProgressMemoryEvent[],
   currentChapter: number,
   maxLanes: number,
+  stalledGap: number = STALLED_LANE_GAP,
 ): { lanes: StoryProgressLane[]; collapsed: number } {
   const byCharacter = new Map<string, StoryProgressCell[]>();
   for (const event of events) {
@@ -322,7 +335,7 @@ export function buildCharacterLanes(
     .sort((left, right) => right[1].length - left[1].length || left[0].localeCompare(right[0]));
   const visible = ranked.slice(0, Math.max(0, maxLanes));
   return {
-    lanes: visible.map(([name, cells]) => laneFromCells(`lane:character:${name}`, "character", name, cells, currentChapter)),
+    lanes: visible.map(([name, cells]) => laneFromCells(`lane:character:${name}`, "character", name, cells, currentChapter, { stalledGap })),
     collapsed: Math.max(0, ranked.length - visible.length),
   };
 }
@@ -423,6 +436,7 @@ export function buildNextChapterFocus(
 export function buildStoryProgressBoard(input: BuildStoryProgressBoardInput): StoryProgressBoardModel {
   const currentChapter = resolveCurrentChapter(input);
   const events = input.events ?? [];
+  const stalledGap = stalledLaneGap(input.pacingProfile);
   const chapters = buildChapterColumns(input.chapterSummaries ?? [], events, currentChapter, input.chapters);
 
   // 1. 真剧情线优先装配（挂载场景）
@@ -466,6 +480,7 @@ export function buildStoryProgressBoard(input: BuildStoryProgressBoardInput): St
             source: "storyline",
             storylineId: line.id,
             lifecycle: line.lifecycle,
+            stalledGap,
           },
         ),
       );
@@ -506,14 +521,18 @@ export function buildStoryProgressBoard(input: BuildStoryProgressBoardInput): St
       entry.title ?? "冲突",
       cells,
       currentChapter,
-      { source: "derived" },
+      { source: "derived", stalledGap },
     );
   });
 
   // 快照路径此前只传了剧情线与场景：伏笔债务永远是空的，「该收的债」与底部账本都显示没有伏笔。
   const debts = input.foreshadowDebts
     ? [...input.foreshadowDebts]
-    : buildForeshadowDebts(input.foreshadowEntries ?? [], currentChapter, input.foreshadowThresholds);
+    : buildForeshadowDebts(
+      input.foreshadowEntries ?? [],
+      currentChapter,
+      input.foreshadowThresholds ?? foreshadowDebtThresholdsFromProfile(input.pacingProfile),
+    );
 
   // 伏笔泳道：只画未回收的（已回收的进债务行的历史区，不占网格）
   const foreshadowCells: StoryProgressCell[] = [];
@@ -533,6 +552,7 @@ export function buildStoryProgressBoard(input: BuildStoryProgressBoardInput): St
     events,
     currentChapter,
     input.maxCharacterLanes ?? DEFAULT_MAX_CHARACTER_LANES,
+    stalledGap,
   );
 
   const derivedLanes: StoryProgressLane[] = [
@@ -545,7 +565,7 @@ export function buildStoryProgressBoard(input: BuildStoryProgressBoardInput): St
           hasRealStorylines ? "章节摘要 (自动归类)" : "主线",
           mainCells,
           currentChapter,
-          { source: "derived" },
+          { source: "derived", stalledGap },
         )]),
     ...conflictLanes,
     ...characterLanes.map((l) => ({ ...l, source: "derived" as const })),

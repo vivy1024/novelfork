@@ -4,6 +4,7 @@ import { emptyChapterStateProjection, type ChapterStateProjection } from "@vivy1
 
 import type { NarrativeContextCard } from "./types.js";
 import { applyWriteProfileCountCaps, buildWriteProfile } from "./write-profile.js";
+import { resolvePacingProfile } from "../pacing-profile/profile.js";
 
 function projection(overrides: Partial<ChapterStateProjection> = {}): ChapterStateProjection {
   return emptyChapterStateProjection({
@@ -140,6 +141,23 @@ describe("buildWriteProfile", () => {
     expect(profile.recentSummaries.cap).toBe(5);
     expect(profile.recentSummaries.items).toHaveLength(5);
     expect(profile.recentSummaries.title).toBe("近5章速记");
+  });
+
+  it("「伏笔过期」风险按本书节奏档案 foreshadowOverdueWords 换算章数", () => {
+    const hooks = [
+      { hookId: "near", type: "mystery", status: "open" as const, expectedPayoff: "九章未推进", notes: "", startChapter: 1, lastAdvancedChapter: 12 },
+      { hookId: "far", type: "mystery", status: "open" as const, expectedPayoff: "十章未推进", notes: "", startChapter: 1, lastAdvancedChapter: 11 },
+    ];
+    const riskIds = (pacingProfile?: ReturnType<typeof resolvePacingProfile>) => buildWriteProfile({
+      projection: projection({ hooks }),
+      currentChapter: 21,
+      ...(pacingProfile ? { pacingProfile } : {}),
+    }).continuityRisks.items.map((item) => item.id);
+    // 默认 3 万字 ÷ 3000 字/章 = 10 章
+    expect(riskIds()).toEqual(["risk-hook:far"]);
+    // 作者把逾期线调到 1.5 万字（5 章）：两条都算过期
+    const strict = resolvePacingProfile({ bookId: "b", bookConfig: { pacingOverrides: { foreshadowOverdueWords: 15_000 } } });
+    expect(riskIds(strict)).toEqual(["risk-hook:near", "risk-hook:far"]);
   });
 });
 

@@ -7,8 +7,10 @@ import {
   isMachineExtractedFactSource,
   isStalenessCandidate,
   STALE_FACT_THRESHOLD,
+  staleFactThresholdChapters,
 } from "./staleness.js";
 import type { NarrativeFact } from "./types.js";
+import { resolvePacingProfile } from "../pacing-profile/profile.js";
 
 function fact(input: Partial<NarrativeFact> & Pick<NarrativeFact, "id">): NarrativeFact {
   return {
@@ -195,5 +197,22 @@ describe("collectStaleFacts", () => {
   it("无当前章号时返回空（无法判定不臆造）", () => {
     const reports = collectStaleFacts([fact({ id: "x", validFromChapter: 1 })], undefined);
     expect(reports).toHaveLength(0);
+  });
+
+  it("阈值按本书节奏档案 factStaleWords 换算：作者覆写改变判定", () => {
+    // 默认 9 万字 ÷ 3000 字/章 = 30 章，与兼容常量一致
+    expect(staleFactThresholdChapters()).toBe(30);
+    expect(STALE_FACT_THRESHOLD).toBe(staleFactThresholdChapters());
+    const facts = [fact({ id: "mid", validFromChapter: 80 })]; // 20 章未变动
+    expect(collectStaleFacts(facts, 100)).toHaveLength(0);
+    const strict = resolvePacingProfile({ bookId: "b", bookConfig: { pacingOverrides: { factStaleWords: 45_000 } } });
+    const threshold = staleFactThresholdChapters(strict);
+    expect(threshold).toBe(15);
+    const reports = collectStaleFacts(facts, 100, threshold);
+    expect(reports.map((r) => r.fact.id)).toEqual(["mid"]);
+    expect(reports[0]?.staleness.explanation.whatHappened).toContain("超过本书 15 章阈值");
+    // 每章字数翻倍时同样字数换算成更少章数
+    const longChapters = resolvePacingProfile({ bookId: "b", bookConfig: { chapterWordCount: 6000 } });
+    expect(staleFactThresholdChapters(longChapters)).toBe(15);
   });
 });

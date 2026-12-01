@@ -17,6 +17,7 @@ import {
 } from "./canonical-trees";
 import { layoutTidyTree } from "./tidy-tree-layout";
 import type { TreeEntryInput } from "./story-tree";
+import { resolvePacingProfile } from "../pacing-profile/profile";
 
 function entry(id: string, category: string, title: string, extra: Partial<TreeEntryInput> = {}): TreeEntryInput {
   return { id, category, title, ...extra };
@@ -134,6 +135,17 @@ describe("buildChapterForkTree 章节分叉", () => {
       ],
     });
     expect(forest.root.children[0]!.label).toBe("西京篇");
+  });
+
+  it("每卷展示章数按本书节奏档案 treeDisplayMaxChapters；显式 maxChaptersPerVolume 优先", () => {
+    const writtenChapters = Array.from({ length: 50 }, (_, index) => ({ number: index + 1, title: `章${index + 1}` }));
+    const countChapters = (forest: ReturnType<typeof buildChapterForkTree>) => forest.root.children.filter((node) => node.kind === "chapter").length;
+    // 规则默认 40 章
+    expect(countChapters(buildChapterForkTree({ writtenChapters }))).toBe(40);
+    const compact = resolvePacingProfile({ bookId: "b", bookConfig: { pacingOverrides: { treeDisplayMaxChapters: 10 } } });
+    expect(countChapters(buildChapterForkTree({ writtenChapters, pacingProfile: compact }))).toBe(10);
+    expect(countChapters(buildChapterForkTree({ writtenChapters, pacingProfile: compact, maxChaptersPerVolume: 20 }))).toBe(20);
+    expect(countChapters(buildCanonicalTrees({ writtenChapters, pacingProfile: compact }).chapters)).toBe(10);
   });
 });
 

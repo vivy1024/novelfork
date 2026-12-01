@@ -35,7 +35,6 @@ import { ApiRequestError, fetchJson } from "@/hooks/use-api";
 import { TensionCurveStrip } from "./TensionCurveStrip";
 import {
   LANE_KIND_LABEL,
-  STALLED_LANE_GAP,
   buildStoryProgressBoard,
   cellsForChapter,
   hasProgressContent,
@@ -48,12 +47,9 @@ import {
   type StoryProgressLane,
 } from "./story-progress-board";
 import type { NarrativeStructurePayload } from "../../engine/narrative-taxonomy/narrative-structure";
-import {
-  DEFAULT_FORESHADOW_DEBT_THRESHOLDS,
-  resolveForeshadowDebtThresholds,
-  type ForeshadowDebtThresholds,
-} from "../../engine/narrative-taxonomy/foreshadow-debts";
+import { foreshadowDebtThresholdsFromProfile } from "../../engine/narrative-taxonomy/foreshadow-debts";
 import { useWritingProgressRefresh } from "./use-writing-progress-refresh";
+import { usePacingProfile } from "./usePacingProfile";
 
 export interface StoryProgressBoardProps {
   readonly bookId: string;
@@ -92,8 +88,6 @@ interface LoadedData {
   readonly structureScores: readonly StructureScoreItem[];
   /** 加载失败的链路名，用于降级提示（缺哪条说哪条）。 */
   readonly degraded: readonly string[];
-  /** 回退路径下本书的伏笔阈值（快照路径的伏笔已在服务端按本书阈值判定）。 */
-  readonly foreshadowThresholds?: ForeshadowDebtThresholds;
   readonly structurePayload?: NarrativeStructurePayload;
 }
 
@@ -172,7 +166,7 @@ function useProgressData(bookId: string): { state: LoadState; reload: () => void
         // 回退路径：若单次接口未实现或处于旧版 mock 测试环境，平滑回退到多路并发
       }
 
-      const [summaries, foreshadow, conflicts, graph, structure, foreshadowThresholds] = await Promise.all([
+      const [summaries, foreshadow, conflicts, graph, structure] = await Promise.all([
         loadEntries("chapter-summaries"),
         loadEntries("foreshadowing"),
         loadEntries("conflicts"),
@@ -182,13 +176,6 @@ function useProgressData(bookId: string): { state: LoadState; reload: () => void
         fetchJson<{ scores?: StructureScoreItem[] }>(`${base}/narrative-memory/structure-score`)
           .then((payload) => ({ scores: payload.scores ?? [], failed: false }))
           .catch(() => ({ scores: [] as StructureScoreItem[], failed: true })),
-        // 伏笔阈值由作者按书设置（book.json）；读不到时用默认值，不计入降级。
-        fetchJson<Record<string, unknown>>(base)
-          .then((payload) => {
-            const book = payload && typeof payload.book === "object" && payload.book ? payload.book as Record<string, unknown> : payload;
-            return resolveForeshadowDebtThresholds(book?.foreshadowDebtThresholds);
-          })
-          .catch(() => DEFAULT_FORESHADOW_DEBT_THRESHOLDS),
       ]);
       if (generation !== generationRef.current) return;
 
@@ -220,7 +207,6 @@ function useProgressData(bookId: string): { state: LoadState; reload: () => void
           events: graph.events,
           structureScores: structure.scores,
           degraded,
-          foreshadowThresholds,
         },
       });
     })();
@@ -255,7 +241,7 @@ function EmptyState({
     : `已经有 ${data.chapterSummaries.length} 条章摘要，但${missing.join("和")}条目是空的，网格没有线可画。抽取这些线索后才会点亮。`;
   const prompt = noChapters
     ? "故事推进页没有章节摘要和叙事事件。请检查这本书是否跑过章后结算，若有正文但没结算，帮我发起一次结算或拆书。"
-    : `故事推进页缺少${missing.join("、")}线索。请从已有正文里抽取${missing.join("、")}，写入经纬对应类目（保持 needs-review 待我确认）。`;
+    : `故事推进页缺少${missing.join("、")}线索。请从已有正文里抽取${missing.join("、")}，写入经纬对应类目（直接生效；伏笔的埋设与回收先用 AskUserQuestion 问我）。`;
 
   return (
     <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center" data-testid="story-progress-empty">
@@ -706,7 +692,9 @@ export function StoryProgressBoard({
   hideNextChapterCard = false,
 }: StoryProgressBoardProps) {
   const { state, reload } = useProgressData(bookId);
-  // 写章、结算、改伏笔阈值后都会派发写作进度事件；据此重读，不必刷新页面。
+  // 断档线、回退路径的伏笔阈值按本书节奏档案；加载前用规则默认。
+  // 写章、结算、改节奏档案后都会派发写作进度事件：推进数据在这里重读，档案由 usePacingProfile 自己重读。
+  const { profile: pacingProfile } = usePacingProfile(bookId);
   useWritingProgressRefresh(bookId, reload);
   const [opFeedback, setOpFeedback] = useState<string | null>(null);
   const [showCreateStoryline, setShowCreateStoryline] = useState(false);
@@ -844,6 +832,7 @@ export function StoryProgressBoard({
         chapters: struct.chapters,
         foreshadowDebts: struct.foreshadows ?? [],
         currentChapter: currentChapter ?? struct.currentChapter,
+        pacingProfile,
       });
     }
     return buildStoryProgressBoard({
@@ -851,10 +840,12 @@ export function StoryProgressBoard({
       foreshadowEntries: state.data.foreshadowEntries,
       conflictEntries: state.data.conflictEntries,
       events: state.data.events,
-      ...(state.data.foreshadowThresholds ? { foreshadowThresholds: state.data.foreshadowThresholds } : {}),
+      // 回退路径的伏笔阈值按本书节奏档案（作者覆写 > 写作法锚点 > 规则默认）换算。
+      foreshadowThresholds: foreshadowDebtThresholdsFromProfile(pacingProfile),
       ...(currentChapter !== undefined ? { currentChapter } : {}),
+      pacingProfile,
     });
-  }, [state, currentChapter]);
+  }, [state, currentChapter, pacingProfile]);
 
   const visibleLanes = useMemo(
     () => (board ? board.lanes.filter((lane) => lane.kind !== "foreshadow") : []),

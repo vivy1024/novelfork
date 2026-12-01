@@ -35,6 +35,7 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core";
 
 import { buildWorkflowRunBrief } from "./run-brief.js";
+import { loadOutlineMaxChapters } from "./outline-limit.js";
 import {
   approveWorkflowStep,
   reportWorkflowBlocker,
@@ -51,6 +52,7 @@ import {
   tryClaimWorkflowStep,
   type WorkflowCandidateRecord,
   type WorkflowRunRecord,
+  type WorkflowStepClaimRecord,
 } from "./run-store.js";
 import type { MediaJobSettledEvent } from "../media-jobs/index.js";
 import { toToolSafeAssetReceipt } from "../media-assets/index.js";
@@ -100,12 +102,26 @@ export interface WorkflowNarratorDispatchInput {
 /** 叙述者唤醒回调：把简报投递给本书叙述者（宿主侧实现具体唤醒机制）。 */
 export type WorkflowNarratorDispatcher = (input: WorkflowNarratorDispatchInput) => void | Promise<void>;
 
+/** 已结束异步媒体任务的查询（驱动循环据此回收成品，而不是重新派发付费任务）。 */
+export type WorkflowMediaJobLookup = (jobId: string) => Promise<MediaJobSettledEvent | null> | MediaJobSettledEvent | null;
+
 export interface WorkflowServerDriverOptions {
   readonly storage: () => StorageDatabase;
   readonly resolveBookRoot: (bookId: string) => string;
   readonly runnerExecutor?: WorkflowRunnerExecutor;
   readonly narratorDispatcher?: WorkflowNarratorDispatcher;
+  /**
+   * 按 jobId 取异步媒体任务及其资产。注入后，驱动循环遇到「认领已绑定任务」的执行器工序时，
+   * 会检查任务是否已结束并直接用成品推进（暂停期间完成、回流提交冲突等场景），不重复计费。
+   */
+  readonly mediaJobLookup?: WorkflowMediaJobLookup;
 }
+
+type AsyncCollectResult =
+  | { readonly kind: "pending" }
+  | { readonly kind: "conflict" }
+  | { readonly kind: "released"; readonly detail: string }
+  | { readonly kind: "advanced"; readonly run: WorkflowRunRecord; readonly action: "runner_executed" | "runner_failed"; readonly detail: string };
 
 export interface WorkflowDriveAction {
   readonly type:
@@ -417,11 +433,140 @@ export class WorkflowServerDriver {
     }
   }
 
+  private readonly mediaJobLookup?: WorkflowMediaJobLookup;
+  /**
+   * 已结束但尚未被工作流消费的异步媒体结果（jobId → 事件）。认领行上的 job_id 是持久凭据，
+   * 本缓存只省一次查询；进程重启后由 mediaJobLookup 从库里补回。成功提交或确认丢弃后删除。
+   */
+  private readonly settledResults = new Map<string, MediaJobSettledEvent>();
+  /** 驱动进行中又收到结果回流时，记下「结束后再驱动一次」，避免结果等到下一次外部触发。 */
+  private readonly redriveRequested = new Set<string>();
+
   constructor(options: WorkflowServerDriverOptions) {
     this.storage = options.storage;
     this.resolveBookRoot = options.resolveBookRoot;
     if (options.runnerExecutor) this.runnerExecutor = options.runnerExecutor;
     if (options.narratorDispatcher) this.narratorDispatcher = options.narratorDispatcher;
+    if (options.mediaJobLookup) this.mediaJobLookup = options.mediaJobLookup;
+  }
+
+  /**
+   * 回收认领上已绑定的异步任务结果：
+   * - 任务未结束 / 查不到：pending（继续等待）；
+   * - 已取消：释放认领，不自动重新派发；
+   * - 成功：提交安全回执候选（revision 冲突时基于最新 revision 重试一次，仍冲突则保留认领与结果，
+   *   下一次驱动再交，绝不重新派发付费任务）；
+   * - 失败：按三段式 explanation 上报阻塞。
+   */
+  private async collectAsyncRunnerResult(
+    storage: StorageDatabase,
+    run: WorkflowRunRecord,
+    step: WorkflowStepState,
+    claim: WorkflowStepClaimRecord,
+  ): Promise<AsyncCollectResult> {
+    const jobId = claim.jobId;
+    if (!jobId) return { kind: "pending" };
+    let event = this.settledResults.get(jobId) ?? null;
+    if (!event && this.mediaJobLookup) {
+      event = await Promise.resolve(this.mediaJobLookup(jobId)).catch(() => null);
+    }
+    if (!event) return { kind: "pending" };
+    const { job, asset } = event;
+    if (job.status === "queued" || job.status === "running") return { kind: "pending" };
+
+    const release = () => {
+      releaseWorkflowStepClaim(storage, { runId: claim.runId, stepId: claim.stepId, attempt: claim.attempt, claimToken: claim.claimToken });
+      this.settledResults.delete(jobId);
+    };
+
+    if (job.status === "cancelled") {
+      release();
+      return { kind: "released", detail: `异步媒体任务 ${jobId} 已取消，需作者重试本工序` };
+    }
+
+    if (job.status === "succeeded" && asset) {
+      const receipt = toToolSafeAssetReceipt(asset, job.bookId);
+      const kind = step.expectedOutput ?? "media";
+      const payload: Record<string, unknown> = {
+        summary: `已生成「${asset.title}」（${asset.mimeType ?? asset.kind}，版本 v${asset.revision}）`,
+        uri: receipt.url ?? "",
+        mediaType: asset.kind === "storyboard-frame" ? "image" : asset.kind,
+        mimeType: asset.mimeType,
+        assetId: asset.assetId,
+        jobId: job.id,
+        metadata: {
+          receipt,
+          prompt: asset.prompt,
+          ...(asset.distilledPrompt ? { distilledPrompt: asset.distilledPrompt } : {}),
+          providerId: asset.providerId,
+          protocol: asset.protocol,
+          model: asset.model,
+        },
+      };
+      const outcome = step.outcomes.length > 0 ? step.outcomes[0] : undefined;
+      // 大纲候选章数上限按本书节奏档案（与叙述者工具提交同口径）；读不到时回落规则默认
+      const outlineMaxChapters = await loadOutlineMaxChapters({ bookId: run.bookId, resolveBookRoot: this.resolveBookRoot, storage });
+      const submit = (revision: number) => submitWorkflowStepOutput({
+        storage,
+        narratorId: run.narratorId,
+        runRevision: revision,
+        kind,
+        payload,
+        stepId: step.stepId,
+        ...(outcome !== undefined ? { outcome } : {}),
+        ...(outlineMaxChapters !== undefined ? { outlineMaxChapters } : {}),
+      });
+      let submitted = submit(run.state.revision);
+      if (!submitted.ok && submitted.code === "revision-conflict") {
+        const latest = getWorkflowRun(storage, run.id);
+        if (latest) submitted = submit(latest.state.revision);
+      }
+      if (!submitted.ok) {
+        // 仍冲突 / 运行暂停：保留认领（含 jobId）与结果，下次驱动直接用成品，不重复计费。
+        if (submitted.code === "revision-conflict" || submitted.code === "run-paused") return { kind: "conflict" };
+        const blocked = reportWorkflowBlocker({
+          storage,
+          narratorId: run.narratorId,
+          runRevision: getWorkflowRun(storage, run.id)?.state.revision ?? run.state.revision,
+          stepId: step.stepId,
+          explanation: {
+            what: `执行器「${step.label}」的媒体成品未通过校验：${submitted.explanation.what}`,
+            why: submitted.explanation.why,
+            action: "检查工序的产物类型配置后重试本工序（已生成的资产仍保留在媒体库中）",
+          },
+        });
+        if (!blocked.ok) return blocked.code === "revision-conflict" ? { kind: "conflict" } : { kind: "pending" };
+        release();
+        return { kind: "advanced", run: blocked.data, action: "runner_failed", detail: submitted.explanation.what };
+      }
+      release();
+      return { kind: "advanced", run: submitted.data, action: "runner_executed", detail: `异步媒体任务 ${jobId} 已完成` };
+    }
+
+    const err = job.error;
+    const blocked = reportWorkflowBlocker({
+      storage,
+      narratorId: run.narratorId,
+      runRevision: run.state.revision,
+      stepId: step.stepId,
+      explanation: job.status === "succeeded"
+        ? {
+            what: `媒体任务「${job.id}」已完成，但成品资产已被删除或被新任务替换`,
+            why: "没有可交给下游的媒体文件",
+            action: "重试本工序重新生成",
+          }
+        : {
+            what: err?.explanation.whatHappened ?? `媒体任务「${job.id}」生成失败：${err?.message ?? "未知错误"}`,
+            why: err?.explanation.whyItMatters ?? "未能产出可用的媒体文件",
+            action: err?.explanation.suggestedAction ?? "检查多模态 Provider 配置后点击重试",
+          },
+    });
+    if (!blocked.ok) {
+      if (blocked.code === "revision-conflict" || blocked.code === "run-paused") return { kind: "conflict" };
+      return { kind: "pending" };
+    }
+    release();
+    return { kind: "advanced", run: blocked.data, action: "runner_failed", detail: err?.message ?? `媒体任务 ${job.id} 未产出可用成品` };
   }
 
   /** 启动一个运行并立即驱动（启动失败时按错误报告返回，不抛错）。 */
@@ -450,10 +595,14 @@ export class WorkflowServerDriver {
    * 驱动一个运行向前推进。循环上限 maxAutoSteps（默认 12）防止病态图把服务端拖死；
    * 达到上限仍有可自动推进的工序时按 awaiting-input 返回（下一次触发继续）。
    */
-  async driveRun(runId: string, options: { readonly maxAutoSteps?: number } = {}): Promise<WorkflowDriveReport> {
+  async driveRun(
+    runId: string,
+    options: { readonly maxAutoSteps?: number; /** 正在驱动时记下待办，当前循环结束后自动再驱动一次。 */ readonly redriveIfBusy?: boolean } = {},
+  ): Promise<WorkflowDriveReport> {
     const maxAutoSteps = Math.max(1, Math.floor(options.maxAutoSteps ?? DEFAULT_MAX_AUTO_STEPS));
     const base: Omit<WorkflowDriveReport, "outcome" | "runStatus" | "revision"> = { runId, actions: [], autoStepsUsed: 0 };
     if (this.driving.has(runId)) {
+      if (options.redriveIfBusy) this.redriveRequested.add(runId);
       return { ...base, outcome: "already-driving", runStatus: null, revision: null, actions: [] };
     }
     this.driving.add(runId);
@@ -541,6 +690,23 @@ export class WorkflowServerDriver {
             ownerId: this.ownerId,
           });
           if (!claimAttempt.acquired) {
+            // 认领上已绑定异步任务：任务若已结束，先用已有成品推进（绝不重新派发付费任务）。
+            if (claimAttempt.existing.jobId) {
+              const collected = await this.collectAsyncRunnerResult(storage, run, runner, claimAttempt.existing);
+              if (collected.kind === "conflict") { outcome = "aborted-conflict"; break; }
+              if (collected.kind === "advanced") {
+                actions.push({ type: collected.action, stepId: runner.stepId, detail: collected.detail });
+                used += 1;
+                run = collected.run;
+                continue;
+              }
+              if (collected.kind === "released") {
+                // 任务已取消：认领已释放，本轮不自动重新派发（避免未经作者确认的再次计费）。
+                asyncWaitingRunnerIds.add(runner.stepId);
+                actions.push({ type: "runner_claim_skipped", stepId: runner.stepId, detail: collected.detail });
+                continue;
+              }
+            }
             asyncWaitingRunnerIds.add(runner.stepId);
             actions.push({
               type: "runner_claim_skipped",
@@ -612,6 +778,8 @@ export class WorkflowServerDriver {
             continue;
           }
           const kind = runner.expectedOutput ?? "other";
+          // 大纲候选章数上限按本书节奏档案（与叙述者工具提交同口径）；读不到时回落规则默认
+          const outlineMaxChapters = await loadOutlineMaxChapters({ bookId: run.bookId, resolveBookRoot: this.resolveBookRoot, storage });
           const submitted = submitWorkflowStepOutput({
             storage,
             narratorId: run.narratorId,
@@ -620,6 +788,7 @@ export class WorkflowServerDriver {
             payload: execution.payload,
             stepId: runner.stepId,
             ...(execution.outcome !== undefined ? { outcome: execution.outcome } : {}),
+            ...(outlineMaxChapters !== undefined ? { outlineMaxChapters } : {}),
           });
           releaseWorkflowStepClaim(storage, { runId: run.id, stepId: runner.stepId, attempt: runner.attempt, claimToken });
           if (!submitted.ok) {
@@ -683,6 +852,10 @@ export class WorkflowServerDriver {
       return { runId, outcome, runStatus: run.state.status, revision: run.state.revision, actions, autoStepsUsed: used };
     } finally {
       this.driving.delete(runId);
+      if (this.redriveRequested.delete(runId)) {
+        // 驱动期间有异步结果回流：当前循环可能已跳过该工序，结束后补驱动一次。
+        void this.driveRun(runId, { redriveIfBusy: true }).catch(() => {});
+      }
     }
   }
 
@@ -693,77 +866,62 @@ export class WorkflowServerDriver {
    * - cancelled：仅释放认领租约，不覆盖作者的暂停/取消状态。
    */
   async onMediaJobSettled(event: MediaJobSettledEvent): Promise<WorkflowDriveReport | null> {
-    const { job, asset } = event;
+    const { job } = event;
     if (job.sourceKind !== "workflow-runner" || !job.sourceRunId || !job.sourceStepId) {
       return null;
     }
     const storage = this.storage();
     const run = getWorkflowRun(storage, job.sourceRunId);
-    if (!run) return null;
     const claim = getWorkflowStepClaimByJobId(storage, job.id);
+    const releaseClaim = () => {
+      if (claim) {
+        releaseWorkflowStepClaim(storage, { runId: claim.runId, stepId: claim.stepId, attempt: claim.attempt, claimToken: claim.claimToken });
+      }
+      this.settledResults.delete(job.id);
+    };
+    if (!run || run.state.status === "cancelled" || run.state.status === "done") {
+      releaseClaim();
+      return null;
+    }
     const step = run.state.steps.find((s) => s.stepId === job.sourceStepId);
-    if (claim) {
-      releaseWorkflowStepClaim(storage, {
-        runId: claim.runId,
-        stepId: claim.stepId,
-        attempt: claim.attempt,
-        claimToken: claim.claimToken,
-      });
-    }
-    if (!step || step.status !== "running") return null;
-    if (run.state.status === "paused" || run.state.status === "cancelled" || run.state.status === "done") {
-      return null;
-    }
 
+    // 取消：只释放认领（与原语义一致），恢复 / 重试后由驱动循环重新派发，不在这里自动重派。
     if (job.status === "cancelled") {
+      releaseClaim();
       return null;
     }
 
-    if (job.status === "succeeded" && asset) {
-      const receipt = toToolSafeAssetReceipt(asset, job.bookId);
-      const kind = step.expectedOutput ?? "media";
-      const payload: Record<string, unknown> = {
-        summary: `已生成「${asset.title}」（${asset.mimeType ?? asset.kind}，版本 v${asset.revision}）`,
-        uri: receipt.url ?? "",
-        mediaType: asset.kind === "storyboard-frame" ? "image" : asset.kind,
-        mimeType: asset.mimeType,
-        assetId: asset.assetId,
-        jobId: job.id,
-        metadata: {
-          receipt,
-          prompt: asset.prompt,
-          ...(asset.distilledPrompt ? { distilledPrompt: asset.distilledPrompt } : {}),
-          providerId: asset.providerId,
-          protocol: asset.protocol,
-          model: asset.model,
-        },
-      };
-      const outcome = step.outcomes.length > 0 ? step.outcomes[0] : undefined;
-      submitWorkflowStepOutput({
-        storage,
-        narratorId: run.narratorId,
-        runRevision: run.state.revision,
-        kind,
-        payload,
-        stepId: step.stepId,
-        ...(outcome !== undefined ? { outcome } : {}),
-      });
-      return this.driveRun(run.id);
+    if (!claim) {
+      // 认领尚未绑定 jobId（同步 Provider 极快完成，驱动循环还没走到 bind）：先记下结果，
+      // 等当前驱动循环结束后补驱动，届时按认领上的 jobId 回收这份成品。
+      if (step?.status === "running") {
+        this.rememberSettled(event);
+        if (run.state.status !== "paused") return this.driveRun(run.id, { redriveIfBusy: true });
+      }
+      return null;
     }
 
-    const err = job.error;
-    reportWorkflowBlocker({
-      storage,
-      narratorId: run.narratorId,
-      runRevision: run.state.revision,
-      stepId: step.stepId,
-      explanation: {
-        what: err?.explanation.whatHappened ?? `媒体任务「${job.id}」生成失败：${err?.message ?? "未知错误"}`,
-        why: err?.explanation.whyItMatters ?? "未能产出可用的媒体文件",
-        action: err?.explanation.suggestedAction ?? "检查多模态 Provider 配置后点击重试",
-      },
-    });
-    return this.driveRun(run.id);
+    // 认领属于已过期的尝试（作者已打回 / 重试 / 跳过）：旧结果不再交给工作流。
+    if (!step || step.status !== "running" || claim.attempt !== step.attempt) {
+      releaseClaim();
+      return null;
+    }
+
+    // 成功 / 失败结果先保留（认领上的 jobId 是持久凭据），由驱动循环提交：
+    // 暂停期间完成的成品保留到恢复时直接用；提交遇到 revision 冲突会重试，仍冲突则留到下次驱动，绝不重新派发。
+    this.rememberSettled(event);
+    if (run.state.status === "paused") return null;
+    return this.driveRun(run.id, { redriveIfBusy: true });
+  }
+
+  private rememberSettled(event: MediaJobSettledEvent): void {
+    this.settledResults.delete(event.job.id);
+    this.settledResults.set(event.job.id, event);
+    while (this.settledResults.size > WorkflowServerDriver.DISPATCHED_CAPACITY) {
+      const oldest = this.settledResults.keys().next().value;
+      if (oldest === undefined) break;
+      this.settledResults.delete(oldest);
+    }
   }
 }
 

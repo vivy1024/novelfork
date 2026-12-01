@@ -190,15 +190,7 @@ describe("GET /api/books/:bookId/narrative-structure", () => {
       expect(body.entities.length).toBe(1);
       expect(body.entities[0].canonicalName).toBe("萧炎");
 
-      // 验证单次请求返回的数据可直接驱动承载树与因果图装配（场景只出现一次，住在主线泳道）
-      const carrier = buildCarrierTree({
-        volumes: body.volumes,
-        chapters: body.chapters,
-        scenes: body.scenes,
-      });
-      expect(carrier.root.children.length).toBeGreaterThan(0);
-      expect(carrier.root.children[0].label).toContain("第一卷：青云之变");
-
+      // 验证单次请求返回的数据可直接驱动因果图装配（场景只出现一次，住在主线泳道）
       const causal = buildCausalGraph({
         storylines: body.storylines,
         scenes: body.scenes,
@@ -302,7 +294,8 @@ describe("GET /api/books/:bookId/narrative-structure 伏笔阈值按书设置", 
       });
       const body = await (await app.request("/api/books/fast-book/narrative-structure")).json() as any;
       // 悬置 2 章：默认阈值下还是 ok，这本书把超期线设为 2 章，所以已超期。
-      expect(body.foreshadowThresholds).toEqual({ watchChapters: 1, overdueChapters: 2 });
+      // 旧字段按每章字数映射为节奏档案的作者覆写，仍优先于规则默认；到期提前量取节奏档案。
+      expect(body.foreshadowThresholds).toEqual({ watchChapters: 1, overdueChapters: 2, dueWindowChapters: 2 });
       expect(body.foreshadows[0].chaptersPending).toBe(2);
       expect(body.foreshadows[0].urgency).toBe("overdue");
     } finally {
@@ -327,7 +320,8 @@ describe("GET /api/books/:bookId/narrative-structure 伏笔阈值按书设置", 
         const res = await app.request("/api/books/default-book/narrative-structure");
         expect(res.status).toBe(200);
         const body = await res.json() as any;
-        expect(body.foreshadowThresholds).toEqual({ watchChapters: 5, overdueChapters: 12 });
+        // 节奏档案规则默认（每章 3000 字）：留意 1 万字 ≈ 4 章，逾期 3 万字 = 10 章，到期提前 6000 字 = 2 章。
+        expect(body.foreshadowThresholds).toEqual({ watchChapters: 4, overdueChapters: 10, dueWindowChapters: 2 });
         expect(body.foreshadows[0].urgency).toBe("ok");
       }
     } finally {

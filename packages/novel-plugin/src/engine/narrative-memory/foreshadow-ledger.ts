@@ -13,6 +13,8 @@
  * 老条目没有这些字段时一律按空处理，行为退回到只看文本相关度。
  */
 
+import { pacingChapters } from "../pacing-profile/profile.js";
+
 export type HookImportance = "low" | "med" | "high";
 
 export interface ChapterRange {
@@ -141,8 +143,15 @@ export function formatChapterRange(range: ChapterRange): string {
 
 export type TargetRangeStatus = "none" | "future" | "approaching" | "in-range" | "overdue";
 
-/** 本章相对预定回收区间的位置：approaching = 区间起点在 2 章内；overdue 时带超出章数。 */
-export function targetRangeStatus(range: ChapterRange | undefined, currentChapter: number | undefined, approachWindow = 2): { status: TargetRangeStatus; overdueBy: number } {
+/**
+ * 本章相对预定回收区间的位置：approaching = 区间起点在提前量（approachWindow 章）内；overdue 时带超出章数。
+ * approachWindow 缺省按默认节奏档案 foreshadowDueWindowWords 换算；按书判定时由调用方传本书档案换算值。
+ */
+export function targetRangeStatus(
+  range: ChapterRange | undefined,
+  currentChapter: number | undefined,
+  approachWindow: number = pacingChapters(undefined, "foreshadowDueWindowWords"),
+): { status: TargetRangeStatus; overdueBy: number } {
   if (!range || currentChapter === undefined) return { status: "none", overdueBy: 0 };
   if (currentChapter > range.to) return { status: "overdue", overdueBy: currentChapter - range.to };
   if (currentChapter >= range.from) return { status: "in-range", overdueBy: 0 };
@@ -186,6 +195,8 @@ export interface HookRelevanceInput {
   readonly idleChapters?: number;
   /** 条目 0–100 注入重要度。 */
   readonly entryImportance?: number | null;
+  /** 「即将到期」提前量（章）；缺省按默认节奏档案 foreshadowDueWindowWords 换算（见 targetRangeStatus）。 */
+  readonly approachWindowChapters?: number;
 }
 
 export interface HookRelevanceScore {
@@ -212,7 +223,7 @@ export function scoreHookRelevance(input: HookRelevanceInput): HookRelevanceScor
   const matchedKeywords = matchTriggerKeywords(input.ledger.triggerKeywords, input.query);
   const keyword = Math.min(HOOK_SCORE.keywordCap, matchedKeywords.length * HOOK_SCORE.keywordHit);
   const text = Math.min(HOOK_SCORE.textCap, Math.max(0, input.textScore));
-  const { status: rangeStatus, overdueBy } = targetRangeStatus(input.ledger.targetRange, input.currentChapter);
+  const { status: rangeStatus, overdueBy } = targetRangeStatus(input.ledger.targetRange, input.currentChapter, input.approachWindowChapters);
   const due = rangeStatus === "approaching"
     ? HOOK_SCORE.approaching
     : rangeStatus === "in-range"

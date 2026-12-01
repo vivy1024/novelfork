@@ -177,6 +177,8 @@ export type GuidedSetupResult = {
 };
 
 const READY_STATE: ProvisionState = "ready";
+/** 每章字数下限，与 core BookConfigSchema 的 chapterWordCount.min(1000) 一致。 */
+const MIN_CHAPTER_WORD_COUNT = 1_000;
 // 产品叙述者不再在建书时存一份内置系统提示词：内置提示（工具流、书籍绑定边界、回复语言）只有一处来源，
 // 即 novel-plugin 的 promptExtensions（product.novelfork-novel.core），每轮由 Runtime 现算注入，
 // 改版后所有存量叙述者下一轮即生效。narrators.system_prompt 留空（null），只保存作者自己定制的提示词。
@@ -652,9 +654,9 @@ function normalizeInput(
 	}
 	if (
 		input.chapterWordCount !== undefined &&
-		(!Number.isInteger(input.chapterWordCount) || input.chapterWordCount < 500)
+		(!Number.isInteger(input.chapterWordCount) || input.chapterWordCount < MIN_CHAPTER_WORD_COUNT)
 	) {
-		throw new ValidationError("chapterWordCount must be an integer of at least 500");
+		throw new ValidationError(`chapterWordCount must be an integer of at least ${MIN_CHAPTER_WORD_COUNT}`);
 	}
 	if (
 		input.targetChapters !== undefined &&
@@ -1937,7 +1939,7 @@ export class NovelForkProductBookService {
 					genre: typeof sourceConfig.genre === "string" ? sourceConfig.genre : undefined,
 					language: sourceConfig.language === "en" ? "en" : "zh",
 					platform: ["tomato", "feilu", "qidian"].includes(String(sourceConfig.platform)) ? sourceConfig.platform : "other",
-					...(Number.isInteger(chapterWordCount) && chapterWordCount >= 500 ? { chapterWordCount } : {}),
+					...(Number.isInteger(chapterWordCount) && chapterWordCount >= MIN_CHAPTER_WORD_COUNT ? { chapterWordCount } : {}),
 					projectInit: { source: "none", managedByNovelFork: true },
 				},
 				// 书籍行与目录都已就位，直接从 Runtime 绑定这一步继续。

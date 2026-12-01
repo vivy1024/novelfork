@@ -10,7 +10,8 @@ import { getStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-co
 
 import { buildNarrativeStructure, type NarrativeChapterFileInput } from "../engine/narrative-taxonomy/narrative-structure.js";
 import { readChapterIndex } from "../engine/writing-resource/chapter-layout.js";
-import { resolveForeshadowDebtThresholds } from "../engine/narrative-taxonomy/foreshadow-debts.js";
+import { foreshadowDebtThresholdsForBook, type ForeshadowDebtThresholds } from "../engine/narrative-taxonomy/foreshadow-debts.js";
+import { loadForeshadowDebtThresholds } from "../engine/narrative-taxonomy/foreshadow-debts-load.js";
 import { ensureNarrativeMemorySchema } from "../engine/narrative-memory/storage.js";
 
 export interface NarrativeStructureRouterOptions {
@@ -38,6 +39,26 @@ async function readChapterFiles(
   }
 }
 
+/**
+ * 伏笔阈值：有可信书根时按本书节奏档案（含写作法锚点层）；没有书根时只能按 book.json 同步换算。
+ * 都读不到时按规则默认，不让整份快照失败。
+ */
+async function resolveForeshadowThresholds(
+  resolveBookRoot: ((bookId: string) => string) | undefined,
+  bookId: string,
+  db: StorageDatabase,
+  bookConfig: object | null,
+): Promise<ForeshadowDebtThresholds> {
+  let bookRoot: string | undefined;
+  try {
+    bookRoot = resolveBookRoot?.(bookId);
+  } catch {
+    bookRoot = undefined;
+  }
+  if (!bookRoot) return foreshadowDebtThresholdsForBook(bookConfig);
+  return loadForeshadowDebtThresholds(bookId, bookRoot, db, bookConfig ? { bookConfig } : {});
+}
+
 export function createNarrativeStructureRouter(options: NarrativeStructureRouterOptions = {}): Hono {
   const app = new Hono();
   const storage = () => options.storage ?? getStorageDatabase();
@@ -48,20 +69,21 @@ export function createNarrativeStructureRouter(options: NarrativeStructureRouter
       return c.json({ error: "invalid-book-id", summary: "bookId 不能为空。" }, 400);
     }
 
-    // 书籍配置缺失或损坏不该拖垮整份结构快照：阈值回到默认值即可。
-    let rawThresholds: unknown;
+    // 书籍配置缺失或损坏不该拖垮整份结构快照：阈值回到节奏档案规则默认即可。
+    let bookConfig: object | null = null;
     try {
-      rawThresholds = (await options.loadBookConfig?.(bookId))?.foreshadowDebtThresholds;
+      bookConfig = (await options.loadBookConfig?.(bookId)) ?? null;
     } catch {
-      rawThresholds = undefined;
+      bookConfig = null;
     }
 
     try {
       const chapterFiles = await readChapterFiles(options.resolveBookRoot, bookId);
       const db = storage();
       ensureNarrativeMemorySchema(db);
+      const foreshadowThresholds = await resolveForeshadowThresholds(options.resolveBookRoot, bookId, db, bookConfig);
       const payload = buildNarrativeStructure(db, bookId, {
-        foreshadowThresholds: resolveForeshadowDebtThresholds(rawThresholds),
+        foreshadowThresholds,
         chapterFiles,
       });
       return c.json(payload);

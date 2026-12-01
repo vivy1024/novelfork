@@ -6,7 +6,7 @@
  * 负值按「未评估」渲染为虚线灰柱，不计入均值/峰值，绝不与低分混淆——墨枢 TensionChart 语义）。
  *
  * 工程标准：AbortController 取消上一轮 + 超时 + 刷新失败不清空已有曲线；
- * 告警两项起步：未评估计数、连续 ≥3 章 tension<4 低张力。
+ * 告警两项起步：未评估计数、连续低张力（tension<4）达到节奏档案「连续低张力告警」换算的章数。
  * 零图表库依赖，纯 CSS 竖条渲染；点击柱子可跳对应章节。
  */
 
@@ -15,9 +15,11 @@ import { fetchJson } from "@/hooks/use-api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Activity, AlertTriangle, RefreshCw } from "lucide-react";
+import { pacingChapters } from "../../engine/pacing-profile/profile";
+import { usePacingProfile } from "./usePacingProfile";
 
+/** 0–10 分的评分切线（评分口径，不是节奏阈值）。 */
 const TENSION_THRESHOLD = 4;
-const LOW_STREAK_ALERT_LENGTH = 3;
 const FETCH_TIMEOUT_MS = 10_000;
 
 export interface TensionDimensions {
@@ -61,8 +63,8 @@ function parseEntry(fields: Record<string, unknown>): TensionEntry | null {
   return { chapterNumber, ...(score !== undefined ? { score } : {}), ...(dims ? { dims } : {}) };
 }
 
-/** 连续低张力段检测：返回最长一段的起始章号与长度。 */
-function findLongestLowStreak(entries: readonly TensionEntry[]): { start: number; length: number } | null {
+/** 连续低张力段检测：返回达到告警长度的最长一段的起始章号与长度。 */
+function findLongestLowStreak(entries: readonly TensionEntry[], alertLength: number): { start: number; length: number } | null {
   let best: { start: number; length: number } | null = null;
   let currentStart: number | null = null;
   let currentLength = 0;
@@ -71,7 +73,7 @@ function findLongestLowStreak(entries: readonly TensionEntry[]): { start: number
     if (entry.score !== undefined && entry.score < TENSION_THRESHOLD) {
       if (currentStart === null) currentStart = entry.chapterNumber;
       currentLength += 1;
-      if (currentLength >= LOW_STREAK_ALERT_LENGTH && (best?.length ?? 0) < currentLength) {
+      if (currentLength >= alertLength && (best?.length ?? 0) < currentLength) {
         best = { start: currentStart, length: currentLength };
       }
     } else if (entry.score !== undefined) {
@@ -87,6 +89,9 @@ export function TensionCurvePanel({ bookId, className, onJumpToChapter }: Tensio
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  // 连续低张力告警长度按本书节奏档案（lowTensionStreakWords ÷ 每章字数）换算；加载前用规则默认。
+  const { profile: pacingProfile } = usePacingProfile(bookId);
+  const lowStreakAlertLength = pacingChapters(pacingProfile, "lowTensionStreakWords");
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -137,9 +142,9 @@ export function TensionCurvePanel({ bookId, className, onJumpToChapter }: Tensio
       avg: avg.toFixed(1),
       peak: peakEntry.score!,
       lowChapter: lowEntry.chapterNumber,
-      streak: findLongestLowStreak(entries),
+      streak: findLongestLowStreak(entries, lowStreakAlertLength),
     };
-  }, [entries, evaluated]);
+  }, [entries, evaluated, lowStreakAlertLength]);
 
   const loadingBar = (
     <CardContent className="py-8 text-center text-xs text-muted-foreground" data-testid="tension-curve-loading">

@@ -1,4 +1,11 @@
 import type { ArcBeat, ArcType, CharacterArc } from "./arc-types.js";
+import { pacingChapters } from "../../pacing-profile/profile.js";
+import type { PacingProfile } from "../../pacing-profile/types.js";
+
+/** 角色弧停滞线（章）：按节奏档案 arcStallWords 换算本书章数（默认 1.5 万字，每章 3000 字时 5 章）。 */
+export function arcStallChapters(profile?: PacingProfile): number {
+  return pacingChapters(profile, "arcStallWords");
+}
 
 export interface ArcInconsistency {
   readonly characterId: string;
@@ -67,12 +74,13 @@ export function detectArcInconsistency(arc: CharacterArc): ArcInconsistency | nu
 }
 
 /**
- * Detect stagnant arc: no new beat for `threshold` chapters.
+ * 弧线停滞：超过 threshold 章没有新节拍。threshold 缺省按默认节奏档案 arcStallWords 换算；
+ * 按书判定时调用方传本书档案换算值（arcStallChapters(本书档案)）。
  */
 export function detectStagnantArc(
   arc: CharacterArc,
   currentChapter: number,
-  threshold = 5,
+  threshold: number = arcStallChapters(),
 ): StagnantArc | null {
   if (arc.beats.length === 0) return null;
 

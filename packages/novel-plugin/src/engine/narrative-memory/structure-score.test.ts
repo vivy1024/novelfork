@@ -14,6 +14,7 @@ import {
   scoreNarrativeStructure,
 } from "./structure-score.js";
 import type { NarrativeEvent } from "./types.js";
+import { resolvePacingProfile } from "../pacing-profile/profile.js";
 
 const tempDirs: string[] = [];
 
@@ -118,6 +119,13 @@ describe("scoreAndPersistNarrativeStructure", () => {
       expect(stored.map((row) => row.featureId).sort()).toEqual(["EVT_CAU_002", "EVT_TML_001", "PLT_MOR_002", "PLT_TRG_001"]);
       expect(stored.find((row) => row.featureId === "EVT_CAU_002")?.numericValue).toBe(1);
       expect(stored.find((row) => row.featureId === "PLT_TRG_001")?.numericValue).toBe(1);
+      // 默认逾期线 3 万字 ÷ 3000 字/章 = 10 章：第 3 章埋、第 8 章才 5 章，不算悬空
+      expect(stored.find((row) => row.featureId === "PLT_MOR_002")?.numericValue).toBe(0);
+
+      // 本书把伏笔逾期线调到 1.5 万字（5 章）：同一条伏笔判为悬空
+      const strict = resolvePacingProfile({ bookId: "book-1", bookConfig: { pacingOverrides: { foreshadowOverdueWords: 15_000 } } });
+      scoreAndPersistNarrativeStructure(storage, "book-1", 8, 2, strict);
+      expect(listStructureScores(storage, "book-1", 8).find((row) => row.featureId === "PLT_MOR_002")?.numericValue).toBe(1);
     } finally {
       storage.close();
     }

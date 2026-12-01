@@ -107,7 +107,7 @@ describe("computeForeshadowingDebt", () => {
 
 describe("toCockpitHookRisk", () => {
   it("驾驶舱三态与看板阈值同源", () => {
-    expect(toCockpitHookRisk(computeForeshadowingDebt({ plantedChapter: 1, currentChapter: 5 }))).toBe("open");
+    expect(toCockpitHookRisk(computeForeshadowingDebt({ plantedChapter: 1, currentChapter: FORESHADOWING_DUE_SOON_THRESHOLD }))).toBe("open");
     expect(
       toCockpitHookRisk(computeForeshadowingDebt({ plantedChapter: 1, currentChapter: 1 + FORESHADOWING_DUE_SOON_THRESHOLD })),
     ).toBe("payoff-due");

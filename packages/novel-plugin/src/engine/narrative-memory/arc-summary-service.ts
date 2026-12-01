@@ -11,7 +11,7 @@
  *
  * 触发（不阻塞结算）：结算写完本章章摘要后，把「刷新本书层级前情」排进按书串行的后台队列：
  *   - 已写完的卷（最新章摘要已到卷末）缺失或过期 → 生成卷摘要（每次最多 MAX_VOLUMES_PER_RUN 卷，就近优先）；
- *   - 当前卷每满 CHECKPOINT_CHAPTERS 章 → 生成一份阶段卷摘要（卷未完时召回用它代替逐章首句）；
+ *   - 当前卷写到检查点（stageCheckpointChapters：卷长 × stageCheckpointRatio）→ 生成一份阶段卷摘要（卷未完时召回用它代替逐章首句）；
  *   - 下一章召回需要的全书梗概缺失或过期 → 在折叠卷的卷摘要齐全时生成。
  * 失败只记日志；下一次结算或手动回填会重新发现缺失 / 过期并重试。
  */
@@ -34,6 +34,9 @@ import {
 } from "./arc-summary-store.js";
 import { loadConfirmedChapterSummaries, type ChapterSummaryRow } from "./chapter-summary-source.js";
 import { DEFAULT_PRIOR_VOLUME_CARDS, firstSentence, planStoryArc, type StoryArcSegment } from "./story-arc.js";
+import { DEFAULT_PACING_PROFILE, pacingChapters, pacingValue } from "../pacing-profile/profile.js";
+import { ratioToChapter } from "../pacing-profile/convert.js";
+import type { PacingProfile } from "../pacing-profile/types.js";
 
 export type ArcSummaryGenerateText = (request: {
   messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string }>;
@@ -41,8 +44,35 @@ export type ArcSummaryGenerateText = (request: {
   maxTokens?: number;
 }) => Promise<{ text: string; model?: string }>;
 
-/** 当前卷阶段摘要的步长：每满这么多章生成一份。 */
-export const CHECKPOINT_CHAPTERS = 25;
+/**
+ * 当前卷阶段摘要的检查点章号（升序，均小于卷末）。
+ * - 有卷纲：按卷套用 stageCheckpointRatio（默认 0.25 → 卷的 1/4、1/2、3/4 处，故事工程「四盒」）；
+ * - 无卷纲（fallbackVolumeWords 换算的兜底段）：每 climaxMidLargeWords 换算的章数一份（默认 6 万字 ÷ 3000 = 20 章）。
+ */
+export function stageCheckpointChapters(
+  segment: { readonly from: number; readonly to: number },
+  source: "outline" | "fallback",
+  profile?: PacingProfile,
+): number[] {
+  const result: number[] = [];
+  if (segment.to <= segment.from) return result;
+  if (source === "outline") {
+    const ratio = pacingValue(profile, "stageCheckpointRatio");
+    for (let k = 1; k * ratio < 1; k += 1) {
+      const chapter = ratioToChapter(k * ratio, segment);
+      if (chapter < segment.to && !result.includes(chapter)) result.push(chapter);
+    }
+    return result;
+  }
+  const step = Math.max(1, pacingChapters(profile, "climaxMidLargeWords"));
+  for (let chapter = segment.from + step - 1; chapter < segment.to; chapter += step) result.push(chapter);
+  return result;
+}
+
+/**
+ * @deprecated 规则默认派生的兼容别名（无卷纲时的步长，默认 20 章）；按书取值用 `stageCheckpointChapters(segment, source, profile)`。
+ */
+export const CHECKPOINT_CHAPTERS = pacingChapters(DEFAULT_PACING_PROFILE, "climaxMidLargeWords");
 /** 每次结算后最多补几卷（就近优先）；更早的缺口交给手动回填。 */
 export const MAX_VOLUMES_PER_RUN = 2;
 const CHUNK_THRESHOLD = 60;
@@ -291,12 +321,16 @@ function stateOf(record: ArcSummaryRecord | undefined, rows: readonly ChapterSum
  * 按「写下一章」时的召回口径规划：已写完的卷、当前卷的最近检查点、下一章召回会用到的全书梗概。
  * priorVolumeCards 与召回保持一致（默认 5）：只有更早的卷才折叠进梗概。
  */
-export function planArcSummaries(storage: StorageDatabase, bookId: string, options: { readonly priorVolumeCards?: number } = {}): ArcSummaryPlan {
+export function planArcSummaries(
+  storage: StorageDatabase,
+  bookId: string,
+  options: { readonly priorVolumeCards?: number; readonly pacingProfile?: PacingProfile } = {},
+): ArcSummaryPlan {
   const rows = loadConfirmedChapterSummaries(storage, bookId);
   const latestChapter = rows.at(-1)?.chapter ?? 0;
   if (latestChapter <= 0) return { latestChapter: 0, targets: [], rows };
   const records = new Map(listArcSummaries(storage, bookId).map((record) => [`${record.kind}:${record.segmentId}`, record]));
-  const plan = planStoryArc(storage, bookId, latestChapter + 1);
+  const plan = planStoryArc(storage, bookId, latestChapter + 1, options.pacingProfile);
   const targets: ArcSummaryTarget[] = [];
 
   const completed = plan.prior.filter((segment) => rowsInRange(rows, segment.from, segment.to).length > 0);
@@ -310,9 +344,10 @@ export function planArcSummaries(storage: StorageDatabase, bookId: string, optio
   }
 
   const current = plan.current;
-  const written = latestChapter - current.from + 1;
-  const checkpoint = current.from + Math.floor(written / CHECKPOINT_CHAPTERS) * CHECKPOINT_CHAPTERS - 1;
-  if (written >= CHECKPOINT_CHAPTERS && checkpoint < current.to && rowsInRange(rows, current.from, checkpoint).length > 0) {
+  const checkpoint = stageCheckpointChapters(current, plan.source, options.pacingProfile)
+    .filter((chapter) => chapter <= latestChapter)
+    .at(-1);
+  if (checkpoint !== undefined && checkpoint < current.to && rowsInRange(rows, current.from, checkpoint).length > 0) {
     const segmentId = checkpointSegmentId(current.id, checkpoint);
     const record = records.get(`volume:${segmentId}`);
     targets.push({
@@ -351,6 +386,8 @@ export interface RunArcSummaryInput {
   /** 就近优先（结算后刷新）还是从早到晚（回填）。 */
   readonly order?: "nearest-first" | "oldest-first";
   readonly priorVolumeCards?: number;
+  /** 本书节奏档案（阶段摘要检查点）；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 export interface RunArcSummaryResult {
@@ -367,7 +404,10 @@ export async function runArcSummaryGeneration(input: RunArcSummaryInput): Promis
   if (!arcSummaryTableExists(input.storage)) {
     return { generated, failed, skipped: [{ segmentId: "*", reason: "数据库还没有层级前情表（迁移未执行）。" }] };
   }
-  const plan = planArcSummaries(input.storage, input.bookId, { priorVolumeCards: input.priorVolumeCards });
+  const plan = planArcSummaries(input.storage, input.bookId, {
+    ...(input.priorVolumeCards !== undefined ? { priorVolumeCards: input.priorVolumeCards } : {}),
+    ...(input.pacingProfile ? { pacingProfile: input.pacingProfile } : {}),
+  });
   // 被标过期但指纹仍一致的（重结算后章摘要没变）恢复原状态，不重新生成、不丢作者确认。
   for (const target of plan.targets) {
     if (target.state === "fresh" && target.status === "stale") {
@@ -429,6 +469,8 @@ export interface ScheduleArcSummaryRefreshInput {
   readonly now?: () => Date;
   /** 失败时的回调（缺省写 console.warn）。 */
   readonly onError?: (message: string) => void;
+  /** 本书节奏档案（阶段摘要检查点）；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 export type ArcSummaryScheduler = (input: ScheduleArcSummaryRefreshInput) => void;
@@ -447,6 +489,7 @@ export const scheduleArcSummaryRefresh: ArcSummaryScheduler = (input) => {
         maxVolumes: MAX_VOLUMES_PER_RUN,
         order: "nearest-first",
         ...(input.now ? { now: input.now } : {}),
+        ...(input.pacingProfile ? { pacingProfile: input.pacingProfile } : {}),
       });
       for (const item of result.failed) report(`《${input.bookId}》${item.segmentId} 层级前情生成失败（下次结算或手动回填会重试）：${item.error}`);
     })
@@ -482,6 +525,8 @@ export interface BackfillArcSummariesInput {
   readonly generateText?: ArcSummaryGenerateText;
   readonly now?: () => Date;
   readonly maxVolumes?: number;
+  /** 本书节奏档案（阶段摘要切分、无卷纲兜底卷长）；缺省用规则默认。须与结算路径同一份，过期判断才一致。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 export interface BackfillArcSummariesResult {
@@ -502,7 +547,8 @@ export interface BackfillArcSummariesResult {
 export async function backfillArcSummaries(input: BackfillArcSummariesInput): Promise<BackfillArcSummariesResult> {
   const dryRun = input.dryRun !== false;
   await drainArcSummaryQueue(input.bookId);
-  const plan = planArcSummaries(input.storage, input.bookId);
+  const planOptions = input.pacingProfile ? { pacingProfile: input.pacingProfile } : {};
+  const plan = planArcSummaries(input.storage, input.bookId, planOptions);
   const targets = plan.targets.map(({ segment: _segment, segments: _segments, ...rest }) => rest);
   const toGenerate = plan.targets.filter((target) => target.state !== "fresh").length;
   if (dryRun) {
@@ -516,7 +562,8 @@ export async function backfillArcSummaries(input: BackfillArcSummariesInput): Pr
     order: "oldest-first",
     ...(input.maxVolumes !== undefined ? { maxVolumes: input.maxVolumes } : {}),
     ...(input.now ? { now: input.now } : {}),
+    ...planOptions,
   });
-  const after = planArcSummaries(input.storage, input.bookId).targets.map(({ segment: _segment, segments: _segments, ...rest }) => rest);
+  const after = planArcSummaries(input.storage, input.bookId, planOptions).targets.map(({ segment: _segment, segments: _segments, ...rest }) => rest);
   return { bookId: input.bookId, dryRun, latestChapter: plan.latestChapter, targets: after, toGenerate, ...result };
 }

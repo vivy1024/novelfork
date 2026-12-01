@@ -162,4 +162,23 @@ describe("Authority Convergence: hooks.manage（经纬 DB 权威源）", () => {
     expect((listRes?.data as { hooks: unknown[] }).hooks).toHaveLength(0);
   });
 
+  it("hooks.manage check_due 按本书节奏档案判逾期，并优先尊重伏笔自己的约定回收区间", async () => {
+    upsertLedgerEntry(activeStorage!, { bookId: binding.bookId, category: "foreshadowing", title: "断剑来历", contentMd: "断剑", fields: { status: "planted", plantedChapter: 3 } });
+    upsertLedgerEntry(activeStorage!, { bookId: binding.bookId, category: "foreshadowing", title: "玉佩之约", contentMd: "玉佩", fields: { status: "planted", plantedChapter: 1, targetRange: "30-40" } });
+    upsertLedgerEntry(activeStorage!, { bookId: binding.bookId, category: "foreshadowing", title: "黑塔钥匙", contentMd: "钥匙", fields: { status: "planted", plantedChapter: 2, targetRange: "14-16" } });
+    const checkDue = async () => {
+      const res = await executeRuntimeDomainTool("hooks.manage", { action: "check_due", chapterNumber: 13 }, binding, {} as never);
+      expect(res?.ok).toBe(true);
+      return (res?.data as { dueHooks: Array<{ text: string; urgency: string }> }).dueHooks;
+    };
+    // 默认逾期线 10 章：「断剑」悬 10 章到期；「玉佩」虽悬 12 章但约定第 30–40 章回收，不算；「钥匙」约定区间起点在 2 章提前量内，临近
+    const base = await checkDue();
+    expect(base.map((hook) => [hook.text.replace(/（.*$/u, ""), hook.urgency])).toEqual([["断剑来历", "overdue"], ["黑塔钥匙", "watch"]]);
+
+    // 作者把逾期线调到 15 万字（50 章）：「断剑」不再到期，只剩临近提醒
+    await writeFile(join(testDir, "book.json"), JSON.stringify({ id: binding.bookId, pacingOverrides: { foreshadowOverdueWords: 150_000, foreshadowWatchWords: 60_000 } }), "utf8");
+    const relaxed = await checkDue();
+    expect(relaxed.map((hook) => [hook.text.replace(/（.*$/u, ""), hook.urgency])).toEqual([["黑塔钥匙", "watch"]]);
+  });
+
 });

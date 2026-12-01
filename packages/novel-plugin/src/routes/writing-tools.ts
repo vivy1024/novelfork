@@ -24,6 +24,8 @@ import {
 } from "../engine/index.js";
 import type { RouterContext } from "./context.js";
 import { chapterWordCount, listChapterFiles } from "../engine/writing-resource/chapter-layout.js";
+import { loadPacingProfile } from "../engine/pacing-profile/resolve.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
 
 type JsonContext = { readonly req: { json: <T>() => Promise<T> } };
 
@@ -115,11 +117,14 @@ export function createWritingToolsRouter(ctx: RouterContext): Hono {
     await ctx.state.loadBookConfig(bookId);
     const currentChapter = readPositiveInteger(c.req.query("currentChapter"))
       ?? await resolveChapterNumber(ctx, bookId, undefined);
+    const povPacingProfile = await loadPacingProfile({ bookId, bookRoot: ctx.state.bookDir(bookId) }).catch(() => undefined);
     const dashboard = buildPovDashboard({
       characterMatrix: await readStoryFile(ctx, bookId, "character_matrix.md"),
       chapterSummaries: await readStoryFile(ctx, bookId, "chapter_summaries.md"),
       currentChapter,
       ...(readPositiveInteger(c.req.query("gapWarningThreshold")) ? { gapWarningThreshold: readPositiveInteger(c.req.query("gapWarningThreshold")) } : {}),
+      // POV 缺席告警线按本书节奏档案 povAbsenceWords 换算；读不到按规则默认
+      ...(povPacingProfile ? { pacingProfile: povPacingProfile } : {}),
       ...(c.req.query("nextChapterIntent") ? { nextChapterIntent: c.req.query("nextChapterIntent") } : {}),
     });
     return c.json({ dashboard });
@@ -172,7 +177,8 @@ export function createWritingToolsRouter(ctx: RouterContext): Hono {
     const consistencyScore = await computeConsistencyScore(ctx, bookId);
     const hookRecoveryRate = await computeHookRecoveryRate(ctx, bookId);
     const aiTasteMean = await computeAiTasteMean(createFilterReportRepository, storage, bookId);
-    const rhythmDiversity = computeRhythmDiversity(chapters);
+    const pacingProfile = await loadPacingProfile({ bookId, bookRoot: ctx.state.bookDir(bookId) }).catch(() => undefined);
+    const rhythmDiversity = computeRhythmDiversity(chapters, pacingProfile);
 
     return c.json({
       health: {
@@ -196,10 +202,13 @@ export function createWritingToolsRouter(ctx: RouterContext): Hono {
     const { derivedCharacterToArcRecord, summarizeArcs } = await import("../handlers/arc-character.js");
     const projection = loadChapterStateProjection(storage, bookId);
     const names = new Map(projection.characters.map((item) => [item.characterId, item.name ?? item.characterId] as const));
+    // 弧线停滞线按本书节奏档案 arcStallWords 换算；读不到按规则默认
+    const arcPacingProfile = await loadPacingProfile({ bookId, bookRoot: ctx.state.bookDir(bookId), storage }).catch(() => undefined);
     const { items } = summarizeArcs({
       arcs: projection.characters.map(derivedCharacterToArcRecord),
       names,
       currentChapter: projection.lastChapter,
+      ...(arcPacingProfile ? { pacingProfile: arcPacingProfile } : {}),
     });
     return c.json({
       arcs: items,
@@ -364,11 +373,11 @@ async function computeAiTasteMean(
   }
 }
 
-function computeRhythmDiversity(chapters: ChapterLookup[]): MeasuredMetric | null {
+function computeRhythmDiversity(chapters: ChapterLookup[], pacingProfile?: PacingProfile): MeasuredMetric | null {
   const validChapters = chapters.filter((ch) => ch.content.trim().length > 0);
   if (validChapters.length < 2) return null;
   try {
-    const analysis = analyzeBookRhythm(validChapters.map((ch) => ({ number: ch.chapterNumber, content: ch.content })));
+    const analysis = analyzeBookRhythm(validChapters.map((ch) => ({ number: ch.chapterNumber, content: ch.content })), pacingProfile);
     if (analysis.chapters.length < 2) return null;
     const typeCounts = new Map<string, number>();
     for (const ch of analysis.chapters) {

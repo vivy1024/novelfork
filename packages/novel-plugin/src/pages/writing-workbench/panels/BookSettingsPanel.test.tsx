@@ -18,8 +18,13 @@ vi.mock("../WritingSkillsPanel", () => ({
 vi.mock("../CollaborationVersionPanel", () => ({
   CollaborationVersionPanel: () => <div data-testid="mock-version-history">版本历史</div>,
 }));
+// 节奏档案分区有独立单测（PacingProfileSection.test.tsx），这里只确认它挂进了书籍设置。
+vi.mock("./PacingProfileSection", () => ({
+  PacingProfileSection: ({ bookId }: { bookId: string }) => <div data-testid="mock-pacing-profile">节奏档案 {bookId}</div>,
+}));
 
 import { BookSettingsPanel } from "./BookSettingsPanel";
+import { WRITING_PROGRESS_EVENT } from "../writing-progress-event";
 
 let putError: Error | null = null;
 
@@ -186,6 +191,50 @@ describe("BookSettingsPanel 书籍层：作者意图可改，当前聚焦与本�
     fireEvent.click(screen.getByRole("button", { name: "重新载入最新内容" }));
     await waitFor(() => expect(layerReads).toBe(before + 1));
     await waitFor(() => expect(screen.queryByTestId("writing-layers-conflict")).toBeNull());
+  }, 15000);
+});
+
+describe("BookSettingsPanel 写作参数与节奏档案", () => {
+  it("节奏档案分区挂在书籍设置里，旧的伏笔阈值字段已下线", async () => {
+    render(<BookSettingsPanel bookId="book-1" onBack={vi.fn()} />);
+    expect(await screen.findByTestId("mock-pacing-profile")).toBeTruthy();
+    const section = document.querySelector('[data-settings-section="pacing-profile"]');
+    expect(section?.textContent).toContain("节奏档案");
+    expect(screen.queryByTestId("foreshadow-threshold-field")).toBeNull();
+  });
+
+  it("book.json 没写每章字数时按 schema 默认 3000 显示", async () => {
+    fetchJson.mockImplementation(async (url: string) => (url.includes("/writing-layers") ? {} : { book: { title: "测试书" } }));
+    render(<BookSettingsPanel bookId="book-1" onBack={vi.fn()} />);
+    const input = await screen.findByTestId("book-settings-chapter-word-count") as HTMLInputElement;
+    expect(input.value).toBe("3000");
+    expect(input.min).toBe("1000");
+  });
+
+  it("每章字数低于 1000 时就地说明且不保存；改对后保存并通知节奏档案重读", async () => {
+    const progress = vi.fn();
+    window.addEventListener(WRITING_PROGRESS_EVENT, progress);
+    try {
+      render(<BookSettingsPanel bookId="book-1" onBack={vi.fn()} />);
+      const input = await screen.findByTestId("book-settings-chapter-word-count");
+
+      fireEvent.change(input, { target: { value: "800" } });
+      expect(screen.getByTestId("book-settings-chapter-word-count-error").textContent).toContain("不少于 1,000");
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      expect(fetchJson.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PUT")).toBe(false);
+
+      fireEvent.change(input, { target: { value: "4000" } });
+      expect(screen.queryByTestId("book-settings-chapter-word-count-error")).toBeNull();
+      await waitFor(() => {
+        expect(fetchJson.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PUT")).toBe(true);
+      }, { timeout: 4000 });
+      const put = fetchJson.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PUT")!;
+      expect(JSON.parse(String((put[1] as RequestInit).body))).toEqual({ chapterWordCount: 4000 });
+      await waitFor(() => expect(progress).toHaveBeenCalled());
+      expect((progress.mock.calls[0]![0] as CustomEvent).detail).toMatchObject({ reason: "book-settings", bookId: "book-1" });
+    } finally {
+      window.removeEventListener(WRITING_PROGRESS_EVENT, progress);
+    }
   }, 15000);
 });
 

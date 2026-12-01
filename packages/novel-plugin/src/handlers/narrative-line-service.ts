@@ -2,6 +2,8 @@ import { readFile, rename } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 import { writeFileAtomic } from "../engine/writing-resource/atomic-write.js";
+import { loadPacingProfile, pacingChapters } from "../engine/pacing-profile/resolve.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
 
 import type { ChapterMeta, StorageDatabase } from "@vivy1024/novelfork-core";
 import {
@@ -83,8 +85,21 @@ export interface NarrativeLineApplyResult {
   readonly checkpointId?: string;
 }
 
-const FORESHADOW_DUE_GAP = 10;
-const STALLED_CONFLICT_GAP = 5;
+/**
+ * 叙事线的两条节奏线（章），都来自本书节奏档案：
+ * - 伏笔到回收窗口：埋设后 foreshadowOverdueWords 换算章数（默认 3 万字 ÷ 3000 = 10 章，与旧值一致）；
+ * - 主冲突停滞：一个「局」的篇幅 arcLengthWords 换算章数 + 1（默认 1 万字 → 4 章 + 1 = 5 章，与旧值一致）。
+ *   推断：主冲突应在一个局内有推进，超过一个局还没动才算停滞，因此多给一章余量。
+ */
+function narrativeLineGaps(profile?: PacingProfile): { readonly foreshadowDue: number; readonly stalledConflict: number } {
+  return {
+    foreshadowDue: pacingChapters(profile, "foreshadowOverdueWords"),
+    stalledConflict: pacingChapters(profile, "arcLengthWords") + 1,
+  };
+}
+
+/** @deprecated 规则默认派生的兼容别名；按书取值用 narrativeLineGaps(profile).stalledConflict。 */
+export const STALLED_CONFLICT_GAP = narrativeLineGaps().stalledConflict;
 const NARRATIVE_LINE_FILE = "narrative_line.json";
 
 /**
@@ -151,13 +166,14 @@ export class NarrativeLineService {
     const nodes = [...derivedNodes, ...annotationNodes.filter((node) => !derivedIds.has(node.id))];
 
     const beats = chapters.map((chapter) => storyBeat(input.bookId, chapter, summaryByChapter.get(chapter.number)));
-    const foreshadowThreads = projection.hooks.map((hook) => derivedHookThread(input.bookId, hook, currentChapter));
+    const gaps = narrativeLineGaps(await this.loadPacingProfile(input.bookId, currentChapter));
+    const foreshadowThreads = projection.hooks.map((hook) => derivedHookThread(input.bookId, hook, currentChapter, gaps.foreshadowDue));
     const payoffLinks = projection.hooks
       .filter((hook) => hook.status === "resolved")
       .map((hook) => derivedPayoffLink(input.bookId, hook));
     const conflictThreads = projection.relationships
       .filter((relationship) => relationship.sentiment === "hostile" || relationship.status === "evolving")
-      .map((relationship) => derivedConflictThread(input.bookId, relationship));
+      .map((relationship) => derivedConflictThread(input.bookId, relationship, gaps.stalledConflict));
     const derivedEdges = [
       ...buildChapterEdges(input.bookId, chapters),
       ...buildDerivedEdges(input.bookId, projection),
@@ -168,7 +184,7 @@ export class NarrativeLineService {
     const edges = [...derivedEdges, ...annotationEdges];
     const warnings = input.includeWarnings === false
       ? []
-      : buildWarnings({ chapters, currentChapter, foreshadowThreads, conflictThreads });
+      : buildWarnings({ chapters, currentChapter, foreshadowThreads, conflictThreads, stalledConflictGap: gaps.stalledConflict });
     const lines = buildLines(input.bookId, nodes, edges);
 
     return {
@@ -377,6 +393,20 @@ export class NarrativeLineService {
 
   private storePath(bookId: string): string {
     return join(this.state.bookDir(bookId), "story", NARRATIVE_LINE_FILE);
+  }
+
+  /** 本书节奏档案；书目录不可用或读失败时返回 undefined，下游用规则默认。 */
+  private async loadPacingProfile(bookId: string, currentChapter: number): Promise<PacingProfile | undefined> {
+    try {
+      return await loadPacingProfile({
+        bookId,
+        bookRoot: this.state.bookDir(bookId),
+        ...(currentChapter > 0 ? { currentChapter } : {}),
+        ...(this.storage ? { storage: this.storage } : {}),
+      });
+    } catch {
+      return undefined;
+    }
   }
 
   private async resolveStorage(): Promise<StorageDatabase | null> {
@@ -657,8 +687,8 @@ function storyBeat(bookId: string, chapter: ChapterMeta, summary?: ChapterSummar
   };
 }
 
-function derivedHookThread(bookId: string, hook: DerivedHook, currentChapter: number): ForeshadowThread {
-  const dueChapter = hook.startChapter > 0 ? hook.startChapter + FORESHADOW_DUE_GAP : undefined;
+function derivedHookThread(bookId: string, hook: DerivedHook, currentChapter: number, foreshadowDueGap: number): ForeshadowThread {
+  const dueChapter = hook.startChapter > 0 ? hook.startChapter + foreshadowDueGap : undefined;
   const status = hook.status === "resolved"
     ? "paid-off"
     : dueChapter && currentChapter >= dueChapter && hook.status !== "deferred"
@@ -689,7 +719,7 @@ function derivedPayoffLink(bookId: string, hook: DerivedHook): PayoffLink {
   };
 }
 
-function derivedConflictThread(bookId: string, relationship: DerivedRelationship): ConflictThread {
+function derivedConflictThread(bookId: string, relationship: DerivedRelationship, stalledConflictGap: number): ConflictThread {
   return {
     id: `conflict-thread:${relationshipNodeId(relationship)}`,
     bookId,
@@ -705,7 +735,7 @@ function derivedConflictThread(bookId: string, relationship: DerivedRelationship
       relationshipNodeId(relationship),
       `chapter:${bookId}:${relationship.lastChapter}`,
     ],
-    nextExpectedChapter: relationship.lastChapter + STALLED_CONFLICT_GAP,
+    nextExpectedChapter: relationship.lastChapter + stalledConflictGap,
   };
 }
 
@@ -797,11 +827,13 @@ function buildWarnings({
   currentChapter,
   foreshadowThreads,
   conflictThreads,
+  stalledConflictGap,
 }: {
   readonly chapters: readonly ChapterMeta[];
   readonly currentChapter: number;
   readonly foreshadowThreads: readonly ForeshadowThread[];
   readonly conflictThreads: readonly ConflictThread[];
+  readonly stalledConflictGap: number;
 }): readonly NarrativeWarning[] {
   const warnings: NarrativeWarning[] = [];
   if (chapters.length === 0) {
@@ -827,7 +859,7 @@ function buildWarnings({
       const match = id.match(/:(\d+)$/);
       return match ? [Number.parseInt(match[1]!, 10)] : [];
     }));
-    if ((thread.status === "open" || thread.status === "escalating") && lastChapter > 0 && currentChapter - lastChapter >= STALLED_CONFLICT_GAP) {
+    if ((thread.status === "open" || thread.status === "escalating") && lastChapter > 0 && currentChapter - lastChapter >= stalledConflictGap) {
       warnings.push({ type: "stalled-conflict", severity: "warning", summary: `冲突长期未推进：${thread.title}`, nodeIds: thread.nodeIds });
     }
   }

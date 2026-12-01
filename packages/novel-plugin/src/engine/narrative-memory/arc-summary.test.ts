@@ -30,8 +30,21 @@ import {
   drainArcSummaryQueue,
   planArcSummaries,
   runArcSummaryGeneration,
+  stageCheckpointChapters,
   type ArcSummaryGenerateText,
 } from "./arc-summary-service.js";
+import { resolvePacingProfile } from "../pacing-profile/index.js";
+
+describe("stageCheckpointChapters（节奏档案）", () => {
+  it("有卷纲按卷长 × stageCheckpointRatio；无卷纲按 climaxMidLargeWords 换算步长", () => {
+    expect(stageCheckpointChapters({ from: 1, to: 50 }, "outline")).toEqual([13, 25, 38]);
+    expect(stageCheckpointChapters({ from: 101, to: 160 }, "outline")).toEqual([115, 130, 145]);
+    // 兜底 50 章一段：6 万字 ÷ 3000 = 每 20 章
+    expect(stageCheckpointChapters({ from: 1, to: 50 }, "fallback")).toEqual([20, 40]);
+    const custom = resolvePacingProfile({ bookId: "b", bookConfig: { pacingOverrides: { stageCheckpointRatio: 0.5 } } });
+    expect(stageCheckpointChapters({ from: 1, to: 50 }, "outline", custom)).toEqual([25]);
+  });
+});
 import { buildNarrativeContext } from "./build-narrative-context.js";
 import { loadConfirmedChapterSummaries } from "./chapter-summary-source.js";
 import {
@@ -41,7 +54,7 @@ import {
   seedVolumeOutline,
   type LongBookHandle,
 } from "./long-book-fixture.js";
-import { buildStoryArcCards } from "./story-arc.js";
+import { buildStoryArcCards, planStoryArc } from "./story-arc.js";
 
 const handles: LongBookHandle[] = [];
 
@@ -130,6 +143,29 @@ function arcCards(cards: readonly { tags: readonly string[] }[]) {
 }
 
 describe("卷摘要生成与落盘", () => {
+  it("没有卷纲时按本书节奏档案 fallbackVolumeWords 换算的章数分段，回填与召回同口径", async () => {
+    const handle = await book();
+    await seedChapterSummaries(handle.storage, 100);
+    // 默认 15 万字 ÷ 3000 字/章 = 50 章一段
+    const base = planStoryArc(handle.storage, LONG_BOOK_ID, 101);
+    expect(base.source).toBe("fallback");
+    expect(base.current).toMatchObject({ from: 101, to: 150 });
+    expect(base.prior.map((segment) => [segment.from, segment.to])).toEqual([[1, 50], [51, 100]]);
+
+    // 作者把兜底卷长调到 6 万字（20 章）
+    const short = resolvePacingProfile({ bookId: LONG_BOOK_ID, bookConfig: { pacingOverrides: { fallbackVolumeWords: 60_000 } } });
+    const plan = planStoryArc(handle.storage, LONG_BOOK_ID, 101, short);
+    expect(plan.current).toMatchObject({ from: 101, to: 120 });
+    expect(plan.prior).toHaveLength(5);
+    const dry = await backfillArcSummaries({ storage: handle.storage, bookId: LONG_BOOK_ID, dryRun: true, pacingProfile: short });
+    expect(dry.targets.filter((target) => target.kind === "volume").map((target) => target.segmentId))
+      .toEqual(expect.arrayContaining(["segment-1", "segment-5"]));
+    expect(planArcSummaries(handle.storage, LONG_BOOK_ID, { pacingProfile: short }).targets.length)
+      .toBeGreaterThan(planArcSummaries(handle.storage, LONG_BOOK_ID).targets.length);
+    const cards = buildStoryArcCards({ storage: handle.storage, bookId: LONG_BOOK_ID, currentChapter: 101, pacingProfile: short });
+    expect(cards.plan.current).toMatchObject({ from: 101, to: 120 });
+  });
+
   it("只读章摘要生成，记来源章号与指纹，默认待确认；关键章只保留来源里有的", async () => {
     const handle = await book();
     await seedChapterSummaries(handle.storage, 100);
@@ -189,7 +225,7 @@ describe("卷摘要生成与落盘", () => {
     expect(isArcSummaryFresh(after, loadConfirmedChapterSummaries(handle.storage, LONG_BOOK_ID), { from: 51, to: 100 })).toBe(true);
   });
 
-  it("当前卷每满 25 章生成阶段摘要；整卷写完后由整卷摘要替代", async () => {
+  it("当前卷写到检查点（卷长 × 0.25：50 章卷为第 13 / 25 / 38 章）生成阶段摘要；整卷写完后由整卷摘要替代", async () => {
     const handle = await book();
     await seedVolumeOutline(handle.storage, 2, 50);
     await seedChapterSummaries(handle.storage, 30);
@@ -296,13 +332,15 @@ describe("长篇覆盖（第 300 章，12 卷 × 25 章）", () => {
     const beforeMentions = chaptersIn(beforeSynopsis.content);
 
     const dry = await backfillArcSummaries({ storage: handle.storage, bookId: LONG_BOOK_ID, dryRun: true });
-    // 已写完的 11 卷整卷摘要 + 1 份全书梗概（截至第 6 卷）；第 12 卷只写了 24 章，不到阶段摘要的步长。dryRun 不写库
-    expect(dry.toGenerate).toBe(12);
+    // 已写完的 11 卷整卷摘要 + 1 份全书梗概（截至第 6 卷）+ 第 12 卷（276–300，已写 24 章）的阶段摘要：
+    // 检查点按卷套用 stageCheckpointRatio 0.25 → 第 281 / 288 / 294 章，取已写到的最后一个（294）。dryRun 不写库
+    expect(dry.toGenerate).toBe(13);
+    expect(dry.targets.map((target) => target.segmentId)).toContain("vol-12@294");
     expect(listArcSummaries(handle.storage, LONG_BOOK_ID)).toEqual([]);
 
     const applied = await backfillArcSummaries({ storage: handle.storage, bookId: LONG_BOOK_ID, dryRun: false, generateText: createFakeModel().generateText });
     expect(applied.failed).toEqual([]);
-    expect(applied.generated).toHaveLength(12);
+    expect(applied.generated).toHaveLength(13);
     expect(getArcSummary(handle.storage, LONG_BOOK_ID, "synopsis", synopsisSegmentId("vol-6"))).toMatchObject({ chapterFrom: 1, chapterTo: 150, status: "needs-review" });
 
     const after = buildStoryArcCards({ storage: handle.storage, bookId: LONG_BOOK_ID, currentChapter: 300 });

@@ -150,6 +150,15 @@ describe("大纲候选校验", () => {
     expect(validateWorkflowCandidate("outline", { summary: "太远", chapters }, context).ok).toBe(false);
   });
 
+    it("作者在节奏档案里改了单次上限时按本书上限校验", () => {
+      const chapters = Array.from({ length: 12 }, (_, index) => ({ chapter: 12 + index }));
+      const tight = validateWorkflowCandidate("outline", { summary: "收紧", chapters }, { ...context, outlineMaxChapters: 10 });
+      expect(tight.ok).toBe(false);
+      if (!tight.ok) expect(tight.explanation.why).toContain("单次上限 10 章");
+      const wide = Array.from({ length: 45 }, (_, index) => ({ chapter: 12 + index }));
+      expect(validateWorkflowCandidate("outline", { summary: "放宽", chapters: wide }, { ...context, outlineMaxChapters: 60 }).ok).toBe(true);
+    });
+
   it("合格时按章号排序并给出范围", () => {
     const result = validateWorkflowCandidate("outline", {
       summary: "第 14 章回收黑戒伏笔",

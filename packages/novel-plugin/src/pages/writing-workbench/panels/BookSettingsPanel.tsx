@@ -8,9 +8,27 @@ import { fetchJson } from "@/hooks/use-api";
 import { NarrativeMemorySettingsSection } from "./NarrativeMemorySettingsPanel";
 import { WritingSkillsPanel } from "../WritingSkillsPanel";
 import { CollaborationVersionPanel } from "../CollaborationVersionPanel";
-import type { ForeshadowDebtThresholds } from "../../../engine/narrative-taxonomy/foreshadow-debts";
+import { DEFAULT_CHAPTER_WORD_COUNT } from "../../../engine/pacing-profile/convert";
 import { dispatchWritingProgress } from "../writing-progress-event";
-import { ForeshadowThresholdField } from "./ForeshadowThresholdField";
+import { PacingProfileSection } from "./PacingProfileSection";
+
+/**
+ * 每章字数下限：与 core BookConfigSchema 的 chapterWordCount.min(1000) 保持一致（core 未导出该模型给前端，故在此对齐）。
+ * 低于它的值不保存，就地说明原因。
+ */
+const MIN_CHAPTER_WORD_COUNT = 1_000;
+
+function checkChapterWordCount(text: string): { ok: true; value: number } | { ok: false; explanation: string } {
+  const trimmed = text.trim();
+  const value = trimmed === "" ? Number.NaN : Number(trimmed);
+  if (!Number.isInteger(value) || value < MIN_CHAPTER_WORD_COUNT) {
+    return {
+      ok: false,
+      explanation: `每章字数要填不少于 ${MIN_CHAPTER_WORD_COUNT.toLocaleString("zh-CN")} 的整数；节奏档案按它把字数规律换算成章数。没改对之前不会保存。`,
+    };
+  }
+  return { ok: true, value };
+}
 
 interface BookConfig {
   title: string;
@@ -89,6 +107,7 @@ function readNotices(value: unknown): LayerNotice[] {
 /** 可被外部直接定位的分区（写作视图一键修用）。 */
 export type BookSettingsSection =
   | "basic"
+  | "pacing-profile"
   | "writing-skills"
   | "narrative-memory"
   | "writing-layers"
@@ -98,6 +117,7 @@ export type BookSettingsSection =
 /** 本面板实际存在的、可被滚动定位的分区。 */
 const KNOWN_SECTIONS: readonly BookSettingsSection[] = [
   "basic",
+  "pacing-profile",
   "writing-layers",
   "writing-skills",
   "narrative-memory",
@@ -192,8 +212,8 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
   const [configError, setConfigError] = useState<string | null>(null);
   // error 态带着失败信息一直留到下次保存动作，不再静默落回 idle。
   const [saveStatus, setSaveStatus] = useState<{ state: "idle" | "saving" | "saved" } | { state: "error"; message: string }>({ state: "idle" });
-  // book.json 里伏笔阈值的原始值，交给阈值字段自行校验与回退。
-  const [foreshadowThresholdsRaw, setForeshadowThresholdsRaw] = useState<unknown>(undefined);
+  // 每章字数的输入框文本：允许中途清空或填错，校验通过才保存。
+  const [chapterWordCountText, setChapterWordCountText] = useState("");
   const [layers, setLayers] = useState<BookWritingLayers>({
     authorIntent: "",
     currentFocus: "",
@@ -226,14 +246,15 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
         if (cancelled) return;
         const book = data && typeof data === "object" && "book" in data && data.book && typeof data.book === "object"
           ? data.book as Record<string, unknown> : data as Record<string, unknown>;
-        setForeshadowThresholdsRaw(book.foreshadowDebtThresholds);
+        const chapterWordCount = typeof book.chapterWordCount === "number" ? book.chapterWordCount : DEFAULT_CHAPTER_WORD_COUNT;
+        setChapterWordCountText(String(chapterWordCount));
         setConfig({
           title: typeof book.title === "string" ? book.title : "",
           genre: typeof book.genre === "string" ? book.genre : "",
           platform: book.platform === "tomato" || book.platform === "feilu" || book.platform === "qidian" || book.platform === "other" ? book.platform : "other",
           language: book.language === "en" ? "en" : "zh",
           targetChapters: typeof book.targetChapters === "number" ? book.targetChapters : null,
-          chapterWordCount: typeof book.chapterWordCount === "number" ? book.chapterWordCount : 2000,
+          chapterWordCount,
           arcTrackingMode: book.arcTrackingMode === "rule" || book.arcTrackingMode === "llm" ? book.arcTrackingMode : "off",
           customSensitiveWords: typeof book.customSensitiveWords === "string" ? book.customSensitiveWords : "",
         });
@@ -279,33 +300,25 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
       });
       setSaveStatus({ state: "saved" });
       setTimeout(() => setSaveStatus({ state: "idle" }), 1500);
+      // 每章字数 / 目标章数决定节奏档案的章数换算：通知已打开的看板、侧栏与本页节奏档案分区重读。
+      if ("chapterWordCount" in partial || "targetChapters" in partial) {
+        dispatchWritingProgress({ reason: "book-settings", bookId });
+      }
     } catch (cause) {
       setSaveStatus({ state: "error", message: cause instanceof Error ? cause.message : "未知错误" });
     }
   }, [bookId]);
   const debouncedSave = useDebounce(saveConfig, 1000);
-  const saveForeshadowThresholds = useCallback(async (value: ForeshadowDebtThresholds | null) => {
-    setSaveStatus({ state: "saving" });
-    try {
-      await fetchJson(`/api/books/${encodeURIComponent(bookId)}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ foreshadowDebtThresholds: value }),
-      });
-      setSaveStatus({ state: "saved" });
-      setTimeout(() => setSaveStatus({ state: "idle" }), 1500);
-      // 已打开的伏笔看板、推进看板、侧栏据此重读阈值，不必刷新页面。
-      dispatchWritingProgress({ reason: "foreshadow-thresholds", bookId });
-      return true;
-    } catch (cause) {
-      setSaveStatus({ state: "error", message: cause instanceof Error ? cause.message : "未知错误" });
-      return false;
-    }
-  }, [bookId]);
   const updateConfig = useCallback((key: keyof BookConfig, value: string | number | boolean | null) => {
     setConfig((current) => current ? { ...current, [key]: value } : current);
     void debouncedSave({ [key]: value });
   }, [debouncedSave]);
+  const chapterWordCountCheck = checkChapterWordCount(chapterWordCountText);
+  const updateChapterWordCount = useCallback((text: string) => {
+    setChapterWordCountText(text);
+    const checked = checkChapterWordCount(text);
+    if (checked.ok) updateConfig("chapterWordCount", checked.value);
+  }, [updateConfig]);
 
   const handleDefaultWorkflowChange = useCallback(async (nextRecipeId: string) => {
     const recipeId = nextRecipeId === "__none__" ? null : nextRecipeId;
@@ -424,10 +437,24 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
           <h2 className="text-sm font-semibold text-foreground">写作参数</h2>
           {config && <div className="space-y-3 rounded-lg border border-border p-4">
             <label className="block space-y-1 text-xs text-muted-foreground">目标总章数<Input type="number" min={1} value={config.targetChapters ?? ""} onChange={(event) => updateConfig("targetChapters", event.target.value ? Number(event.target.value) : null)} /></label>
-            <label className="block space-y-1 text-xs text-muted-foreground">每章字数<Input type="number" min={500} value={config.chapterWordCount} onChange={(event) => updateConfig("chapterWordCount", Number(event.target.value))} /></label>
+            <label className="block space-y-1 text-xs text-muted-foreground">每章字数<Input
+              type="number"
+              min={MIN_CHAPTER_WORD_COUNT}
+              step={500}
+              value={chapterWordCountText}
+              aria-invalid={!chapterWordCountCheck.ok || undefined}
+              aria-describedby={!chapterWordCountCheck.ok ? "chapter-word-count-error" : undefined}
+              data-testid="book-settings-chapter-word-count"
+              onChange={(event) => updateChapterWordCount(event.target.value)}
+            /></label>
+            {!chapterWordCountCheck.ok ? (
+              <p id="chapter-word-count-error" className="flex items-start gap-1 text-xs text-destructive" data-testid="book-settings-chapter-word-count-error">
+                <AlertCircle className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
+                <span>{chapterWordCountCheck.explanation}</span>
+              </p>
+            ) : null}
             <label className="block space-y-1 text-xs text-muted-foreground">角色弧线追踪<Select value={config.arcTrackingMode} onValueChange={(value) => updateConfig("arcTrackingMode", value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{ARC_TRACKING_OPTIONS.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></label>
             <label className="block space-y-1 text-xs text-muted-foreground">敏感词（每行一个）<Textarea value={config.customSensitiveWords} onChange={(event) => updateConfig("customSensitiveWords", event.target.value)} className="min-h-20" /></label>
-            <ForeshadowThresholdField key={bookId} initial={foreshadowThresholdsRaw} onSave={saveForeshadowThresholds} />
             <div className="space-y-1.5 text-xs text-muted-foreground" data-testid="book-settings-default-workflow">
               <div className="flex items-center justify-between gap-2">
                 <span>默认工作流</span>
@@ -460,6 +487,18 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
               {defaultWorkflow?.notice ? <div className="text-warning">{defaultWorkflow.notice}</div> : null}
             </div>
           </div>}
+        </section>
+
+        <section
+          className="space-y-3"
+          data-settings-section="pacing-profile"
+          ref={(node) => { sectionRefs.current["pacing-profile"] = node; }}
+        >
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">节奏档案</h2>
+            <p className="text-xs text-muted-foreground">剧情断档、伏笔留意与逾期、高潮间隔等节奏阈值都从这里取值，只对本书生效。</p>
+          </div>
+          <PacingProfileSection key={bookId} bookId={bookId} />
         </section>
 
         <section

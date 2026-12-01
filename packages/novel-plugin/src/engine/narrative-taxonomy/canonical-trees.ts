@@ -20,6 +20,8 @@ import {
   type TreeRelationInput,
 } from "./story-tree";
 import type { LayoutInputNode } from "./tidy-tree-layout";
+import { pacingChapters } from "../pacing-profile/profile";
+import type { PacingProfile } from "../pacing-profile/types";
 
 export type CanonicalTreeKind =
   | "relations"
@@ -117,8 +119,11 @@ export interface BuildCanonicalTreesInput extends BuildStoryTreeInput {
   /** 已写章节；给了它，章节树才分得清「写了没摘要」和「卷纲里规划了还没写」。 */
   readonly writtenChapters?: readonly WrittenChapterInput[];
   readonly events?: readonly TimelineEventInput[];
+  /** 每卷最多展示章数；缺省按 pacingProfile 的 treeDisplayMaxChapters。 */
   readonly maxChaptersPerVolume?: number;
   readonly maxEventsPerChapter?: number;
+  /** 本书节奏档案；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 /** 由本模块建树的视图；「relations」是网络视图，不在这里建树。 */
@@ -133,7 +138,6 @@ export interface CanonicalTrees {
   readonly causal: CanonicalForest;
 }
 
-const DEFAULT_MAX_CHAPTERS = 40;
 const OVERVIEW_DEPTH = 3;
 const OVERVIEW_MAX_CHILDREN = 8;
 
@@ -466,6 +470,8 @@ export function buildChapterForkTree(input: {
   readonly volumes?: readonly VolumeTreeInput[];
   readonly writtenChapters?: readonly WrittenChapterInput[];
   readonly maxChaptersPerVolume?: number;
+  /** 本书节奏档案；未传 maxChaptersPerVolume 时按它的 treeDisplayMaxChapters（缺省规则默认）。 */
+  readonly pacingProfile?: PacingProfile;
 }): CanonicalForest {
   const summaries = readChapters(input.entries ?? []);
   const chapters = mergeWrittenChapters(summaries, input.writtenChapters);
@@ -481,7 +487,8 @@ export function buildChapterForkTree(input: {
   const volumes = normalizeVolumes(
     (input.volumes && input.volumes.length > 0) ? input.volumes : readVolumesFromEntries(input.entries ?? []),
   );
-  const maxChapters = input.maxChaptersPerVolume ?? DEFAULT_MAX_CHAPTERS;
+  // 故事树每卷最多展示章数：调用方显式值 > 本书节奏档案工程参数 treeDisplayMaxChapters > 规则默认
+  const maxChapters = input.maxChaptersPerVolume ?? pacingChapters(input.pacingProfile, "treeDisplayMaxChapters");
   const chapterByNumber = new Map(chapters.map((chapter) => [chapter.chapterNumber, chapter]));
 
   if (volumes.length === 0 && chapters.length === 0) {
@@ -938,6 +945,7 @@ export function buildCanonicalTrees(input: BuildCanonicalTreesInput): CanonicalT
     ...(input.volumes ? { volumes: input.volumes } : {}),
     ...(input.writtenChapters ? { writtenChapters: input.writtenChapters } : {}),
     ...(input.maxChaptersPerVolume ? { maxChaptersPerVolume: input.maxChaptersPerVolume } : {}),
+    ...(input.pacingProfile ? { pacingProfile: input.pacingProfile } : {}),
   });
   const overview = buildOverviewTree({ worldview, chapters });
   const timeline = buildTimelineTree({

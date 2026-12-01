@@ -193,15 +193,15 @@ describe("StoryProgressBoard 故事推进章节网格", () => {
     expect(error.textContent).toContain("读取失败");
   });
 
-  it("张力分缺失时曲线诚实说明，不画假曲线", async () => {
+  it("张力分缺失时不画假曲线，整条曲线不占位", async () => {
     mockRoutes({
       summaries: [{ id: "s1", category: "chapter-summaries", title: "第 1 章", fields: { chapterNumber: 1 } }],
     });
     render(<StoryProgressBoard bookId="book-1" currentChapter={1} />);
 
-    const strip = await waitFor(() => screen.getByTestId("tension-curve-strip"));
-    expect(strip.textContent).toContain("还没有章节评过张力");
-    expect(screen.getByTestId("tension-curve-strip-empty")).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId("story-progress-board")).toBeTruthy());
+    expect(screen.queryByTestId("tension-curve-strip")).toBeNull();
+    expect(screen.queryByTestId("tension-curve-strip-empty")).toBeNull();
   });
 
   it("有张力分时画出曲线与当前章标记", async () => {
@@ -259,9 +259,8 @@ describe("StoryProgressBoard 故事推进章节网格", () => {
     expect(fetchJson.mock.calls[0][0]).toContain("/api/books/book-single/narrative-structure");
   });
 
-  it("伏笔格子「标记回收」只改状态，PUT body 显式带 resolveConflict:false，不代作者裁决机器冲突", async () => {
-    fetchJson.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (init?.method === "PUT") return { entry: { id: "fs-1" } };
+  it("伏笔账本展示待回收伏笔，网格不再展示伏笔行和回收操作", async () => {
+    fetchJson.mockImplementation(async (url: string) => {
       if (url.includes("/narrative-structure")) {
         return {
           ok: true,
@@ -283,15 +282,9 @@ describe("StoryProgressBoard 故事推进章节网格", () => {
 
     render(<StoryProgressBoard bookId="book-paid" currentChapter={2} />);
 
-    const payoff = await screen.findByLabelText("标记回收 停摆的钟");
-    fireEvent.click(payoff);
-
-    await waitFor(() => {
-      const put = fetchJson.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PUT");
-      expect(put).toBeDefined();
-      expect(String(put![0])).toContain("/jingwei/entries/fs-1");
-      expect(JSON.parse(String((put![1] as RequestInit).body))).toEqual({ status: "paid_off", resolveConflict: false });
-    });
+    await waitFor(() => expect(screen.getByTestId("story-progress-debt-fs-1")).toBeTruthy());
+    expect(screen.queryByTestId("story-progress-lane-foreshadow:fs-1")).toBeNull();
+    expect(screen.queryByLabelText("标记回收 停摆的钟")).toBeNull();
   });
 
   it("未来章列头点击「去写」进写作视图；已写章列头仍跳章节", async () => {

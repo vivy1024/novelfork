@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
+import { commitChapterStateDelta, type ChapterStateDelta } from "@vivy1024/novelfork-core";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { SceneSpec } from "../../handlers/scene-spec-handler.js";
@@ -842,6 +843,75 @@ describe("buildNarrativeContext disclosure isolation (Slice 1A)", () => {
       });
       const allTextCh30 = Object.values(ch30.sections).join("\n");
       expect(allTextCh30).toContain("太初禁术");
+    } finally {
+      storage.close();
+    }
+  });
+});
+
+describe("buildNarrativeContext 七栏写前上下文按 N-1 截断章后状态", () => {
+  function stateDelta(chapterNumber: number, state: string, hookId?: string): ChapterStateDelta {
+    return {
+      chapterNumber,
+      characters: [{ characterId: "韩立", name: "韩立", currentState: state, knowledge: [] }],
+      relationships: [],
+      hooks: hookId ? [{ hookId, action: "upsert", type: "mystery", status: "open", expectedPayoff: "", notes: `${hookId}伏笔` }] : [],
+      timeline: { chapter: chapterNumber, storyTime: `第${chapterNumber}章故事时间`, label: state, durationFromPrev: "" },
+      commitments: [],
+      resources: [],
+      knowledge: [],
+      notes: [],
+    };
+  }
+
+  it("写第 10 章看不到第 10 章旧稿与之后章节的人物状态、伏笔、故事时间", async () => {
+    const storage = await createStorage();
+    try {
+      runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: stateDelta(5, "外门杂役", "早埋伏笔") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: stateDelta(9, "筑基") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: stateDelta(10, "第十章旧稿状态", "旧稿伏笔") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: stateDelta(200, "结丹宗主", "后期伏笔") });
+
+      const result = await buildNarrativeContext({
+        storage,
+        bookId: "book-1",
+        purpose: "write_chapter",
+        chapterNumber: 10,
+        entities: ["韩立"],
+        persistRetrievalLog: false,
+      });
+      const profile = result.writeProfile!;
+      const text = JSON.stringify([profile.locationAndTime, profile.coreCharacters, profile.activeHooks]);
+      expect(profile.locationAndTime.items[0]?.chapter).toBe(9);
+      expect(text).toContain("筑基");
+      expect(text).toContain("早埋伏笔");
+      expect(text).not.toContain("第十章旧稿状态");
+      expect(text).not.toContain("旧稿伏笔");
+      expect(text).not.toContain("结丹宗主");
+      expect(text).not.toContain("后期伏笔");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("写第 1 章没有任何章后状态", async () => {
+    const storage = await createStorage();
+    try {
+      runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: stateDelta(1, "第一章旧稿状态", "第一章旧稿伏笔") });
+      const result = await buildNarrativeContext({
+        storage,
+        bookId: "book-1",
+        purpose: "write_chapter",
+        chapterNumber: 1,
+        entities: ["韩立"],
+        persistRetrievalLog: false,
+      });
+      const profile = result.writeProfile!;
+      expect(profile.coreCharacters.items).toEqual([]);
+      expect(profile.activeHooks.items).toEqual([]);
+      expect(JSON.stringify(profile.locationAndTime)).not.toContain("第一章旧稿");
     } finally {
       storage.close();
     }

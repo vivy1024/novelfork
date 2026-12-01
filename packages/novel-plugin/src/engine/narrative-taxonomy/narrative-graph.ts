@@ -20,7 +20,8 @@
 import { inferHookCausalLinks, parseCausedBy } from "../narrative-memory/causal-resolve.js";
 import { resolveEntity, stripParentheticalSuffix, type EntityDictionary } from "../narrative-memory/entity-dictionary.js";
 import { looksLikeEntity, looksLikeEventPhrase, splitCompositeName } from "./entity-name-heuristics.js";
-import { DEBT_OVERDUE_CHAPTERS } from "./foreshadow-debts.js";
+import type { PacingProfile } from "../pacing-profile/types.js";
+import { foreshadowDebtThresholdsFromProfile } from "./foreshadow-debts.js";
 import { deriveForeshadowStates, type ForeshadowPhase } from "./foreshadow-states.js";
 
 export { looksLikeEntity, looksLikeEventPhrase, splitCompositeName } from "./entity-name-heuristics.js";
@@ -78,6 +79,8 @@ export interface BuildNarrativeGraphInput {
    * 伏笔类目不进实体表（有自己的伏笔网络）。
    */
   readonly dictionary?: EntityDictionary;
+  /** 本书节奏档案（伏笔「悬空」线 = foreshadowOverdueWords 换算章数）；缺省按规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 // ─── 输出 ─────────────────────────────────────────────────────────────────
@@ -374,7 +377,7 @@ export function buildNarrativeGraph(input: BuildNarrativeGraphInput): NarrativeG
   const causal = buildCausalChain(events, touchEntity);
 
   // ④ 伏笔网络：经纬伏笔条目为唯一权威，关联到条目的已应用 hook 事件推动阶段（见 foreshadow-states）
-  const foreshadows = buildForeshadowNetwork(entries, events, currentChapter, input.dictionary);
+  const foreshadows = buildForeshadowNetwork(entries, events, currentChapter, input.dictionary, input.pacingProfile);
 
   // ⑤ 知识边界：事件参与者从该事件起知道这件事
   const knowledge = buildKnowledgeEdges(events, entityByName);
@@ -495,7 +498,9 @@ function buildForeshadowNetwork(
   events: readonly GraphEventInput[],
   currentChapter: number,
   dictionary: EntityDictionary | undefined,
+  pacingProfile?: PacingProfile,
 ): ForeshadowNode[] {
+  const overdueChapters = foreshadowDebtThresholdsFromProfile(pacingProfile).overdueChapters;
   const states = deriveForeshadowStates(
     entries
       .filter((entry) => entry.category === "foreshadowing")
@@ -523,7 +528,7 @@ function buildForeshadowNetwork(
         ...(state.triggerCondition ? { triggerCondition: state.triggerCondition } : {}),
         ...(state.payoffChapter !== undefined ? { payoffChapter: state.payoffChapter } : {}),
         ...(chaptersPending !== undefined ? { chaptersPending } : {}),
-        dangling: state.phase !== "paid_off" && state.phase !== "abandoned" && (chaptersPending ?? 0) >= DEBT_OVERDUE_CHAPTERS,
+        dangling: state.phase !== "paid_off" && state.phase !== "abandoned" && (chaptersPending ?? 0) >= overdueChapters,
       };
     })
     .sort((left, right) => (right.chaptersPending ?? -1) - (left.chaptersPending ?? -1));

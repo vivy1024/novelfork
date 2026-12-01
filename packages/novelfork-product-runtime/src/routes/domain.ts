@@ -25,7 +25,6 @@ import {
 	createManuscriptImportRouter,
 	createDissectLibraryRouter,
 	createChapterTimelineRouter,
-	createPendingReviewRouter,
 	createOverviewRouter,
 	createQualityTrendRouter,
 	createWriteReadinessRouter,
@@ -40,12 +39,15 @@ import {
 	createWorkflowsRouter,
 	createWorkflowRunsRouter,
 	createWorldMapRouter,
+	createPacingProfileRouter,
+	createWritingMethodRouter,
 	createNarrativeStructureRouter,
 	type RouterContext,
 } from "@vivy1024/novelfork-novel-plugin/routes";
 import {
 	createWorkflowRunnerExecutor,
 	MediaJobManager,
+	setSharedMediaJobManager,
 	WorkflowServerDriver,
 } from "@vivy1024/novelfork-novel-plugin/engine";
 import {
@@ -88,6 +90,79 @@ export function resolveDomainBookRoot(bookId: string): string {
 		// Storage may not be initialized in pure unit contexts.
 	}
 	return resolveBookStorageDir(dirname(getControlledBooksRoot()), normalized);
+}
+
+export interface MediaJobRecoveryOptions {
+	/** 判断存储是否已初始化（默认：getStorageDatabase() 不抛错）。 */
+	readonly isStorageReady?: () => boolean;
+	/** 各次重试的等待时间；用完仍未就绪时记录告警并停止。 */
+	readonly delaysMs?: readonly number[];
+	readonly log?: Pick<Console, "info" | "warn" | "error">;
+}
+
+/** 默认约 5 分钟内退避重试：Runtime 启动时先挂路由、后初始化产品库，很快就能就绪。 */
+const DEFAULT_MEDIA_RECOVERY_DELAYS_MS = [0, 200, 500, 1_000, 2_000, 5_000, 10_000, 30_000, 60_000, 60_000, 60_000, 60_000];
+
+/**
+ * 存储就绪后恢复挂起的媒体任务（继续轮询或标为可重试失败）。
+ * 存储未就绪时按 delaysMs 退避重试，不再静默吞掉、永不恢复；恢复失败与放弃都会记日志。
+ * 返回一个 Promise（便于测试等待），以及取消函数。
+ */
+export function scheduleMediaJobRecovery(
+	manager: Pick<MediaJobManager, "recoverPendingJobs">,
+	options: MediaJobRecoveryOptions = {},
+): { readonly done: Promise<"recovered" | "failed" | "gave-up" | "cancelled">; readonly cancel: () => void } {
+	const isStorageReady = options.isStorageReady ?? (() => {
+		try {
+			getStorageDatabase();
+			return true;
+		} catch {
+			return false;
+		}
+	});
+	const delays = options.delaysMs ?? DEFAULT_MEDIA_RECOVERY_DELAYS_MS;
+	const log = options.log ?? console;
+	let cancelled = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let settle!: (value: "recovered" | "failed" | "gave-up" | "cancelled") => void;
+	const done = new Promise<"recovered" | "failed" | "gave-up" | "cancelled">((resolve) => { settle = resolve; });
+
+	const attempt = (index: number) => {
+		if (cancelled) return settle("cancelled");
+		if (!isStorageReady()) {
+			if (index + 1 >= delays.length) {
+				log.warn("[media-jobs] 产品存储一直未就绪，放弃恢复上次中断的媒体任务；下次启动会再次尝试。");
+				return settle("gave-up");
+			}
+			timer = setTimeout(() => attempt(index + 1), delays[index + 1]);
+			// 不让等待中的重试阻止进程退出（Node / Bun 均支持 unref）。
+			(timer as { unref?: () => void }).unref?.();
+			return;
+		}
+		manager.recoverPendingJobs().then(
+			(result) => {
+				if (result.resumed > 0 || result.markedFailed > 0) {
+					log.info(`[media-jobs] 已恢复上次中断的媒体任务：继续轮询 ${result.resumed} 个，标为可重试失败 ${result.markedFailed} 个。`);
+				}
+				settle("recovered");
+			},
+			(error: unknown) => {
+				log.error("[media-jobs] 恢复上次中断的媒体任务失败", error);
+				settle("failed");
+			},
+		);
+	};
+
+	timer = setTimeout(() => attempt(0), delays[0] ?? 0);
+	(timer as { unref?: () => void }).unref?.();
+	return {
+		done,
+		cancel: () => {
+			cancelled = true;
+			if (timer) clearTimeout(timer);
+			settle("cancelled");
+		},
+	};
 }
 
 type ProductTextGenerationResolver = NonNullable<RouterContext["resolveTextGeneration"]>;
@@ -310,6 +385,9 @@ novelDomainRoutes.route(
 export const mediaJobManager = new MediaJobManager({
 	resolveBookRoot: resolveDomainBookRoot,
 });
+// 登记为进程级共享实例：领域工具 media_manage 经 getSharedMediaJobManager() 复用它，
+// 工具发起的任务与路由 / 工作流共用取消、重启恢复与 settled 回流，不会被短生命周期管理器中断。
+setSharedMediaJobManager(mediaJobManager);
 // 创作工作流运行：产品持有的工序状态机。叙述者归属经可信绑定校验，不接受任意 narratorId。
 // 注入服务端驱动器与多模态 runnerExecutor：start / approve / reject / retry / skip / resume 后自动推进 auto-gate 与执行器节点。
 const workflowServerDriver = new WorkflowServerDriver({
@@ -319,6 +397,8 @@ const workflowServerDriver = new WorkflowServerDriver({
 		storage: () => getStorageDatabase(),
 		mediaJobManager,
 	}),
+	// 驱动循环遇到已绑定异步任务的工序时据此回收成品（暂停恢复、提交冲突、进程重启后），不重复计费。
+	mediaJobLookup: (jobId) => mediaJobManager.getSettledEvent(jobId),
 });
 mediaJobManager.onSettled(async (event) => {
 	await workflowServerDriver.onMediaJobSettled(event).catch(() => {});
@@ -354,6 +434,24 @@ novelDomainRoutes.route(
 		}),
 	),
 );
+// 节奏档案：读取解析值（来源层级 + 出处）与作者覆写（写回 book.json，加锁）。
+novelDomainRoutes.route(
+	"",
+	asRuntimeRouter(
+		createPacingProfileRouter(productRouterContext, {
+			resolveBookRoot: resolveDomainBookRoot,
+		}),
+	),
+);
+// 写作法：可选方法列表、本书当前方法与阶段（层问题 / 节奏锚点章号 / 本章三问）、切换写作法（写回 book.json，加锁）。
+novelDomainRoutes.route(
+	"",
+	asRuntimeRouter(
+		createWritingMethodRouter(productRouterContext, {
+			resolveBookRoot: resolveDomainBookRoot,
+		}),
+	),
+);
 // 全书叙事结构聚合读模型：一次请求返回卷、章、场景、剧情线、挂载、伏笔与实体快照。
 novelDomainRoutes.route(
 	"",
@@ -362,16 +460,6 @@ novelDomainRoutes.route(
 			// 伏笔阈值由作者按书设置，存于 book.json。
 			loadBookConfig: (bookId) => productRouterContext.state.loadBookConfig(bookId),
 			// 正式章节存在书籍目录的 chapters/index.json，快照的章节列表与当前章以它为准。
-			resolveBookRoot: resolveDomainBookRoot,
-		}),
-	),
-);
-// 「待确认」聚合（只读）：声线/文风规则/伏笔草稿/待审事件/事实与金库未采纳改稿段一次聚齐。
-// 各审批动作仍走原有入口，本路由只回答「去哪确认」。
-novelDomainRoutes.route(
-	"",
-	asRuntimeRouter(
-		createPendingReviewRouter({
 			resolveBookRoot: resolveDomainBookRoot,
 		}),
 	),
@@ -425,15 +513,8 @@ novelDomainRoutes.route("", asRuntimeRouter(createMarketRouter()));
 novelDomainRoutes.route("", asRuntimeRouter(createEmbeddingSettingsRouter()));
 
 // 统一多模态媒体 Provider 与书级媒体资产/异步任务（Slice 2A）
-// 延迟恢复上次进程中断的挂起任务（测试环境存储可能尚未初始化，静默吞掉启动期异常）
-queueMicrotask(() => {
-	try {
-		getStorageDatabase();
-		void mediaJobManager.recoverPendingJobs().catch(() => {});
-	} catch {
-		// ignore until storage is initialized
-	}
-});
+// 恢复上次进程中断的挂起任务：模块加载时存储可能尚未初始化，按退避重试直到存储可用。
+scheduleMediaJobRecovery(mediaJobManager);
 novelDomainRoutes.route("", asRuntimeRouter(createMediaProvidersRouter()));
 novelDomainRoutes.route("", asRuntimeRouter(createMediaAssetsRouter(productRouterContext, {
 	resolveBookRoot: resolveDomainBookRoot,

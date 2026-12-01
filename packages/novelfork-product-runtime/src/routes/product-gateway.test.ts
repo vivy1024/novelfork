@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { AppError } from "@vivy1024/narrafork-runtime-bridge";
 import { novelForkProductIntegration } from "../index";
 import { initializeNovelRuntimeStorage } from "../adapters/storage";
+import { foreshadowDebtThresholdsForBook } from "../../../novel-plugin/src/engine/narrative-taxonomy/foreshadow-debts";
 
 const owner = { sub: `gateway-owner-${crypto.randomUUID()}`, role: "user" as const };
 const outsider = { sub: `gateway-outsider-${crypto.randomUUID()}`, role: "user" as const };
@@ -309,6 +310,10 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		});
 		const readBook = async () => JSON.parse(await readFile(join(externalBookRoot, "book.json"), "utf8")) as Record<string, unknown>;
 
+		// 每章字数下限与 core BookConfigSchema 一致（1000）：999 拒收，book.json 不变。
+		expect((await put({ chapterWordCount: 999 })).status).toBe(400);
+		expect(await readBook()).toMatchObject({ chapterWordCount: 3200 });
+
 		// 临近提醒不小于超期、非整数都被拒绝，book.json 不变。
 		for (const invalid of [
 			{ watchChapters: 12, overdueChapters: 12 },
@@ -334,7 +339,8 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		expect(reset).not.toHaveProperty("foreshadowDebtThresholds");
 		expect(reset).toMatchObject({ chapterWordCount: 3200 });
 		const resetSnapshot = await app.request(`/api/books/${bookId}/narrative-structure`);
-		expect(await resetSnapshot.json()).toMatchObject({ foreshadowThresholds: { watchChapters: 5, overdueChapters: 12 } });
+		// 恢复默认后回到节奏档案的规则默认（伏笔留意 1 万字、逾期 3 万字，按本书每章字数换算）。
+		expect(await resetSnapshot.json()).toMatchObject({ foreshadowThresholds: foreshadowDebtThresholdsForBook({ chapterWordCount: 3200 }) });
 	});
 
 	test("workflow runs: narrator ownership is verified, revisions are enforced, outsiders see nothing", async () => {

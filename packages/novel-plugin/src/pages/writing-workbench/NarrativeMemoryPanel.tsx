@@ -46,6 +46,8 @@ import {
   type NarrativeLineApproval,
 } from "./narrative-line-proposals";
 import { useWriteInjection, type WriteInjectionReport } from "./use-write-injection";
+import { usePacingProfile } from "./usePacingProfile";
+import { foreshadowDebtThresholdsFromProfile } from "../../engine/narrative-taxonomy/foreshadow-debts";
 
 type ResourceTreeAction = {
   type: "open-side";
@@ -1024,9 +1026,11 @@ function RelationshipMatrix({ facts }: { facts: EntityFact[] }) {
 
 /**
  * 伏笔板：category=hook 的当前 open fact，按 object 分组。
- * 用 sourceChapter 判断「距今多久没推进」，超期（>20 章）自动标黄。
+ * 用 sourceChapter 判断「距今多久没推进」，达到本书节奏档案「伏笔逾期线」换算的章数自动标黄。
  */
-function HookBoard({ facts, currentChapter, onOpenChapter }: { facts: EntityFact[]; currentChapter?: number; onOpenChapter?: (chapterNumber: number) => void }) {
+function HookBoard({ bookId, facts, currentChapter, onOpenChapter }: { bookId: string; facts: EntityFact[]; currentChapter?: number; onOpenChapter?: (chapterNumber: number) => void }) {
+  const { profile: pacingProfile } = usePacingProfile(bookId);
+  const overdueChapters = foreshadowDebtThresholdsFromProfile(pacingProfile).overdueChapters;
   const hooks = useMemo(() => {
     const list = facts.filter((fact) => fact.category === "hook");
     return list.sort((a, b) => (a.sourceChapter ?? a.validFromChapter ?? 0) - (b.sourceChapter ?? b.validFromChapter ?? 0));
@@ -1040,7 +1044,7 @@ function HookBoard({ facts, currentChapter, onOpenChapter }: { facts: EntityFact
     <div className="space-y-1.5" data-testid="narrative-memory-hook-board">
       {hooks.map((hook) => {
         const planted = hook.sourceChapter ?? hook.validFromChapter;
-        const stale = currentChapter !== undefined && planted !== undefined && currentChapter - planted > 20;
+        const stale = currentChapter !== undefined && planted !== undefined && currentChapter - planted >= overdueChapters;
         return (
           <div key={hook.id} className={`flex items-center gap-2 p-2 ${stale ? "rounded-[var(--nf-sub-radius,var(--nf-control-radius))] border border-warning/60 bg-warning/10" : "nf-surface-sub"}`}>
             <div className="min-w-0 flex-1">
@@ -3036,7 +3040,7 @@ export function NarrativeMemoryPanelShell({
               <h3 className="text-xs font-semibold tabular-nums">伏笔事实 ({allEntityFacts.filter((f) => f.category === "hook").length})</h3>
               <span className="text-2xs text-muted-foreground">伏笔的埋设与推进</span>
             </div>
-            <HookBoard facts={allEntityFacts} currentChapter={currentChapter} onOpenChapter={onOpenChapter} />
+            <HookBoard bookId={bookId} facts={allEntityFacts} currentChapter={currentChapter} onOpenChapter={onOpenChapter} />
           </section>
 
           <section className="nf-surface-card p-3 space-y-2" data-testid="narrative-memory-history-full">
@@ -3174,6 +3178,7 @@ const OUTCOME_LABELS: Record<string, string> = {
   "pending-review": "进入待确认",
   rejected: "已驳回",
   "intercepted-by-convergence": "沙漏拦截",
+  "suggested-to-author": "伏笔建议",
 };
 
 export function EvidenceChainLookup({ bookId }: { bookId: string }) {

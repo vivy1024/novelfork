@@ -10,6 +10,7 @@ import { createBookRepository } from "../../jingwei/repositories/book-repo.js";
 import { createStoryJingweiEntryRepository } from "../../jingwei/repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "../../jingwei/repositories/section-repo.js";
 import { createHooksChannel } from "./hooks-channel.js";
+import { resolvePacingProfile } from "../../pacing-profile/profile.js";
 import type { SceneSpec } from "../../../handlers/scene-spec-handler.js";
 
 const tempDirs: string[] = [];
@@ -161,6 +162,29 @@ describe("hooks channel", () => {
 
       const revise = await createHooksChannel().run({ storage, bookId: "book-1", currentChapter: 4, entities: ["韩立"] });
       expect(revise.cards.some((card) => card.tags.includes("dormant-hook"))).toBe(false);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("到期卡的提前量按本书节奏档案 foreshadowDueWindowWords 换算", async () => {
+    const storage = await createStorage();
+    try {
+      const sections = createStoryJingweiSectionRepository(storage);
+      const entries = createStoryJingweiEntryRepository(storage);
+      await sections.create({ id: "sec-hooks", bookId: "book-1", key: "foreshadowing", name: "伏笔", description: "", icon: null, order: 1, enabled: true, showInSidebar: true, participatesInAi: true, defaultVisibility: "tracked", fieldsJson: [], builtinKind: "foreshadowing", sourceTemplate: null, createdAt: now, updatedAt: now });
+      await entries.create({ id: "hook-sword", bookId: "book-1", sectionId: "sec-hooks", title: "断剑来历", contentMd: "第10章埋下的断剑。", summaryMd: null, tags: [], aliases: [], customFields: {}, relatedChapterNumbers: [], relatedEntryIds: [], visibilityRule: { type: "tracked" }, participatesInAi: true, tokenBudget: null, priorityTier: "relevant", importance: 80, summaryL0: null, createdAt: now, updatedAt: now, category: "foreshadowing", fields: { status: "已埋设", plantedChapter: 10, targetRange: "24-30" } });
+
+      // 默认提前量 2 章：起点差 4 章，不算到期
+      const base = await createHooksChannel().run({ storage, bookId: "book-1", currentChapter: 20, entities: ["韩立"] });
+      expect(base.cards.some((card) => card.tags.includes("due-hook"))).toBe(false);
+
+      // 作者把提前量调到 1.5 万字（5 章）：同一条伏笔进入「即将到期」
+      const widened = resolvePacingProfile({ bookId: "book-1", bookConfig: { pacingOverrides: { foreshadowDueWindowWords: 15_000 } } });
+      const result = await createHooksChannel().run({ storage, bookId: "book-1", currentChapter: 20, entities: ["韩立"], pacingProfile: widened });
+      const due = result.cards.find((card) => card.tags.includes("due-hook"));
+      expect(due?.sourceId).toBe("hook-sword");
+      expect(due?.content).toContain("即将到期");
     } finally {
       storage.close();
     }

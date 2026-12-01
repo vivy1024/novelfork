@@ -6,7 +6,8 @@ import { createStorageDatabase, runStorageMigrations, type StorageDatabase } fro
 import { afterEach, describe, expect, it } from "vitest";
 
 import { startWorkflowRun, approveWorkflowStep, submitWorkflowStepOutput } from "./run-service";
-import { getWorkflowRun } from "./run-store";
+import { getWorkflowRun, listWorkflowStepClaims } from "./run-store";
+import type { MediaJobSettledEvent } from "../media-jobs/index.js";
 import {
   buildGateScope,
   evaluateGateCondition,
@@ -395,6 +396,196 @@ describe("WorkflowServerDriver：执行器节点驱动", () => {
     // 成功之后不再重复派发。
     await driver.onStepStateChanged(run.id);
     expect(calls).toBe(2);
+  });
+});
+
+/** 起点 → 异步媒体执行器 → 终点。 */
+function asyncMediaRecipe(): WorkflowGraphRecipe {
+  const [recipe] = validateWorkflowRecipes([{
+    schemaVersion: WORKFLOW_GRAPH_SCHEMA_VERSION,
+    id: "async-media",
+    name: "异步媒体",
+    commandId: "/novel:async-media",
+    description: "",
+    status: "published",
+    revision: 1,
+    nodes: [
+      { id: "start", type: "start", label: "开始" },
+      {
+        id: "img", type: "runner", label: "生图", runnerKind: "multimodal", enabled: true,
+        outputPorts: [{ id: "out", mediaType: "image" }],
+      },
+      { id: "end", type: "end", label: "完成" },
+    ],
+    edges: [
+      { id: "e1", source: "start", target: "img", kind: "next" },
+      { id: "e2", source: "img", target: "end", kind: "next" },
+    ],
+    resultStrategy: "formal-chapter",
+    maxRetries: 1,
+  }]);
+  return recipe!;
+}
+
+function settledEvent(jobId: string, runId: string, status: "succeeded" | "failed" | "cancelled"): MediaJobSettledEvent {
+  const now = Date.now();
+  return {
+    job: {
+      id: jobId, bookId: "book-1", assetId: "ma_test_00000001", providerId: "p", protocol: "openai-image",
+      capability: "text-to-image", status, progressPct: status === "succeeded" ? 100 : 30, fingerprint: "fp",
+      request: { kind: "image", title: "图", prompt: "p" }, sourceKind: "workflow-runner", sourceRunId: runId,
+      sourceStepId: "img", attempt: 1, createdAt: now, updatedAt: now,
+      ...(status === "failed" ? { error: { code: "X", message: "上游失败", retryable: true, explanation: { whatHappened: "上游失败", whyItMatters: "无成品", suggestedAction: "重试" } } } : {}),
+    },
+    asset: status === "succeeded"
+      ? {
+          assetId: "ma_test_00000001", bookId: "book-1", kind: "image", title: "图", status: "ready", revision: 1, prompt: "p",
+          providerId: "p", protocol: "openai-image", model: "m", fingerprint: "fp", jobId, fileName: "ma_test_00000001.png",
+          mimeType: "image/png", byteSize: 16, createdAt: now, updatedAt: now,
+        }
+      : null,
+  };
+}
+
+describe("WorkflowServerDriver：异步媒体结果回流", () => {
+  async function startAsyncRun() {
+    const { storage, bookRoot } = await setup();
+    const { saveWorkflowRecipeToLedger } = await import("./workflow-ledger.js");
+    await saveWorkflowRecipeToLedger(bookRoot, asyncMediaRecipe(), { expectedRevision: 0 });
+    let dispatchCount = 0;
+    const jobs = new Map<string, MediaJobSettledEvent>();
+    const executor: WorkflowRunnerExecutor = async () => {
+      dispatchCount += 1;
+      return { mode: "async-dispatched", jobId: `mj_job_${dispatchCount}` };
+    };
+    const driver = new WorkflowServerDriver({
+      storage: () => storage,
+      resolveBookRoot: () => bookRoot,
+      runnerExecutor: executor,
+      mediaJobLookup: (jobId) => jobs.get(jobId) ?? null,
+    });
+    const started = await driver.startAndDrive({ bookId: "book-1", recipeId: "async-media", chapterNumber: 1, narratorId: "narrator-1" });
+    const runId = started.report!.runId;
+    expect(started.report!.actions.map((a) => a.type)).toContain("runner_async_dispatched");
+    return { storage, driver, runId, jobs, dispatches: () => dispatchCount };
+  }
+
+  it("暂停期间完成的成品保留，恢复后直接使用，不重新派发付费任务", async () => {
+    const { storage, driver, runId, jobs, dispatches } = await startAsyncRun();
+    const { pauseWorkflowRun, resumeWorkflowRun } = await import("./run-service.js");
+    let run = getWorkflowRun(storage, runId)!;
+    ok(pauseWorkflowRun({ storage, runId, expectedRevision: run.state.revision }));
+
+    const event = settledEvent("mj_job_1", runId, "succeeded");
+    jobs.set("mj_job_1", event);
+    expect(await driver.onMediaJobSettled(event)).toBeNull();
+    // 认领仍在（jobId 是持久凭据），工序仍 running
+    expect(listWorkflowStepClaims(storage, runId).map((c) => c.jobId)).toEqual(["mj_job_1"]);
+
+    run = getWorkflowRun(storage, runId)!;
+    ok(resumeWorkflowRun({ storage, runId, expectedRevision: run.state.revision }));
+    const report = await driver.driveRun(runId);
+
+    expect(dispatches()).toBe(1);
+    expect(report.actions.map((a) => a.type)).toContain("runner_executed");
+    run = getWorkflowRun(storage, runId)!;
+    expect(run.state.status).toBe("done");
+    expect(listWorkflowStepClaims(storage, runId)).toEqual([]);
+  });
+
+  it("新驱动器实例（模拟重启 / 回流丢失）经 mediaJobLookup 回收已完成成品，不重复计费", async () => {
+    const { storage, runId, jobs, dispatches } = await startAsyncRun();
+    jobs.set("mj_job_1", settledEvent("mj_job_1", runId, "succeeded"));
+    let redispatched = 0;
+    const freshDriver = new WorkflowServerDriver({
+      storage: () => storage,
+      resolveBookRoot: () => "unused",
+      runnerExecutor: async () => { redispatched += 1; return { mode: "async-dispatched", jobId: "mj_should_not_happen" }; },
+      mediaJobLookup: (jobId) => jobs.get(jobId) ?? null,
+    });
+    const report = await freshDriver.driveRun(runId);
+    expect(redispatched).toBe(0);
+    expect(dispatches()).toBe(1);
+    expect(report.actions.map((a) => a.type)).toContain("runner_executed");
+    expect(getWorkflowRun(storage, runId)!.state.status).toBe("done");
+  });
+
+  it("提交遇到 revision 冲突时基于最新 revision 重试，成品不丢", async () => {
+    const { storage, runId, jobs, dispatches } = await startAsyncRun();
+    const event = settledEvent("mj_job_1", runId, "succeeded");
+    const { pauseWorkflowRun, resumeWorkflowRun } = await import("./run-service.js");
+    let bumped = false;
+    // lookup 在驱动器读过 run 之后才被调用：这里推进 revision，让第一次提交必然冲突。
+    const driver = new WorkflowServerDriver({
+      storage: () => storage,
+      resolveBookRoot: () => "unused",
+      runnerExecutor: async () => ({ mode: "async-dispatched", jobId: "mj_should_not_happen" }),
+      mediaJobLookup: (jobId) => {
+        if (!bumped) {
+          bumped = true;
+          let run = getWorkflowRun(storage, runId)!;
+          ok(pauseWorkflowRun({ storage, runId, expectedRevision: run.state.revision }));
+          run = getWorkflowRun(storage, runId)!;
+          ok(resumeWorkflowRun({ storage, runId, expectedRevision: run.state.revision }));
+        }
+        return jobId === "mj_job_1" ? event : jobs.get(jobId) ?? null;
+      },
+    });
+    const report = await driver.driveRun(runId);
+    expect(bumped).toBe(true);
+    expect(report.actions.map((a) => a.type)).toContain("runner_executed");
+    expect(getWorkflowRun(storage, runId)!.state.status).toBe("done");
+    expect(dispatches()).toBe(1);
+  });
+
+  it("连重试后仍冲突时保留认领与结果，下一次驱动直接用成品", async () => {
+    const { storage, runId, dispatches } = await startAsyncRun();
+    const event = settledEvent("mj_job_1", runId, "succeeded");
+    const { pauseWorkflowRun } = await import("./run-service.js");
+    let lookups = 0;
+    const driver = new WorkflowServerDriver({
+      storage: () => storage,
+      resolveBookRoot: () => "unused",
+      runnerExecutor: async () => ({ mode: "async-dispatched", jobId: "mj_should_not_happen" }),
+      mediaJobLookup: () => {
+        lookups += 1;
+        // 第一次回收时运行被暂停：提交被拒（run-paused），结果必须保留
+        if (lookups === 1) {
+          const run = getWorkflowRun(storage, runId)!;
+          ok(pauseWorkflowRun({ storage, runId, expectedRevision: run.state.revision }));
+        }
+        return event;
+      },
+    });
+    const first = await driver.driveRun(runId);
+    expect(first.outcome).toBe("aborted-conflict");
+    expect(listWorkflowStepClaims(storage, runId).map((c) => c.jobId)).toEqual(["mj_job_1"]);
+
+    const { resumeWorkflowRun } = await import("./run-service.js");
+    const run = getWorkflowRun(storage, runId)!;
+    ok(resumeWorkflowRun({ storage, runId, expectedRevision: run.state.revision }));
+    await driver.driveRun(runId);
+    expect(getWorkflowRun(storage, runId)!.state.status).toBe("done");
+    expect(dispatches()).toBe(1);
+  });
+
+  it("异步任务失败时上报阻塞并释放认领；已取消时只释放认领不自动重派", async () => {
+    const { storage, driver, runId, jobs, dispatches } = await startAsyncRun();
+    const failed = settledEvent("mj_job_1", runId, "failed");
+    jobs.set("mj_job_1", failed);
+    await driver.onMediaJobSettled(failed);
+    const run = getWorkflowRun(storage, runId)!;
+    expect(run.state.status).toBe("blocked");
+    expect(listWorkflowStepClaims(storage, runId)).toEqual([]);
+    expect(dispatches()).toBe(1);
+
+    const second = await startAsyncRun();
+    const cancelled = settledEvent("mj_job_1", second.runId, "cancelled");
+    second.jobs.set("mj_job_1", cancelled);
+    await second.driver.onMediaJobSettled(cancelled);
+    expect(listWorkflowStepClaims(second.storage, second.runId)).toEqual([]);
+    expect(getWorkflowRun(second.storage, second.runId)!.state.steps.find((s) => s.stepId === "img")?.status).toBe("running");
+    expect(second.dispatches()).toBe(1);
   });
 });
 

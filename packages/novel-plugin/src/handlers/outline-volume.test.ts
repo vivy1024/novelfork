@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { createStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { resolvePacingProfile } from "../engine/pacing-profile/profile.js";
+import { MCKEE_THREE_ACT_METHOD } from "../engine/writing-methods/index.js";
 import {
   buildRuleVolumeSuggestion,
   findVolumeRangeIssue,
@@ -488,6 +490,41 @@ describe("终局储备与卷纲一起持久化", () => {
     const md = renderVolumeMarkdown(saved.outline!);
     expect(md).toContain("主控思想（价值+原因）");
     expect(md).toContain("四段支点");
-    expect(md).toContain("看似落败(75%)");
+    // 导出物不写比例：比例随写作法与作者覆写变化
+    expect(md).toContain("看似落败：第30章");
+    expect(md).not.toMatch(/\d+%/u);
+  });
+
+  it("卷内四段分界按本书节奏档案：麦基把第四段推迟到约 83%", async () => {
+    const root = await createBook({ chapters: [1] });
+    await handleOutlineVolume({
+      bookId: "book-1",
+      bookRoot: root,
+      action: "set",
+      storage: activeStorage,
+      volumes: [{
+        id: "v1",
+        title: "暗账风云",
+        chapterRange: { from: 1, to: 40 },
+        goal: "夺回财权",
+        stageCheckpoints: { darkNight: "假盟友倒戈", climaxShowdown: "长老会对质" },
+        status: "active",
+      }],
+    });
+    const ctx = loadCurrentVolumeContext(activeStorage!, "book-1", 32);
+    const byDefault = renderCurrentVolumeFocus(ctx, 32);
+    expect(byDefault).toContain("第四段·解决");
+    expect(byDefault).toContain("本段支点（终局对决）：长老会对质");
+    expect(byDefault).toContain("第四段自 75% 起（规则默认）");
+
+    const mckee = resolvePacingProfile({
+      bookId: "book-1",
+      bookConfig: { writingMethodId: MCKEE_THREE_ACT_METHOD.id },
+      method: { methodId: MCKEE_THREE_ACT_METHOD.id, values: MCKEE_THREE_ACT_METHOD.pacingOverrides! },
+    });
+    const byMckee = renderCurrentVolumeFocus(ctx, 32, mckee);
+    expect(byMckee).toContain("第三段·进攻");
+    expect(byMckee).toContain("本段支点（看似落败）：假盟友倒戈");
+    expect(byMckee).toContain("第四段自 83% 起（写作法锚点：罗伯特·麦基《故事》");
   });
 });

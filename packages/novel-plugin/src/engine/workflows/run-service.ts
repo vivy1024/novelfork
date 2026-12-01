@@ -48,6 +48,8 @@ import { readWorkflowRecipes } from "./workflow-store.js";
 import { getWorkflowRecipeView, sealWorkflowRecipeVersion } from "./workflow-ledger.js";
 import { sealSubagentVersion } from "../agents/subagent-ledger.js";
 import { forwardDescendants, stepNodes } from "./workflow-graph.js";
+import { DEFAULT_PACING_PROFILE, pacingChapters } from "../pacing-profile/profile.js";
+import { DEFAULT_CHAPTER_WORD_COUNT } from "../pacing-profile/convert.js";
 
 const MAX_PROSE_CHARS = 200_000;
 const MAX_SUMMARY_CHARS = 20_000;
@@ -55,8 +57,8 @@ const MAX_SUMMARY_CHARS = 20_000;
 const MAX_MEDIA_CONTENT_CHARS = 200_000;
 /** 多模态候选的镜头条数上限。 */
 const MAX_MEDIA_FRAMES = 500;
-/** 大纲候选单次最多推演的章数。 */
-const MAX_OUTLINE_CHAPTERS = 30;
+/** 大纲候选单次最多推演的章数的规则默认（节奏档案 outlineBatchMaxChapters）；作者覆写由调用方经 outlineMaxChapters 传入。 */
+const MAX_OUTLINE_CHAPTERS = pacingChapters(DEFAULT_PACING_PROFILE, "outlineBatchMaxChapters");
 
 export type WorkflowServiceResult<T> = WorkflowStoreResult<T>;
 
@@ -210,6 +212,8 @@ export function validateWorkflowCandidate(
     readonly wordTarget?: number;
     /** 本书字数硬范围规则；给了就按与 chapter.commit 相同的口径校验正文。 */
     readonly lengthRule?: ChapterLengthRule;
+    /** 大纲候选单次最多推演的章数；缺省取节奏档案规则默认。 */
+    readonly outlineMaxChapters?: number;
   },
 ): { ok: true; value: CandidateValidation; code?: undefined } | { ok: false; explanation: WorkflowExplanation; code?: string } {
   const body = record(payload);
@@ -218,7 +222,7 @@ export function validateWorkflowCandidate(
   }
   switch (kind) {
     case "scene-spec": {
-      const spec = parseSceneSpecValue(body.sceneSpec, context.chapterNumber, context.wordTarget ?? 3000);
+      const spec = parseSceneSpecValue(body.sceneSpec, context.chapterNumber, context.wordTarget ?? DEFAULT_CHAPTER_WORD_COUNT);
       if (!spec) {
         return { ok: false, explanation: {
           what: "镜头蓝图结构不合格",
@@ -336,11 +340,12 @@ export function validateWorkflowCandidate(
           action: "提交 { summary: \"调整思路\", chapters: [{ chapter: 章号, goal, conflict, hooks }], risks: [...] }，每章都带章号",
         } };
       }
-      if (numbered.length > MAX_OUTLINE_CHAPTERS) {
+      const outlineMax = context.outlineMaxChapters ?? MAX_OUTLINE_CHAPTERS;
+      if (numbered.length > outlineMax) {
         return { ok: false, explanation: {
           what: `大纲候选一次推演了 ${numbered.length} 章`,
-          why: `单次上限 ${MAX_OUTLINE_CHAPTERS} 章，推得太远多半要重推`,
-          action: `只推演接下来最多 ${MAX_OUTLINE_CHAPTERS} 章后重交`,
+          why: `单次上限 ${outlineMax} 章，推得太远多半要重推`,
+          action: `只推演接下来最多 ${outlineMax} 章后重交`,
         } };
       }
       const sorted = [...numbered].sort((a, b) => (a.chapter as number) - (b.chapter as number));
@@ -467,6 +472,8 @@ export interface SubmitStepOutputInput {
   readonly wordTarget?: number;
   /** 本书字数硬范围规则（book.json）；正文候选按它校验，口径与 chapter.commit 一致。 */
   readonly lengthRule?: ChapterLengthRule;
+  /** 大纲候选单次上限（本书节奏档案 outlineBatchMaxChapters）；缺省取规则默认。 */
+  readonly outlineMaxChapters?: number;
   /** 提交成功时写入新候选的 id（返回给提交者，供领导者按 id 引用，不再转贴正文）。 */
   readonly capture?: { candidateId?: string };
   /** 委派子代理提交时：只允许提交这些工序（由调用方按模板与工序的对应关系算出）。 */
@@ -583,6 +590,7 @@ export function submitWorkflowStepOutput(input: SubmitStepOutputInput): Workflow
     chapterNumber: run.chapterNumber,
     ...(input.wordTarget ? { wordTarget: input.wordTarget } : {}),
     ...(input.lengthRule ? { lengthRule: input.lengthRule } : {}),
+    ...(input.outlineMaxChapters ? { outlineMaxChapters: input.outlineMaxChapters } : {}),
   });
   if (!checked.ok) return invalid(checked.code ?? "candidate-invalid", checked.explanation);
 

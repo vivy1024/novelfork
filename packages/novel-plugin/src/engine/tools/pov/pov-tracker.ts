@@ -1,3 +1,5 @@
+import { pacingChapters } from "../../pacing-profile/profile.js";
+import type { PacingProfile } from "../../pacing-profile/types.js";
 import type { PovCharacter, PovDashboard, PovWarning } from "./pov-types.js";
 
 export interface BuildPovDashboardInput {
@@ -6,6 +8,8 @@ export interface BuildPovDashboardInput {
   readonly currentChapter: number;
   readonly gapWarningThreshold?: number;
   readonly nextChapterIntent?: string;
+  /** 本书节奏档案：未给 gapWarningThreshold 时按 povAbsenceWords 换算章数；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 interface ChapterPovEntry {
@@ -21,7 +25,8 @@ export function buildPovDashboard(input: BuildPovDashboardInput): PovDashboard {
 
   const entries = extractChapterPovEntries(input.chapterSummaries);
   const characters = povNames.map((name) => buildPovCharacter(name, entries, input.currentChapter));
-  const warnings = buildWarnings(characters, input.gapWarningThreshold ?? 10);
+  // POV 缺席告警线：调用方显式值 > 本书节奏档案 povAbsenceWords 换算 > 规则默认
+  const warnings = buildWarnings(characters, input.gapWarningThreshold ?? pacingChapters(input.pacingProfile, "povAbsenceWords"));
   const suggestion = buildSuggestion(characters, input.nextChapterIntent);
 
   return {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import { ChapterContextRail, selectAppearingCharacters, selectDueForeshadowings } from "./ChapterContextRail";
+import { resolvePacingProfile } from "../../engine/pacing-profile/profile";
 
 const refetch = vi.fn(async () => undefined);
 
@@ -96,7 +97,7 @@ describe("ChapterContextRail", () => {
     )).toEqual([]);
   });
 
-  it("独立计算三章以上未推进且排除已结清状态", () => {
+  it("按节奏档案默认留意线（每章 3000 字约 4 章）计算未推进，并排除已结清状态", () => {
     const due = selectDueForeshadowings([
       { id: "a", title: "旧谜", fields: { status: "已埋设", plantedChapter: 1 } },
       { id: "b", title: "已回收", fields: { status: "已回收", plantedChapter: 1 } },
@@ -105,5 +106,28 @@ describe("ChapterContextRail", () => {
     expect(due).toEqual([
       { id: "a", name: "旧谜", plantedChapter: 1, suspenseChapters: 4 },
     ]);
+  });
+
+  it("约定了回收章的伏笔按自己的窗口判定并排在前面，其余按本书节奏档案的留意线", () => {
+    // 每章 2000 字：留意线 1 万字 = 5 章，到期提前量 6000 字 = 3 章。
+    const pacingProfile = resolvePacingProfile({ bookId: "book-1", bookConfig: { chapterWordCount: 2000 } });
+    const due = selectDueForeshadowings([
+      { id: "a", title: "悬了 4 章", fields: { status: "已埋设", plantedChapter: 6 } },
+      { id: "b", title: "悬了 5 章", fields: { status: "已埋设", plantedChapter: 5 } },
+      { id: "c", title: "约定第 12–14 章回收", fields: { status: "已埋设", plantedChapter: 9, targetRange: "12-14" } },
+      { id: "d", title: "约定第 20 章回收", fields: { status: "已埋设", plantedChapter: 1, targetChapter: 20 } },
+    ], 10, { pacingProfile });
+
+    expect(due.map((item) => item.id)).toEqual(["c", "b"]);
+  });
+
+  it("条数上限取节奏档案的「到期伏笔条数」", () => {
+    const pacingProfile = resolvePacingProfile({ bookId: "book-1", bookConfig: { pacingOverrides: { dueForeshadowLimit: 1 } } });
+    const due = selectDueForeshadowings([
+      { id: "a", title: "旧谜一", fields: { status: "已埋设", plantedChapter: 1 } },
+      { id: "b", title: "旧谜二", fields: { status: "已埋设", plantedChapter: 2 } },
+    ], 20, { pacingProfile });
+
+    expect(due.map((item) => item.id)).toEqual(["a"]);
   });
 });

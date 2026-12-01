@@ -5,6 +5,9 @@
      * 组件只负责渲染，计算逻辑与判定口径统一在此收口。
      */
 
+    import { parseChapterRange, type ChapterRange } from "../narrative-memory/foreshadow-ledger.js";
+    import { DEFAULT_PACING_PROFILE, pacingChapters, resolvePacingProfile } from "../pacing-profile/profile.js";
+    import type { PacingProfile } from "../pacing-profile/types.js";
     import { resolveForeshadowPhase } from "./foreshadow-states.js";
 
     export type ForeshadowDebtStatus = "planted" | "triggered" | "paid_off" | "unknown";
@@ -19,6 +22,8 @@
       readonly status: ForeshadowDebtStatus;
       /** 已悬置章数（仅未回收且有埋设章时给出）。 */
       readonly chaptersPending?: number;
+      /** 约定回收区间（有则按它判定 urgency）。 */
+      readonly targetRange?: ChapterRange;
       readonly urgency: ForeshadowDebtUrgency;
       /** 给作者看的一句话理由。 */
       readonly reason: string;
@@ -33,23 +38,55 @@
       readonly relatedChapterNumbers?: readonly unknown[];
     }
 
-    /** 伏笔悬置警戒线（章）。作者未在书籍设置里改过时使用。 */
-    export const DEBT_WATCH_CHAPTERS = 5;
-    export const DEBT_OVERDUE_CHAPTERS = 12;
-
     /**
-     * 伏笔债务阈值：悬置达到 watchChapters 进入「临近」，达到 overdueChapters 判「超期」。
-     * 节奏快慢因书而异，由作者在书籍设置里决定，存于 book.json 的 foreshadowDebtThresholds。
+     * 伏笔债务阈值：没有约定回收章的伏笔，悬置达到 watchChapters 进入「临近」，达到 overdueChapters 判「超期」。
+     * 约定了回收章（fields.targetRange / targetChapter）的伏笔按自己的窗口判定：
+     * 回收起点前 dueWindowChapters 章进入「临近」，过了回收区间终点判「超期」。
+     * 数值来自节奏档案（foreshadowWatchWords / foreshadowOverdueWords / foreshadowDueWindowWords 按每章字数换算），
+     * 作者覆写存于 book.json 的 pacingOverrides（旧字段 foreshadowDebtThresholds 仍兼容）。
      */
     export interface ForeshadowDebtThresholds {
       readonly watchChapters: number;
       readonly overdueChapters: number;
+      /** 约定回收章前多少章进入「临近」；缺省按节奏档案规则默认。 */
+      readonly dueWindowChapters?: number;
     }
 
-    export const DEFAULT_FORESHADOW_DEBT_THRESHOLDS: ForeshadowDebtThresholds = {
-      watchChapters: DEBT_WATCH_CHAPTERS,
-      overdueChapters: DEBT_OVERDUE_CHAPTERS,
-    };
+    /** 从节奏档案换算伏笔债务阈值（保证 overdue > watch，避免跳过临近直接超期）。 */
+    export function foreshadowDebtThresholdsFromProfile(profile?: PacingProfile): ForeshadowDebtThresholds {
+      const watchChapters = pacingChapters(profile, "foreshadowWatchWords");
+      const overdueChapters = Math.max(watchChapters + 1, pacingChapters(profile, "foreshadowOverdueWords"));
+      return { watchChapters, overdueChapters, dueWindowChapters: pacingChapters(profile, "foreshadowDueWindowWords") };
+    }
+
+    /**
+     * 旧字段 foreshadowDebtThresholds 整组校验（watch 必须小于 overdue）；不合法时整组忽略，不让坏配置关掉提醒。
+     * 同步路径与 loadForeshadowDebtThresholds（foreshadow-debts-load.ts）共用。
+     */
+    export function sanitizeLegacyForeshadowThresholds(bookConfig: object | null | undefined): Record<string, unknown> {
+      const raw = (bookConfig ?? {}) as Record<string, unknown>;
+      const legacy = raw.foreshadowDebtThresholds;
+      return legacy !== undefined && !checkForeshadowDebtThresholds(legacy).ok
+        ? { ...raw, foreshadowDebtThresholds: undefined }
+        : raw;
+    }
+
+    /**
+     * 直接从 book.json 对象换算伏笔债务阈值（同步、无 IO）：pacingOverrides > 旧字段 foreshadowDebtThresholds > 规则默认，
+     * 并按本书每章字数换算章数。跳过写作法锚点层，只给前端 / 纯函数用；服务端按书判定请用
+     * foreshadow-debts-load.ts 的 loadForeshadowDebtThresholds（含写作法层）。
+     */
+    export function foreshadowDebtThresholdsForBook(bookConfig: object | null | undefined): ForeshadowDebtThresholds {
+      return foreshadowDebtThresholdsFromProfile(resolvePacingProfile({ bookId: "", bookConfig: sanitizeLegacyForeshadowThresholds(bookConfig) }));
+    }
+
+    /** 规则默认（每章 3000 字）下的伏笔债务阈值：留意 4 章 / 逾期 10 章 / 到期提前 2 章。 */
+    export const DEFAULT_FORESHADOW_DEBT_THRESHOLDS: ForeshadowDebtThresholds = foreshadowDebtThresholdsFromProfile(DEFAULT_PACING_PROFILE);
+
+    /** @deprecated 规则默认派生的兼容别名；按书取值用 `foreshadowDebtThresholdsFromProfile(profile).watchChapters`。 */
+    export const DEBT_WATCH_CHAPTERS = DEFAULT_FORESHADOW_DEBT_THRESHOLDS.watchChapters;
+    /** @deprecated 规则默认派生的兼容别名；按书取值用 `foreshadowDebtThresholdsFromProfile(profile).overdueChapters`。 */
+    export const DEBT_OVERDUE_CHAPTERS = DEFAULT_FORESHADOW_DEBT_THRESHOLDS.overdueChapters;
 
     /** 阈值允许的章数上限；再大就等于关掉提醒，不如直接不看。 */
     export const FORESHADOW_THRESHOLD_MAX_CHAPTERS = 1000;
@@ -80,12 +117,6 @@
         };
       }
       return { ok: true, value: { watchChapters: watch, overdueChapters: overdue } };
-    }
-
-    /** 把 book.json 里的原始值解析成可用阈值；缺省或不合法时回到默认值，不让坏配置关掉提醒。 */
-    export function resolveForeshadowDebtThresholds(raw: unknown): ForeshadowDebtThresholds {
-      const checked = checkForeshadowDebtThresholds(raw);
-      return checked.ok ? checked.value : DEFAULT_FORESHADOW_DEBT_THRESHOLDS;
     }
 
     function text(value: unknown): string {
@@ -146,6 +177,25 @@
       return "ok";
     }
 
+    /** 约定回收章的伏笔按自己的窗口判定：过了区间终点判超期，进入区间或起点前 dueWindow 章内为临近。 */
+    export function debtUrgencyByTargetRange(
+      status: ForeshadowDebtStatus,
+      targetRange: ChapterRange,
+      currentChapter: number,
+      thresholds: ForeshadowDebtThresholds = DEFAULT_FORESHADOW_DEBT_THRESHOLDS,
+    ): ForeshadowDebtUrgency {
+      if (status === "paid_off") return "ok";
+      if (status === "triggered") return "overdue";
+      if (currentChapter > targetRange.to) return "overdue";
+      const dueWindow = thresholds.dueWindowChapters ?? DEFAULT_FORESHADOW_DEBT_THRESHOLDS.dueWindowChapters ?? 0;
+      if (currentChapter >= targetRange.from - dueWindow) return "watch";
+      return "ok";
+    }
+
+    function formatRange(range: ChapterRange): string {
+      return range.from === range.to ? `第 ${range.from} 章` : `第 ${range.from}–${range.to} 章`;
+    }
+
     export function debtReason(
       status: ForeshadowDebtStatus,
       plantedChapter: number | undefined,
@@ -184,6 +234,17 @@
           status !== "paid_off" && plantedChapter !== undefined
             ? Math.max(0, currentChapter - plantedChapter)
             : undefined;
+        // 伏笔自身数据优先：约定了回收章（targetRange / targetChapter）就按它的窗口判定，否则用悬置章数阈值。
+        const targetRange = status !== "paid_off" && status !== "unknown"
+          ? parseChapterRange(f.targetRange) ?? parseChapterRange(f.targetChapter)
+          : undefined;
+        const urgency = targetRange
+          ? debtUrgencyByTargetRange(status, targetRange, currentChapter, thresholds)
+          : debtUrgency(status, chaptersPending, thresholds);
+        const baseReason = debtReason(status, plantedChapter, payoffChapter, chaptersPending);
+        const reason = targetRange && status === "planted"
+          ? `${baseReason}；约定${formatRange(targetRange)}回收${currentChapter > targetRange.to ? "，已过期" : ""}`
+          : baseReason;
         debts.push({
           id: `debt:${entry.id}`,
           title: trimTitle(entry.title, 34),
@@ -192,8 +253,9 @@
           ...(payoffChapter !== undefined ? { payoffChapter } : {}),
           status,
           ...(chaptersPending !== undefined ? { chaptersPending } : {}),
-          urgency: debtUrgency(status, chaptersPending, thresholds),
-          reason: debtReason(status, plantedChapter, payoffChapter, chaptersPending),
+          ...(targetRange ? { targetRange } : {}),
+          urgency,
+          reason,
         });
       }
       const urgencyRank: Record<ForeshadowDebtUrgency, number> = { overdue: 0, watch: 1, ok: 2 };

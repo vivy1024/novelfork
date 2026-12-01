@@ -347,3 +347,11 @@ export type {
   WritingSkillsRecommendInput,
   WritingSkillsWriteInput,
 } from "./writing-skill-handlers.js";
+export {
+  handleWritingMethod,
+  parseDirections,
+  WRITING_METHOD_ACTIONS,
+  type WritingMethodAction,
+  type WritingMethodToolDeps,
+  type WritingMethodToolResult,
+} from "./writing-method-handler.js";

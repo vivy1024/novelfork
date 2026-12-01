@@ -4,6 +4,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useApi } from "@/hooks/use-api";
 import { cn } from "@/lib/utils";
 import { CHART_COLOR_COUNT, chartColor, withAlpha } from "@/styles/chart-palette";
+import { parseChapterRange } from "../../engine/narrative-memory/foreshadow-ledger";
+import {
+  foreshadowDebtThresholdsFromProfile,
+  type ForeshadowDebtThresholds,
+} from "../../engine/narrative-taxonomy/foreshadow-debts";
+import { pacingChapters } from "../../engine/pacing-profile/profile";
+import type { PacingProfile } from "../../engine/pacing-profile/types";
+import { usePacingProfile } from "./usePacingProfile";
 
 export interface ChapterContextRailProps {
   bookId: string;
@@ -60,6 +68,15 @@ export interface DueForeshadowing {
   readonly name: string;
   readonly plantedChapter: number;
   readonly suspenseChapters: number;
+}
+
+export interface DueForeshadowingOptions {
+  /** 本书节奏档案：没有约定回收章的伏笔按「伏笔留意线」换算章数，条数上限取「每次提醒条数」。缺省为规则默认。 */
+  readonly pacingProfile?: PacingProfile;
+  /** 直接给定阈值（优先于 pacingProfile）。 */
+  readonly thresholds?: ForeshadowDebtThresholds;
+  /** 最多列几条（优先于 pacingProfile 的 remindLimit）。 */
+  readonly limit?: number;
 }
 
 
@@ -167,9 +184,13 @@ export function selectAppearingCharacters(
 export function selectDueForeshadowings(
   entries: readonly ContextEntry[],
   chapterNumber: number | undefined,
-  limit = 5,
+  options: DueForeshadowingOptions = {},
 ): DueForeshadowing[] {
   if (chapterNumber === undefined) return [];
+  const thresholds = options.thresholds ?? foreshadowDebtThresholdsFromProfile(options.pacingProfile);
+  // 侧栏标题就是「本章到期伏笔」，条数取同名规则 dueForeshadowLimit（与写前预检同一口径）。
+  const limit = options.limit ?? pacingChapters(options.pacingProfile, "dueForeshadowLimit");
+  const dueWindow = thresholds.dueWindowChapters ?? 0;
 
   return entries
     .filter(isActiveEntry)
@@ -178,22 +199,26 @@ export function selectDueForeshadowings(
       const status = textField(fields, "status") ?? entry.status;
       const plantedChapter = numberField(fields, "plantedChapter");
       const suspenseChapters = plantedChapter === undefined ? 0 : chapterNumber - plantedChapter;
+      // 伏笔自身数据优先：约定了回收章（targetRange / targetChapter）就按它的窗口判定，与后端伏笔债务口径一致。
+      const targetRange = parseChapterRange(fields.targetRange) ?? parseChapterRange(fields.targetChapter);
       return {
         id: entry.id,
         name: entryName(entry, fields),
         plantedChapter: plantedChapter ?? 0,
         suspenseChapters,
         status,
+        targetRange,
       };
     })
-    .filter((item) => (
-      item.plantedChapter > 0
-      && item.suspenseChapters >= 3
-      && !SETTLED_FORESHADOWING_STATUSES.has(item.status ?? "")
-    ))
-    .sort((left, right) => right.suspenseChapters - left.suspenseChapters)
+    .filter((item) => {
+      if (item.plantedChapter <= 0 || SETTLED_FORESHADOWING_STATUSES.has(item.status ?? "")) return false;
+      if (item.targetRange) return chapterNumber >= item.targetRange.from - dueWindow;
+      return item.suspenseChapters >= thresholds.watchChapters;
+    })
+    // 约定回收章已到或将到的伏笔优先，其余按悬置章数从久到近。
+    .sort((left, right) => Number(Boolean(right.targetRange)) - Number(Boolean(left.targetRange)) || right.suspenseChapters - left.suspenseChapters)
     .slice(0, limit)
-    .map(({ status: _status, ...item }) => item);
+    .map(({ status: _status, targetRange: _targetRange, ...item }) => item);
 }
 
 function retryButton(onRetry: () => void, label: string) {
@@ -289,7 +314,8 @@ export function ChapterContextRail({
     () => selectAppearingCharacters(characterQuery.data?.entries ?? [], chapterEventsQuery.data?.events ?? []),
     [characterQuery.data?.entries, chapterEventsQuery.data?.events],
   );
-  const dueForeshadowings = selectDueForeshadowings(foreshadowingQuery.data?.entries ?? [], chapterNumber);
+  const { profile: pacingProfile } = usePacingProfile(bookId);
+  const dueForeshadowings = selectDueForeshadowings(foreshadowingQuery.data?.entries ?? [], chapterNumber, { pacingProfile });
   const wordCount = cockpitQuery.data?.items?.find((item) => item.chapterNumber === chapterNumber)?.wordCount;
   const isReloading = characterQuery.loading || foreshadowingQuery.loading || cockpitQuery.loading || chapterEventsQuery.loading;
   const charactersLoading = characterQuery.loading || chapterEventsQuery.loading;

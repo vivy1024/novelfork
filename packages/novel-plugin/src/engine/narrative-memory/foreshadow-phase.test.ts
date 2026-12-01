@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { resolvePacingProfile } from "../pacing-profile/index.js";
 import { foreshadowPhase, selectDormantHooks, selectDueHooks, type DueHookInput } from "./foreshadow-phase.js";
 
 describe("foreshadowPhase（T2 收敛沙漏）", () => {
@@ -14,6 +15,36 @@ describe("foreshadowPhase（T2 收敛沙漏）", () => {
     expect(foreshadowPhase(180, undefined)).toBe("development");
     expect(foreshadowPhase(180, 0)).toBe("development");
     expect(foreshadowPhase(-1, 200)).toBe("development");
+  });
+
+  it("终局按全书剩余字数换算：默认 3 万字 ÷ 3000 = 最后 10 章；每章 6000 字时为最后 5 章", () => {
+    expect(foreshadowPhase(189, 200)).toBe("convergence");
+    expect(foreshadowPhase(190, 200)).toBe("finale");
+    const longChapters = resolvePacingProfile({ bookId: "b", bookConfig: { chapterWordCount: 6000 } });
+    expect(foreshadowPhase(194, 200, longChapters)).toBe("convergence");
+    expect(foreshadowPhase(195, 200, longChapters)).toBe("finale");
+  });
+
+  it("有当前卷时收敛按卷套用（卷末 25%），终局仍按全书", () => {
+    const profile = resolvePacingProfile({ bookId: "b", currentVolume: { from: 101, to: 160 } });
+    // 卷 101–160 共 60 章，75% → 第 145 章
+    expect(foreshadowPhase(144, 400, profile)).toBe("development");
+    expect(foreshadowPhase(145, 400, profile)).toBe("convergence");
+  });
+
+  it("作者覆写收敛比例；targetChapters 缺省时取档案的 targetChapters", () => {
+    const profile = resolvePacingProfile({ bookId: "b", bookConfig: { targetChapters: 100, pacingOverrides: { convergenceRatio: 0.5 } } });
+    expect(foreshadowPhase(49, null, profile)).toBe("development");
+    expect(foreshadowPhase(50, null, profile)).toBe("convergence");
+  });
+
+  it("到期窗口与提醒条数来自档案", () => {
+    const profile = resolvePacingProfile({ bookId: "b", bookConfig: { pacingOverrides: { foreshadowDueWindowWords: 15000, remindLimit: 1 } } });
+    const due = selectDueHooks([
+      { title: "a", status: "已埋设", targetChapter: 15 },
+      { title: "b", status: "已埋设", targetChapter: 14 },
+    ], 10, { profile });
+    expect(due.map((hook) => hook.title)).toEqual(["b"]);
   });
 });
 

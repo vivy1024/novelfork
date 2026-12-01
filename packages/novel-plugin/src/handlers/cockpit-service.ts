@@ -3,7 +3,8 @@ import { getStorageDatabase } from "@vivy1024/novelfork-core";
 import { getJingweiCategoryAliases, sqlInPlaceholders } from "../engine/jingwei/category-compat.js";
 import { readCurrentFocusDocFromStorage } from "../engine/jingwei/current-focus.js";
 import { computeForeshadowingDebt, toCockpitHookRisk } from "../engine/jingwei/foreshadowing-debt.js";
-import { resolveForeshadowDebtThresholds, type ForeshadowDebtThresholds } from "../engine/narrative-taxonomy/foreshadow-debts.js";
+import { foreshadowDebtThresholdsForBook, type ForeshadowDebtThresholds } from "../engine/narrative-taxonomy/foreshadow-debts.js";
+import { loadForeshadowDebtThresholds } from "../engine/narrative-taxonomy/foreshadow-debts-load.js";
 
 export type CockpitDataStatus = "available" | "empty" | "missing" | "unsupported";
 
@@ -278,7 +279,7 @@ export class CockpitService {
     try {
       const storage = this.getStorage();
       const currentChapter = Math.max(0, ...(await this.state.loadChapterIndex(input.bookId)).map((ch) => ch.number));
-      const thresholds = resolveForeshadowDebtThresholds((await this.loadBook(input.bookId))?.foreshadowDebtThresholds);
+      const thresholds = await this.loadForeshadowThresholds(input.bookId, storage, currentChapter);
 
       // 查找 category='foreshadowing' 且 lifecycle='active' 的条目
       const rows = storage.sqlite.prepare(`
@@ -323,6 +324,22 @@ export class CockpitService {
     } catch {
       return null;
     }
+  }
+
+  /** 本书伏笔债务阈值（节奏档案：作者覆写 > 写作法锚点 > 规则默认）；读不到书目录时按 book.json 同步换算。 */
+  private async loadForeshadowThresholds(bookId: string, storage: StorageDatabase, currentChapter: number): Promise<ForeshadowDebtThresholds> {
+    const book = await this.loadBook(bookId);
+    let bookRoot: string | undefined;
+    try {
+      bookRoot = this.state.bookDir(bookId);
+    } catch {
+      bookRoot = undefined;
+    }
+    if (!bookRoot) return foreshadowDebtThresholdsForBook(book);
+    return loadForeshadowDebtThresholds(bookId, bookRoot, storage, {
+      ...(book ? { bookConfig: book } : {}),
+      ...(currentChapter > 0 ? { currentChapter } : {}),
+    });
   }
 
   private async getModelStatus(): Promise<CockpitModelStatus> {

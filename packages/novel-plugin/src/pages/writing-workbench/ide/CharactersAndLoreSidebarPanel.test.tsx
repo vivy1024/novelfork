@@ -199,12 +199,12 @@ describe("CharactersAndLoreSidebarPanel 卡面只放四样", () => {
     expect(screen.queryByTestId("lore-card-voice")).toBeNull();
   });
 
-  it("最近出场取实体索引与结算事实中较晚的一章，久未出场标「冷」", () => {
+  it("最近出场取实体索引与结算事实中较晚的一章，超过读者记忆窗口（默认 6 万字 ÷ 3000 = 20 章）标「冷」", () => {
     structureMock.state = readyStructure({
       currentChapter: 30,
       entities: [
         { id: "ent:1", canonicalName: "薛行之", entityType: "character", entryId: "entry-xue", lastChapter: 28 },
-        { id: "ent:2", canonicalName: "苏澄", entityType: "character", entryId: "entry-su", lastChapter: 12 },
+        { id: "ent:2", canonicalName: "苏澄", entityType: "character", entryId: "entry-su", lastChapter: 8 },
       ],
     });
     renderPanel(
@@ -223,8 +223,8 @@ describe("CharactersAndLoreSidebarPanel 卡面只放四样", () => {
     const [xue, su, han] = screen.getAllByTestId("lore-card");
     expect(within(xue).getByTestId("lore-card-last-chapter").textContent).toBe("最近出场 第 29 章");
     expect(within(xue).queryByTestId("lore-card-cold")).toBeNull();
-    expect(within(su).getByTestId("lore-card-last-chapter").textContent).toBe("冷，已经 18 章没有出场最近出场 第 12 章");
-    expect(within(su).getByTestId("lore-card-cold").getAttribute("title")).toBe("已经 18 章没有出场");
+    expect(within(su).getByTestId("lore-card-last-chapter").textContent).toBe("冷，已经 22 章没有出场最近出场 第 8 章");
+    expect(within(su).getByTestId("lore-card-cold").getAttribute("title")).toBe("已经 22 章没有出场");
     expect(within(han).queryByTestId("lore-card-last-chapter")).toBeNull();
   });
 

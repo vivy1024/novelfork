@@ -14,7 +14,7 @@
  *   - 章号上限：所有内容只取 chapter < N；卷区间跨过 N 时截到 N-1。
  *   - 预算降档顺序（budget.ts 的层级前情档位按 priority 执行）：近章 > 本卷前情 > 前卷（近→远）> 全书梗概。
  *
- * 没有卷纲的书：按每 FALLBACK_VOLUME_SIZE（50）章一段兜底分段。
+ * 没有卷纲的书：按节奏档案 fallbackVolumeWords 换算的章数一段兜底分段（默认 15 万字 ≈ 50 章）。
  */
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
@@ -23,9 +23,16 @@ import { loadCurrentVolumeContext } from "../../handlers/outline-volume.js";
 import { estimateTokens } from "../jingwei/context/token-budget.js";
 import { isArcSummaryFresh, listArcSummaries, synopsisSegmentId, type ArcSummaryRecord } from "./arc-summary-store.js";
 import { loadConfirmedChapterSummaries, type ChapterSummaryRow } from "./chapter-summary-source.js";
+import { pacingChapters } from "../pacing-profile/profile.js";
+import type { PacingProfile } from "../pacing-profile/types.js";
 import { NarrativeContextCardSchema, type NarrativeContextCard } from "./types.js";
 
-export const FALLBACK_VOLUME_SIZE = 50;
+/** 没有卷纲时的兜底卷长（章）：按节奏档案 fallbackVolumeWords 换算本书章数。 */
+export function fallbackVolumeChapters(profile?: PacingProfile): number {
+  return pacingChapters(profile, "fallbackVolumeWords");
+}
+/** @deprecated 默认节奏档案派生的兜底卷长（章）；按书分段请用 fallbackVolumeChapters(本书档案)。 */
+export const FALLBACK_VOLUME_SIZE = fallbackVolumeChapters();
 /** 单独出卡的前卷数；更早的并入全书梗概。 */
 export const DEFAULT_PRIOR_VOLUME_CARDS = 5;
 /** 每章摘要在卷摘要里保留的字数上限（取首句后再截）。 */
@@ -80,6 +87,8 @@ export interface BuildStoryArcInput {
   readonly priorVolumeCards?: number;
   /** recent-summary 通道会细粒度注入的最近章数；这些章不再进卷摘要，避免重复。默认 3。 */
   readonly recentChapterCount?: number;
+  /** 本书节奏档案：没有卷纲时的兜底卷长（fallbackVolumeWords）；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 export interface StoryArcResult {
@@ -88,13 +97,13 @@ export interface StoryArcResult {
   readonly diagnostics: Readonly<Record<string, unknown>>;
 }
 
-function fallbackSegments(currentChapter: number): StoryArcPlan {
-  const index = Math.floor((currentChapter - 1) / FALLBACK_VOLUME_SIZE);
+function fallbackSegments(currentChapter: number, size: number): StoryArcPlan {
+  const index = Math.floor((currentChapter - 1) / size);
   const segment = (i: number): StoryArcSegment => ({
     id: `segment-${i + 1}`,
-    title: `第${i * FALLBACK_VOLUME_SIZE + 1}–${(i + 1) * FALLBACK_VOLUME_SIZE}章`,
-    from: i * FALLBACK_VOLUME_SIZE + 1,
-    to: (i + 1) * FALLBACK_VOLUME_SIZE,
+    title: `第${i * size + 1}–${(i + 1) * size}章`,
+    from: i * size + 1,
+    to: (i + 1) * size,
   });
   return {
     current: segment(index),
@@ -103,8 +112,12 @@ function fallbackSegments(currentChapter: number): StoryArcPlan {
   };
 }
 
-/** 由经纬卷纲（权威源）切分；卷纲缺失或当前章不落在任何卷里时，退回 50 章一段。 */
-export function planStoryArc(storage: StorageDatabase, bookId: string, currentChapter: number): StoryArcPlan {
+/**
+ * 由经纬卷纲（权威源）切分；卷纲缺失或当前章不落在任何卷里时，按本书节奏档案 fallbackVolumeWords
+ * 换算的章数一段兜底（默认 15 万字，每章 3000 字时 50 章）。
+ */
+export function planStoryArc(storage: StorageDatabase, bookId: string, currentChapter: number, pacingProfile?: PacingProfile): StoryArcPlan {
+  const size = fallbackVolumeChapters(pacingProfile);
   let volumes: readonly { id: string; title: string; chapterRange: { from: number; to: number }; goal?: string }[] = [];
   try {
     volumes = loadCurrentVolumeContext(storage, bookId, currentChapter).volumes;
@@ -113,16 +126,16 @@ export function planStoryArc(storage: StorageDatabase, bookId: string, currentCh
   }
   const current = volumes.find((volume) => currentChapter >= volume.chapterRange.from && currentChapter <= volume.chapterRange.to);
   if (!current) {
-    // 卷纲写到一半（当前章超出最后一卷）：已规划的卷照样用，超出部分按 50 章兜底。
+    // 卷纲写到一半（当前章超出最后一卷）：已规划的卷照样用，超出部分按兜底卷长分段。
     const last = volumes.at(-1);
     if (last && currentChapter > last.chapterRange.to) {
       const tailFrom = last.chapterRange.to + 1;
-      const index = Math.floor((currentChapter - tailFrom) / FALLBACK_VOLUME_SIZE);
+      const index = Math.floor((currentChapter - tailFrom) / size);
       const tail = (i: number): StoryArcSegment => ({
         id: `segment-tail-${i + 1}`,
-        title: `第${tailFrom + i * FALLBACK_VOLUME_SIZE}–${tailFrom + (i + 1) * FALLBACK_VOLUME_SIZE - 1}章`,
-        from: tailFrom + i * FALLBACK_VOLUME_SIZE,
-        to: tailFrom + (i + 1) * FALLBACK_VOLUME_SIZE - 1,
+        title: `第${tailFrom + i * size}–${tailFrom + (i + 1) * size - 1}章`,
+        from: tailFrom + i * size,
+        to: tailFrom + (i + 1) * size - 1,
       });
       return {
         current: tail(index),
@@ -133,7 +146,7 @@ export function planStoryArc(storage: StorageDatabase, bookId: string, currentCh
         source: "outline",
       };
     }
-    return fallbackSegments(currentChapter);
+    return fallbackSegments(currentChapter, size);
   }
   return {
     current: toSegment(current),
@@ -371,7 +384,7 @@ function pickCheckpoint(
  * 构建层级前情卡。currentChapter 之前（不含）没有任何章摘要时返回空卡片。
  */
 export function buildStoryArcCards(input: BuildStoryArcInput): StoryArcResult {
-  const plan = planStoryArc(input.storage, input.bookId, input.currentChapter);
+  const plan = planStoryArc(input.storage, input.bookId, input.currentChapter, input.pacingProfile);
   const priorLimit = Math.max(0, input.priorVolumeCards ?? DEFAULT_PRIOR_VOLUME_CARDS);
   const recentCount = Math.max(0, input.recentChapterCount ?? 3);
   const allRows = loadConfirmedChapterSummaries(input.storage, input.bookId, { beforeChapter: input.currentChapter });

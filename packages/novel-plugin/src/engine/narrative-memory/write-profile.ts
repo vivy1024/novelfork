@@ -2,6 +2,8 @@ import type { ChapterStateProjection, DerivedCharacterState, DerivedCommitment, 
 
 import type { PackedNarrativeContextCard } from "./budget.js";
 import type { NarrativeContextCard, NarrativeRetrievalDiagnostics } from "./types.js";
+import { pacingChapters } from "../pacing-profile/profile.js";
+import type { PacingProfile } from "../pacing-profile/types.js";
 
 export const DEFAULT_WRITE_PROFILE_CAPS = {
   coreCharacters: 6,
@@ -61,6 +63,8 @@ export interface BuildWriteProfileInput {
   readonly namedEntities?: readonly string[];
   readonly caps?: Partial<WriteProfileCaps>;
   readonly currentChapter?: number;
+  /** 本书节奏档案：「伏笔过期」风险按 foreshadowOverdueWords 换算章数判定；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 function uniqueStrings(values: readonly (string | undefined | null)[]): string[] {
@@ -301,9 +305,10 @@ export function buildWriteProfile(input: BuildWriteProfileInput): WriteProfile {
   );
 
   const riskItems: WriteProfileItem[] = [];
+  const hookOverdueChapters = pacingChapters(input.pacingProfile, "foreshadowOverdueWords");
   for (const hook of projection.hooks.filter((item) => item.status !== "resolved")) {
     const gap = (input.currentChapter ?? projection.lastChapter) - hook.lastAdvancedChapter;
-    if (gap >= 8) {
+    if (gap >= hookOverdueChapters) {
       riskItems.push({
         id: `risk-hook:${hook.hookId}`,
         title: `伏笔过期：${hook.expectedPayoff || hook.hookId}`,

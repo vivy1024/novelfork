@@ -7,6 +7,7 @@ import type { Context, Hono, MiddlewareHandler } from "hono";
  * - 默认 2 MiB：书籍、章节、配置等接口只收小结构 JSON。
  * - 长文本入口 64 MiB：文风蒸馏（最多 300 万字）、经纬批量导入、写作技能导入、
  *   作品文本导入、旧稿导入（原文上限 60 MiB，见 novel-plugin MAX_MANUSCRIPT_BYTES）。
+ * - 图片上传 10 MiB：世界地图自定义底图（novel-plugin MAX_BASEMAP_ASSET_BYTES = 8 MiB，加 multipart 包装）。
  * - 档案导入 256 MiB：与 novel-plugin routes/book-archive.ts 自身的 256 MB 校验一致，不再豁免。
  *
  * 有 Content-Length 时按声明长度直接判定；没有（分块上传）时先在上限内把请求体读完，
@@ -18,6 +19,8 @@ const MiB = 1024 * 1024;
 
 export const PRODUCT_BODY_LIMIT_BYTES = 2 * MiB;
 export const LONG_TEXT_BODY_LIMIT_BYTES = 64 * MiB;
+/** 图片上传入口：须容得下 novel-plugin 的 MAX_BASEMAP_ASSET_BYTES（8 MiB）与 multipart 包装（测试核对）。 */
+export const IMAGE_UPLOAD_BODY_LIMIT_BYTES = 10 * MiB;
 /** 与 novel-plugin 的 MAX_BOOK_ARCHIVE_UPLOAD_BYTES 相同（测试核对两者一致）。 */
 export const ARCHIVE_IMPORT_BODY_LIMIT_BYTES = 256 * MiB;
 
@@ -36,6 +39,7 @@ export const PRODUCT_PATH_PREFIXES = [
 	"/api/filter",
 	"/api/compliance",
 	"/api/writing-skills",
+	"/api/writing-methods",
 	"/api/market",
 	"/api/embedding",
 	"/api/media-providers",
@@ -50,12 +54,15 @@ const LONG_TEXT_PATHS: readonly RegExp[] = [
 	/^\/api\/books\/[^/]+\/style-distillations(?:\/|$)/u,
 	/^\/api\/books\/[^/]+\/style\/distill$/u,
 	/^\/api\/books\/[^/]+\/jingwei\/import$/u,
-	// 媒体资产人工上传（高清世界地图底图、立绘参考图或短视频）放宽至 64 MiB。
-	/^\/api\/books\/[^/]+\/media-assets$/u,
 	// 旧稿导入（T4.2）：只有建任务这一次上传原文（multipart），其余步骤都是小 JSON。
 	/^\/api\/books\/[^/]+\/manuscript-import\/jobs$/u,
 	/^\/api\/writing-skills\/import$/u,
 	/^\/api\/works\/import$/u,
+];
+
+/** 放宽到 10 MiB 的图片上传入口（只匹配上传本身，读取等子路径仍按默认上限）。 */
+const IMAGE_UPLOAD_PATHS: readonly RegExp[] = [
+	/^\/api\/books\/[^/]+\/world-map\/basemap-assets$/u,
 ];
 
 function isUnder(path: string, prefix: string): boolean {
@@ -67,6 +74,7 @@ export function resolveProductBodyLimit(path: string): number | null {
 	if (!PRODUCT_PATH_PREFIXES.some((prefix) => isUnder(path, prefix))) return null;
 	if (path === ARCHIVE_IMPORT_PATH) return ARCHIVE_IMPORT_BODY_LIMIT_BYTES;
 	if (LONG_TEXT_PATHS.some((pattern) => pattern.test(path))) return LONG_TEXT_BODY_LIMIT_BYTES;
+	if (IMAGE_UPLOAD_PATHS.some((pattern) => pattern.test(path))) return IMAGE_UPLOAD_BODY_LIMIT_BYTES;
 	return PRODUCT_BODY_LIMIT_BYTES;
 }
 

@@ -11,6 +11,7 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import type { NarrativeRetrievalChannel } from "../channels.js";
+import type { PacingProfile } from "../../pacing-profile/types.js";
 import { buildStoryArcCards } from "../story-arc.js";
 
 export interface StoryArcChannelInput {
@@ -21,6 +22,8 @@ export interface StoryArcChannelInput {
   readonly recentChapterCount?: number;
   /** 单独出卡的前卷数（默认 5），更早的并入全书梗概。 */
   readonly priorVolumeCards?: number;
+  /** 本书节奏档案（无卷纲时的兜底卷长）；缺省用规则默认。须与卷摘要服务同一份，分段 id 才对得上。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 export function createStoryArcChannel(): NarrativeRetrievalChannel<StoryArcChannelInput> {
@@ -37,6 +40,7 @@ export function createStoryArcChannel(): NarrativeRetrievalChannel<StoryArcChann
           currentChapter: input.currentChapter,
           ...(input.recentChapterCount !== undefined ? { recentChapterCount: input.recentChapterCount } : {}),
           ...(input.priorVolumeCards !== undefined ? { priorVolumeCards: input.priorVolumeCards } : {}),
+          ...(input.pacingProfile ? { pacingProfile: input.pacingProfile } : {}),
         });
         if (result.cards.length === 0) {
           return { status: "skipped", cards: [], warnings: [], diagnostics: result.diagnostics };

@@ -6,7 +6,7 @@
  * - 设定条目：按分类分页（世界 / 势力 / 地点 / 道具 / 能力体系 / 本书规则 / 故事基线 / 参考资料），
  *   分类是否属于这里只看 CATEGORY_META.defaultLayer（见 lore-workspace-split）；随剧情变化的分类在「故事推进」。
  *
- * 卡面纪律（docs/design/novelfork-frontend-final-board.html 屏 4）：每张卡只放
+ * 卡面纪律（docs/architecture/novelfork-frontend-final-board.html 屏 4）：每张卡只放
  * 1. 名称；2. 唯一一个角标（角色取「角色定位」，设定取分类）；3. 一行状态；4. 关键进度
  * （角色：声线确认数、最近出场章、久未出场标「冷」）。
  * 只用已有的结构化数据，缺哪项就不显示哪项；正文碎句、别名、长标签、条目正文一律不上卡面，点开详情才看。
@@ -42,6 +42,9 @@ import { SidebarTabs, sidebarTabPanelProps } from "./SidebarTabs";
 import { fetchCharacterKernels, type CharacterKernelSummary } from "../character-kernel-client";
 import { DissectDraftPanel } from "../DissectDraftPanel";
 import { useNarrativeStructure } from "../useNarrativeStructure";
+import { usePacingProfile } from "../usePacingProfile";
+import { pacingChapters } from "../../../engine/pacing-profile/profile";
+import type { PacingProfile } from "../../../engine/pacing-profile/types";
 import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
 import { CATEGORY_META, normalizeCategory, type JingweiCategory } from "../../../engine/jingwei/unified-categories";
 import type { NarrativeEntityInfo } from "../../../engine/narrative-taxonomy/narrative-structure";
@@ -259,6 +262,8 @@ export function CharactersAndLoreSidebarPanel({
 
   // 叙事结构快照：实体索引里的首末出场章（结算写入的本章出场名单 + 事件章号），以及全书当前章。
   const { state: structureState, reload: reloadStructure } = useNarrativeStructure(bookId || undefined);
+  // 卡面冷场阈值按本书节奏档案；加载前用规则默认。
+  const { profile: pacingProfile } = usePacingProfile(bookId || undefined);
   useWritingProgressRefresh(bookId, reloadStructure);
   const structure = structureState.status === "ready" ? structureState.data : null;
   const entityByEntryId = useMemo(() => {
@@ -418,6 +423,7 @@ export function CharactersAndLoreSidebarPanel({
           kernel: isCharacter ? kernelsByCharacterId.get(node.title.trim()) : undefined,
           entity: entryId ? entityByEntryId.get(entryId) : undefined,
           currentChapter: effectiveCurrentChapter,
+          pacingProfile,
         }),
       };
     });
@@ -426,7 +432,7 @@ export function CharactersAndLoreSidebarPanel({
       showStatusRow: list.some((card) => card.face.status !== undefined),
       showProgressRow: list.some((card) => card.face.voice !== undefined || card.face.lastChapter !== undefined),
     };
-  }, [activeTab, filteredList, factIndex, kernelsByCharacterId, entityByEntryId, effectiveCurrentChapter]);
+  }, [activeTab, filteredList, factIndex, kernelsByCharacterId, entityByEntryId, effectiveCurrentChapter, pacingProfile]);
 
   // 角色册与人物表新建的都是角色；设定条目与草案页新建设定。
   const isCharacterTab = activeTab === "characters" || activeTab === "cast";
@@ -1320,8 +1326,10 @@ function CastTable({
 
 // ─── 卡面推导：只用结构化数据，缺哪项就不给哪项 ─────────────────────────────
 
-/** 久未出场的阈值（章）：与改版前卡面「N 章未出场」的口径一致。 */
-const COLD_CHAPTER_GAP = 15;
+/** 久未出场的阈值（章）：读者记忆窗口 readerMemoryWords 按本书每章字数换算（默认 6 万字 ÷ 3000 = 20 章）。 */
+function coldChapterGap(profile?: PacingProfile): number {
+  return pacingChapters(profile, "readerMemoryWords");
+}
 /** 状态值超过这个长度就不是「状态」而是一句话，留给详情页。 */
 const STATUS_VALUE_MAX_CHARS = 24;
 /** 角标只放短词（主角 / 反派 / 师尊）；写成一句话的定位不上卡面。 */
@@ -1476,6 +1484,8 @@ export function deriveLoreCardFace(input: {
   readonly kernel?: CharacterKernelSummary;
   readonly entity?: NarrativeEntityInfo;
   readonly currentChapter?: number;
+  /** 本书节奏档案（冷场阈值）；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }): LoreCardFace {
   const { node, isCharacter, facts, kernel, entity, currentChapter } = input;
   const fields = node.metadata?.fields && typeof node.metadata.fields === "object"
@@ -1507,7 +1517,7 @@ export function deriveLoreCardFace(input: {
     ...(status ? { status } : {}),
     ...(isCharacter ? { voice: voiceProgress(fields) } : {}),
     ...(lastChapter !== undefined ? { lastChapter } : {}),
-    ...(gap !== undefined && gap >= COLD_CHAPTER_GAP ? { coldGap: gap } : {}),
+    ...(gap !== undefined && gap >= coldChapterGap(input.pacingProfile) ? { coldGap: gap } : {}),
   };
 }
 

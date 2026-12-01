@@ -19,6 +19,10 @@ import {
   type OverdraftReport,
 } from "./endgame-reserve.js";
 import { DEFAULT_VOLUME_DIRECTORY, volumeDirectoryName } from "../engine/writing-resource/chapter-layout.js";
+import { DEFAULT_TARGET_CHAPTERS } from "../engine/pacing-profile/profile.js";
+import { loadPacingProfile } from "../engine/pacing-profile/resolve.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
+import { volumeStageIndex, volumeStageLayout } from "../engine/writing-methods/pacing.js";
 import { getJingweiCategoryAliases, sqlInPlaceholders } from "../engine/jingwei/category-compat.js";
 import {
   recallMechanismCardsForPlanning,
@@ -38,14 +42,18 @@ export interface VolumeMainlineBeat {
 /** 卷纲在经纬中的条目标题（唯一权威承载）。 */
 const VOLUME_ENTRY_TITLE = "卷纲";
 
+/**
+ * 卷内四段支点。四段分界不写死比例：按本书节奏档案推出（第一段到阶段摘要切分、第四段从收敛期起点开始，
+ * 见 engine/writing-methods/pacing.ts 的 volumeStageLayout），随写作法与作者覆写变化。
+ */
 export interface VolumeStageCheckpoints {
-  /** 约 25% 第一灾难/第一情节点：逼主角做出不可回头的新决定。 */
+  /** 第一段末·第一灾难/第一情节点：逼主角做出不可回头的新决定。 */
   readonly setupTurn?: string;
-  /** 约 50% 中点/第二次灾难：旧认知或道德前提代价爆发，主角由被动转主动。 */
+  /** 中点·第二次灾难：旧认知或道德前提代价爆发，主角由被动转主动。 */
   readonly midpointReversal?: string;
-  /** 约 75% 唯一一次看似落败/第三灾难：切忌多次重复以免冲击力钝化。 */
+  /** 第三段末·唯一一次看似落败/第三灾难：切忌多次重复以免冲击力钝化。 */
   readonly darkNight?: string;
-  /** 终局压力锅对决与价值兑现。 */
+  /** 第四段·终局压力锅对决与价值兑现。 */
   readonly climaxShowdown?: string;
 }
 
@@ -277,13 +285,22 @@ export function loadCurrentVolumeContext(
   };
 }
 
+const VOLUME_STAGE_LABELS = [
+  "第一段·布局（建前提与利害，逼向第一灾难）",
+  "第二段·反应（置身危机按旧认知试错，逼向中点翻转）",
+  "第三段·进攻（切换策略主动反击，借递增揭露提速至唯一一次看似落败）",
+  "第四段·解决（压力锅终局对决与主控价值兑现）",
+] as const;
+
 /**
  * 渲染「本卷目标」这一层写作上下文。全书意图与近 1-3 章焦点之间原本是空的，
  * 卷目标缺位正是长篇章节与卷主线脱节的直接原因。
+ * 四段分界按本书节奏档案（profile）推出；不传时按规则默认。
  */
 export function renderCurrentVolumeFocus(
   context: CurrentVolumeContext,
   chapterNumber?: number,
+  profile?: PacingProfile,
 ): string {
   const volume = context.current;
   if (!volume) return "";
@@ -305,21 +322,17 @@ export function renderCurrentVolumeFocus(
     const offset = chapterNumber - from + 1;
     if (offset >= 1 && offset <= total) {
       const ratio = offset / total;
-      const stageLabel = ratio <= 0.25
-        ? "第一段·布局（建前提与利害，逼向第一灾难）"
-        : ratio <= 0.5
-          ? "第二段·反应（置身危机按旧认知试错，逼向中点翻转）"
-          : ratio <= 0.75
-            ? "第三段·进攻（切换策略主动反击，借递增揭露提速至唯一一次看似落败）"
-            : "第四段·解决（压力锅终局对决与主控价值兑现）";
-      lines.push(`本章位置：本卷第 ${offset}/${total} 章（约 ${Math.round(ratio * 100)}%，处于「${stageLabel}」），剩余 ${total - offset} 章收束本卷目标。`);
+      const layout = volumeStageLayout(profile);
+      const stage = volumeStageIndex(ratio, layout);
+      lines.push(`本章位置：本卷第 ${offset}/${total} 章（约 ${Math.round(ratio * 100)}%，处于「${VOLUME_STAGE_LABELS[stage - 1]}」），剩余 ${total - offset} 章收束本卷目标。`);
+      lines.push(`四段分界（本书节奏档案）：${layout.basis}。`);
       if (volume.stageCheckpoints) {
         const cp = volume.stageCheckpoints;
-        const activeCp = ratio <= 0.25
+        const activeCp = stage === 1
           ? cp.setupTurn && `本段支点（第一灾难）：${cp.setupTurn}`
-          : ratio <= 0.5
+          : stage === 2
             ? cp.midpointReversal && `本段支点（中点翻转）：${cp.midpointReversal}`
-            : ratio <= 0.75
+            : stage === 3
               ? cp.darkNight && `本段支点（看似落败）：${cp.darkNight}`
               : cp.climaxShowdown && `本段支点（终局对决）：${cp.climaxShowdown}`;
         if (activeCp) lines.push(activeCp);
@@ -376,10 +389,11 @@ export function renderVolumeMarkdown(outline: VolumeOutline): string {
     if (volume.antagonistWeb) lines.push(`- 对手网络与递增揭露：${volume.antagonistWeb}`);
     if (volume.stageCheckpoints) {
       const cp = volume.stageCheckpoints;
+      // 导出物只记支点内容，不写比例：比例随写作法与作者覆写变化，写进导出物会过期（写作时按节奏档案换算）。
       const parts = [
-        cp.setupTurn ? `布局转折(25%)：${cp.setupTurn}` : "",
-        cp.midpointReversal ? `中点翻转(50%)：${cp.midpointReversal}` : "",
-        cp.darkNight ? `看似落败(75%)：${cp.darkNight}` : "",
+        cp.setupTurn ? `布局转折：${cp.setupTurn}` : "",
+        cp.midpointReversal ? `中点翻转：${cp.midpointReversal}` : "",
+        cp.darkNight ? `看似落败：${cp.darkNight}` : "",
         cp.climaxShowdown ? `终局对决：${cp.climaxShowdown}` : "",
       ].filter(Boolean);
       if (parts.length > 0) {
@@ -573,9 +587,9 @@ async function readTargetChapters(bookRoot: string): Promise<number> {
   try {
     const raw = await readFile(join(bookRoot, "book.json"), "utf8");
     const parsed = JSON.parse(raw) as { targetChapters?: unknown };
-    return positiveInt(parsed.targetChapters, 200);
+    return positiveInt(parsed.targetChapters, DEFAULT_TARGET_CHAPTERS);
   } catch {
-    return 200;
+    return DEFAULT_TARGET_CHAPTERS;
   }
 }
 
@@ -662,13 +676,22 @@ export async function handleOutlineVolume(input: OutlineVolumeInput): Promise<Ou
     const planningMechanisms = await recallMechanismCardsForPlanning(bookRoot, queryText, 4).catch(() => []);
 
     if (input.generateText) {
+      // 四段支点位置按本书写作法与节奏档案换算；读不出档案时按规则默认。
+      const profile = await loadPacingProfile({
+        bookId,
+        bookRoot,
+        storage,
+        ...(latestChapter !== undefined ? { currentChapter: latestChapter } : {}),
+      }).catch(() => undefined);
+      const layout = volumeStageLayout(profile);
+      const pct = (ratio: number) => `${Math.round(ratio * 100)}%`;
       try {
         const generated = await input.generateText({
           messages: [
             {
               role: "system",
               content:
-                "你按给定章数与卷数规划卷纲。只输出 JSON 数组，每项 {id,title,chapterRange:{from,to},goal,controllingIdea,designPrinciple,antagonistWeb,stageCheckpoints:{setupTurn,midpointReversal,darkNight,climaxShowdown},status}。goal 写本卷要达成的剧情结果，controllingIdea 用「价值+原因」概括，stageCheckpoints 落四段支点（25%第一灾难/50%中点翻转/75%唯一一次看似落败/终局压力锅对决），禁止写作理论说教。",
+                `你按给定章数与卷数规划卷纲。只输出 JSON 数组，每项 {id,title,chapterRange:{from,to},goal,controllingIdea,designPrinciple,antagonistWeb,stageCheckpoints:{setupTurn,midpointReversal,darkNight,climaxShowdown},status}。goal 写本卷要达成的剧情结果，controllingIdea 用「价值+原因」概括，stageCheckpoints 按本书写作法落四段支点（约 ${pct(layout.setupEnd)} 第一灾难/约 ${pct(layout.midpoint)} 中点翻转/约 ${pct(layout.convergence)} 唯一一次看似落败/终局压力锅对决，比例按各卷章号区间换算），禁止写作理论说教。`,
             },
             {
               role: "user",

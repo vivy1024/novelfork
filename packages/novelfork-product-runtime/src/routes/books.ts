@@ -37,6 +37,9 @@ const guidedSetupSchema = z
 	})
 	.strict();
 
+// 每章字数下限与 core BookConfigSchema 的 chapterWordCount.min(1000) 一致；低于它的书读回时会被 core 拒收。
+const MIN_CHAPTER_WORD_COUNT = 1_000;
+
 const bookInputSchema = z
 	.object({
 		bookId: z.string().trim().min(1).max(80).optional(),
@@ -50,7 +53,7 @@ const bookInputSchema = z
 			workspaceRoot: z.string().trim().min(1).max(2_000).optional(),
 			managedByNovelFork: z.boolean().optional(),
 		}).strict().optional(),
-		chapterWordCount: z.number().int().min(500).max(100_000).optional(),
+		chapterWordCount: z.number().int().min(MIN_CHAPTER_WORD_COUNT).max(100_000).optional(),
 		targetChapters: z.number().int().min(1).max(100_000).optional(),
 	})
 	.strict();
@@ -62,7 +65,7 @@ const bookBasicSettingsPatchSchema = z
 		language: z.enum(["zh", "en"]).optional(),
 		platform: z.enum(["tomato", "feilu", "qidian", "other"]).optional(),
 		status: z.enum(["incubating", "outlining", "active", "paused", "completed", "dropped"]).optional(),
-		chapterWordCount: z.number().int().min(500).max(100_000).optional(),
+		chapterWordCount: z.number().int().min(MIN_CHAPTER_WORD_COUNT).max(100_000).optional(),
 		targetChapters: z.number().int().min(1).max(100_000).nullable().optional(),
 		arcTrackingMode: z.enum(["off", "rule", "llm"]).optional(),
 		customSensitiveWords: z.string().max(50_000).optional(),

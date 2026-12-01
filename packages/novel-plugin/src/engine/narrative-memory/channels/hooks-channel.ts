@@ -9,7 +9,8 @@ import { estimateTokens } from "../../jingwei/context/token-budget.js";
 import type { NarrativeRetrievalChannel } from "../channels.js";
 import { hookToContextCard, jingweiEntryToContextCard } from "../context-card.js";
 import { stripParentheticalSuffix } from "../entity-dictionary.js";
-import { DEFAULT_DORMANT_HOOK_CHAPTERS, DEFAULT_DORMANT_HOOK_LIMIT, selectDormantHooks, type DormantHook } from "../foreshadow-phase.js";
+import { selectDormantHooks, type DormantHook } from "../foreshadow-phase.js";
+import { pacingChapters, type PacingProfile } from "../../pacing-profile/index.js";
 import {
   describeLedgerFields,
   HOOK_SCORE,
@@ -20,7 +21,7 @@ import {
   type ForeshadowLedgerFields,
   type HookRelevanceScore,
 } from "../foreshadow-ledger.js";
-import { describeDueForeshadow, DUE_FORESHADOW_SECTION_TITLE, type DueForeshadow } from "../foreshadow-due.js";
+import { describeDueForeshadow, dueApproachWindowChapters, DUE_FORESHADOW_SECTION_TITLE, type DueForeshadow } from "../foreshadow-due.js";
 import { loadForeshadowStates, type ForeshadowState } from "../../narrative-taxonomy/foreshadow-states.js";
 import { NarrativeContextCardSchema, type NarrativeContextCard } from "../types.js";
 
@@ -36,10 +37,12 @@ export interface HooksChannelInput {
   readonly sceneText?: string;
   readonly entities?: readonly string[];
   readonly limit?: number;
-  /** 休眠长线伏笔阈值（章）：超过这么多章没推进的未回收伏笔出提醒卡。默认 30。 */
+  /** 休眠长线伏笔阈值（章）：超过这么多章没推进的未回收伏笔出提醒卡。缺省按节奏档案 readerMemoryWords 换算。 */
   readonly dormantThresholdChapters?: number;
-  /** 休眠提醒最多几条，默认 3；0 = 关闭。 */
+  /** 休眠提醒最多几条；缺省按节奏档案 remindLimit；0 = 关闭。 */
   readonly dormantLimit?: number;
+  /** 本书节奏档案；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 /** 休眠长线伏笔提醒卡的标签。 */
@@ -113,6 +116,7 @@ function dormancyTerm(idleChapters: number): number {
 /**
  * Runtime 伏笔只作证据，没有结构化字段：相关度 = 文本命中 + 本章场景点名（+30）；
  * 久未推进只加封顶 10 的小项（此前是一刀切 +65，长书里会把与本章无关的旧伏笔全顶上来）。
+ * 「长期未推进」的说明按本书节奏档案 foreshadowOverdueWords 换算的章数判定。
  */
 function runtimeHookScore(hook: HookRecord, input: HooksChannelInput, terms: readonly string[]): { score: number; relevance: number; reason: string } {
   const text = [hook.type, hook.expectedPayoff, hook.notes, hook.status, hook.payoffTiming ?? ""].join("\n");
@@ -123,8 +127,9 @@ function runtimeHookScore(hook: HookRecord, input: HooksChannelInput, terms: rea
   if (hook.status === "open" || hook.status === "progressing") score += 40;
   if (hook.status === "resolved") score -= 30;
   if (hook.status !== "resolved") score += dormancyTerm(stale);
-  const reason = stale >= 8 && hook.status !== "resolved"
-    ? `hooks channel 命中本章相关伏笔，且长期未推进（已 ${stale} 章）。`
+  const overdueChapters = pacingChapters(input.pacingProfile, "foreshadowOverdueWords");
+  const reason = stale >= overdueChapters && hook.status !== "resolved"
+    ? `hooks channel 命中本章相关伏笔，且长期未推进（已 ${stale} 章，达到本书伏笔逾期线 ${overdueChapters} 章）。`
     : "hooks channel 命中当前场景相关伏笔。";
   return { score, relevance, reason };
 }
@@ -231,7 +236,7 @@ function collectDormantHooks(
   entryById: ReadonlyMap<string, StoryJingweiEntryRecord>,
   states: readonly ForeshadowState[],
 ): DormantHookPick[] {
-  const limit = input.dormantLimit ?? DEFAULT_DORMANT_HOOK_LIMIT;
+  const limit = input.dormantLimit ?? pacingChapters(input.pacingProfile, "remindLimit");
   if (input.currentChapter === undefined || limit <= 0) return [];
   const currentChapter = input.currentChapter;
   const ledgerById = new Map<string, ForeshadowLedgerFields>();
@@ -259,8 +264,9 @@ function collectDormantHooks(
     }];
   });
   const picked = selectDormantHooks(candidates, currentChapter, {
-    thresholdChapters: input.dormantThresholdChapters ?? DEFAULT_DORMANT_HOOK_CHAPTERS,
+    thresholdChapters: input.dormantThresholdChapters ?? pacingChapters(input.pacingProfile, "readerMemoryWords"),
     limit,
+    ...(input.pacingProfile ? { profile: input.pacingProfile } : {}),
   });
   return picked.map((hook) => {
     const entryId = idByTitle.get(hook.title) ?? hook.title;
@@ -288,7 +294,7 @@ function isTerminalPhase(state: ForeshadowState | undefined): boolean {
   return state?.phase === "paid_off" || state?.phase === "abandoned";
 }
 
-/** 到期判定与「本章到期伏笔」段同口径（selectDueForeshadows）：区间内 / 已过 / 起点在 2 章内。 */
+/** 到期判定与「本章到期伏笔」段同口径（selectDueForeshadows）：区间内 / 已过 / 起点在提前量内（本书档案 foreshadowDueWindowWords 换算）。 */
 function dueOf(entryId: string, label: string, ledger: ForeshadowLedgerFields, relevance: HookRelevanceScore): DueForeshadow | undefined {
   if (!ledger.targetRange) return undefined;
   if (relevance.rangeStatus !== "approaching" && relevance.rangeStatus !== "in-range" && relevance.rangeStatus !== "overdue") return undefined;
@@ -336,6 +342,7 @@ export function createHooksChannel(): NarrativeRetrievalChannel<HooksChannelInpu
       const dueHooks: DueForeshadow[] = [];
       const relevantEntryIds = new Set<string>();
       const scoreDiagnostics: Array<{ entryId: string; score: number; keywords: readonly string[]; range: string }> = [];
+      const approachWindowChapters = dueApproachWindowChapters(input.pacingProfile);
       for (const entry of entries) {
         const section = sectionById.get(entry.sectionId);
         if (!entry.participatesInAi || entry.status !== "confirmed" || !entryVisible(entry, input.currentChapter) || !entryLooksLikeHook(entry, section)) continue;
@@ -357,6 +364,7 @@ export function createHooksChannel(): NarrativeRetrievalChannel<HooksChannelInpu
           textScore: textMatches(haystack, terms),
           idleChapters: terminal ? 0 : idleChaptersFor(state, input.currentChapter),
           entryImportance: entry.importance,
+          approachWindowChapters,
         });
         // 老口径：与本章毫无文本关联、且作者把注入重要度调到 0 的条目不注入
         if (relevance.relevance <= 0 && (entry.importance ?? 40) <= 0) continue;
@@ -431,7 +439,7 @@ export function createHooksChannel(): NarrativeRetrievalChannel<HooksChannelInpu
         warnings: [],
         diagnostics: {
           dormantHooks: dormant.map((hook) => ({ entryId: hook.entryId, title: hook.title, setupChapter: hook.setupChapter, idleChapters: hook.idleChapters })),
-          dormantThresholdChapters: input.dormantThresholdChapters ?? DEFAULT_DORMANT_HOOK_CHAPTERS,
+          dormantThresholdChapters: input.dormantThresholdChapters ?? pacingChapters(input.pacingProfile, "readerMemoryWords"),
           dueHooks: dueHooks.map((hook) => ({ entryId: hook.entryId, title: hook.title, status: hook.status, from: hook.range.from, to: hook.range.to })),
           topHookScores: scoreDiagnostics.sort((a, b) => b.score - a.score || a.entryId.localeCompare(b.entryId)).slice(0, 10),
         },

@@ -54,6 +54,7 @@ import {
 import { rerankByGeodesicEnergy } from "./wave/geodesic-rerank.js";
 import { buildNarrativeTagGraph } from "./wave/tag-graph.js";
 import { routeNarrativeSpikes } from "./wave/spike-routing.js";
+import type { PacingProfile } from "../pacing-profile/types.js";
 
 export type BuildNarrativeContextRuntimeInput = BuildNarrativeContextInput & Readonly<{
   storage: StorageDatabase;
@@ -99,10 +100,11 @@ export type BuildNarrativeContextRuntimeInput = BuildNarrativeContextInput & Rea
    */
   storyArc?: Readonly<{ enabled?: boolean; priorVolumeCards?: number }>;
   /**
-   * 休眠长线伏笔提醒：thresholdChapters 章没推进的未回收伏笔出提醒卡（缺省 30），最多 limit 条（缺省 3，0 = 关闭）。
-   * 调用方通常传 memoryConfig.retrieval.dormantHookChapters / dormantHookLimit。
+   * 休眠长线伏笔提醒：thresholdChapters 章没推进的未回收伏笔出提醒卡，最多 limit 条（0 = 关闭）。
+   * 缺省值按 pacingProfile（readerMemoryWords 换算章数 / remindLimit；无档案时用规则默认）。
+   * 调用方通常传 memoryConfig.retrieval.dormantHookChapters / dormantHookLimit 与本书节奏档案。
    */
-  dormantHooks?: Readonly<{ thresholdChapters?: number; limit?: number }>;
+  dormantHooks?: Readonly<{ thresholdChapters?: number; limit?: number; pacingProfile?: PacingProfile }>;
   /**
    * 书籍目录（可信绑定）。给了才有原文证据通道：从近章窗口之前的章节正文里捞少量相关段落。
    * proseEvidence 是段数 / 字数 / 近章窗口，调用方通常传 memoryConfig.retrieval.proseEvidence。
@@ -279,15 +281,29 @@ function confirmedCharacterNamesOf(entries: readonly StoryJingweiEntryRecord[]):
   }
 }
 
+interface RetiredEntryRef {
+  readonly entry: StoryJingweiEntryRecord;
+  /** 最后可见章（visibleUntilChapter），退场从下一章算起。 */
+  readonly lastVisibleChapter: number;
+}
+
 function partitionByDisclosure(
   entries: readonly StoryJingweiEntryRecord[],
   currentChapter: number,
-): { visible: StoryJingweiEntryRecord[]; rumored: StoryJingweiEntryRecord[] } {
+): { visible: StoryJingweiEntryRecord[]; rumored: StoryJingweiEntryRecord[]; retired: RetiredEntryRef[] } {
   const visible: StoryJingweiEntryRecord[] = [];
   const rumored: StoryJingweiEntryRecord[] = [];
+  const retired: RetiredEntryRef[] = [];
   for (const entry of entries) {
     const res = disclosureAtChapter(entry, currentChapter);
-    if (res.retired) continue;
+    if (res.retired) {
+      // 退场条目不注入正文，只留给退场约束行（见 buildRetiredConstraintCard）。
+      if (res.visibleUntilChapter !== undefined && entry.participatesInAi && entry.status === "confirmed"
+        && entry.lifecycle !== "archived" && entry.lifecycle !== "inactive") {
+        retired.push({ entry, lastVisibleChapter: res.visibleUntilChapter });
+      }
+      continue;
+    }
     if (res.state === "revealed") {
       visible.push(entry);
     } else if (res.state === "rumored") {
@@ -297,7 +313,63 @@ function partitionByDisclosure(
     }
     // hidden 物理剔除，不传入下游通道，也不注入正文
   }
-  return { visible, rumored };
+  return { visible, rumored, retired };
+}
+
+/** 退场约束行最多几条：每条约 30 字，10 条约 300 字，进 hard 不可丢弃，所以要封顶。 */
+export const MAX_RETIRED_CONSTRAINT_LINES = 10;
+
+function isCharacterEntry(entry: StoryJingweiEntryRecord): boolean {
+  return normalizeCategory(entry.category).category === "characters";
+}
+
+/**
+ * 已退场（超过 visibleUntilChapter）的条目不注入正文，但留一行极短的硬约束，防止 AI 让已死 / 已离场的人物复活。
+ * 只挑：人物类，或本章场景文本 / 章节意图 / 点名实体提到的条目；被提到的优先，其次最近退场的，最多 10 条。
+ */
+function buildRetiredConstraintCard(
+  bookId: string,
+  retired: readonly RetiredEntryRef[],
+  mentionText: string,
+): NarrativeContextCard | undefined {
+  if (retired.length === 0) return undefined;
+  const haystack = mentionText.toLowerCase();
+  const mentioned = (entry: StoryJingweiEntryRecord): boolean => haystack.length > 0
+    && [entry.title, stripParentheticalSuffix(entry.title), ...entry.aliases]
+      .map((name) => name?.trim().toLowerCase())
+      .some((name) => Boolean(name) && name!.length >= 2 && haystack.includes(name!));
+  const picked = retired
+    .map((ref) => ({ ...ref, mentioned: mentioned(ref.entry), character: isCharacterEntry(ref.entry) }))
+    .filter((ref) => ref.mentioned || ref.character)
+    .sort((a, b) => Number(b.mentioned) - Number(a.mentioned)
+      || b.lastVisibleChapter - a.lastVisibleChapter
+      || a.entry.title.localeCompare(b.entry.title))
+    .slice(0, MAX_RETIRED_CONSTRAINT_LINES);
+  if (picked.length === 0) return undefined;
+  const lines = picked.map(({ entry, lastVisibleChapter, character }) => {
+    const name = stripParentheticalSuffix(entry.title) || entry.title;
+    return character
+      ? `已退场：${name}（第 ${lastVisibleChapter + 1} 章起），除非作者明确要求，不要让其以活人身份出场。`
+      : `已退场：${name}（第 ${lastVisibleChapter + 1} 章起），除非作者明确要求，不要再当作现存设定使用。`;
+  });
+  const content = lines.join("\n");
+  return NarrativeContextCardSchema.parse({
+    id: "jingwei:retired-constraints",
+    bookId,
+    sourceType: "jingwei",
+    sourceId: picked.map(({ entry }) => entry.id).join(","),
+    channel: "hard",
+    title: "已退场设定",
+    content,
+    brief: content.slice(0, 180),
+    tags: ["hard", "disclosure-retired", "jingwei"],
+    entities: uniqueStrings(picked.flatMap(({ entry }) => [entry.title, ...entry.aliases])),
+    priority: 95,
+    importance: 90,
+    accessCount: 0,
+    reason: "这些经纬条目已过作者设定的可见末章（visibleUntilChapter），正文不再注入，只保留退场约束。",
+    estimatedTokens: Math.max(1, estimateTokens(content)),
+  });
 }
 
 function buildRumoredDisclosureCards(
@@ -375,10 +447,12 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
   // 写前披露物理隔离：按当前章号把经纬分成已揭示 visible / 传闻 rumored / 隐藏（直接剔除）。
   let jingweiEntries: readonly StoryJingweiEntryRecord[] | undefined = rawJingweiEntries;
   let rumoredEntries: readonly StoryJingweiEntryRecord[] = [];
+  let retiredEntries: readonly RetiredEntryRef[] = [];
   if (rawJingweiEntries && currentChapter !== undefined) {
     const partitioned = partitionByDisclosure(rawJingweiEntries, currentChapter);
     jingweiEntries = partitioned.visible;
     rumoredEntries = partitioned.rumored;
+    retiredEntries = partitioned.retired;
   }
   const confirmedCharacterNames = kernelEnabled ? confirmedCharacterNamesOf(jingweiEntries ?? []) : [];
 
@@ -421,6 +495,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
         limit: Math.max(DEFAULT_WRITE_PROFILE_CAPS.activeHooks * 4, 24),
         ...(input.dormantHooks?.thresholdChapters !== undefined ? { dormantThresholdChapters: input.dormantHooks.thresholdChapters } : {}),
         ...(input.dormantHooks?.limit !== undefined ? { dormantLimit: input.dormantHooks.limit } : {}),
+        ...(input.dormantHooks?.pacingProfile ? { pacingProfile: input.dormantHooks.pacingProfile } : {}),
       }, timeoutMs)
       : disabledChannelResult("hooks"),
     isOptionalChannelEnabled(input, "timeline")
@@ -502,6 +577,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
         currentChapter,
         recentChapterCount: writeProfileCaps.recentSummaries,
         ...(input.storyArc?.priorVolumeCards !== undefined ? { priorVolumeCards: input.storyArc.priorVolumeCards } : {}),
+        ...(input.dormantHooks?.pacingProfile ? { pacingProfile: input.dormantHooks.pacingProfile } : {}),
       }, timeoutMs)
       : disabledChannelResult("story-arc"),
     // 近章手动剧情摘要通道：读经纬 chapter-summaries 类目，按章节号倒序注入 currentChapter 之前最近几章，
@@ -547,14 +623,29 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
   ]);
 
   const rumoredCards = buildRumoredDisclosureCards(parsed.bookId, rumoredEntries);
-  const merged = mergeNarrativeContextCards([...channelResults.flatMap((result) => result.cards), ...rumoredCards], {
+  const retiredCard = buildRetiredConstraintCard(
+    parsed.bookId,
+    retiredEntries,
+    [parsed.sceneText ?? "", sceneSpec?.title ?? "", ...entities].join("\n"),
+  );
+  const merged = mergeNarrativeContextCards([
+    ...channelResults.flatMap((result) => result.cards),
+    ...rumoredCards,
+    ...(retiredCard ? [retiredCard] : []),
+  ], {
     currentChapter,
     queryEntities: entities,
   });
   const wave = applyWaveMemory(merged, entities, input.waveConfig, currentChapter);
   let projection = emptyChapterStateProjection();
   try {
-    projection = loadChapterStateProjection(input.storage, parsed.bookId);
+    // 与其它通道同一可见章口径：写/修第 N 章时只归约第 N-1 章及之前的 delta，
+    // 否则七栏会拿后续章（或本章旧稿）的人物/伏笔/时间当「当前状态」。未指定章节时看全书。
+    projection = loadChapterStateProjection(
+      input.storage,
+      parsed.bookId,
+      currentChapter === undefined ? {} : { throughChapter: Math.max(0, currentChapter - 1) },
+    );
   } catch {
     projection = emptyChapterStateProjection();
   }
@@ -567,6 +658,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
     namedEntities: uniqueStrings([...namedEntities, ...entityCanonNames]),
     currentChapter,
     caps: writeProfileCaps,
+    ...(input.dormantHooks?.pacingProfile ? { pacingProfile: input.dormantHooks.pacingProfile } : {}),
   });
   const capped = applyWriteProfileCountCaps(wave.cards, writeProfile);
   const budget = packNarrativeContext(capped.cards, {

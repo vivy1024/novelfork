@@ -30,6 +30,8 @@ import {
 } from "../../engine/narrative-taxonomy/canonical-trees";
 import type { TreeEntryInput } from "../../engine/narrative-taxonomy/story-tree";
 import type { NarrativeStructurePayload } from "../../engine/narrative-taxonomy/narrative-structure";
+import { pacingChapters } from "../../engine/pacing-profile/profile";
+import { usePacingProfile } from "./usePacingProfile";
 import { ChronicleEditorialTimeline } from "./ChronicleEditorialTimeline";
 import { RelationNetworkPanel } from "./relation-network/RelationNetworkPanel";
 import { TidyTreeCanvas } from "./TidyTreeCanvas";
@@ -357,6 +359,9 @@ export function CanonicalTreesPanel({
   const [nonce, setNonce] = useState(0);
   const generationRef = useRef(0);
   const worldMapView = kind === "world-map";
+  // 故事树每卷最多展示章数按本书节奏档案（工程参数 treeDisplayMaxChapters）；只依赖换算后的数字，档案读回同值时不重拉。
+  const { profile: pacingProfile } = usePacingProfile(bookId);
+  const maxChaptersPerVolume = pacingChapters(pacingProfile, "treeDisplayMaxChapters");
 
   useEffect(() => {
     setKind(defaultKind);
@@ -428,6 +433,7 @@ export function CanonicalTreesPanel({
         events: memory.events,
         volumes,
         ...(writtenChapters.length > 0 ? { writtenChapters } : {}),
+        maxChaptersPerVolume,
       });
 
       if (!struct) {
@@ -461,7 +467,7 @@ export function CanonicalTreesPanel({
     return () => {
       generationRef.current += 1;
     };
-  }, [bookId, nonce]);
+  }, [bookId, nonce, maxChaptersPerVolume]);
 
   const networkView = kind === "relations";
   const selfFetchingView = networkView || worldMapView;

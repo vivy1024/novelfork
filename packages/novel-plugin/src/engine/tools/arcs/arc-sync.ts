@@ -3,7 +3,8 @@ import type { RuntimeTextGenerator } from "@vivy1024/novelfork-core/plugins";
 import type { ArcBeat, CharacterArc } from "./arc-types.js";
 import { extractBeatsFromChapter, type CharacterInput } from "./rule-engine.js";
 import { refineBeatsWithLlm } from "./llm-refiner.js";
-import { detectArcInconsistency, detectStagnantArc } from "./character-arc-tracker.js";
+import { arcStallChapters, detectArcInconsistency, detectStagnantArc } from "./character-arc-tracker.js";
+import type { PacingProfile } from "../../pacing-profile/types.js";
 import { createJingweiCharacterRepository } from "../../jingwei/repositories/character-repo.js";
 import { createJingweiCharacterArcRepository } from "../../jingwei/repositories/character-arc-repo.js";
 
@@ -20,6 +21,8 @@ export interface SyncCharacterArcsParams {
   readonly mode: ArcTrackingMode;
   readonly storage: StorageDatabase;
   readonly generateText?: RuntimeTextGenerator;
+  /** 本书节奏档案：弧线停滞线按 arcStallWords 换算；缺省用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 export interface SyncCharacterArcsResult {
@@ -170,7 +173,7 @@ export async function syncCharacterArcs(params: SyncCharacterArcsParams): Promis
       warnings.push(inconsistency.message);
     }
 
-    const stagnant = detectStagnantArc(arc, chapterNumber);
+    const stagnant = detectStagnantArc(arc, chapterNumber, arcStallChapters(params.pacingProfile));
     if (stagnant) {
       warnings.push(stagnant.message);
     }

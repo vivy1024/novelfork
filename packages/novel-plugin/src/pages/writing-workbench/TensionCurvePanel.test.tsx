@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const apiMock = vi.hoisted(() => ({
@@ -13,21 +13,36 @@ vi.mock("@/hooks/use-api", () => ({
 }));
 
 import { TensionCurvePanel } from "./TensionCurvePanel";
+import { pacingProfileToPayload } from "../../engine/pacing-profile/payload";
+import { resolvePacingProfile } from "../../engine/pacing-profile/profile";
 
 function summaryFields(fields: Record<string, unknown>): { fields: Record<string, unknown> } {
   return { fields };
 }
 
+/** 节奏档案走 usePacingProfile 的原生 fetch：按给定 book.json 返回档案载荷。 */
+function stubPacingProfile(bookConfig: Record<string, unknown> | null) {
+  vi.stubGlobal("fetch", vi.fn(async () => {
+    if (!bookConfig) return new Response("{}", { status: 500 });
+    const payload = pacingProfileToPayload(resolvePacingProfile({ bookId: "book-1", bookConfig }));
+    return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
+  }));
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  stubPacingProfile(null);
 });
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
 });
 
 describe("TensionCurvePanel 张力心电图（F1 标准化）", () => {
   it("混合数据：-1 哨兵渲染为未评估计数徽标，不污染均值；连续低张力触发告警", async () => {
+    // 每章 4000 字：「连续低张力告警」1 万字换算为 3 章。
+    stubPacingProfile({ chapterWordCount: 4000 });
     apiMock.fetchJsonImpl = () =>
       Promise.resolve({
         entries: [
@@ -47,7 +62,7 @@ describe("TensionCurvePanel 张力心电图（F1 标准化）", () => {
     expect(screen.getByTestId("tension-unevaluated-badge").textContent).toContain("未评估 1 章");
 
     // 连续 3 章 <4 告警
-    const alert = screen.getByTestId("tension-low-streak-alert");
+    const alert = await screen.findByTestId("tension-low-streak-alert");
     expect(alert.textContent).toContain("连续 3 章");
     expect(alert.textContent).toContain("第 3 章起");
 
@@ -62,6 +77,23 @@ describe("TensionCurvePanel 张力心电图（F1 标准化）", () => {
     // 点击柱子跳对应章节
     fireEvent.click(screen.getByRole("button", { name: "第5章张力 3/10" }));
     expect(onJumpToChapter).toHaveBeenCalledWith(5);
+  });
+
+  it("告警长度跟本书节奏档案走：每章 3000 字时 1 万字约 4 章，连续 3 章低张力不告警", async () => {
+    stubPacingProfile({ chapterWordCount: 3000 });
+    apiMock.fetchJsonImpl = () =>
+      Promise.resolve({
+        entries: [
+          summaryFields({ chapterNumber: 1, tension_score: 3 }),
+          summaryFields({ chapterNumber: 2, tension_score: 3 }),
+          summaryFields({ chapterNumber: 3, tension_score: 3 }),
+          summaryFields({ chapterNumber: 4, tension_score: 7 }),
+        ],
+      });
+    render(<TensionCurvePanel bookId="book-1" />);
+    expect(await screen.findByTitle(/第4章：7\/10/)).toBeTruthy();
+    await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalled());
+    expect(screen.queryByTestId("tension-low-streak-alert")).toBeNull();
   });
 
   it("空数据给诚实空态与引导文案", async () => {

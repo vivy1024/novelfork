@@ -40,7 +40,9 @@ export const BookConfigSchema = z.object({
   platform: PlatformSchema,
   genre: GenreSchema,
   status: BookStatusSchema,
+  /** 全书目标章数；默认 200（千幻冰云《别说你懂写网文》split_048「至少都是五六十万字打底」÷ 每章 3000 字）。 */
   targetChapters: z.number().int().min(1).default(200),
+  /** 每章字数；默认 3000（千幻冰云《别说你懂写网文》split_049「一章3000字（2500—3500字）」）。节奏档案按它把字数规律换算成章数。 */
   chapterWordCount: z.number().int().min(1000).default(3000),
   language: z.enum(["zh", "en"]).optional(),
   createdAt: z.string().datetime(),
@@ -55,16 +57,24 @@ export const BookConfigSchema = z.object({
   visibleCategories: z.array(z.string()).optional(),
   /** 叙事契约：全书承诺、核心问题、主题锚点与揭示预算。 */
   narrativeContract: NarrativeContractSchema.optional(),
-  /**
-   * 伏笔债务阈值（章）：悬置达到 watchChapters 提醒临近，达到 overdueChapters 判超期。
-   * 缺省或不合法时由 novel-plugin 的 resolveForeshadowDebtThresholds 回退到 5 / 12。
-   */
   /** 本书默认工作流方案 id（写作台启动时默认选它）；读写见 novel-plugin 的 book-default-workflow。 */
   defaultWorkflowRecipeId: z.string().optional(),
+  /**
+   * 旧版伏笔债务阈值（章）：悬置达到 watchChapters 提醒临近，达到 overdueChapters 判超期。
+   * 节奏档案会把它乘以 chapterWordCount 映射为 foreshadowWatchWords / foreshadowOverdueWords 的作者覆写；
+   * pacingOverrides 同名项优先。缺省时用节奏档案的规则默认（novel-plugin engine/pacing-profile）。
+   */
   foreshadowDebtThresholds: z.object({
     watchChapters: z.number().int().min(1),
     overdueChapters: z.number().int().min(1),
   }).optional(),
+  /** 本书所选写作法 id（novel-plugin engine/writing-methods）；缺省为起点默认方法。 */
+  writingMethodId: z.string().optional(),
+  /**
+   * 作者对节奏档案的覆写：规则 id → 数值（字数 / 比例 / 计数，见 novel-plugin engine/pacing-profile/rules.ts）。
+   * 未登记 id 或越界值在解析时忽略。优先级：作者覆写 > 伏笔/卷自身数据 > 写作法锚点 > 规则默认。
+   */
+  pacingOverrides: z.record(z.string(), z.number()).optional(),
 });
 
 export type BookConfig = z.infer<typeof BookConfigSchema>;

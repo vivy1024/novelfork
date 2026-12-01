@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -5,8 +9,9 @@ import {
   buildForeshadowDebts,
   checkForeshadowDebtThresholds,
   debtUrgency,
-  resolveForeshadowDebtThresholds,
+  foreshadowDebtThresholdsForBook,
 } from "./foreshadow-debts";
+import { loadForeshadowDebtThresholds } from "./foreshadow-debts-load";
 import { computeForeshadowingDebt } from "../jingwei/foreshadowing-debt";
 import { computeNarrativeContractHitRate } from "../jingwei/context/chapter-briefing";
 
@@ -40,9 +45,31 @@ describe("伏笔阈值：作者按书设置", () => {
   });
 
   it("解析时坏配置回到默认值，不让它关掉提醒", () => {
-    expect(resolveForeshadowDebtThresholds(undefined)).toEqual(DEFAULT_FORESHADOW_DEBT_THRESHOLDS);
-    expect(resolveForeshadowDebtThresholds({ watchChapters: 9, overdueChapters: 3 })).toEqual(DEFAULT_FORESHADOW_DEBT_THRESHOLDS);
-    expect(resolveForeshadowDebtThresholds({ watchChapters: 3, overdueChapters: 9 })).toEqual({ watchChapters: 3, overdueChapters: 9 });
+    expect(foreshadowDebtThresholdsForBook(undefined)).toEqual(DEFAULT_FORESHADOW_DEBT_THRESHOLDS);
+    expect(foreshadowDebtThresholdsForBook({ foreshadowDebtThresholds: { watchChapters: 9, overdueChapters: 3 } })).toEqual(DEFAULT_FORESHADOW_DEBT_THRESHOLDS);
+    // 合法旧字段原样生效；到期提前量取节奏档案（默认 6000 字 ÷ 3000 = 2 章）。
+    expect(foreshadowDebtThresholdsForBook({ foreshadowDebtThresholds: { watchChapters: 3, overdueChapters: 9 } }))
+      .toEqual({ watchChapters: 3, overdueChapters: 9, dueWindowChapters: 2 });
+  });
+
+  it("服务端按书加载：读 book.json 的覆写、坏旧字段整组忽略、读不到时按规则默认", async () => {
+    const root = await mkdtemp(join(tmpdir(), "novelfork-foreshadow-thresholds-"));
+    try {
+      // 没有 book.json：规则默认
+      expect(await loadForeshadowDebtThresholds("book-1", root)).toEqual(DEFAULT_FORESHADOW_DEBT_THRESHOLDS);
+      // 作者覆写：逾期 6 万字（20 章），旧字段不合法被整组忽略
+      await writeFile(join(root, "book.json"), JSON.stringify({
+        id: "book-1",
+        pacingOverrides: { foreshadowOverdueWords: 60_000 },
+        foreshadowDebtThresholds: { watchChapters: 9, overdueChapters: 3 },
+      }), "utf8");
+      expect(await loadForeshadowDebtThresholds("book-1", root)).toEqual({ watchChapters: 4, overdueChapters: 20, dueWindowChapters: 2 });
+      // 调用方已读好 book.json 时直接用它，不再读盘
+      expect(await loadForeshadowDebtThresholds("book-1", root, undefined, { bookConfig: { chapterWordCount: 6000 } }))
+        .toEqual({ watchChapters: 2, overdueChapters: 5, dueWindowChapters: 1 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("三个入口在自定义阈值下仍给出同一结论", () => {

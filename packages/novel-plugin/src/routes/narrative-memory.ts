@@ -65,7 +65,9 @@ import {
 } from "../engine/narrative-memory/scene-store.js";
 import { MAX_SCENE_GAPS, MAX_SCENE_GAP_TEXT } from "../handlers/scene-gaps.js";
 import { listStructureScores, scoreAndPersistNarrativeStructure } from "../engine/narrative-memory/structure-score.js";
-import { collectStaleFacts, STALE_FACT_THRESHOLD } from "../engine/narrative-memory/staleness.js";
+import { collectStaleFacts, staleFactThresholdChapters } from "../engine/narrative-memory/staleness.js";
+import { DEFAULT_PACING_PROFILE, loadPacingProfile } from "../engine/pacing-profile/resolve.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
 import { runConsistencyCheck } from "../engine/narrative-memory/consistency-detect.js";
 import { addConsistencyIgnore, removeConsistencyIgnore, type ConsistencyIgnoreKey } from "../engine/narrative-memory/scene-check.js";
 import { listChapterFiles } from "../engine/writing-resource/chapter-layout.js";
@@ -347,6 +349,21 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
   const optionalBookRootFor = (bookId: string): string | undefined => (
     options.resolveBookRoot ? options.resolveBookRoot(bookId) : undefined
   );
+  /** 本书节奏档案；没有书目录或读取失败时按规则默认，不阻断只读查询。 */
+  const pacingProfileFor = async (bookId: string, currentChapter?: number): Promise<PacingProfile> => {
+    try {
+      const bookRoot = optionalBookRootFor(bookId);
+      if (!bookRoot) return DEFAULT_PACING_PROFILE;
+      return await loadPacingProfile({
+        bookId,
+        bookRoot,
+        storage: storage(),
+        ...(currentChapter !== undefined ? { currentChapter } : {}),
+      });
+    } catch {
+      return DEFAULT_PACING_PROFILE;
+    }
+  };
 
   // The Runtime mounts this router below its authenticated, ready-book guard.
   // This router never resolves a browser-supplied book ID to a filesystem path
@@ -420,7 +437,7 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
           explanation: {
             whatHappened: `第 ${freshness.staleChapters.join("、")} 章的正文在结算后又被改过。`,
             whyItMatters: "这些章的事实、事件和章摘要还停在旧正文上，后面写作时召回的记忆可能与正文对不上。",
-            suggestedAction: "逐章点「重新结算」，或让叙述者对这些章调用 memory.settle_chapter。",
+            suggestedAction: "逐章点「重新结算」，或让叙述者对这些章调用 memory.settle 重新结算。",
           },
         } : {}),
       });
@@ -656,7 +673,7 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
       if (!Number.isInteger(chapterNumber) || chapterNumber <= 0) {
         return invalidQuery(c, "chapterNumber 必须是正整数。");
       }
-      const scores = scoreAndPersistNarrativeStructure(storage(), bookId, chapterNumber);
+      const scores = scoreAndPersistNarrativeStructure(storage(), bookId, chapterNumber, Date.now(), await pacingProfileFor(bookId, chapterNumber));
       return c.json({
         ok: true,
         chapterNumber,
@@ -707,10 +724,11 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
   });
 
   // 层级前情（卷摘要 / 全书梗概）：列出落盘记录及其是否过期，供作者审阅。
-  app.get(`${base}/arc-summaries`, (c) => {
+  // 分段与阶段检查点按本书节奏档案，与结算路径同口径。
+  app.get(`${base}/arc-summaries`, async (c) => {
     const bookId = c.req.param("bookId");
     try {
-      const plan = planArcSummaries(storage(), bookId);
+      const plan = planArcSummaries(storage(), bookId, { pacingProfile: await pacingProfileFor(bookId) });
       const records = listArcSummaries(storage(), bookId);
       const stateById = new Map(plan.targets.map((target) => [`${target.kind === "synopsis" ? "synopsis" : "volume"}:${target.segmentId}`, target.state]));
       const outline = selectVolumeOutlineEntry(storage(), bookId);
@@ -730,13 +748,13 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
   });
 
   // 作者确认一条卷摘要 / 全书梗概（章摘要已改过的不能确认，要先重新生成）。
-  app.post(`${base}/arc-summaries/:summaryId/confirm`, (c) => {
+  app.post(`${base}/arc-summaries/:summaryId/confirm`, async (c) => {
     const bookId = c.req.param("bookId");
     const summaryId = c.req.param("summaryId");
     try {
       const record = listArcSummaries(storage(), bookId).find((item) => item.id === summaryId);
       if (!record) return c.json({ error: "not-found", summary: "没有找到这条摘要。" }, 404);
-      const fresh = planArcSummaries(storage(), bookId).targets.some((target) => (
+      const fresh = planArcSummaries(storage(), bookId, { pacingProfile: await pacingProfileFor(bookId) }).targets.some((target) => (
         `${target.kind === "synopsis" ? "synopsis" : "volume"}:${target.segmentId}` === `${record.kind}:${record.segmentId}` && target.state === "fresh"
       ));
       if (!fresh) {
@@ -764,8 +782,9 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
     const body = await readJson(c);
     const maxVolumes = Number.isInteger(body.maxVolumes) && (body.maxVolumes as number) > 0 ? body.maxVolumes as number : undefined;
     try {
+      const pacingProfile = await pacingProfileFor(bookId);
       if (dryRun) {
-        const result = await backfillArcSummaries({ storage: storage(), bookId, dryRun: true });
+        const result = await backfillArcSummaries({ storage: storage(), bookId, dryRun: true, pacingProfile });
         return c.json({
           ok: true,
           ...result,
@@ -791,7 +810,7 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
         }, 422);
       }
       const result = await backfillArcSummaries({
-        storage: storage(), bookId, dryRun: false, generateText: generation.generateText,
+        storage: storage(), bookId, dryRun: false, generateText: generation.generateText, pacingProfile,
         ...(maxVolumes !== undefined ? { maxVolumes } : {}),
       });
       return c.json({
@@ -899,7 +918,7 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
           summary: `第 ${chapter} 章没有「${purpose.data === "write_chapter" ? "写章" : purpose.data}」的注入记录。`,
           explanation: {
             whatHappened: `没有找到第 ${chapter} 章最近一次写作的上下文注入记录。`,
-            whyItMatters: "只有经写作管线（pipeline.write）召回过上下文的章才有注入日志；用别的方式写或还没写的章，看不到「写作时模型看到了什么」。",
+            whyItMatters: "只有经叙述者写章流程（chapter.preflight 写前召回）召回过上下文的章才有注入日志；用别的方式写或还没写的章，看不到「写作时模型看到了什么」。",
             suggestedAction: "经「写下一章」流程写过这一章后再来查看；或换个章号查询。",
           },
         });
@@ -1203,9 +1222,9 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
     return c.json({ items });
   });
 
-  // 陈旧 fact 归档提示（P5 · 子项1）：动态状态超阈值未变动 → 提示可能已过时。
+  // 陈旧 fact 归档提示（P5 · 子项1）：动态状态超阈值未变动 → 提示可能已过时；阈值按本书节奏档案 factStaleWords 换算。
   // 只读、只返回提示，绝不作废/隐藏；由作者决定是否处理。派生自当前视图 ledger，不落库。
-  app.get(`${base}/stale-facts`, (c) => {
+  app.get(`${base}/stale-facts`, async (c) => {
     const bookId = c.req.param("bookId");
     const currentChapter = queryInteger(c, "currentChapter", "chapter", "asOfChapter");
     if (currentChapter !== undefined && currentChapter < 0) {
@@ -1218,11 +1237,12 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
       ...(asOfChapter !== undefined ? { asOfChapter } : {}),
       limit: 500,
     });
-    const reports = collectStaleFacts(ledger.items, currentChapter);
+    const thresholdChapters = staleFactThresholdChapters(await pacingProfileFor(bookId, currentChapter));
+    const reports = collectStaleFacts(ledger.items, currentChapter, thresholdChapters);
     return c.json({
       bookId,
       currentChapter: currentChapter ?? null,
-      thresholdChapters: STALE_FACT_THRESHOLD,
+      thresholdChapters,
       staleCount: reports.length,
       items: reports.map((report) => ({
         kind: "fact" as const,
@@ -1232,8 +1252,8 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
       summary: currentChapter === undefined
         ? "未提供 currentChapter，无法计算陈旧程度；请带上当前章号后重试。"
         : reports.length === 0
-          ? `没有超过 ${STALE_FACT_THRESHOLD} 章未变动的动态状态。`
-          : `发现 ${reports.length} 条动态状态已超过 ${STALE_FACT_THRESHOLD} 章未变动，可能已过时，请复查。`,
+          ? `没有超过 ${thresholdChapters} 章未变动的动态状态。`
+          : `发现 ${reports.length} 条动态状态已超过 ${thresholdChapters} 章未变动，可能已过时，请复查。`,
     });
   });
 
@@ -1317,14 +1337,24 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
       return invalidQuery(c, "view 必须是 relationship | timeline | character_arc | foreshadowing | conflict | event_chain | wave。");
     }
     try {
+      const graphBookId = c.req.param("bookId");
+      const graphBookRoot = (() => {
+        try {
+          return optionalBookRootFor(graphBookId);
+        } catch {
+          return undefined;
+        }
+      })();
       const result = await handleMemoryGraph({
-        bookId: c.req.param("bookId"),
+        bookId: graphBookId,
         view: view as MemoryGraphInput["view"],
         focusEntity: queryText(c, "focusEntity", "focus"),
         focusEntryId: queryText(c, "focusEntryId", "entryId"),
         chapterRange: queryChapterRange(c),
         ...(queryLimit(c) !== undefined ? { limit: queryLimit(c) } : {}),
         ...(queryInteger(c, "offset") !== undefined ? { offset: queryInteger(c, "offset") } : {}),
+        // 伏笔网络的逾期判定按本书节奏档案
+        ...(graphBookRoot ? { bookRoot: graphBookRoot } : {}),
       }, storage());
       return respondHandler(c, result);
     } catch (error) {

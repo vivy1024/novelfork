@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	ARCHIVE_IMPORT_BODY_LIMIT_BYTES,
 	ARCHIVE_IMPORT_PATH,
+	IMAGE_UPLOAD_BODY_LIMIT_BYTES,
 	LONG_TEXT_BODY_LIMIT_BYTES,
 	PRODUCT_BODY_LIMIT_BYTES,
 	productBodyLimit,
@@ -12,6 +13,7 @@ import {
 import { MAX_BOOK_ARCHIVE_UPLOAD_BYTES } from "../../../novel-plugin/src/routes/book-archive";
 import { MAX_STYLE_DISTILLATION_CHARS } from "../../../novel-plugin/src/engine/writing-layers/style-distillation";
 import { MAX_MANUSCRIPT_BYTES } from "../../../novel-plugin/src/engine/manuscript-import/manuscript-import";
+import { MAX_BASEMAP_ASSET_BYTES } from "../../../novel-plugin/src/engine/world-map/basemap-assets";
 
 const MiB = 1024 * 1024;
 
@@ -83,6 +85,7 @@ describe("product body limit policy (T-11)", () => {
 			"/api/filter/scan",
 			"/api/compliance/dictionaries/import",
 			"/api/writing-skills/foo",
+			"/api/writing-methods",
 			"/api/market/lexicon",
 			"/api/embedding",
 			"/api/settings/zhuque",
@@ -114,6 +117,19 @@ describe("product body limit policy (T-11)", () => {
 		expect(resolveProductBodyLimit("/api/books/b1/manuscript-import/jobs")).toBe(LONG_TEXT_BODY_LIMIT_BYTES);
 		expect(resolveProductBodyLimit("/api/books/b1/manuscript-import/jobs/job-1/confirm")).toBe(PRODUCT_BODY_LIMIT_BYTES);
 		expect(LONG_TEXT_BODY_LIMIT_BYTES).toBeGreaterThanOrEqual(MAX_MANUSCRIPT_BYTES + 1024 * 1024);
+	});
+
+	test("世界地图底图上传放宽到 10 MiB，容得下引擎 8 MiB 上限与 multipart 包装；读取子路径仍按默认", () => {
+		expect(resolveProductBodyLimit("/api/books/b1/world-map/basemap-assets")).toBe(IMAGE_UPLOAD_BODY_LIMIT_BYTES);
+		expect(resolveProductBodyLimit("/api/books/b1/world-map/basemap-assets/a.png")).toBe(PRODUCT_BODY_LIMIT_BYTES);
+		// 路由自身允许 Content-Length 到 MAX_BASEMAP_ASSET_BYTES + 64 KiB（见 novel-plugin routes/world-map.ts）。
+		expect(IMAGE_UPLOAD_BODY_LIMIT_BYTES).toBeGreaterThanOrEqual(MAX_BASEMAP_ASSET_BYTES + 64 * 1024);
+		expect(IMAGE_UPLOAD_BODY_LIMIT_BYTES).toBeLessThan(LONG_TEXT_BODY_LIMIT_BYTES);
+	});
+
+	test("media-assets 列表路径没有上传路由，不再放宽", () => {
+		expect(resolveProductBodyLimit("/api/books/b1/media-assets")).toBe(PRODUCT_BODY_LIMIT_BYTES);
+		expect(resolveProductBodyLimit("/api/books/b1/media-assets/generate")).toBe(PRODUCT_BODY_LIMIT_BYTES);
 	});
 
 	test("caps the archive import at its own 256 MiB limit instead of exempting it", () => {

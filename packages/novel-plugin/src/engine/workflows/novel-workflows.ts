@@ -485,7 +485,7 @@ export const OUTLINE_FORECAST_RECIPE: NovelWorkflowRecipe = {
       agentId: "nf-outline-planner",
       executionMode: "subagent",
       skills: ["设计分卷大纲", "伏笔"],
-      customPrompt: "从本次运行的章开始推演接下来 5–10 章的大纲：伏笔回收排期、节奏与冲突升级，参考上游市场分析；不改卷纲、不写正文。",
+      customPrompt: "从本次运行的章开始推演后续大纲：章数按本书当前写作法的层问题与节奏锚点（writing_method get，推到下一个锚点或当前局收束为止），安排伏笔回收排期、节奏与冲突升级，参考上游市场分析；不改卷纲、不写正文。",
       requiresApproval: true,
       approver: "auto",
       onFailure: "stop",
@@ -514,7 +514,7 @@ export const OUTLINE_FORECAST_RECIPE: NovelWorkflowRecipe = {
 };
 
 /**
- * 黄金开书与首卷立项流：市场扫榜定位 → 读者契约与首卷 10 章推演（作者确认）→ 落盘首卷卷纲。
+ * 黄金开书与首卷立项流：市场扫榜定位 → 读者契约与首卷开局推演（按当前写作法的开篇锚点，作者确认）→ 落盘首卷卷纲。
  */
 export const GOLDEN_OPENING_LAUNCH_RECIPE: NovelWorkflowRecipe = {
   schemaVersion: WORKFLOW_GRAPH_SCHEMA_VERSION,
@@ -522,7 +522,7 @@ export const GOLDEN_OPENING_LAUNCH_RECIPE: NovelWorkflowRecipe = {
   name: "黄金开书与首卷立项流",
   commandId: "/novel:golden-opening",
   genre: "general",
-  description: "开书立项专用：市场视角扫榜定位 → 读者契约与首卷 10 章黄金开篇推演（你确认）→ 落盘首卷卷纲",
+  description: "开书立项专用：市场视角扫榜定位 → 读者契约与首卷黄金开篇推演（按当前写作法的开篇锚点，你确认）→ 落盘首卷卷纲",
   status: "published",
   revision: 1,
   nodes: [
@@ -552,12 +552,12 @@ export const GOLDEN_OPENING_LAUNCH_RECIPE: NovelWorkflowRecipe = {
       id: "step-outline",
       type: "step",
       kind: "outline-plan",
-      label: "读者契约与首卷 10 章推演",
+      label: "读者契约与首卷开局推演",
       enabled: true,
       agentId: "nf-outline-planner",
       executionMode: "subagent",
       skills: ["黄金三章", "设计分卷大纲", "伏笔"],
-      customPrompt: "结合上游市场定位，确立本书读者契约，推演第 1–10 章首卷开局大纲（第 1–3 章困境/代价转机/更大危机，第 4–10 章首轮小高潮与核心伏笔埋设）；不直接改卷纲、不写正文。",
+      customPrompt: "结合上游市场定位，确立本书读者契约，按本书当前写作法的层问题与开篇节奏锚点（writing_method get 返回的锚点章号与每处该交代的事）推演首卷开局大纲，逐条落到章；故事走向只给方向，由作者定；不直接改卷纲、不写正文。",
       requiresApproval: true,
       approver: "auto",
       onFailure: "stop",

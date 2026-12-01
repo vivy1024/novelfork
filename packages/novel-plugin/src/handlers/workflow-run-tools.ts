@@ -26,6 +26,8 @@ import {
 import { createChapterFileResolver } from "../engine/writing-resource/chapter-path-guard.js";
 import { resolveChapterVolumeDirectory } from "./outline-volume.js";
 import type { ChapterLengthRule } from "./chapter-length-check.js";
+import { loadPacingProfile } from "../engine/pacing-profile/resolve.js";
+import { pacingChapters } from "../engine/pacing-profile/profile.js";
 import { buildDelegatedStepBrief, buildWorkflowRunBrief } from "../engine/workflows/run-brief.js";
 import { checkWorkflowDraftFilePath } from "../engine/workflows/draft-write-scope.js";
 import {
@@ -374,6 +376,17 @@ async function readChapterLengthRule(bookRoot: string): Promise<ChapterLengthRul
   }
 }
 
+/** 本书节奏档案里的大纲单次上限（作者覆写 > 写作法 > 规则默认）；读不到就缺省，由校验端回落规则默认。 */
+async function readOutlineMaxChapters(binding: TrustedRuntimeBookBinding, storage: StorageDatabase): Promise<number | undefined> {
+  try {
+    const profile = await loadPacingProfile({ bookId: binding.bookId, bookRoot: binding.root, storage });
+    const value = pacingChapters(profile, "outlineBatchMaxChapters");
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function fromStore(
   storage: StorageDatabase,
   result: WorkflowStoreResult<WorkflowRunRecord>,
@@ -712,6 +725,7 @@ export async function executeWorkflowRunTool(
   if (stepAction === "submit") {
     const lengthRule = await readChapterLengthRule(binding.root);
     const wordTarget = lengthRule?.chapterWordCount;
+    const outlineMaxChapters = await readOutlineMaxChapters(binding, storage);
     const capture: { candidateId?: string } = {};
     const kind = typeof input.kind === "string" ? input.kind : "";
     let submitPayload: unknown = input.payload;
@@ -737,6 +751,7 @@ export async function executeWorkflowRunTool(
       ...(typeof input.outcome === "string" && input.outcome.trim() ? { outcome: input.outcome.trim() } : {}),
       ...(wordTarget ? { wordTarget } : {}),
       ...(lengthRule ? { lengthRule } : {}),
+      ...(outlineMaxChapters ? { outlineMaxChapters } : {}),
       ...(allowedStepIds ? { allowedStepIds } : {}),
       capture,
     });

@@ -16,6 +16,8 @@
  */
 
 import type { ForeshadowDebtStatus } from "./foreshadow-debts";
+import { pacingChapters } from "../pacing-profile/profile";
+import type { PacingProfile } from "../pacing-profile/types";
 
 export interface CausalStorylineInput {
   readonly id: string;
@@ -60,8 +62,10 @@ export interface BuildCausalGraphInput {
   readonly foreshadows?: readonly CausalForeshadowInput[];
   /** 写到第几章：用来判断剧情线是否停滞。 */
   readonly currentChapter?: number;
-  /** 连续这么多章没推进就算停滞。 */
+  /** 连续这么多章没推进就算停滞；缺省按 pacingProfile 的 localStallWords 换算。 */
   readonly stalledGap?: number;
+  /** 本书节奏档案；缺省用规则默认（每章 3000 字：1 万字 → 4 章）。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 export const UNMOUNTED_LANE_ID = "unmounted";
@@ -139,7 +143,6 @@ export interface CausalGraph {
   readonly chapters: readonly number[];
 }
 
-const DEFAULT_STALLED_GAP = 3;
 const ACTIVE_LIFECYCLES = new Set(["planned", "active", "paused", undefined]);
 
 function byStoryOrder(a: CausalSceneInput, b: CausalSceneInput): number {
@@ -207,7 +210,7 @@ export function buildCausalGraph(input: BuildCausalGraphInput): CausalGraph {
   });
 
   const lineLinks: CausalLineLink[] = [];
-  const stalledGap = input.stalledGap ?? DEFAULT_STALLED_GAP;
+  const stalledGap = input.stalledGap ?? pacingChapters(input.pacingProfile, "localStallWords");
   const lanes: CausalLane[] = storylines.map((line) => {
     const onLine = sceneNodes.filter((node) => node.mounts.some((mount) => mount.storylineId === line.id));
     onLine.forEach((node, index) => {

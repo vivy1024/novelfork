@@ -3,6 +3,7 @@ import {
   loadChapterStateProjection,
   type ChapterStateProjection,
 } from "@vivy1024/novelfork-core";
+import { isAuthorRejectionKind, loadRejectedKeys, normalizeRejectionKey, recordAuthorRejection, storyDecisionRejectionKey } from "../engine/narrative-memory/author-rejections.js";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import { buildNarrativeContext } from "../engine/narrative-memory/build-narrative-context.js";
@@ -22,8 +23,10 @@ import { countPendingNarrativeEvents, ensureNarrativeMemorySchema, getNarrativeE
 import { buildCooccurrenceFromEvents } from "../engine/narrative-memory/wave/narrative-cooccurrence-source.js";
 import { buildNarrativeGraph } from "../engine/narrative-taxonomy/narrative-graph.js";
 import { loadForeshadowEntries } from "../engine/narrative-taxonomy/foreshadow-states.js";
-import { NarrativeContextChannelSchema, type NarrativeEvent, type NarrativeEventType, type NarrativeFactLayer, type NarrativeRetrievalPurpose } from "../engine/narrative-memory/types.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
+import { NarrativeContextChannelSchema, NarrativeStoryDecisionSchema, type NarrativeEvent, type NarrativeEventType, type NarrativeFactLayer, type NarrativeRetrievalPurpose } from "../engine/narrative-memory/types.js";
 import { handleJingweiRead, type JingweiReadInput, type JingweiReadResult } from "./jingwei-read-unified.js";
+import { formatForeshadowSuggestionPrompt, splitForeshadowSuggestions } from "./foreshadow-suggestions.js";
 import { handleJingweiWrite, type JingweiWriteInput, type JingweiWriteResult } from "./jingwei-write-handler.js";
 
 export type LoreReadInput = JingweiReadInput;
@@ -62,12 +65,18 @@ export interface MemoryGraphInput {
   limit?: number;
   /** 分页偏移，和 limit 一起使用。 */
   offset?: number;
+  /** 可信书根（由绑定注入）：伏笔网络的逾期判定按本书节奏档案；缺省按规则默认。 */
+  bookRoot?: string;
 }
 
 export interface MemoryEventsInput {
   bookId: string;
-  action: "list" | "create" | "approve" | "reject" | "undo_fact";
+  action: "list" | "create" | "approve" | "reject" | "undo_fact" | "reject_suggestion";
   eventId?: string;
+  /** reject_suggestion：被作者否决的建议种类（缺省 foreshadow-suggestion）。 */
+  kind?: string;
+  /** reject_suggestion：建议标题（伏笔名 / 写作建议标题）；story-decision 时与 subject 二选一。 */
+  title?: string;
   factId?: string;
   offset?: number;
   chapterNumber?: number;
@@ -379,6 +388,28 @@ function graphPage<T>(items: readonly T[], limit: unknown, offset: unknown, defa
   };
 }
 
+/** 伏笔网络用的本书节奏档案；没有可信书根或读取失败时返回 undefined（下游按规则默认）。 */
+async function loadGraphPacingProfile(
+  storage: StorageDatabase,
+  bookId: string,
+  bookRoot: string | undefined,
+  currentChapter: number,
+): Promise<PacingProfile | undefined> {
+  const root = bookRoot?.trim();
+  if (!root) return undefined;
+  try {
+    const { loadPacingProfile } = await import("../engine/pacing-profile/resolve.js");
+    return await loadPacingProfile({
+      bookId,
+      bookRoot: root,
+      storage,
+      ...(currentChapter > 0 ? { currentChapter } : {}),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 export async function handleMemoryGraph(
   input: MemoryGraphInput,
   storageOverride?: StorageDatabase,
@@ -480,6 +511,7 @@ export async function handleMemoryGraph(
       causedBy: Array.isArray(event.causedBy) ? event.causedBy as string[] : undefined,
     })),
     currentChapter: projection.lastChapter,
+    pacingProfile: await loadGraphPacingProfile(storage, bookId, input.bookRoot, projection.lastChapter),
   });
 
   const cooccurrenceEdgePage = graphPage(cooccurrence.graph.edges, input.limit, input.offset, DEFAULT_GRAPH_EDGE_LIMIT);
@@ -659,11 +691,49 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
     // T-29：agent 来源走 classifyNarrativeEventRisk 分流，manual 保持「一律 pending」的历史语义。
     // 单条与批量都以顶层 source 为准，避免批量里逐条写法不一时行为分叉。
     const isAgentSource = input.source === "agent";
-    const createdEvents = [];
     for (const [index, draft] of drafts.entries()) {
       if (!draft.chapterNumber || !draft.eventType || !draft.subject || !draft.predicate || !draft.object || !draft.evidenceText) {
         return { ok: false, error: "invalid-input", summary: `create 第 ${index + 1} 条需要 chapterNumber、eventType、subject、predicate、object、evidenceText。` };
       }
+    }
+    // 伏笔的埋设与回收由作者决定：agent 草案里未登记的新埋伏笔与伏笔回收不入库，转成伏笔建议返回，
+    // 由叙述者 AskUserQuestion 问作者、确认后再用伏笔工具登记（与章后结算同一口径）。
+    let agentDrafts = drafts;
+    let suggestedForeshadows: ReturnType<typeof splitForeshadowSuggestions>["suggestions"] = [];
+    if (isAgentSource) {
+      const asSettleDraft = (draft: (typeof drafts)[number]) => ({
+        eventType: draft.eventType!,
+        subject: draft.subject!,
+        predicate: draft.predicate!,
+        object: draft.object!,
+        evidenceText: draft.evidenceText!,
+        confidence: draft.confidence ?? 0.8,
+        source: "settle" as const,
+      });
+      const kept = new Set<(typeof drafts)[number]>();
+      const dictionary = drafts.some((draft) => draft.eventType === "hook_planted" || draft.eventType === "hook_resolved")
+        ? buildEntityDictionary(storage, bookId)
+        : undefined;
+      for (const draft of drafts) {
+        const split = splitForeshadowSuggestions(storage, bookId, draft.chapterNumber!, [asSettleDraft(draft)], dictionary);
+        if (split.kept.length > 0) kept.add(draft);
+        suggestedForeshadows.push(...split.suggestions);
+      }
+      agentDrafts = drafts.filter((draft) => kept.has(draft));
+      // 作者否决过的伏笔建议不再提。
+      const rejected = loadRejectedKeys(storage, bookId, "foreshadow-suggestion");
+      if (rejected.size > 0) suggestedForeshadows = suggestedForeshadows.filter((item) => !rejected.has(normalizeRejectionKey(item.name)));
+      if (agentDrafts.length === 0) {
+        return {
+          ok: true,
+          summary: formatForeshadowSuggestionPrompt(suggestedForeshadows) || "没有可记录的事件。",
+          data: { events: [], suggestedForeshadows },
+        };
+      }
+    }
+    const suggestionNote = suggestedForeshadows.length > 0 ? formatForeshadowSuggestionPrompt(suggestedForeshadows) : "";
+    const createdEvents = [];
+    for (const draft of agentDrafts) {
       const created = createNarrativeEvent({
         bookId,
         chapterNumber: draft.chapterNumber,
@@ -710,10 +780,13 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
       const finalEvents = persisted.map((event) => getNarrativeEventById(storage, bookId, event.id) ?? event);
       return {
         ok: true,
-        summary: finalEvents.length === 1
+        summary: (finalEvents.length === 1
           ? `已创建 agent 草案：${finalEvents[0]!.id}（${finalEvents[0]!.status}）${reusedNote}。`
-          : `已批量创建 ${finalEvents.length} 条 agent 草案${reusedNote}。`,
-        data: finalEvents.length === 1 ? { event: finalEvents[0], events: finalEvents } : { events: finalEvents },
+          : `已批量创建 ${finalEvents.length} 条 agent 草案${reusedNote}。`) + suggestionNote,
+        data: {
+          ...(finalEvents.length === 1 ? { event: finalEvents[0], events: finalEvents } : { events: finalEvents }),
+          ...(suggestedForeshadows.length > 0 ? { suggestedForeshadows } : {}),
+        },
       };
     }
     return {
@@ -741,6 +814,28 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
       summary: result.summary,
       data: { fact: result.fact, reason: input.reason ?? "agent undo_fact" },
     };
+  }
+
+  if (action === "reject_suggestion") {
+    // 作者否决了 AI 的建议（伏笔建议 / 故事走向 / 写作建议）：记下来，下次结算与建议时不再提。
+    const kind = input.kind === undefined || input.kind === "" ? "foreshadow-suggestion" : input.kind;
+    if (!isAuthorRejectionKind(kind)) {
+      return { ok: false, error: "invalid-input", summary: "kind 必须是 foreshadow-suggestion | story-decision | writing-suggestion。" };
+    }
+    const title = (input.title ?? "").trim();
+    const text = title || (input.subject ?? "").trim();
+    if (!text) return { ok: false, error: "invalid-input", summary: "reject_suggestion 需要 title（被否决的建议标题；故事走向写人物/主体名）。" };
+    // 故事走向的键 = 主体|决策种类；没给种类（predicate）时否决该主体的全部故事走向提示。
+    const subject = (input.subject ?? "").trim() || title;
+    const decision = NarrativeStoryDecisionSchema.safeParse((input.predicate ?? "").trim());
+    const rejection = recordAuthorRejection(storage, {
+      bookId,
+      kind,
+      text: input.reason?.trim() ? `${text}：${input.reason.trim()}` : text,
+      key: kind === "story-decision" ? storyDecisionRejectionKey(subject, decision.success ? decision.data : "*") : text,
+      ...(typeof input.chapterNumber === "number" && input.chapterNumber >= 1 ? { chapterNumber: Math.trunc(input.chapterNumber) } : {}),
+    });
+    return { ok: true, summary: `已记下作者否决「${text}」，之后不再提这条建议。`, data: { rejection } };
   }
 
   if (!input.eventId) return { ok: false, error: "invalid-input", summary: "approve/reject 需要 eventId。" };
@@ -807,5 +902,5 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
     const updated = updateNarrativeEventStatus(storage, { id: event.id, status: "rejected" });
     return { ok: true, summary: `已拒绝 Pending NarrativeEvent：${input.eventId}。`, data: { event: updated ?? event, reason: input.reason } };
   }
-  return { ok: false, error: "invalid-action", summary: "action 必须是 list | create | approve | reject | undo_fact。" };
+  return { ok: false, error: "invalid-action", summary: "action 必须是 list | create | approve | reject | undo_fact | reject_suggestion。" };
 }

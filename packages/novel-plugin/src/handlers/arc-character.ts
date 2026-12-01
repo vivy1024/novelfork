@@ -14,7 +14,8 @@ import {
 } from "@vivy1024/novelfork-core";
 
 import type { ArcBeat, CharacterArc } from "../engine/tools/arcs/arc-types.js";
-import { detectArcInconsistency, detectStagnantArc } from "../engine/tools/arcs/character-arc-tracker.js";
+import { arcStallChapters, detectArcInconsistency, detectStagnantArc } from "../engine/tools/arcs/character-arc-tracker.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
 import { syncCharacterArcs, type ArcTrackingMode } from "../engine/tools/arcs/arc-sync.js";
 import { handleChapterRead } from "./chapter-read.js";
 
@@ -30,7 +31,10 @@ export interface ArcCharacterInput {
   readonly characterName?: string;
   /** refine 用 llm；sync 默认 rule */
   readonly mode?: string;
+  /** 停滞告警阈值（章）；缺省按本书节奏档案 arcStallWords 换算。 */
   readonly stagnantThreshold?: number;
+  /** 本书节奏档案；缺省时按 bookRoot 读取，读不到用规则默认。 */
+  readonly pacingProfile?: PacingProfile;
   readonly storage?: StorageDatabase;
   readonly generateText?: RuntimeTextGenerator;
 }
@@ -134,6 +138,21 @@ export function derivedCharacterToArcRecord(character: DerivedCharacterState): {
 }
 
 /** 汇总角色弧状态并跑一致性/停滞检测。 */
+/** 本书节奏档案（弧线停滞线）；读不到返回 undefined，下游按规则默认。 */
+async function loadArcPacingProfile(
+  bookId: string,
+  bookRoot: string,
+  storage: StorageDatabase,
+  currentChapter: number | undefined,
+): Promise<PacingProfile | undefined> {
+  try {
+    const { loadPacingProfile } = await import("../engine/pacing-profile/resolve.js");
+    return await loadPacingProfile({ bookId, bookRoot, storage, ...(currentChapter !== undefined ? { currentChapter } : {}) });
+  } catch {
+    return undefined;
+  }
+}
+
 export function summarizeArcs(input: {
   readonly arcs: readonly {
     readonly characterId: string;
@@ -146,6 +165,8 @@ export function summarizeArcs(input: {
   readonly names: ReadonlyMap<string, string>;
   readonly currentChapter: number;
   readonly stagnantThreshold?: number;
+  /** 本书节奏档案；未给 stagnantThreshold 时按它的 arcStallWords 换算。 */
+  readonly pacingProfile?: PacingProfile;
 }): { items: ArcCharacterStatusItem[]; warnings: string[] } {
   const items: ArcCharacterStatusItem[] = [];
   const warnings: string[] = [];
@@ -164,7 +185,7 @@ export function summarizeArcs(input: {
     const inconsistency = detectArcInconsistency(arc);
     if (inconsistency) itemWarnings.push(inconsistency.message);
     if (input.currentChapter > 0) {
-      const stagnant = detectStagnantArc(arc, input.currentChapter, input.stagnantThreshold ?? 5);
+      const stagnant = detectStagnantArc(arc, input.currentChapter, input.stagnantThreshold ?? arcStallChapters(input.pacingProfile));
       if (stagnant) itemWarnings.push(stagnant.message);
     }
     warnings.push(...itemWarnings);
@@ -212,6 +233,7 @@ export async function handleArcCharacter(input: ArcCharacterInput): Promise<ArcC
   const chapterNumber = typeof input.chapterNumber === "number" && input.chapterNumber > 0
     ? Math.trunc(input.chapterNumber)
     : latest;
+  const pacingProfile = input.pacingProfile ?? await loadArcPacingProfile(bookId, input.bookRoot, storage, chapterNumber);
 
   const newBeats: ArcBeat[] = [];
   const syncWarnings: string[] = [];
@@ -247,6 +269,7 @@ export async function handleArcCharacter(input: ArcCharacterInput): Promise<ArcC
         mode,
         storage,
         generateText: input.generateText,
+        ...(pacingProfile ? { pacingProfile } : {}),
       });
       newBeats.push(...synced.beats);
       syncWarnings.push(...synced.warnings);
@@ -267,6 +290,7 @@ export async function handleArcCharacter(input: ArcCharacterInput): Promise<ArcC
     names,
     currentChapter: chapterNumber ?? 0,
     ...(typeof input.stagnantThreshold === "number" ? { stagnantThreshold: input.stagnantThreshold } : {}),
+    ...(pacingProfile ? { pacingProfile } : {}),
   });
 
   const allWarnings = [...syncWarnings, ...warnings];

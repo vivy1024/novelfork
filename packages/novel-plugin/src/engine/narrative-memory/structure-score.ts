@@ -7,7 +7,8 @@
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
-import { DEBT_OVERDUE_CHAPTERS } from "../narrative-taxonomy/foreshadow-debts.js";
+import { foreshadowDebtThresholdsFromProfile } from "../narrative-taxonomy/foreshadow-debts.js";
+import type { PacingProfile } from "../pacing-profile/types.js";
 import { loadForeshadowStates } from "../narrative-taxonomy/foreshadow-states.js";
 import { parseCausedBy } from "./causal-resolve.js";
 import { ensureNarrativeMemorySchema } from "./storage.js";
@@ -45,7 +46,10 @@ export function scoreNarrativeStructure(input: {
   readonly events: readonly StructureScoreInputEvent[];
   readonly foreshadows?: readonly StructureScoreInputHook[];
   readonly now?: number;
+  /** 本书节奏档案（悬空伏笔线 = foreshadowOverdueWords 换算章数）；缺省按规则默认。 */
+  readonly pacingProfile?: PacingProfile;
 }): readonly StructureScoreRow[] {
+  const overdueChapters = foreshadowDebtThresholdsFromProfile(input.pacingProfile).overdueChapters;
   const now = input.now ?? Date.now();
   const chapterEvents = input.events.filter((event) => event.chapterNumber === input.chapterNumber);
   const withCause = chapterEvents.filter((event) => (event.causedBy?.length ?? 0) > 0);
@@ -56,7 +60,7 @@ export function scoreNarrativeStructure(input: {
   const triggeredOpen = openHooks.filter((hook) => hook.status === "triggered" || hook.status === "paying_off");
   const dangling = openHooks.filter((hook) => {
     const setup = hook.setupChapter;
-    return typeof setup === "number" && setup > 0 && input.chapterNumber - setup >= DEBT_OVERDUE_CHAPTERS;
+    return typeof setup === "number" && setup > 0 && input.chapterNumber - setup >= overdueChapters;
   });
   const danglingRatio = openHooks.length === 0 ? 0 : dangling.length / openHooks.length;
   const triggeredOpenRatio = openHooks.length === 0 ? 0 : triggeredOpen.length / openHooks.length;
@@ -171,11 +175,13 @@ export function persistStructureScores(storage: StorageDatabase, rows: readonly 
   return rows.length;
 }
 
+/** 打分并落库。pacingProfile = 本书节奏档案（悬空伏笔线按 foreshadowOverdueWords 换算）；缺省按规则默认。 */
 export function scoreAndPersistNarrativeStructure(
   storage: StorageDatabase,
   bookId: string,
   chapterNumber: number,
   now = Date.now(),
+  pacingProfile?: PacingProfile,
 ): readonly StructureScoreRow[] {
   const inputs = loadStructureScoreInputs(storage, bookId, chapterNumber);
   const rows = scoreNarrativeStructure({
@@ -184,6 +190,7 @@ export function scoreAndPersistNarrativeStructure(
     events: inputs.events,
     foreshadows: inputs.foreshadows,
     now,
+    ...(pacingProfile ? { pacingProfile } : {}),
   });
   persistStructureScores(storage, rows);
   return rows;

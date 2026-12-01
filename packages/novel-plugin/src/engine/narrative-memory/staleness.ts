@@ -20,22 +20,27 @@
 
 import type { DiagnosticExplanation } from "../../handlers/diagnostic-explanation.js";
 import { isDynamicProgressCategory } from "../jingwei/unified-categories.js";
+import { pacingChapters } from "../pacing-profile/profile.js";
+import type { PacingProfile } from "../pacing-profile/types.js";
 import type { NarrativeFact, NarrativeFactLayer, NarrativeFactSourceType } from "./types.js";
 
 /**
- * 动态状态超过这个章数未变动，即提示「可能已过时」。
+ * 动态状态超过这个章数未变动，即提示「可能已过时」：按节奏档案 factStaleWords 换算本书章数
+ * （默认 9 万字，每章 3000 字时 30 章）。
  *
- * 取 30 章：网文一章约 3000 字，30 章≈9 万字。伏笔债务（foreshadowing-debt.ts）
- * 取 20 章超期，是因为悬而未收的钩子越拖越难圆、直接影响读者体验；而这里判定
- * 的是「动态状态是否可能过时」——它只是一个复查提示，误报成本远高于漏报（错误
- * 地催作者去改一条其实仍成立的状态，比漏提一条更烦人），所以阈值定得比伏笔更
- * 宽松。一条动态状态若连续 30 章没有被任何结算事件刷新，多半已与当前剧情脱节，
- * 值得作者扫一眼确认。
+ * 伏笔逾期（foreshadowOverdueWords，默认 3 万字）更严，是因为悬而未收的钩子越拖越难圆、直接影响
+ * 读者体验；而这里判定的是「动态状态是否可能过时」——它只是一个复查提示，误报成本远高于漏报（错误
+ * 地催作者去改一条其实仍成立的状态，比漏提一条更烦人），所以阈值定得比伏笔宽松。
  *
  * 拿不到当前章号或最后变动章号时必须返回 `unknown`，绝不用默认章号算出负数或
  * 虚假的陈旧结论。
  */
-export const STALE_FACT_THRESHOLD = 30;
+export function staleFactThresholdChapters(profile?: PacingProfile): number {
+  return pacingChapters(profile, "factStaleWords");
+}
+
+/** @deprecated 默认节奏档案派生的陈旧阈值（章）；按书判定请用 staleFactThresholdChapters(本书档案)。 */
+export const STALE_FACT_THRESHOLD = staleFactThresholdChapters();
 
 /** 判定不适用陈旧提示的 fact 来源：作者手写/导入是明确表态，不催促。 */
 const AUTHOR_SOURCE_TYPES: ReadonlySet<NarrativeFactSourceType> = new Set(["manual", "import"]);
@@ -66,6 +71,8 @@ export interface FactStalenessInput {
   readonly lastChangedChapter?: number | null;
   /** 本书当前（最大已完成）章号；拿不到时传 undefined，不要伪造默认值。 */
   readonly currentChapter?: number | null;
+  /** 陈旧阈值（章）；缺省按默认节奏档案 factStaleWords 换算，按书判定时传 staleFactThresholdChapters(本书档案)。 */
+  readonly thresholdChapters?: number;
 }
 
 function normalizeChapter(value: number | null | undefined): number | null {
@@ -137,14 +144,15 @@ export function computeFactStaleness(input: FactStalenessInput): FactStaleness {
   }
 
   const idle = Math.max(0, current - lastChanged);
+  const threshold = input.thresholdChapters ?? staleFactThresholdChapters();
 
-  if (idle > STALE_FACT_THRESHOLD) {
+  if (idle > threshold) {
     return {
       level: "stale",
       staleChapters: idle,
       label: `已 ${idle} 章未变动`,
       explanation: {
-        whatHappened: `这条动态状态最后变动于第 ${lastChanged} 章，到第 ${current} 章已连续 ${idle} 章未被任何结算事件刷新，超过 ${STALE_FACT_THRESHOLD} 章阈值。`,
+        whatHappened: `这条动态状态最后变动于第 ${lastChanged} 章，到第 ${current} 章已连续 ${idle} 章未被任何结算事件刷新，超过本书 ${threshold} 章阈值。`,
         whyItMatters: `长期不变动的动态状态很可能已与当前剧情脱节，却仍占用注入配额、还可能误导写手把过时设定当成现状。`,
         suggestedAction: "复查它是否仍成立：若已改变，用 facts 纠正为新值；若确实作废，用作废操作关闭它；若仍然成立，忽略此提示即可（本提示只做提醒，不会自动修改任何数据）。",
       },
@@ -156,7 +164,7 @@ export function computeFactStaleness(input: FactStalenessInput): FactStaleness {
     staleChapters: idle,
     label: `${idle} 章未变动`,
     explanation: {
-      whatHappened: `这条动态状态最后变动于第 ${lastChanged} 章，到第 ${current} 章已 ${idle} 章未变动，仍在 ${STALE_FACT_THRESHOLD} 章健康区间内。`,
+      whatHappened: `这条动态状态最后变动于第 ${lastChanged} 章，到第 ${current} 章已 ${idle} 章未变动，仍在本书 ${threshold} 章健康区间内。`,
       whyItMatters: "尚未达到可能过时的程度，暂时不需要处理。",
       suggestedAction: "无需处理。",
     },
@@ -164,13 +172,14 @@ export function computeFactStaleness(input: FactStalenessInput): FactStaleness {
 }
 
 /** 从一条 NarrativeFact 计算陈旧状态。最后变动章取 validFromChapter，回退 sourceChapter。 */
-export function computeFactStalenessFromFact(fact: NarrativeFact, currentChapter?: number | null): FactStaleness {
+export function computeFactStalenessFromFact(fact: NarrativeFact, currentChapter?: number | null, thresholdChapters?: number): FactStaleness {
   return computeFactStaleness({
     layer: fact.layer,
     sourceType: fact.sourceType,
     category: fact.category,
     lastChangedChapter: fact.validFromChapter ?? fact.sourceChapter ?? null,
     currentChapter,
+    ...(thresholdChapters !== undefined ? { thresholdChapters } : {}),
   });
 }
 
@@ -184,14 +193,16 @@ export interface StaleFactReport {
  *
  * 只返回 level=stale 的项（供归档提示端点使用）；其余 fact 一律不返回，避免
  * 把「暂时新鲜」或「不适用」的事实也塞给作者。派生自 ledger open facts，不落库。
+ * thresholdChapters 缺省按默认节奏档案换算；路由按本书档案传入。
  */
 export function collectStaleFacts(
   facts: readonly NarrativeFact[],
   currentChapter?: number | null,
+  thresholdChapters?: number,
 ): StaleFactReport[] {
   const reports: StaleFactReport[] = [];
   for (const fact of facts) {
-    const staleness = computeFactStalenessFromFact(fact, currentChapter);
+    const staleness = computeFactStalenessFromFact(fact, currentChapter, thresholdChapters);
     if (staleness.level === "stale") {
       reports.push({ fact, staleness });
     }

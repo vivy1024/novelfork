@@ -346,6 +346,40 @@ describe("narrative memory observability router", () => {
     }
   });
 
+  it("stale-facts 阈值按本书节奏档案 factStaleWords 换算，作者覆写改变判定", async () => {
+    const storage = await createStorage();
+    const bookRoot = await createBookRoot();
+    try {
+      insertNarrativeFact(storage, fact({
+        id: "conflict-mid",
+        subject: "韩立",
+        predicate: "冲突",
+        object: "与墨大夫对峙",
+        category: "conflicts",
+        sourceChapter: 80,
+        validFromChapter: 80,
+      }));
+      const app = createNarrativeMemoryRouter({ storage, resolveBookRoot: () => bookRoot });
+
+      // 默认 9 万字 ÷ 3000 字/章 = 30 章：20 章未变动不算陈旧
+      const base = await app.request("http://localhost/api/books/book-1/narrative-memory/stale-facts?currentChapter=100");
+      expect(base.status).toBe(200);
+      expect(await base.json()).toMatchObject({ thresholdChapters: 30, staleCount: 0, summary: "没有超过 30 章未变动的动态状态。" });
+
+      // 作者把陈旧线调到 4.5 万字（15 章）
+      await writeFile(join(bookRoot, "book.json"), `${JSON.stringify({ id: "book-1", title: "测试书籍", pacingOverrides: { factStaleWords: 45_000 } }, null, 2)}\n`, "utf8");
+      const strict = await app.request("http://localhost/api/books/book-1/narrative-memory/stale-facts?currentChapter=100");
+      expect(strict.status).toBe(200);
+      const body = await strict.json() as { thresholdChapters: number; staleCount: number; summary: string; items: Array<{ id: string }> };
+      expect(body.thresholdChapters).toBe(15);
+      expect(body.staleCount).toBe(1);
+      expect(body.items.map((item) => item.id)).toEqual(["conflict-mid"]);
+      expect(body.summary).toContain("已超过 15 章未变动");
+    } finally {
+      storage.close();
+    }
+  });
+
   it("approves and rejects pending events through book-scoped routes", async () => {
     const storage = await createStorage();
     try {
