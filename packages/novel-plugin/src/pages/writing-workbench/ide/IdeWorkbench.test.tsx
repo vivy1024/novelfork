@@ -24,6 +24,7 @@ const saveHarness = vi.hoisted(() => ({
   prep: null as ComponentProps<typeof import("../ChapterPrepWorkspace").ChapterPrepWorkspace> | null,
   fileTreeNodes: [] as WorkbenchResourceNode[],
   storyline: null as ComponentProps<typeof import("./StorylineAndPlanningSidebarPanel").StorylineAndPlanningSidebarPanel> | null,
+  progression: null as ComponentProps<typeof import("../StoryProgressionCanvas").StoryProgressionCanvas> | null,
 }));
 
 vi.mock("allotment", async () => {
@@ -136,6 +137,16 @@ vi.mock("../WorkbenchResourceTree", () => ({
 }));
 vi.mock("../panels/BookSettingsPanel", () => ({ BookSettingsPanel: () => null }));
 vi.mock("../NarrativeMemoryPanel", () => ({ NarrativeMemoryPanel: () => null }));
+vi.mock("../StoryProgressionCanvas", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../StoryProgressionCanvas")>();
+  return {
+    ...actual,
+    StoryProgressionCanvas: (props: ComponentProps<typeof import("../StoryProgressionCanvas").StoryProgressionCanvas>) => {
+      saveHarness.progression = props;
+      return <div data-testid="progression-probe" />;
+    },
+  };
+});
 vi.mock("./SkillsAndStyleSidebarPanel", () => ({ SkillsAndStyleSidebarPanel: () => null }));
 vi.mock("./CharactersAndLoreSidebarPanel", () => ({ CharactersAndLoreSidebarPanel: () => null }));
 vi.mock("./StorylineAndPlanningSidebarPanel", () => ({
@@ -325,7 +336,8 @@ describe("IdeWorkbench 宿主打开请求", () => {
     await waitFor(() => expect(workbench.getAttribute("data-sidebar-visible")).toBe("true"));
     act(() => { saveHarness.keybindings!.switchView("storyline"); });
     const empty = await screen.findByTestId("view-empty-state");
-    expect(empty.textContent).toContain("故事画布");
+    // 旧「故事推进」侧栏已下线，兜底空态指向大纲与脉络中央画布而非被删除的左侧窄侧栏。
+    expect(empty.textContent).toContain("大纲与脉络");
     expect(screen.queryByRole("button", { name: "展开左侧栏" })).toBeNull();
 
     act(() => { saveHarness.keybindings!.toggleSidebar(); });
@@ -941,9 +953,9 @@ describe("IdeWorkbench 静默交互修复", () => {
     expect(saveHarness.alert).not.toHaveBeenCalled();
   });
 
-  it("推进分区交给故事推进侧栏；命令面板与宿主 focusRequest 都落到对应页签", async () => {
+  it("命令面板与宿主 focusRequest 落到大纲与脉络画布的对应页签（旧故事推进侧栏已下线）", async () => {
     saveHarness.renderPanels = true;
-    saveHarness.storyline = null;
+    saveHarness.progression = null;
     const runtimeFetch = vi.fn(async (input: string) => {
       if (input.includes("/jingwei/entries")) {
         return { entries: [{ id: "t1", title: "前史", category: "timeline", contentMd: "" }, { id: "c1", title: "韩立", category: "characters", contentMd: "" }] };
@@ -951,19 +963,30 @@ describe("IdeWorkbench 静默交互修复", () => {
       if (input.includes("narrative-memory/facts")) return { facts: [] };
       return {};
     });
-    const { rerender } = render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} runtimeFetch={runtimeFetch} />);
+    const onZoneChange = vi.fn();
+    const baseProps = { bookId: "book-1", nodes: [], selectedNode: null, onOpen: vi.fn(), onSave: vi.fn(), runtimeFetch, onZoneChange, activeZone: "outline" as const };
+    const { rerender } = render(<IdeWorkbench {...baseProps} />);
     await screen.findByTestId("ide-workbench");
     await waitFor(() => expect(saveHarness.commands?.openStorylineTab).toBeTypeOf("function"));
-    await waitFor(() => expect(saveHarness.storyline?.progressTreeNodes?.map((node) => node.id)).toEqual(["jingwei-workspace-progress"]));
+    // 大纲与脉络分区中央直接渲染故事推进画布；命令面板定位页签以 seq 递增的 initialView 驱动。
+    await waitFor(() => expect(saveHarness.progression).toBeTruthy());
+    onZoneChange.mockClear();
 
     act(() => { saveHarness.commands!.openStorylineTab!("foreshadowing"); });
-    await waitFor(() => expect(saveHarness.storyline?.focusRequest).toMatchObject({ tab: "foreshadowing", seq: 1 }));
+    await waitFor(() => expect(saveHarness.progression?.initialView).toMatchObject({ view: "clues", seq: 1 }));
+    expect(onZoneChange).toHaveBeenCalledWith("outline");
 
-    rerender(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} runtimeFetch={runtimeFetch} focusRequest={{ bookId: "book-1", tab: "chapter-summaries", seq: 1 }} />);
-    await waitFor(() => expect(saveHarness.storyline?.focusRequest).toMatchObject({ tab: "chapter-summaries", seq: 2 }));
+    act(() => { saveHarness.commands!.openStorylineTab!("timeline"); });
+    await waitFor(() => expect(saveHarness.progression?.initialView).toMatchObject({ view: "timeline", seq: 2 }));
+
+    act(() => { saveHarness.commands!.openStorylineTab!("memory"); });
+    await waitFor(() => expect(saveHarness.progression?.initialView).toMatchObject({ view: "facts", seq: 3 }));
+
+    rerender(<IdeWorkbench {...baseProps} focusRequest={{ bookId: "book-1", tab: "chapter-summaries", seq: 1 }} />);
+    await waitFor(() => expect(saveHarness.progression?.initialView).toMatchObject({ view: "clues", seq: 4 }));
     // 别的书的请求不认
-    rerender(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} runtimeFetch={runtimeFetch} focusRequest={{ bookId: "book-2", tab: "timeline", seq: 2 }} />);
-    expect(saveHarness.storyline?.focusRequest).toMatchObject({ tab: "chapter-summaries", seq: 2 });
+    rerender(<IdeWorkbench {...baseProps} focusRequest={{ bookId: "book-2", tab: "timeline", seq: 2 }} />);
+    expect(saveHarness.progression?.initialView).toMatchObject({ view: "clues", seq: 4 });
   });
 });
 

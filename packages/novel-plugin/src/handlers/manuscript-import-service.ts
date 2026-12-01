@@ -645,7 +645,7 @@ export async function synthesizeManuscriptImport(context: ManuscriptImportContex
     warnings.push(`还有 ${unsettled.length} 章没有跑逐章事实，这些章没有叙事记忆；配好模型后可回导入页继续。`);
   }
   if (storylines.length === 0) {
-    warnings.push("剧情线由作者在「故事推进」里建立，导入不会自动生成；可在导入后按卷或主线建线并挂场景。");
+    warnings.push("剧情线由作者在「大纲与脉络」里建立，导入不会自动生成；可在导入后按卷或主线建线并挂场景。");
   }
 
   const report: ManuscriptImportReport = {

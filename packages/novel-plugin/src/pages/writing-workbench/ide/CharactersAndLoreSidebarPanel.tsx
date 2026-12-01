@@ -1710,7 +1710,7 @@ function ImportSection({ bookId, onClose, onImported }: { bookId: string; onClos
         <option value="rules">法则规则</option>
         <option value="locations">地理场景</option>
         <option value="props">重要物品</option>
-        <option value="timeline">前史时间线（在「故事推进 › 时间线」查看）</option>
+        <option value="timeline">前史时间线（在「大纲与脉络 › 时间线」查看）</option>
       </select>
       <Textarea
         value={text}

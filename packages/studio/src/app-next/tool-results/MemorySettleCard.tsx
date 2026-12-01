@@ -75,7 +75,7 @@ function PendingHint({ pending }: { readonly pending: number }) {
   if (pending <= 0) return null;
   return (
     <p className="text-muted-foreground">
-      {pending} 条暂未生效（置信度不足，或本书配置要求高风险事件先确认），可在故事推进侧栏「章后事实」的待确认队列里核对。
+      {pending} 条暂未生效（置信度不足，或本书配置要求高风险事件先确认），可在大纲与脉络 › 章后事实的待确认队列里核对。
     </p>
   );
 }

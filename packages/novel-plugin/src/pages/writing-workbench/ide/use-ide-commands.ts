@@ -24,7 +24,7 @@ export interface IdeCommandOptions {
    * 命令面板的写作类命令通过它触发，前端不自行执行写工具。
    */
   sendToNarrator?: (message: string) => void;
-  /** 切到故事推进并落在指定页签（伏笔 / 时间线 / 章摘要…）。 */
+  /** 切到「大纲与脉络」并落在指定画布页签（伏笔中心 / 编年史时间线 / 章后事实…）。 */
   openStorylineTab?: (tab: StorylineSubTab) => void;
 }
 
@@ -33,37 +33,37 @@ export function useIdeCommands(options: IdeCommandOptions): PaletteCommand[] {
     () => [
       {
         id: "view.resources",
-        label: "显示: 资源（文件与分析工具）",
+        label: "显示: 写正文",
         category: "视图",
         shortcut: "Ctrl+1",
         execute: () => options.switchView("resources"),
       },
       {
         id: "view.characters-lore",
-        label: "显示: 作品基础",
+        label: "显示: 设定与地图",
         category: "视图",
         shortcut: "Ctrl+2",
         execute: () => options.switchView("characters-lore"),
       },
       {
         id: "view.storyline",
-        label: "显示: 故事推进",
+        label: "显示: 大纲与脉络",
         category: "视图",
         shortcut: "Ctrl+3",
         execute: () => options.switchView("storyline"),
       },
-      // 故事推进的各页签：命令面板里能直接搜「伏笔」「时间线」落到对应页
+      // 大纲与脉络画布的各页签：命令面板里能直接搜「伏笔」「时间线」落到对应页
       ...(options.openStorylineTab
         ? STORYLINE_SUB_TABS.map((tab) => ({
           id: `view.storyline.${tab}`,
-          label: `显示: 故事推进 › ${STORYLINE_SUB_TAB_LABELS[tab]}`,
+          label: `显示: 大纲与脉络 › ${STORYLINE_SUB_TAB_LABELS[tab]}`,
           category: "视图",
           execute: () => options.openStorylineTab?.(tab),
         }))
         : []),
       {
         id: "view.skills-style",
-        label: "显示: 技能与文风",
+        label: "显示: 拆书与文风 › 文风提炼",
         category: "视图",
         execute: () => options.switchView("skills-style"),
       },
@@ -129,8 +129,8 @@ export function useIdeCommands(options: IdeCommandOptions): PaletteCommand[] {
       },
       {
         id: "characters-lore.refresh",
-        label: "刷新作品基础数据",
-        category: "作品基础",
+        label: "刷新设定与地图数据",
+        category: "设定与地图",
         execute: () => window.location.reload(),
       },
       {

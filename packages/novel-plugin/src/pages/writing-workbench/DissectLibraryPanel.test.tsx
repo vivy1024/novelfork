@@ -390,3 +390,78 @@ it("展示知识书《本书精华》方法论卡片并支持一键回看原文�
   await screen.findByText("主动场景以目标开始，以挫折结束。");
   expect(screen.getByText("段2")).toBeTruthy();
 });
+
+/**
+ * 删除拆书是不可撤销操作，必须用页内就地确认条而不是浏览器原生 window.confirm：
+ * 点删除只挂起目标；「取消」不发请求；「确认删除」才发出 DELETE。
+ */
+it("删除拆书走页内确认条：不调用 window.confirm，取消不删，确认删除才发请求", async () => {
+  const confirmSpy = vi.spyOn(window, "confirm");
+  const fetchJson = client();
+  render(<DissectLibraryPanel bookId="book" fetchJson={fetchJson} />);
+
+  const deleteButton = await screen.findByRole("button", { name: "删除《参考书》" });
+
+  // 1. 点击删除：展示页内确认条，绝不调用 window.confirm，且不发 DELETE
+  fireEvent.click(deleteButton);
+  expect(await screen.findByTestId("dissect-delete-confirm")).toBeTruthy();
+  expect(screen.getByText(/确认删除《参考书》的全部拆书文档与原文快照？此操作不可撤销。/)).toBeTruthy();
+  expect(confirmSpy).not.toHaveBeenCalled();
+  expect(
+    fetchJson.mock.calls.some(([url, init]) => String(url).includes("/books/") && init?.method === "DELETE"),
+  ).toBe(false);
+
+  // 2. 点「取消」：确认条消失，仍不发 DELETE
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(screen.queryByTestId("dissect-delete-confirm")).toBeNull();
+  expect(
+    fetchJson.mock.calls.some(([url, init]) => String(url).includes("/books/") && init?.method === "DELETE"),
+  ).toBe(false);
+
+  // 3. 再次点删除后点「确认删除」：此时才发出 DELETE
+  fireEvent.click(deleteButton);
+  fireEvent.click(await screen.findByRole("button", { name: "确认删除" }));
+  await waitFor(() =>
+    expect(
+      fetchJson.mock.calls.some(([url, init]) => String(url).includes("/books/") && init?.method === "DELETE"),
+    ).toBe(true),
+  );
+  expect(confirmSpy).not.toHaveBeenCalled();
+  confirmSpy.mockRestore();
+});
+
+/**
+ * 有未保存修改时切换书籍/报告/章节：不直接切走，展示页内轻提示确认条，
+ * 「放弃修改并切换」执行切换，「留在此页」原地不动。同样禁止 window.confirm。
+ */
+it("未保存修改切换时展示页内确认条而非 window.confirm", async () => {
+  const confirmSpy = vi.spyOn(window, "confirm");
+  const fetchJson = client();
+  render(<DissectLibraryPanel bookId="book" fetchJson={fetchJson} />);
+
+  // 打开报告并改内容，制造 dirty 状态
+  fireEvent.click((await screen.findAllByRole("button", { name: "开篇分析" }))[0]!);
+  await screen.findByText("真实证据");
+  fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "拆书报告正文" }), { target: { value: "# 改了但没保存" } });
+
+  // 点击书架上的《参考书》条目（切回总览）：应挂起并展示确认条，而不是直接切换
+  const shelfBookButton = () =>
+    screen.getAllByRole("button").find((el) => el.className.includes("rounded-lg border") && el.textContent?.includes("《参考书》"))!;
+  fireEvent.click(shelfBookButton());
+  expect(await screen.findByTestId("dissect-unsaved-switch-confirm")).toBeTruthy();
+  expect(screen.getByText(/当前内容有未保存修改/)).toBeTruthy();
+  expect(confirmSpy).not.toHaveBeenCalled();
+
+  // 「留在此页」：确认条消失，文档内容不丢
+  fireEvent.click(screen.getByRole("button", { name: "留在此页" }));
+  expect(screen.queryByTestId("dissect-unsaved-switch-confirm")).toBeNull();
+  expect((screen.getByRole("textbox", { name: "拆书报告正文" }) as HTMLTextAreaElement).value).toBe("# 改了但没保存");
+
+  // 再触发一次并选「放弃修改并切换」：回到总览看板，草稿被丢弃
+  fireEvent.click(shelfBookButton());
+  fireEvent.click(await screen.findByRole("button", { name: "放弃修改并切换" }));
+  await screen.findByText("《参考书》拆书看板");
+  expect(confirmSpy).not.toHaveBeenCalled();
+  confirmSpy.mockRestore();
+});

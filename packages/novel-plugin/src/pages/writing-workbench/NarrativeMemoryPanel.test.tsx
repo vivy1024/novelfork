@@ -105,7 +105,7 @@ describe("NarrativeMemoryPanelShell", () => {
     expect(html).not.toContain("伏笔网络");
 
     expect(html).toContain("当前故事状态");
-    expect(html).toContain("自动结算");
+    expect(html).toContain("写完一章自动记账（结算）");
     expect(html).not.toContain("质量监控");
     expect(html).not.toContain("市场雷达");
     expect(html).not.toContain("选段写作");
@@ -336,13 +336,13 @@ describe("NarrativeMemoryPanelShell", () => {
     expect(html).toContain("作者可纠错");
     expect(html).toContain("韩立 状态 谨慎");
     expect(html).toContain("角色状态");
-    expect(html).toContain("最近结算");
+    expect(html).toContain("最近章后记账（结算）");
     expect(html).toContain("韩立 抵达 药园");
     expect(html).toContain("改后批准");
     expect(html).toContain("驳回");
     expect(html).toContain("正文证据");
-    expect(html).toContain("章后默认自动结算");
-    expect(html).toContain("高级：召回诊断");
+    expect(html).toContain("写完一章默认自动记账");
+    expect(html).toContain("高级：资料准备明细");
     // 诊断默认折叠，不直接铺开通道明细
     expect(html).not.toContain("检索 3");
   });

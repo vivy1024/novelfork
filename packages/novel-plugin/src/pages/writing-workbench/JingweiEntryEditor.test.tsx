@@ -397,12 +397,12 @@ describe("JingweiEntryEditor 章节可见性窗口", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     const window = await screen.findByTestId("jingwei-chapter-window");
-    expect(within(window).getByLabelText("生效起始章")).toBeTruthy();
+    expect(within(window).getByLabelText("完整揭晓章")).toBeTruthy();
 
     // 没有改动时保存是禁用的：窗口本身不能凭空造出 dirty
     expect((screen.getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(true);
 
-    fireEvent.change(within(window).getByLabelText("生效起始章"), { target: { value: "5" } });
+    fireEvent.change(within(window).getByLabelText("完整揭晓章"), { target: { value: "5" } });
     fireEvent.change(within(window).getByLabelText("退场截止章"), { target: { value: "12" } });
     expect((screen.getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(false);
 
@@ -438,7 +438,7 @@ describe("JingweiEntryEditor 章节可见性窗口", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     const window = await screen.findByTestId("jingwei-chapter-window");
-    const after = within(window).getByLabelText("生效起始章") as HTMLInputElement;
+    const after = within(window).getByLabelText("完整揭晓章") as HTMLInputElement;
     const until = within(window).getByLabelText("退场截止章") as HTMLInputElement;
     expect(after.value).toBe("3");
     expect(until.value).toBe("9");
@@ -466,13 +466,13 @@ describe("JingweiEntryEditor 章节可见性窗口", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     const window = await screen.findByTestId("jingwei-chapter-window");
-    fireEvent.change(within(window).getByLabelText("生效起始章"), { target: { value: "8" } });
+    fireEvent.change(within(window).getByLabelText("完整揭晓章"), { target: { value: "8" } });
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     fireEvent.click(screen.getByRole("button", { name: "放弃" }));
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     const reopened = await screen.findByTestId("jingwei-chapter-window");
-    expect((within(reopened).getByLabelText("生效起始章") as HTMLInputElement).value).toBe("4");
+    expect((within(reopened).getByLabelText("完整揭晓章") as HTMLInputElement).value).toBe("4");
   });
 });
 

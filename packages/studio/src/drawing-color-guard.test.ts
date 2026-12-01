@@ -13,7 +13,7 @@ const workspaceRoot = path.resolve(__dirname, "../../..");
 const SCAN_ROOTS = ["packages/studio/src", "packages/novel-plugin/src/pages/writing-workbench"];
 
 /**
- * 明确登记的绘图文件：其中有的只产出颜色数据、自己不含 <svg> 或画布库导入（如 story-progress-board.ts），
+ * 明确登记的绘图文件：其中有的只产出颜色数据、自己不含 <svg> 或画布库导入，
  * 自动识别抓不到，所以写死在这里。文件被删或改名时测试会报出来，提醒同步。
  */
 const DRAWING_FILES = [
@@ -23,9 +23,6 @@ const DRAWING_FILES = [
   "packages/studio/src/extensions/ghost-text.ts",
   "packages/studio/src/styles/chart-palette.ts",
   "packages/studio/src/styles/canvas-theme.css",
-  "packages/novel-plugin/src/pages/writing-workbench/story-progress-board.ts",
-  "packages/novel-plugin/src/pages/writing-workbench/StoryProgressBoard.tsx",
-  "packages/novel-plugin/src/pages/writing-workbench/TensionCurveStrip.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/TidyTreeCanvas.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/WorkflowCanvas.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/WorkflowCanvasNodes.tsx",

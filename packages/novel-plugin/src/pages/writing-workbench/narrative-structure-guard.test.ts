@@ -39,7 +39,6 @@ const KNOWN_LEGACY_FETCH_WHITELIST = new Set([
   "IdeWorkbench.tsx",
   "JingweiCanonPanel.tsx",
   "JingweiEntryEditor.tsx",
-  "StoryProgressBoard.tsx",
   "TensionCurvePanel.tsx",
   "CharactersAndLoreSidebarPanel.tsx",
   "StorylineAndPlanningSidebarPanel.tsx",
@@ -74,8 +73,9 @@ describe("writing-workbench 叙事结构取数守卫", () => {
   });
 
   it("已改造面板成功接入单次叙事结构快照", () => {
-    const progressBoardSource = readFileSync(join(workbenchDir, "StoryProgressBoard.tsx"), "utf8");
-    expect(progressBoardSource).toContain("narrative-structure");
+    // 原 StoryProgressBoard 已随旧推进侧栏下线删除；改由章纲板兜底断言取数来源。
+    const outlineBoardSource = readFileSync(join(workbenchDir, "ChapterOutlineBoard.tsx"), "utf8");
+    expect(outlineBoardSource).toContain("narrative-structure");
 
     const canonicalTreesSource = readFileSync(join(workbenchDir, "CanonicalTreesPanel.tsx"), "utf8");
     expect(canonicalTreesSource).toContain("narrative-structure");

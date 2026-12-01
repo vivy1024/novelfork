@@ -139,7 +139,7 @@ describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点
 
   afterEach(() => cleanup());
 
-  it("渲染本章 AI 注入透视卡片（Token 占比、角色声线、点选置顶范文、伏笔、技能与裁剪提醒）", async () => {
+  it("渲染本章送给 AI 的资料卡片（容量占比、角色声线、点选置顶范例、伏笔、技能与容量提醒）", async () => {
     render(
       <ChapterPrepWorkspace
         bookId="book-1"
@@ -150,7 +150,7 @@ describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点
 
     expect(await screen.findByTestId("prep-injection-xray-card")).toBeTruthy();
     await waitFor(() => {
-      expect(screen.getByText(/6,420 \/ 24,000 tok/u)).toBeTruthy();
+      expect(screen.getByText(/容量 6,420 \/ 24,000 字/u)).toBeTruthy();
     });
     expect(screen.getByTestId("prep-injection-trim-alert")).toBeTruthy();
     expect(screen.getByText("林舟")).toBeTruthy();

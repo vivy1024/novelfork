@@ -17,9 +17,6 @@ export * from "./StoryTreeView";
 export * from "./CanonicalTreesPanel";
 export * from "./ChronicleEditorialTimeline";
 export * from "./TidyTreeCanvas";
-export * from "./TensionCurveStrip";
-export * from "./StoryProgressBoard";
-export * from "./story-progress-board";
 export {
   WRITING_PROGRESS_EVENT,
   dispatchWritingProgress,

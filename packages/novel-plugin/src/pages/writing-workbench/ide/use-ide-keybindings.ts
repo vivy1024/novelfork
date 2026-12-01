@@ -9,7 +9,8 @@
  * - Ctrl+Shift+Enter  专注模式（只留稿面；再按恢复原布局）
  * - Ctrl+\  分屏（预留）
  * - Ctrl+Tab / Ctrl+Shift+Tab  切换 Tab
- * - Ctrl+1/2/3  切换到 资源/作品基础/故事推进 视图
+ * - Ctrl+1/2/3  跳转到外层创作分区 写正文/设定与地图/大纲与脉络
+ *   （旧「切内层侧栏视图」语义已随侧栏下线改为真实可见分区跳转）
  */
 import { useEffect } from "react";
 import { tinykeys } from "tinykeys";
@@ -75,7 +76,7 @@ export function useIdeKeybindings(actions: IdeKeybindingActions) {
         e.preventDefault();
         actions.prevTab();
       },
-      // Ctrl+1/2/3 切换 ActivityBar 视图
+      // Ctrl+1/2/3 跳转到外层创作分区（view id 复用旧视图名，语义由 switchView 映射成分区）
       "$mod+Digit1": (e) => {
         e.preventDefault();
         actions.switchView("resources");

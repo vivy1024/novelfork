@@ -474,7 +474,7 @@ export async function handleProjectWritingSkillDelete(
  *
  * 只读：答案取自 book.json（建书十一问由 applyGuidedSetup 写入），
  * 不修改项目 Skill 文件。添加或移除必须由作者确认后走
- * 产品路由 `PUT /api/books/:bookId/writing-skills`（写作台「技能文风」勾选即走它）。
+ * 产品路由 `PUT /api/books/:bookId/writing-skills`（本书设置 › 写作技能的勾选即走它）。
  */
 export async function handleWritingSkillsRecommend(
   input: WritingSkillsRecommendInput,
@@ -507,13 +507,13 @@ export async function handleWritingSkillsRecommend(
 
     // 启用状态只能由作者在写作台勾选：叙述者的 skills.write 已随 S-9 下线，
     // 这里若仍写「用 skills.write 添加」会把模型指向一个并不存在的工具。
-    const enableHint = "这只是建议，启用状态只能由作者在写作台「技能文风 › 写作技能」里勾选。";
+    const enableHint = "这只是建议，启用状态只能由作者在本书设置 › 写作技能里勾选。";
 
     return {
       ok: true,
       summary: recommended.length > 0
         ? `按本书设定推荐 ${recommended.length} 个 Writing Skills${recommendation.matchedGenreCluster ? `（题材簇：${recommendation.matchedGenreCluster}）` : ""}。${enableHint}`
-        : "没有匹配到值得推荐的 Writing Skills；可在写作台「技能文风 › 写作技能」里手动挑选。",
+        : "没有匹配到值得推荐的 Writing Skills；可在本书设置 › 写作技能里手动挑选。",
       data: {
         bookId,
         matchedGenreCluster: recommendation.matchedGenreCluster,

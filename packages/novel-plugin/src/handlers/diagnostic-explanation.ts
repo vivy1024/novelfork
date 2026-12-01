@@ -30,7 +30,7 @@ const PREFLIGHT_EXPLANATIONS: Record<string, ExplanationTemplate> = {
     kind: "persistent",
     whatHappened: "本次没有拿到可用的本章目标：既没有用户一句指示，设定里也没有可用的本章焦点或大纲。",
     whyItMatters: "没有明确目标时，模型只能靠猜或用写作理论填字数，写出来的章节大概率跑偏且难修。",
-    suggestedAction: "给一句本章要发生什么（至少 8 个字），或先在作品基础里写好本章焦点/大纲后再做写前检查。",
+    suggestedAction: "给一句本章要发生什么（至少 8 个字），或先在设定与地图里写好本章焦点/大纲后再做写前检查。",
   },
   "empty-recent-progress": {
     kind: "persistent",

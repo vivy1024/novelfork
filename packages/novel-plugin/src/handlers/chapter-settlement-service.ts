@@ -1248,7 +1248,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
   try {
     const entityIndex = refreshNarrativeEntityIndex(storage, input.bookId, { incremental: idempotency.decision !== "resettle" });
     if (entityIndex.ok && entityIndex.duplicateEntryIds.length > 0) {
-      warnings.push(`作品基础里有 ${entityIndex.duplicateEntryIds.length} 个条目与其他条目同名（去掉括号注释后），没有进入实体索引，关系图里不会出现。建议合并重复条目或改成可区分的名字。`);
+      warnings.push(`设定与地图里有 ${entityIndex.duplicateEntryIds.length} 个条目与其他条目同名（去掉括号注释后），没有进入实体索引，关系图里不会出现。建议合并重复条目或改成可区分的名字。`);
     }
   } catch (error) {
     warnings.push(`实体索引未更新（不影响结算）：${error instanceof Error ? error.message : String(error)}`);

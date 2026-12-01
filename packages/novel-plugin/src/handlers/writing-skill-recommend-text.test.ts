@@ -2,7 +2,7 @@
  * E1：推荐文案不得再把模型指向已下线的 `skills.write`。
  *
  * 「叙述者的 skills.read / skills.write 随 S-9 下线」之后，技能启用状态只能由作者在
- * 写作台「技能文风 › 写作技能」里勾选，模型没有任何写启用状态的工具。
+ * 本书设置 › 写作技能里勾选，模型没有任何写启用状态的工具。
  * 但 `handleWritingSkillsRecommend` 的 summary 一直保留着旧文案
  * 「需你确认后再用 skills.write 添加到项目目录」——模型照着做只会调到一个不存在的工具，
  * 而这条文案恰好是它读到的第一手指示。
@@ -89,7 +89,7 @@ describe("skills.recommend 的文案（E1）", () => {
     expect(summary).not.toContain("skills.write");
     expect(summary).not.toContain("skills.read");
     // 指向真正的启用入口，别让模型猜。
-    expect(summary).toContain("技能文风");
+    expect(summary).toContain("本书设置");
   });
 
   it("数据体里也不带已下线工具名（整条结果一起断言）", async () => {
@@ -109,7 +109,7 @@ describe("skills.recommend 的文案（E1）", () => {
     expect(result.summary ?? "").not.toContain("skills.write");
   });
 
-  it("没有推荐时指向写作台「技能文风 › 写作技能」，不再提已删除的写作设置页", async () => {
+  it("没有推荐时指向本书设置 › 写作技能，不再提已删除的写作设置页", async () => {
     loaderState.emptyCatalog = true;
 
     const result = await handleWritingSkillsRecommend({ bookId: "book-1" }, { home, bookRoot });
@@ -119,7 +119,7 @@ describe("skills.recommend 的文案（E1）", () => {
     expect(recommended).toHaveLength(0);
     const summary = result.summary ?? "";
     // 入口名与有推荐分支的 enableHint 保持一致，且真实存在。
-    expect(summary).toContain("技能文风 › 写作技能");
+    expect(summary).toContain("本书设置 › 写作技能");
     // 写作设置页已随 S-9 删除，旧文案不能再指过去。
     expect(summary).not.toContain("写作设置");
   });

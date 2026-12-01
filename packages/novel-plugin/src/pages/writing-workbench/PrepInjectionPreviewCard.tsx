@@ -137,10 +137,10 @@ export function PrepInjectionPreviewCard({
             <ChevronRight className="size-3.5 text-muted-foreground" />
           )}
           <Eye className="size-3.5 text-primary" />
-          <h3 className="text-xs font-semibold text-foreground">本章 AI 注入透视</h3>
+          <h3 className="text-xs font-semibold text-foreground">本章送给 AI 的资料</h3>
           {hasTrimAlert ? (
             <Badge variant="outline" className="h-4 border-warning/40 bg-warning/10 px-1.5 text-2xs text-warning">
-              存在裁剪提醒
+              部分资料放不下
             </Badge>
           ) : null}
         </div>
@@ -148,8 +148,8 @@ export function PrepInjectionPreviewCard({
           {loading
             ? "计算中…"
             : summary
-              ? `${estimatedTokens.toLocaleString()} / ${maxTokens.toLocaleString()} tok (${ratio}%)`
-              : "等待预检召回"}
+              ? `容量 ${estimatedTokens.toLocaleString()} / ${maxTokens.toLocaleString()} 字 · ${ratio}%`
+              : "等待写前资料准备"}
         </span>
       </button>
 
@@ -169,7 +169,7 @@ export function PrepInjectionPreviewCard({
               </div>
               <div className="flex items-center justify-between text-2xs text-muted-foreground">
                 <span>
-                  召回依据：{summary.basis === "sceneSpec" ? "结构化蓝图" : "本章写作目标"}
+                  挑资料依据：{summary.basis === "sceneSpec" ? "本章结构化蓝图" : "本章写作目标"}
                 </span>
                 <span>
                   声线 {summary.voices.length} · 范文 {summary.samples.length} · 伏笔 {hookTitles.length} · 技能 {skillItems.length}
@@ -186,9 +186,9 @@ export function PrepInjectionPreviewCard({
                 <div className="inline-flex items-center gap-1 font-semibold">
                   <AlertTriangle className="size-3 shrink-0" />
                   <span>
-                    预算裁剪提醒
-                    {summary.droppedCardIds.length > 0 ? `（丢弃 ${summary.droppedCardIds.length} 张卡）` : ""}
-                    {summary.degradedCount > 0 ? `（降档 ${summary.degradedCount} 张卡）` : ""}
+                    容量不够，部分资料放不下
+                    {summary.droppedCardIds.length > 0 ? `（${summary.droppedCardIds.length} 张资料卡没带上）` : ""}
+                    {summary.degradedCount > 0 ? `（${summary.degradedCount} 张压缩后带上）` : ""}
                   </span>
                 </div>
                 <ul className="space-y-0.5 text-foreground/90">
@@ -204,7 +204,7 @@ export function PrepInjectionPreviewCard({
               <div className="space-y-1">
                 <div className="inline-flex items-center gap-1 text-2xs font-medium text-muted-foreground">
                   <Cpu className="size-3" />
-                  <span>活跃记忆通道分布 ({activeChannels.length})</span>
+                  <span>资料容量分配·按字数估算（{activeChannels.length} 项）</span>
                 </div>
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                   {activeChannels.map((ch) => (
@@ -216,7 +216,7 @@ export function PrepInjectionPreviewCard({
                         {CHANNEL_LABELS[ch.channel] ?? ch.channel}
                       </span>
                       <span className="shrink-0 tabular-nums text-muted-foreground">
-                        {ch.cardCount}卡 · {(ch.injectedTokens || ch.estimatedTokens).toLocaleString()}t
+                        {ch.cardCount} 卡 · 约 {(ch.injectedTokens || ch.estimatedTokens).toLocaleString()} 字
                       </span>
                     </div>
                   ))}
@@ -228,7 +228,7 @@ export function PrepInjectionPreviewCard({
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1 text-2xs font-medium text-muted-foreground">
                 <Mic className="size-3" />
-                <span>角色声线注入 ({summary.voices.length})</span>
+                <span>本章角色声线（{summary.voices.length}）</span>
               </div>
               {summary.voices.length > 0 ? (
                 <div className="flex flex-wrap gap-1">
@@ -246,7 +246,7 @@ export function PrepInjectionPreviewCard({
                 </div>
               ) : (
                 <p className="text-2xs text-muted-foreground">
-                  暂未命中已确认角色声线（可在指令中写明出场角色名，或确认角色卡声线）。
+                  本章没有可用的已确认角色声线（可在指令中写明出场角色名，或去确认角色卡声线）。
                 </p>
               )}
             </div>
@@ -255,7 +255,7 @@ export function PrepInjectionPreviewCard({
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1 text-2xs font-medium text-muted-foreground">
                 <Sparkles className="size-3" />
-                <span>文风范文锚点 ({summary.samples.length})</span>
+                <span>文风范例（{summary.samples.length}）</span>
               </div>
               {summary.samples.length > 0 ? (
                 <ul className="space-y-1">
@@ -272,16 +272,16 @@ export function PrepInjectionPreviewCard({
                           <Badge className="h-4 px-1 text-2xs">点选置顶</Badge>
                         ) : null}
                         {smp.droppedInPacking ? (
-                          <span className="text-destructive">被预算裁掉</span>
+                          <span className="text-destructive">容量超限没带上</span>
                         ) : (
-                          <span className="tabular-nums text-muted-foreground">{smp.estimatedTokens}t</span>
+                          <span className="tabular-nums text-muted-foreground">约 {smp.estimatedTokens} 字</span>
                         )}
                       </div>
                     </li>
                   ))}
                 </ul>
               ) : (
-                <p className="text-2xs text-muted-foreground">本章未注入范文示例。</p>
+                <p className="text-2xs text-muted-foreground">本章没有带文风范例。</p>
               )}
             </div>
 
@@ -290,7 +290,7 @@ export function PrepInjectionPreviewCard({
               <div className="space-y-1">
                 <div className="inline-flex items-center gap-1 text-2xs font-medium text-muted-foreground">
                   <Tag className="size-3" />
-                  <span>召回伏笔 ({hookTitles.length})</span>
+                  <span>涉及伏笔（{hookTitles.length}）</span>
                 </div>
                 {hookTitles.length > 0 ? (
                   <div className="flex flex-wrap gap-1">
@@ -310,7 +310,7 @@ export function PrepInjectionPreviewCard({
 
               <div className="space-y-1">
                 <div className="text-2xs font-medium text-muted-foreground">
-                  生效 Writing Skills ({skillItems.length})
+                  生效的写作技能（{skillItems.length}）
                 </div>
                 {skillItems.length > 0 ? (
                   <div className="flex flex-wrap gap-1">
@@ -331,7 +331,7 @@ export function PrepInjectionPreviewCard({
           </div>
         ) : (
           <div className="space-y-1.5 pt-1 text-2xs text-muted-foreground">
-            <p>当前通道尚未返回详细 Token 切片，基础预检摘录：</p>
+            <p>写前检查暂未返回详细的容量分配（按字数估算），基础信息摘录：</p>
             <p>
               待跟进伏笔 {fallbackHooks.length} 条 · 相关写作技能 {fallbackSkills.length} 项
             </p>

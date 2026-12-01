@@ -62,6 +62,25 @@ vi.mock("./CanonicalTreesPanel", () => ({
   ),
 }));
 
+vi.mock("./NarrativeMemoryPanel", () => ({
+  NarrativeMemoryPanel: ({
+    bookId,
+    currentChapter,
+    onOpenChapter,
+    onOpenDevelopmentTimeline,
+  }: {
+    bookId: string;
+    currentChapter?: number;
+    onOpenChapter?: (chapterNumber: number) => void;
+    onOpenDevelopmentTimeline?: () => void;
+  }) => (
+    <div data-testid="mock-narrative-memory" data-book={bookId} data-chapter={String(currentChapter ?? "")}>
+      <button type="button" onClick={() => onOpenChapter?.(17)}>回看第 17 章</button>
+      <button type="button" onClick={() => onOpenDevelopmentTimeline?.()}>看发展历程</button>
+    </div>
+  ),
+}));
+
 import { StoryProgressionCanvas, normalizeStoryProgressionView, resolveInitialTreeKind } from "./StoryProgressionCanvas";
 
 beforeEach(() => {
@@ -72,8 +91,8 @@ afterEach(() => {
   cleanup();
 });
 
-describe("StoryProgressionCanvas 大纲与脉络三视图", () => {
-  it("默认打开「大纲总览」，提供大纲总览 / 伏笔中心 / 编年史时间线三个平级页签", async () => {
+describe("StoryProgressionCanvas 大纲与脉络四视图", () => {
+  it("默认打开「大纲总览」，提供大纲总览 / 伏笔中心 / 编年史时间线 / 章后事实四个平级页签", async () => {
     render(<StoryProgressionCanvas bookId="book-1" currentChapter={29} />);
 
     expect(screen.getByTestId("story-progression-canvas")).toBeTruthy();
@@ -85,6 +104,7 @@ describe("StoryProgressionCanvas 大纲与脉络三视图", () => {
       "大纲总览",
       "伏笔中心",
       "编年史时间线",
+      "章后事实",
     ]);
   });
 
@@ -96,6 +116,28 @@ describe("StoryProgressionCanvas 大纲与脉络三视图", () => {
     expect(screen.getByTestId("mock-foreshadow-center").getAttribute("data-chapter")).toBe("29");
     fireEvent.click(screen.getByRole("button", { name: "打开第 30 章" }));
     expect(onOpenChapter).toHaveBeenCalledWith(30);
+  });
+
+  it("章后事实页签渲染叙事记忆面板，回跳章节与发展历程都落到正确去向", async () => {
+    const onOpenChapter = vi.fn();
+    render(<StoryProgressionCanvas bookId="book-1" currentChapter={29} onOpenChapter={onOpenChapter} />);
+    fireEvent.click(screen.getByRole("tab", { name: /章后事实/ }));
+    await waitFor(() => expect(screen.getByTestId("mock-narrative-memory")).toBeTruthy());
+    expect(screen.getByTestId("mock-narrative-memory").getAttribute("data-chapter")).toBe("29");
+    fireEvent.click(screen.getByRole("button", { name: "回看第 17 章" }));
+    expect(onOpenChapter).toHaveBeenCalledWith(17);
+    // 面板里的「发展历程」跳转会切回编年史时间线页签，而不是离开本画布。
+    fireEvent.click(screen.getByRole("button", { name: "看发展历程" }));
+    await waitFor(() => expect(screen.getByTestId("mock-chronicle")).toBeTruthy());
+  });
+
+  it("章后事实兼容 facts/memory/settlement/narrative-memory 历史别名", async () => {
+    render(<StoryProgressionCanvas bookId="book-1" initialView="memory" />);
+    await waitFor(() => expect(screen.getByTestId("mock-narrative-memory")).toBeTruthy());
+    expect(normalizeStoryProgressionView("facts")).toBe("facts");
+    expect(normalizeStoryProgressionView("memory")).toBe("facts");
+    expect(normalizeStoryProgressionView("settlement")).toBe("facts");
+    expect(normalizeStoryProgressionView("narrative-memory")).toBe("facts");
   });
 
   it("编年史时间线只渲染统一 chronicle 视图，不再嵌套重复正图切换器与因果画布", async () => {

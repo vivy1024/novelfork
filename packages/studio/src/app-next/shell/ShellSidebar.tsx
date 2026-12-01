@@ -475,7 +475,7 @@ export function ShellSidebar({
                               </div>
                             </div>
                           </button>
-                          <div className="mt-1.5 flex items-center justify-between gap-1">
+                          <div className="mt-1 flex items-center justify-between gap-1">
                             <span
                               className={cn(
                                 "inline-flex items-center rounded px-1.5 py-0.5 text-2xs font-medium",
@@ -491,7 +491,7 @@ export function ShellSidebar({
                               aria-label={`设置 ${book.title}`}
                               onClick={() => navigateBookZone(book.id, "settings")}
                               className={cn(
-                                "rounded px-1 py-0.5 text-2xs font-semibold transition-colors",
+                                "-mx-1 -my-0.5 inline-flex min-h-8 min-w-8 items-center justify-center rounded px-2 text-2xs font-semibold transition-colors",
                                 isSettingsActive
                                   ? "bg-primary/15 text-primary"
                                   : "text-muted-foreground hover:text-primary",
@@ -513,7 +513,7 @@ export function ShellSidebar({
                 <button
                   type="button"
                   onClick={() => onNavigate({ kind: "home" })}
-                  className="flex w-full items-center justify-center gap-1 rounded-md border border-dashed border-primary/40 bg-primary/5 px-2 py-1 text-2xs font-medium text-primary transition-colors hover:bg-primary/10"
+                  className="flex min-h-8 w-full items-center justify-center gap-1 rounded-md border border-dashed border-primary/40 bg-primary/5 px-2 py-1 text-2xs font-medium text-primary transition-colors hover:bg-primary/10"
                 >
                   <Plus className="size-3" />
                   <span>新建作品</span>
@@ -563,7 +563,7 @@ export function ShellSidebar({
                       aria-current={active ? "page" : undefined}
                       onClick={() => navigateBookZone(focusedBook.id, zoneItem.id)}
                       className={cn(
-                        "flex w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
+                        "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
                         active
                           ? "border-primary bg-card font-semibold text-primary shadow-2xs"
                           : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
@@ -605,7 +605,7 @@ export function ShellSidebar({
                   aria-current={route.kind === "market" ? "page" : undefined}
                   onClick={() => onNavigate({ kind: "market" })}
                   className={cn(
-                    "flex w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
+                    "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
                     route.kind === "market"
                       ? "border-primary bg-card font-semibold text-primary shadow-2xs"
                       : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
@@ -620,7 +620,7 @@ export function ShellSidebar({
                   aria-current={route.kind === "learn" ? "page" : undefined}
                   onClick={() => onNavigate({ kind: "learn" })}
                   className={cn(
-                    "flex w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
+                    "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
                     route.kind === "learn"
                       ? "border-primary bg-card font-semibold text-primary shadow-2xs"
                       : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
@@ -684,7 +684,7 @@ export function ShellSidebar({
                 aria-expanded={systemFoldOpen}
                 data-testid="narrafork-global-fold-toggle"
                 onClick={() => setSystemFoldOpen((v) => !v)}
-                className="flex w-full items-center justify-between rounded-md px-2 py-1 text-2xs font-semibold text-muted-foreground transition-colors hover:bg-card/60 hover:text-foreground"
+                className="flex min-h-8 w-full items-center justify-between rounded-md px-2 py-1 text-2xs font-semibold text-muted-foreground transition-colors hover:bg-card/60 hover:text-foreground"
               >
                 <span className="inline-flex items-center gap-1.5">
                   <PackageMinus className="size-3.5" />
@@ -774,7 +774,7 @@ export function ShellSidebar({
                     <button
                       type="button"
                       onClick={() => onNavigate({ kind: "sessions" })}
-                      className="w-full rounded px-2 py-1 text-left text-2xs font-medium text-primary hover:bg-primary/10"
+                      className="flex min-h-8 w-full items-center rounded px-2 py-1 text-left text-2xs font-medium text-primary hover:bg-primary/10"
                     >
                       查看全部叙述者
                     </button>
@@ -791,7 +791,7 @@ export function ShellSidebar({
                           aria-current={isActive ? "page" : undefined}
                           onClick={() => onNavigate(item.route)}
                           className={cn(
-                            "flex w-full items-center gap-2 rounded px-2 py-1 text-left text-2xs transition-colors",
+                            "flex min-h-8 w-full items-center gap-2 rounded px-2 py-1 text-left text-2xs transition-colors",
                             isActive
                               ? "bg-primary/10 font-medium text-primary"
                               : "text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -812,7 +812,7 @@ export function ShellSidebar({
                   aria-current={route.kind === "settings" ? "page" : undefined}
                   onClick={() => onNavigate({ kind: "settings" })}
                   className={cn(
-                    "inline-flex flex-1 items-center gap-1.5 rounded-md px-2 py-1 text-2xs transition-colors",
+                    "inline-flex min-h-8 flex-1 items-center gap-1.5 rounded-md px-2 py-1 text-2xs transition-colors",
                     route.kind === "settings"
                       ? "bg-primary/10 font-semibold text-primary"
                       : "text-muted-foreground hover:bg-card/60 hover:text-foreground",
@@ -827,7 +827,7 @@ export function ShellSidebar({
                     aria-label="退出登录"
                     title="退出登录"
                     onClick={onLogout}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-2xs text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                    className="inline-flex min-h-8 min-w-8 items-center gap-1 rounded-md px-2 py-1 text-2xs text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
                   >
                     <LogOut className="size-3.5 shrink-0" />
                     <span>退出</span>

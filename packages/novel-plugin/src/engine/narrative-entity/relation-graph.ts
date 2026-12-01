@@ -647,8 +647,8 @@ export function explainGraphEmpty(reason: GraphEmptyReason, context: { entityCou
     case "index-empty":
       return {
         whatHappened: "这本书的实体索引还是空的。",
-        whyItMatters: "关系图只认作品基础里的角色 / 地点 / 势力 / 道具条目；没有索引，就无法确认「薛小爷」和「薛行之」是同一个人，也就连不出关系。",
-        suggestedAction: "先在作品基础里建立角色条目，再结算章节（结算后会自动重建索引）；已有条目和结算记录的话，点「重建索引」立即重建。",
+        whyItMatters: "关系图只认设定与地图里的角色 / 地点 / 势力 / 道具条目；没有索引，就无法确认「薛小爷」和「薛行之」是同一个人，也就连不出关系。",
+        suggestedAction: "先在设定与地图里建立角色条目，再结算章节（结算后会自动重建索引）；已有条目和结算记录的话，点「重建索引」立即重建。",
       };
     case "no-relations":
       return {
@@ -665,8 +665,8 @@ export function explainGraphEmpty(reason: GraphEmptyReason, context: { entityCou
     case "entity-not-found":
       return {
         whatHappened: `实体索引里找不到${context.name ? `「${context.name}」` : "这个实体"}。`,
-        whyItMatters: "只有作品基础里的角色 / 地点 / 势力 / 道具条目会进入实体索引；条目刚建立或刚改名时，要重建后才有身份。",
-        suggestedAction: "确认它在作品基础里是角色 / 地点 / 势力 / 道具条目，且没有与另一条目同名，然后点「重建索引」。",
+        whyItMatters: "只有设定与地图里的角色 / 地点 / 势力 / 道具条目会进入实体索引；条目刚建立或刚改名时，要重建后才有身份。",
+        suggestedAction: "确认它在设定与地图里是角色 / 地点 / 势力 / 道具条目，且没有与另一条目同名，然后点「重建索引」。",
       };
     case "focus-isolated":
       return {

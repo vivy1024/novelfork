@@ -1017,7 +1017,7 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
                   <JingweiEntryEditor
                     bookId={bookId}
                     entry={entryData}
-                    sourceLabel={node.metadata?.isNarrativeMemoryEntry ? "故事推进" : "作品基础资料"}
+                    sourceLabel={node.metadata?.isNarrativeMemoryEntry ? "大纲与脉络" : "设定与地图资料"}
                     onSave={jingweiActions.onSave}
                     onDelete={jingweiActions.onDelete}
                     onNavigateToEntry={(entryId) => {

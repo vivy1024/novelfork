@@ -441,7 +441,7 @@ function StoryStatusSummary({
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-xs font-semibold">当前故事状态</h3>
         <div className="flex items-center gap-1.5">
-          <span className="text-2xs text-muted-foreground">自动结算 · 作者可纠错</span>
+          <span className="text-2xs text-muted-foreground">写完一章自动记账（结算）· 作者可纠错</span>
           <ManualFactForm bookId={bookId} currentChapter={currentChapter} onCreated={onRefresh} />
         </div>
       </div>
@@ -765,15 +765,24 @@ function SearchResults({
 
 function DiagnosticsAdvanced({ diagnostics }: { diagnostics: DiagnosticsSummary }) {
   const [open, setOpen] = useState(false);
+  const channelLabels: Record<string, string> = {
+    hard: "硬性设定规则",
+    state: "角色与世界状态",
+    hooks: "活跃伏笔",
+    timeline: "时间线动态",
+    facts: "叙事事实",
+    style: "文风与声线",
+    semantic: "语义联想",
+  };
   return (
     <section className="rounded-lg border border-dashed border-border bg-card/50 p-3 space-y-2" data-testid="narrative-memory-diagnostics">
       <button type="button" className="flex w-full items-center justify-between text-left" onClick={() => setOpen((value) => !value)}>
-        <span className="text-xs font-semibold text-muted-foreground">高级：召回诊断</span>
+        <span className="text-xs font-semibold text-muted-foreground">高级：资料准备明细</span>
         <span className="text-2xs text-muted-foreground">{open ? "收起" : "展开"}</span>
       </button>
       {!open ? (
         <p className="text-xs text-muted-foreground tabular-nums">
-          最近召回 {diagnostics.purpose} · 第 {formatNumber(diagnostics.chapterNumber)} 章 · {formatMs(diagnostics.totalMs)} · {formatNumber(diagnostics.totalEstimatedTokens)} tokens
+          最近资料准备 {diagnostics.purpose} · 第 {formatNumber(diagnostics.chapterNumber)} 章 · {formatMs(diagnostics.totalMs)} · 约 {formatNumber(diagnostics.totalEstimatedTokens)} 字
           {(diagnostics.warnings?.length ?? 0) > 0 ? ` · ${diagnostics.warnings!.length} 条警告` : ""}
         </p>
       ) : (
@@ -782,7 +791,7 @@ function DiagnosticsAdvanced({ diagnostics }: { diagnostics: DiagnosticsSummary 
             <span>目的：{diagnostics.purpose}</span>
             <span>章节：{formatNumber(diagnostics.chapterNumber)}</span>
             <span>耗时：{formatMs(diagnostics.totalMs)}</span>
-            <span>Tokens：{formatNumber(diagnostics.totalEstimatedTokens)}</span>
+            <span>容量：约 {formatNumber(diagnostics.totalEstimatedTokens)} 字</span>
           </div>
           {(diagnostics.warnings?.length ?? 0) > 0 && (
             <div className="space-y-1 text-warning">
@@ -798,20 +807,20 @@ function DiagnosticsAdvanced({ diagnostics }: { diagnostics: DiagnosticsSummary 
             {(diagnostics.channels ?? []).map((channel) => (
               <div key={channel.channel} className="nf-surface-sub p-2">
                 <div className="flex items-center justify-between text-2xs">
-                  <span className="font-medium">{channel.channel}</span>
+                  <span className="font-medium">{channelLabels[channel.channel] ?? channel.channel}</span>
                   <span className="text-muted-foreground">{channel.status}</span>
                 </div>
                 <div className="mt-1 grid grid-cols-3 gap-1 text-2xs text-muted-foreground tabular-nums">
                   <span>{formatMs(channel.latencyMs)}</span>
-                  <span>检索 {formatNumber(channel.candidateCount)}</span>
-                  <span>返回 {formatNumber(channel.returnedCount)}</span>
+                  <span>初筛 {formatNumber(channel.candidateCount)}</span>
+                  <span>采用 {formatNumber(channel.returnedCount)}</span>
                 </div>
               </div>
             ))}
           </div>
           <div className="flex gap-3 text-2xs tabular-nums">
-            <span>降级 {formatNumber(diagnostics.degradedCount)}</span>
-            <span>丢弃 {formatNumber(diagnostics.droppedCount)}</span>
+            <span>压缩后带上 {formatNumber(diagnostics.degradedCount)}</span>
+            <span>没带上 {formatNumber(diagnostics.droppedCount)}</span>
           </div>
           <WaveSummary wave={diagnostics.wave} />
         </div>
@@ -2616,7 +2625,7 @@ export function NarrativeMemoryPanelShell({
           </span>
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold tracking-tight text-foreground">章后事实与故事状态</div>
-            <p className="mt-0.5 truncate text-2xs text-muted-foreground">查看当前状态与结算历史；不编辑作品基础设定。</p>
+            <p className="mt-0.5 truncate text-2xs text-muted-foreground">查看当前故事状态与章后记账（结算历史）；不改「设定与地图」里的设定。</p>
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -2706,11 +2715,11 @@ export function NarrativeMemoryPanelShell({
 
           <section className="nf-surface-card p-3 space-y-2" data-testid="narrative-memory-history">
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold">最近结算</h3>
+              <h3 className="text-xs font-semibold">最近章后记账（结算）</h3>
               <span className="text-2xs text-muted-foreground">完整历史见下方</span>
             </div>
             {historyEvents.length === 0 ? (
-              <p className="text-xs text-muted-foreground">暂无结算历史。</p>
+              <p className="text-xs text-muted-foreground">暂无章后记账记录。</p>
             ) : historyEvents.slice(0, 5).map((entry) => (
               <button
                 key={`${entry.kind}:${entry.id}`}
@@ -2763,7 +2772,7 @@ export function NarrativeMemoryPanelShell({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <p className="min-w-0 flex-1 text-xs text-muted-foreground">章后默认自动结算，这里只剩没把握的变化，可按类别、章节与风险分级批阅。</p>
+              <p className="min-w-0 flex-1 text-xs text-muted-foreground">写完一章默认自动记账（结算），这里只剩没把握的变化，可按类别、章节与风险分级批阅。</p>
               <ManualEventForm bookId={bookId} currentChapter={currentChapter} onCreated={onRefresh} />
             </div>
 
@@ -3045,12 +3054,12 @@ export function NarrativeMemoryPanelShell({
 
           <section className="nf-surface-card p-3 space-y-2" data-testid="narrative-memory-history-full">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold tabular-nums">结算历史 ({historyEvents.length})</h3>
+            <h3 className="text-xs font-semibold tabular-nums">章后记账历史（结算 · {historyEvents.length}）</h3>
             <EvidenceChainLookup bookId={bookId} />
           </div>
                     {historyEvents.length === 0 ? (
-            <p className="text-xs text-muted-foreground">暂无结算历史。</p>
-          ) : historyEvents.map((entry) => (
+            <p className="text-xs text-muted-foreground">暂无章后记账记录。</p>
+            ) : historyEvents.map((entry) => (
             <button
               key={`${entry.kind}:${entry.id}`}
               type="button"
@@ -3290,7 +3299,7 @@ function InjectionReportView({ report }: { report: WriteInjectionReport }) {
           {report.purposeLabel} · 第 {report.chapterNumber ?? "—"} 章
         </span>
         <span>{formatInjectionTime(report.createdAt)}</span>
-        <span>共约 {report.totalEstimatedTokens} tokens · {Math.round(report.totalMs)}ms</span>
+        <span>共约 {report.totalEstimatedTokens} 字 · {Math.round(report.totalMs)}ms</span>
       </div>
 
       {/* 写作技能：当前启用状态，正文由模型按需加载，不进检索日志。 */}
@@ -3304,7 +3313,7 @@ function InjectionReportView({ report }: { report: WriteInjectionReport }) {
               <li key={skill.slug} className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium">{skill.name}</span>
                 {skill.entry ? <span className="rounded bg-muted px-1 py-px text-muted-foreground">入口·{skill.entry}</span> : null}
-                <span className="text-muted-foreground">约 {skill.estimatedTokens} tokens</span>
+                <span className="text-muted-foreground">约 {skill.estimatedTokens} 字</span>
               </li>
             ))}
           </ul>
@@ -3316,7 +3325,7 @@ function InjectionReportView({ report }: { report: WriteInjectionReport }) {
       <div className="space-y-1.5" data-testid="write-injection-style">
         <div className="font-medium">文风注入</div>
         {!report.style.recorded ? (
-          <p className="text-muted-foreground">这次召回没有跑到文风通道。</p>
+          <p className="text-muted-foreground">这次资料准备没有走到文风这一项。</p>
         ) : report.style.status === "skipped" ? (
           <p className="text-muted-foreground">本书设置里关掉了文风这一项。</p>
         ) : (
@@ -3327,7 +3336,7 @@ function InjectionReportView({ report }: { report: WriteInjectionReport }) {
                   {report.style.fixedCards.map((card) => (
                     <li key={card.id} className="flex flex-wrap items-center gap-1.5">
                       <span>{card.title}</span>
-                      <span className="text-muted-foreground">约 {card.estimatedTokens} tokens</span>
+                      <span className="text-muted-foreground">约 {card.estimatedTokens} 字</span>
                       {card.droppedInPacking ? <span className="rounded bg-warning/20 px-1 py-px text-warning">篇幅超限，未带上</span> : null}
                     </li>
                   ))}
@@ -3353,7 +3362,7 @@ function InjectionReportView({ report }: { report: WriteInjectionReport }) {
                   </ul>
                 </div>
               ) : (
-                <p className="text-muted-foreground">注入了角色声线约束。</p>
+                <p className="text-muted-foreground">带上了角色声线约束。</p>
               )
             ) : (
               <p className="text-muted-foreground">本章没有带上角色声线：出场角色还没有确认过声线。</p>
@@ -3377,7 +3386,7 @@ function InjectionReportView({ report }: { report: WriteInjectionReport }) {
                         <span className="font-medium">第{sample.rank}名 · {sample.key}</span>
                         <span className="rounded bg-muted px-1 py-px text-muted-foreground">{sample.sceneTypeLabel}</span>
                         <span className="rounded bg-muted px-1 py-px text-muted-foreground">{sample.matchLabel}</span>
-                        <span className="text-muted-foreground">约 {sample.estimatedTokens} tokens</span>
+                        <span className="text-muted-foreground">约 {sample.estimatedTokens} 字</span>
                         {sample.droppedInPacking ? <span className="rounded bg-warning/20 px-1 py-px text-warning">全局打包时被裁</span> : null}
                       </div>
                       <div className="mt-0.5 text-muted-foreground">{sample.sourceTitle} · {sample.transferLabel}</div>
@@ -3398,10 +3407,10 @@ function InjectionReportView({ report }: { report: WriteInjectionReport }) {
                 ) : null}
                 {samples.budget.channelBudgetTokens !== null || samples.budget.availableTokens !== null ? (
                   <div className="text-muted-foreground/80">
-                    文风通道预算 {samples.budget.channelBudgetTokens ?? "不限"} tokens
+                    文风容量上限 {samples.budget.channelBudgetTokens ?? "不限"} 字
                     {samples.budget.reservedTokens !== null ? ` · 固定内容占 ${samples.budget.reservedTokens}` : ""}
                     {samples.budget.availableTokens !== null ? ` · 范文可用 ${samples.budget.availableTokens}` : ""}
-                    {samples.budget.usedTokens !== null ? ` · 范文实注 ${samples.budget.usedTokens}` : ""}
+                    {samples.budget.usedTokens !== null ? ` · 范文实际带上 ${samples.budget.usedTokens}` : ""}
                   </div>
                 ) : null}
                 {samples.sceneTypes.evidence.length > 0 ? (
@@ -3423,24 +3432,24 @@ function InjectionReportView({ report }: { report: WriteInjectionReport }) {
         )}
       </div>
 
-      {/* 各通道注入量。 */}
+      {/* 各项资料用量。 */}
       <div className="space-y-1" data-testid="write-injection-channels">
-        <div className="font-medium">各通道注入</div>
+        <div className="font-medium">各项资料用量</div>
         <div className="flex flex-wrap gap-1">
           {report.channels.map((channel) => (
-            <span key={channel.channel} className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground" title={`检索 ${channel.candidateCount} → 返回 ${channel.returnedCount} · ${Math.round(channel.latencyMs)}ms`}>
+            <span key={channel.channel} className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground" title={`初筛 ${channel.candidateCount} → 采用 ${channel.returnedCount} · ${Math.round(channel.latencyMs)}ms`}>
               {channel.channelLabel}
-              {channel.status === "skipped" ? "·已关闭" : channel.status === "error" ? "·出错" : ` ${channel.injectedTokens}t`}
+              {channel.status === "skipped" ? "·已关闭" : channel.status === "error" ? "·出错" : ` 约 ${channel.injectedTokens} 字`}
             </span>
           ))}
         </div>
       </div>
 
-      {/* 受保护与裁剪。 */}
+      {/* 受保护与容量超限。 */}
       <div className="space-y-1" data-testid="write-injection-trimming">
-        <div className="font-medium">受保护与裁剪</div>
+        <div className="font-medium">受保护与容量超限</div>
         {report.protection.namedKeeps.length === 0 && report.protection.namedEntities.length === 0 && trimReasons.length === 0 && report.trimming.degradedCards.length === 0 && report.trimming.droppedCardIds.length === 0 ? (
-          <p className="text-muted-foreground">这次注入没有触发任何裁剪或点名保留。</p>
+          <p className="text-muted-foreground">这次资料没有触发任何放不下或点名保留。</p>
         ) : (
           <>
             {report.protection.namedEntities.length > 0 ? (
@@ -3466,11 +3475,11 @@ function InjectionReportView({ report }: { report: WriteInjectionReport }) {
             ))}
             {trimReasons.length > TRIM_REASON_DISPLAY_LIMIT && !showAllTrims ? (
               <button type="button" className="text-muted-foreground hover:text-foreground" onClick={() => setShowAllTrims(true)}>
-                展开其余 {trimReasons.length - TRIM_REASON_DISPLAY_LIMIT} 条裁剪
+                展开其余 {trimReasons.length - TRIM_REASON_DISPLAY_LIMIT} 条放不下的资料
               </button>
             ) : null}
             {report.trimming.degradedCards.length > 0 ? (
-              <p className="text-muted-foreground">另有 {report.trimming.degradedCards.length} 张卡片因预算被降档（内容压缩后仍注入）。</p>
+              <p className="text-muted-foreground">另有 {report.trimming.degradedCards.length} 张资料卡因容量超限被压缩（压缩后仍带上）。</p>
             ) : null}
           </>
         )}
@@ -3503,8 +3512,8 @@ export function WriteInjectionSection({ bookId, currentChapter }: { bookId: stri
   return (
     <section className="nf-surface-card p-3 space-y-2" data-testid="narrative-memory-write-injection">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-xs font-semibold">写作注入</h3>
-        <span className="text-2xs text-muted-foreground">写这一章时实际带上了哪些资料</span>
+        <h3 className="text-xs font-semibold">写作资料回顾</h3>
+        <span className="text-2xs text-muted-foreground">写这一章时实际给 AI 带上了哪些资料</span>
       </div>
       <div className="flex items-center gap-1">
         <input
@@ -3516,12 +3525,12 @@ export function WriteInjectionSection({ bookId, currentChapter }: { bookId: stri
             if (event.key === "Enter") submit();
           }}
           placeholder="章号"
-          aria-label="写作注入查询章号"
+          aria-label="写作资料查询章号"
           className="h-6 w-16 rounded border border-border bg-background px-1 text-2xs"
         />
         <Button type="button" size="xs" variant="outline" className="h-6 text-2xs" onClick={submit} disabled={loading}>
           {loading ? <Loader2 className="size-3 animate-spin" /> : <Search className="size-3" />}
-          查注入
+          查看资料
         </Button>
         {currentChapter ? (
           <button
@@ -3632,7 +3641,7 @@ export function NarrativeMemorySummary({ bookId, onOpenCenter }: NarrativeMemory
             <span className="tabular-nums">{stats?.total ?? 0} 条</span>
           </div>
           {pendingCount === 0 && (
-            <p className="pt-0.5 text-xs text-muted-foreground">章后默认自动结算，当前没有需要你处理的事项。</p>
+            <p className="pt-0.5 text-xs text-muted-foreground">写完一章默认自动记账（结算），当前没有需要你处理的事项。</p>
           )}
         </div>
       )}

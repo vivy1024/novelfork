@@ -635,11 +635,11 @@ describe("RuntimeWritingWorkbenchRoute", () => {
       expect(mocks.workbenchProps.at(-1)?.openRequest ?? null).toBeNull();
     });
 
-    it("结果卡「去时间线看」把侧栏切到故事推进 › 时间线，不当成资源去找", async () => {
+    it("结果卡「去时间线看」把侧栏切到大纲与脉络 › 时间线，不当成资源去找", async () => {
       const client = { getWorkspace: vi.fn(async () => workspaceWith([1])), listNarrators: vi.fn(async () => [narrator]) };
       renderRoute(client);
       await screen.findByTestId("runtime-narrator-panel-mount-mock");
-      await act(async () => mocks.mountProps.at(-1)!.onOpenArtifact!({ kind: "workbench-view", id: "storyline:timeline", title: "故事推进 › 时间线" }));
+      await act(async () => mocks.mountProps.at(-1)!.onOpenArtifact!({ kind: "workbench-view", id: "storyline:timeline", title: "大纲与脉络 › 时间线" }));
       await waitFor(() => expect(mocks.workbenchProps.at(-1)?.focusRequest).toEqual({ bookId: "book-1", tab: "timeline", seq: 1 }));
       expect(screen.queryByTestId("workbench-open-notice")).toBeNull();
       expect(mocks.workbenchProps.at(-1)?.openRequest ?? null).toBeNull();

@@ -4,9 +4,9 @@
  * 验证：
  * 1. 领域纯函数 `foreshadow-debts.ts`
  * 2. 经纬兼容层 `foreshadowing-debt.ts`
- * 3. 故事推进看板 `story-progress-board.ts`
  *
- * 三个入口针对相同伏笔 fixture 给出完全一致的判定结果（不存在阈值割裂）。
+ * 两个入口针对相同伏笔 fixture 给出完全一致的判定结果（不存在阈值割裂）。
+ * （原故事推进看板 story-progress-board.ts 已随旧推进侧栏下线删除。）
  */
 
 import { describe, expect, it } from "vitest";

@@ -530,6 +530,17 @@ export function DissectLibraryPanel({
   const [showRawTree, setShowRawTree] = useState(false);
   const [essenceQuery, setEssenceQuery] = useState("");
 
+  // 页内就地确认（替代 window.confirm）：
+  // - pendingSwitch：未保存修改时挂起的切换目标，确认条提供「放弃修改并切换 / 留在此页」；
+  // - deleteTarget：待删除的拆书 slug，确认条提供「确认删除 / 取消」。
+  const [pendingSwitch, setPendingSwitch] = useState<
+    | { kind: "book"; slug: string }
+    | { kind: "doc"; node: DissectNode }
+    | { kind: "chapter"; slug: string; chapterNumber: number; highlightParagraph?: number }
+    | null
+  >(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const request = useRef(0);
@@ -622,9 +633,8 @@ export function DissectLibraryPanel({
       });
   }, [refresh, loadWorkspace]);
 
-  const selectBook = useCallback(
+  const selectBookDirect = useCallback(
     (slug: string) => {
-      if (dirty && !window.confirm("当前笔记有未保存修改，放弃修改并切换书籍？")) return;
       setDocument(null);
       setDraft("");
       setChapterPair(null);
@@ -643,12 +653,23 @@ export function DissectLibraryPanel({
       }
       void loadWorkspace(slug);
     },
-    [dirty, dissectBooks, loadWorkspace],
+    [dissectBooks, loadWorkspace],
   );
 
-  const openDoc = useCallback(
+  // 未保存修改守卫：有脏内容时不直接切换，挂起目标并展示页内确认条（严禁 window.confirm）。
+  const selectBook = useCallback(
+    (slug: string) => {
+      if (dirty) {
+        setPendingSwitch({ kind: "book", slug });
+        return;
+      }
+      selectBookDirect(slug);
+    },
+    [dirty, selectBookDirect],
+  );
+
+  const openDocDirect = useCallback(
     async (node: DissectNode) => {
-      if (dirty && !window.confirm("当前报告有未保存修改，放弃修改并切换？")) return;
       const seq = ++request.current;
       setError(null);
       try {
@@ -680,12 +701,22 @@ export function DissectLibraryPanel({
         if (alive.current) setError(e instanceof Error ? e.message : "读取文档失败");
       }
     },
-    [base, dirty, dissectBooks, fetchJson, loadWorkspace, workspace],
+    [base, dissectBooks, fetchJson, loadWorkspace, workspace],
   );
 
-  const openChapterStudy = useCallback(
+  const openDoc = useCallback(
+    async (node: DissectNode) => {
+      if (dirty) {
+        setPendingSwitch({ kind: "doc", node });
+        return;
+      }
+      await openDocDirect(node);
+    },
+    [dirty, openDocDirect],
+  );
+
+  const openChapterStudyDirect = useCallback(
     async (slug: string, chapterNumber: number, highlightParagraph?: number) => {
-      if (dirty && !window.confirm("当前笔记有未保存修改，放弃修改并切换章节？")) return;
       const seq = ++request.current;
       setError(null);
       try {
@@ -707,8 +738,33 @@ export function DissectLibraryPanel({
         if (alive.current) setError(e instanceof Error ? e.message : "读取章节原文与拆解失败");
       }
     },
-    [base, dirty, fetchJson],
+    [base, fetchJson],
   );
+
+  const openChapterStudy = useCallback(
+    async (slug: string, chapterNumber: number, highlightParagraph?: number) => {
+      if (dirty) {
+        setPendingSwitch({ kind: "chapter", slug, chapterNumber, ...(highlightParagraph ? { highlightParagraph } : {}) });
+        return;
+      }
+      await openChapterStudyDirect(slug, chapterNumber, highlightParagraph);
+    },
+    [dirty, openChapterStudyDirect],
+  );
+
+  // 确认条「放弃修改并切换」：执行挂起目标（直通版不再二次守卫），清空确认条。
+  const confirmPendingSwitch = useCallback(() => {
+    const target = pendingSwitch;
+    setPendingSwitch(null);
+    if (!target) return;
+    if (target.kind === "book") {
+      selectBookDirect(target.slug);
+    } else if (target.kind === "doc") {
+      void openDocDirect(target.node);
+    } else {
+      void openChapterStudyDirect(target.slug, target.chapterNumber, target.highlightParagraph);
+    }
+  }, [pendingSwitch, selectBookDirect, openDocDirect, openChapterStudyDirect]);
 
   const save = async () => {
     if (!document) return;
@@ -950,9 +1006,9 @@ export function DissectLibraryPanel({
     }
   };
 
-  const remove = async (targetSlug?: string) => {
-    const slug = targetSlug ?? selectedSlug ?? document?.path.split("/")[3];
-    if (!slug || !window.confirm(`删除《${slug}》的全部拆书文档与原文快照？此操作不可撤销。`)) return;
+  // 删除拆书是不可撤销操作：点删除按钮只挂起目标并展示页内确认条（严禁 window.confirm），
+  // 真正发 DELETE 请求只在「确认删除」之后。
+  const removeDirect = async (slug: string) => {
     setBusy(true);
     try {
       await fetchJson(`${base}/books/${encodeURIComponent(slug)}`, { method: "DELETE" });
@@ -969,6 +1025,18 @@ export function DissectLibraryPanel({
     } finally {
       setBusy(false);
     }
+  };
+
+  const requestRemove = (targetSlug?: string) => {
+    const slug = targetSlug ?? selectedSlug ?? document?.path.split("/")[3];
+    if (!slug) return;
+    setDeleteTarget(slug);
+  };
+
+  const confirmRemove = () => {
+    const slug = deleteTarget;
+    setDeleteTarget(null);
+    if (slug) void removeDirect(slug);
   };
 
   const activeBookNode = useMemo(
@@ -1231,9 +1299,9 @@ export function DissectLibraryPanel({
               <Button
                 variant="ghost"
                 size="icon"
-                aria-label="删除此拆书条目"
+                aria-label={selectedSlug ? `删除《${selectedSlug}》` : "删除此拆书条目"}
                 disabled={busy}
-                onClick={() => void remove(selectedSlug)}
+                onClick={() => requestRemove(selectedSlug)}
               >
                 <Trash2 className="size-4" />
               </Button>
@@ -1251,6 +1319,47 @@ export function DissectLibraryPanel({
             {notice}
           </p>
         )}
+
+        {/* 页内就地确认条（替代 window.confirm）：不阻塞整页、不用浏览器原生对话框。 */}
+        {pendingSwitch ? (
+          <div
+            role="alert"
+            data-testid="dissect-unsaved-switch-confirm"
+            className="flex flex-wrap items-center gap-2 border-b border-warning/30 bg-warning/10 px-5 py-2 text-xs"
+          >
+            <span className="min-w-0 flex-1 text-foreground">
+              当前内容有未保存修改，
+              {pendingSwitch.kind === "book"
+                ? `确认放弃并切换到《${pendingSwitch.slug}》？`
+                : pendingSwitch.kind === "doc"
+                  ? `确认放弃并打开「${pendingSwitch.node.title}」？`
+                  : `确认放弃并切换到第 ${pendingSwitch.chapterNumber} 章？`}
+            </span>
+            <Button size="xs" variant="destructive" onClick={confirmPendingSwitch}>
+              放弃修改并切换
+            </Button>
+            <Button size="xs" variant="outline" onClick={() => setPendingSwitch(null)}>
+              留在此页
+            </Button>
+          </div>
+        ) : null}
+        {deleteTarget ? (
+          <div
+            role="alert"
+            data-testid="dissect-delete-confirm"
+            className="flex flex-wrap items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-5 py-2.5 text-xs"
+          >
+            <span className="min-w-0 flex-1 text-destructive">
+              确认删除《{deleteTarget}》的全部拆书文档与原文快照？此操作不可撤销。
+            </span>
+            <Button size="xs" variant="destructive" disabled={busy} onClick={confirmRemove}>
+              确认删除
+            </Button>
+            <Button size="xs" variant="outline" disabled={busy} onClick={() => setDeleteTarget(null)}>
+              取消
+            </Button>
+          </div>
+        ) : null}
 
         {/* 1. 空态欢迎台 */}
         {view.kind === "welcome" && (

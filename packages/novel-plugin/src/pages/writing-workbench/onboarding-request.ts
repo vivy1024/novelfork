@@ -7,7 +7,7 @@
  * Runtime 侧。
  *
  * 技能启用不在这里落库：模型没有写启用状态的工具（叙述者的 skills.write 已随
- * S-9 下线），启用只在写作台「技能文风 › 写作技能」里由作者勾选。
+ * S-9 下线），启用只在「本书设置 › 写作技能」里由作者勾选。
  */
 import { toWireToolName } from "../../engine/workflows/run-brief";
 

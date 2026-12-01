@@ -135,7 +135,7 @@ describe("WriteInjectionSection（W6 写作注入）", () => {
     });
 
     render(<WriteInjectionSection bookId="book-1" currentChapter={7} />);
-    fireEvent.click(screen.getByRole("button", { name: /查注入/ }));
+    fireEvent.click(screen.getByRole("button", { name: /查看资料/ }));
 
     await waitFor(() => expect(screen.getByTestId("write-injection-empty")).toBeTruthy());
     expect(screen.getByText(/第 7 章没有/)).toBeTruthy();
@@ -150,18 +150,18 @@ describe("WriteInjectionSection（W6 写作注入）", () => {
     };
 
     render(<WriteInjectionSection bookId="book-1" currentChapter={12} />);
-    fireEvent.click(screen.getByRole("button", { name: /查注入/ }));
+    fireEvent.click(screen.getByRole("button", { name: /查看资料/ }));
 
     await waitFor(() => expect(screen.getByTestId("write-injection-report")).toBeTruthy());
 
     // 概要
     expect(screen.getByText(/写章 · 第 12 章/)).toBeTruthy();
-    expect(screen.getByText(/共约 1234 tokens/)).toBeTruthy();
+    expect(screen.getByText(/共约 1234 字/)).toBeTruthy();
 
     // 技能：名称 + 入口 + 估算体积 + 语义说明
     expect(screen.getByText("强化章末钩子")).toBeTruthy();
     expect(screen.getByText("入口·写下一章")).toBeTruthy();
-    expect(screen.getByText(/约 312 tokens/)).toBeTruthy();
+    expect(screen.getByText(/约 312 字/)).toBeTruthy();
 
     // 文风：指南卡片 tokens，声线卡「全局打包时被裁」标记
     expect(screen.getByText("文风指南")).toBeTruthy();
@@ -185,9 +185,9 @@ describe("WriteInjectionSection（W6 写作注入）", () => {
     expect(screen.getByText(/点名实体（超上限仍保留）/)).toBeTruthy();
     expect(screen.getByText(/点名实体「韩立」超过核心角色上限/)).toBeTruthy();
 
-    // 裁剪：非 named-keep 的 trimReason 与降档汇总
+    // 裁剪：非 named-keep 的 trimReason 与压缩汇总
     expect(screen.getByText("facts:stale")).toBeTruthy();
-    expect(screen.getByText(/另有 1 张卡片因预算被降档/)).toBeTruthy();
+    expect(screen.getByText(/另有 1 张资料卡因容量超限被压缩/)).toBeTruthy();
 
     // 通道注入：skippd 通道如实标「已关闭」
     expect(screen.getByText(/语义记忆·已关闭/)).toBeTruthy();
@@ -196,15 +196,15 @@ describe("WriteInjectionSection（W6 写作注入）", () => {
   it("章号非法时不发请求并提示", () => {
     apiMock.fetchJsonImpl = () => Promise.reject(new Error("不应发请求"));
     render(<WriteInjectionSection bookId="book-1" />);
-    fireEvent.change(screen.getByLabelText("写作注入查询章号"), { target: { value: "0" } });
-    fireEvent.click(screen.getByRole("button", { name: /查注入/ }));
+    fireEvent.change(screen.getByLabelText("写作资料查询章号"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: /查看资料/ }));
     expect(screen.getByText("请输入有效章号")).toBeTruthy();
   });
 
   it("请求失败时显示错误", async () => {
     apiMock.fetchJsonImpl = () => Promise.reject(new Error("网络故障"));
     render(<WriteInjectionSection bookId="book-1" currentChapter={3} />);
-    fireEvent.click(screen.getByRole("button", { name: /查注入/ }));
+    fireEvent.click(screen.getByRole("button", { name: /查看资料/ }));
     await waitFor(() => expect(screen.getByText("网络故障")).toBeTruthy());
   });
 });

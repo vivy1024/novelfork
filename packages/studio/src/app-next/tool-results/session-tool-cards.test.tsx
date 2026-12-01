@@ -345,13 +345,13 @@ describe("memory.graph / jingwei.read 故事树卡", () => {
     },
   };
 
-  it("树卡带事件时，「去时间线看」交出故事推进 › 时间线的产物，工作台据此切侧栏", () => {
+  it("树卡带事件时，「去时间线看」交出大纲与脉络 › 时间线的产物，工作台据此切侧栏", () => {
     const onOpenArtifact = vi.fn();
     render(<>{renderToolResult({ toolName: "jingwei.read", result: treeWithEvents, onOpenArtifact })}</>);
 
     const events = screen.getByTestId("tool-result-lore-tree-events");
     expect(events.textContent).toContain("2 个叙事事件（第 3–7 章）");
-    expect(events.textContent).toContain("故事推进 › 时间线");
+    expect(events.textContent).toContain("大纲与脉络 › 时间线");
     fireEvent.click(screen.getByTestId("tool-result-lore-tree-open-timeline"));
 
     expect(onOpenArtifact).toHaveBeenCalledTimes(1);

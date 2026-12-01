@@ -549,7 +549,7 @@ function makeBlocker(
 export const HIGH_RISK_PENDING_RELEASE_STEPS = [
   "不影响继续写章。",
   "若其中有你拿不准作者意图的设定变化（改写正典、角色死亡、关系反转等），用 AskUserQuestion 一次问清，按作者的回答用 memory.events 记下或撤销；",
-  "作者也可以在故事推进侧栏「章后事实」里随时核对或撤销。",
+  "作者也可以在大纲与脉络 › 章后事实里随时核对或撤销。",
 ].join("\n");
 
 /** 拦截说明里逐条列出的高风险事件条数上限；超出的只报数量。 */
@@ -1108,7 +1108,7 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
       );
     }
   } else {
-    blockers.push(makeBlocker("missing-directive", "无用户本章指示，且作品基础中无可用当前焦点/大纲，无法确定写章方向。"));
+    blockers.push(makeBlocker("missing-directive", "无用户本章指示，且设定与地图中无可用当前焦点/大纲，无法确定写章方向。"));
   }
 
   const memorySummaries = listRecentMemoryChapterSummaries(storage, bookId, chapterNumber, 3);
@@ -1233,7 +1233,7 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
       warnings,
       warningItems,
       "high-risk-pending",
-      `当前有 ${total} 条高风险事件还未生效（不阻断写章，可在故事推进侧栏「章后事实」的待确认队列里随时核对或撤销）。`,
+      `当前有 ${total} 条高风险事件还未生效（不阻断写章，可在大纲与脉络 › 章后事实的待确认队列里随时核对或撤销）。`,
       explainHighRiskPendingBlock(highRisk, total),
     );
   }

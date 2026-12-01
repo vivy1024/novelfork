@@ -116,7 +116,7 @@ export function EntityRelationsTab({ bookId, entryId, resolving, entityName, cur
         explanation={{
           whatHappened: `设定里没有标题或别名正好是「${entityName}」的条目。`,
           whyItMatters: "关系按实体 ID 读取，实体身份来自条目；没有条目就无法确认这些关系属于谁，按名字猜会把同名、别名混在一起。",
-          suggestedAction: "在作品基础里为 TA 建角色（或地点 / 势力 / 道具）条目，或给已有条目加上这个别名，然后在「设定图谱 › 人物关系」点「重建索引」。",
+          suggestedAction: "在设定与地图里为 TA 建角色（或地点 / 势力 / 道具）条目，或给已有条目加上这个别名，然后在「设定图谱 › 人物关系」点「重建索引」。",
         }}
       />
     );

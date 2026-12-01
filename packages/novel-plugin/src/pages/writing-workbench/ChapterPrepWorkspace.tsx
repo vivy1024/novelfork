@@ -189,7 +189,7 @@ export function ChapterPrepWorkspace({
       }
     } catch (err) {
       if (seq === preflightSeqRef.current) {
-        setPreflightError(err instanceof Error ? err.message : "预检失败");
+        setPreflightError(err instanceof Error ? err.message : "写前检查未通过");
       }
     } finally {
       if (seq === preflightSeqRef.current) {
@@ -403,9 +403,10 @@ export function ChapterPrepWorkspace({
   const handleFixAction = async (action: WriteFixActionId) => {
     const plan = planFixAction(action, { chapterNumber: effectiveChapterNumber });
     if (plan.kind === "view") {
-      // 旧写作侧栏的「切视图」落点映射到书房分区：待确认事件在大纲与脉络，写作技能在拆书与文风，其余（章字数目标等）在本书设置。
+      // 旧写作侧栏的「切视图」落点映射到书房分区：待确认事件在大纲与脉络；写作技能的唯一入口
+      // 在「本书设置 › 写作技能」（拆书与文风只做文风提炼，改不了启用态），其余（章字数目标等）也在本书设置。
       if (plan.view === "storyline") onOpenOutlineZone?.();
-      else if (plan.view === "skills-style") onOpenDissectZone?.();
+      else if (plan.view === "skills-style") onOpenSettingsZone?.();
       else onOpenSettingsZone?.();
       return;
     }
@@ -455,7 +456,7 @@ export function ChapterPrepWorkspace({
         ? { icon: AlertTriangle, label: "可写（有提醒）", cls: "text-warning border-warning/40 bg-warning/10" }
         : model.light === "red"
           ? { icon: XCircle, label: "存在阻断项", cls: "text-destructive border-destructive/40 bg-destructive/10" }
-          : { icon: Compass, label: "等待预检", cls: "text-muted-foreground border-border bg-muted/40" };
+          : { icon: Compass, label: "等待写前检查", cls: "text-muted-foreground border-border bg-muted/40" };
   const LightIcon = lightBadge.icon;
   const blockingOrWarnChecks = useMemo(
     () => model.checks.filter((c) => c.state !== "ok"),
@@ -559,7 +560,7 @@ export function ChapterPrepWorkspace({
 
         {preflightError ? (
           <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2 text-xs text-destructive">
-            预检失败：{preflightError}
+            写前准备没通过：{preflightError}
           </div>
         ) : null}
 
@@ -1013,7 +1014,7 @@ export function ChapterPrepWorkspace({
                   <ChevronRight className="size-3.5 text-muted-foreground" />
                 )}
                 <BookOpen className="size-3.5 text-primary" />
-                <h3 className="text-xs font-semibold text-foreground">写前预检状态</h3>
+                <h3 className="text-xs font-semibold text-foreground">写前检查状态</h3>
                 {blockingOrWarnChecks.length > 0 ? (
                   <Badge variant="outline" className="h-4 border-warning/40 bg-warning/10 px-1.5 text-2xs text-warning">
                     {blockingOrWarnChecks.length} 项提醒
@@ -1060,7 +1061,7 @@ export function ChapterPrepWorkspace({
                 </ul>
               ) : (
                 <p className="border-t border-border/60 pt-2 text-2xs text-muted-foreground">
-                  当前没有预检阻断或告警。
+                  当前没有写前检查的阻断或提醒。
                 </p>
               )
             ) : null}

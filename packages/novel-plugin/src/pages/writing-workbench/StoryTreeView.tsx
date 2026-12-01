@@ -302,7 +302,7 @@ export function StoryTreeView({
         data-testid="story-tree-empty"
       >
         <FolderTree className="size-6 text-muted-foreground/60" />
-        <p className="text-xs font-medium">作品基础里还没有条目</p>
+        <p className="text-xs font-medium">设定与地图里还没有条目</p>
         <p className="max-w-xs text-xs leading-relaxed text-muted-foreground">
           先建立角色、地点等设定条目，或对已有正文跑一次拆书。
         </p>

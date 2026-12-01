@@ -429,7 +429,7 @@ function JingweiEntryEditorForm({
   relatedEntries,
   onNavigateToEntry,
 }: JingweiEntryEditorProps) {
-  // 不能用 sourceLabel 判断：父组件（WorkbenchCanvas）只会传「故事推进」/「作品基础资料」，
+  // 不能用 sourceLabel 判断：父组件（WorkbenchCanvas）只会传「大纲与脉络」/「设定与地图资料」，
   // sourceLabel === "经纬资料" 恒为 false，分类/关联/可见性编辑面板曾是死 UI。
   // 经纬条目一定挂在某个分区下（sectionId），叙事记忆条目没有 sectionId —— 用它做判别。
   const isJingweiEntry = entry.sectionId != null;
@@ -760,7 +760,7 @@ function JingweiEntryEditorForm({
       && visibleAfterChapter != null
       && rumoredFromChapter >= visibleAfterChapter
     ) {
-      setError(`传闻起始章（第 ${rumoredFromChapter} 章）必须早于揭示起始章（第 ${visibleAfterChapter} 章）。`);
+      setError(`传闻出现章（第 ${rumoredFromChapter} 章）必须早于完整揭晓章（第 ${visibleAfterChapter} 章）。`);
       return;
     }
     setSaving(true);
@@ -1143,7 +1143,7 @@ function JingweiEntryEditorForm({
               <Button size="xs" variant="outline" onClick={() => setRelationAdding((v) => !v)}>
                 <Link2 className="size-3 mr-1" />{relationAdding ? "取消" : "添加关联"}
               </Button>
-              <span className="text-2xs text-muted-foreground">关联写回条目字段，AI 注入上下文时会一并带上关联条目</span>
+              <span className="text-2xs text-muted-foreground">关联写回条目字段，给 AI 送资料时会一并带上关联条目</span>
             </div>
           )}
           {isJingweiEntry && isEditing && relationAdding && (
@@ -1629,12 +1629,12 @@ function JingweiEntryEditorForm({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="auto">自动（按规则推断）</SelectItem>
-                <SelectItem value="core">核心（始终注入）</SelectItem>
-                <SelectItem value="relevant">相关（按匹配注入）</SelectItem>
-                <SelectItem value="reference">参考（仅完整上下文）</SelectItem>
+                <SelectItem value="core">核心（每次都带给 AI）</SelectItem>
+                <SelectItem value="relevant">相关（与本章相关时带给 AI）</SelectItem>
+                <SelectItem value="reference">参考（只在完整资料时才带）</SelectItem>
               </SelectContent>
             </Select>
-            <p className="mt-1 text-xs text-muted-foreground">核心条目每次写作都会带上；参考条目只在完整上下文时带上。</p>
+            <p className="mt-1 text-xs text-muted-foreground">核心条目每次写作都会带给 AI；参考条目只在完整资料时才带。</p>
           </div>
 
           {isJingweiEntry && (
@@ -1661,9 +1661,9 @@ function JingweiEntryEditorForm({
                       <SelectValue placeholder="选择层级" />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="canon">Canon（权威设定）</SelectItem>
-                      <SelectItem value="dynamic">Dynamic（随剧情推进）</SelectItem>
-                      <SelectItem value="reference">Reference（参考）</SelectItem>
+                      <SelectItem value="canon">核心铁设定（写正文必须遵守）</SelectItem>
+                      <SelectItem value="dynamic">可变设定（随剧情推进变化）</SelectItem>
+                      <SelectItem value="reference">背景参考（按需查阅）</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -1697,11 +1697,11 @@ function JingweiEntryEditorForm({
 
               {/* 章节可见性窗口：传闻起始章 / 揭示起始章 / 退场截止章 */}
               <fieldset className="space-y-2 rounded-md border border-border/60 px-3 py-2" data-testid="jingwei-chapter-window">
-                <legend className="px-1 text-xs text-muted-foreground">章节披露与可见性窗口</legend>
-                <p className="text-2xs text-muted-foreground">留空表示不限；传闻起始章至揭示起始章之间仅注入标题与一句话摘要，隐藏期物理隔离不剧透。</p>
+                <legend className="px-1 text-xs text-muted-foreground">正文揭晓时机（写到第几章才让 AI 知道）</legend>
+                <p className="text-2xs text-muted-foreground">留空表示不限；从传闻出现章到完整揭晓章之间只给 AI 看标题与一句话摘要，揭晓之前严格隔离不剧透。</p>
                 <div className="grid grid-cols-3 gap-2.5">
                   <div>
-                    <label htmlFor="jingwei-editor-rumored-from" className="text-xs text-muted-foreground mb-1 block">传闻起始章</label>
+                    <label htmlFor="jingwei-editor-rumored-from" className="text-xs text-muted-foreground mb-1 block">传闻出现章</label>
                     <Input
                       id="jingwei-editor-rumored-from"
                       type="number"
@@ -1721,7 +1721,7 @@ function JingweiEntryEditorForm({
                     />
                   </div>
                   <div>
-                    <label htmlFor="jingwei-editor-visible-after" className="text-xs text-muted-foreground mb-1 block">生效起始章</label>
+                    <label htmlFor="jingwei-editor-visible-after" className="text-xs text-muted-foreground mb-1 block">完整揭晓章</label>
                     <Input
                       id="jingwei-editor-visible-after"
                       type="number"

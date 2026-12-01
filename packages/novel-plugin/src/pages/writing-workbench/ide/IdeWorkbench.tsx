@@ -18,7 +18,7 @@ import { WorkbenchCanvas, type WorkbenchCanvasContext } from "../WorkbenchCanvas
 import { WorkbenchResourceTree, type ChapterAuditBadgeInfo } from "../WorkbenchResourceTree";
 import type { WorkbenchResourceNode } from "../useWorkbenchResources";
 import { createLoreTreesNode, createMemoryCenterNode, createStoryProgressionNode, createToolSectionNodes, createWorkflowNode } from "../useWorkbenchResources";
-import { groupEntriesByCategory, memoryFactLabel, workspaceForCategory } from "../lore-workspace-split";
+import { groupEntriesByCategory, memoryFactLabel } from "../lore-workspace-split";
 import type { ChapterActionHandlers } from "../WorkbenchCanvas";
 import type { LiveChapterStreamInfo, SelectionCandidate } from "../resource-viewers/ChapterEditor";
 import type { JingweiEntrySavePayload } from "../JingweiEntryEditor";
@@ -26,8 +26,6 @@ import { EditorTabs } from "./EditorTabs";
 import { useIdeTabs, type TabKind, type TabView } from "./use-ide-tabs";
 import { useBookFileTree } from "./use-book-file-tree";
 import { BookSettingsPanel, type BookSettingsSection } from "../panels/BookSettingsPanel";
-import { NarrativeMemoryPanel } from "../NarrativeMemoryPanel";
-import { SkillsAndStyleSidebarPanel } from "./SkillsAndStyleSidebarPanel";
 import { StyleDistillationWorkspace, type StyleDistillationFetchJson } from "./StyleDistillationWorkspace";
 import { StyleVaultPanel } from "./StyleVaultPanel";
 import { DissectLibraryPanel } from "../DissectLibraryPanel";
@@ -37,11 +35,10 @@ import { QualityDashboardWorkspace, type QualityDashboardTabId } from "../Qualit
 import { useNarrativeStructure } from "../useNarrativeStructure";
 import { BookWorkflowStudio } from "../BookWorkflowStudio";
 import { CharactersAndLoreSidebarPanel, type EntityFactLite } from "./CharactersAndLoreSidebarPanel";
-import { StorylineAndPlanningSidebarPanel } from "./StorylineAndPlanningSidebarPanel";
-import { storylineTabForCategory, type SidebarFocusRequest, type StorylineSubTab } from "./sidebar-tabs-model";
+import { storylineTabForCategory, type StorylineSubTab } from "./sidebar-tabs-model";
 import { EntityDetailDrawer } from "../EntityDetailDrawer";
 import { JingweiSidebarToolbar } from "../jingwei/JingweiSidebarToolbar";
-import { StoryProgressionCanvas } from "../StoryProgressionCanvas";
+import { StoryProgressionCanvas, type StoryProgressionView } from "../StoryProgressionCanvas";
 import { dispatchWritingProgress } from "../writing-progress-event";
 import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
 import { useChapterReconcile } from "../use-chapter-reconcile";
@@ -52,7 +49,6 @@ import { useIdeKeybindings } from "./use-ide-keybindings";
 import { usePanelManager, VIEW_IDS, type ViewId } from "./use-panel-manager";
 import { CommandPalette } from "./command-palette";
 import { useIdeCommands } from "./use-ide-commands";
-import { ProblemsPanel, type EditorIssue } from "./ProblemsPanel";
 import { clearEditorState } from "./editor-state-cache";
 import { useWorkbenchDialogs } from "./use-workbench-dialogs";
 import { useWorkbenchLeaveGuard } from "../use-workbench-leave-guard";
@@ -104,28 +100,28 @@ export function buildTargetChapterFields(
   }
 }
 
-/** WorkbenchResourceNode → 归属的 ActivityBar 视图（决定 Tab 落在哪个工作区；导出仅供测试核对映射表） */
-export function toTabView(node: WorkbenchResourceNode): TabView {
-  // 工作流标签与分析工具、文件树同属「资源」视图（写正文分区承载标签的视图）。
-  if (node.metadata?.isWorkflowRun) return "resources";
-  if (node.kind === "tool" || node.kind === "tool-group") return "resources";
-  // 设定图谱是作品基础的中央视图（从作品基础侧栏打开），不能落到资源：
-  // 否则打开时活动栏会跳到资源，作者找不回作品基础。
-  if (node.metadata?.isLoreTrees) return "characters-lore";
-  // 故事推进大屏画布与叙事记忆条目归入故事推进工作区。
-  if (node.metadata?.isNarrativeMemoryEntry || node.metadata?.isMemoryCenter) return "storyline";
-  if (node.kind === "story-progression" || node.metadata?.isStoryProgression) return "storyline";
-  // 随剧情变化的设定条目（伏笔 / 矛盾 / 时间线 / 章摘要 / 卷纲…）在故事推进里列着，
-  // 从那里点开时标签留在故事推进；归属只看 CATEGORY_META.defaultLayer。
-  if (node.kind === "jingwei-entry" && typeof node.metadata?.category === "string" && workspaceForCategory(node.metadata.category) === "progress") return "storyline";
-  if (node.kind === "jingwei" || node.kind === "jingwei-section" || node.kind === "jingwei-entry") return "characters-lore";
-  return "resources";
-}
-
 function isTextEditingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName.toLowerCase();
   return tag === "input" || tag === "textarea" || target.isContentEditable || target.closest("[contenteditable='true'], .ProseMirror") !== null;
+}
+
+/**
+ * tablist 键盘交互（WAI-ARIA tabs 自动激活模式）：左右方向键移动焦点并立即激活相邻页签，
+ * 循环回绕。挂在每个 role="tab" 按钮的 onKeyDown 上。
+ */
+function handleTabArrowKeys(event: React.KeyboardEvent<HTMLElement>) {
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  const list = event.currentTarget.closest("[role='tablist']");
+  if (!list) return;
+  const tabs = Array.from(list.querySelectorAll<HTMLElement>("[role='tab']"));
+  const index = tabs.indexOf(event.currentTarget);
+  if (index < 0 || tabs.length === 0) return;
+  event.preventDefault();
+  const next = tabs[(index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+  if (!next) return;
+  next.focus();
+  next.click();
 }
 
 // 静态设定 vs 章后推进的切分由 CATEGORY_META.defaultLayer 单一表态，
@@ -193,7 +189,7 @@ export interface IdeWorkbenchProps {
    * 每个 seq 只处理一次；bookId 与当前书不同的请求忽略。
    */
   openRequest?: WorkbenchOpenRequest | null;
-  /** 宿主要求把侧栏切到故事推进的某一页（如对话结果卡「在故事推进打开时间线」）；seq 变化才生效。 */
+  /** 宿主要求切到「大纲与脉络」画布的某一页（如对话结果卡「在大纲与脉络打开时间线」）；seq 变化才生效。 */
   focusRequest?: WorkbenchFocusRequest | null;
   onOpen: (node: WorkbenchResourceNode) => void;
   onDeselectNode?: () => void;
@@ -219,10 +215,6 @@ export interface IdeWorkbenchProps {
   activeSessionId?: string | null;
   onSwitchSession?: (sessionId: string) => void;
   onCreateSession?: () => void;
-  /** Task C: 底部"问题"面板数据（传入则显示面板） */
-  issues?: readonly EditorIssue[];
-  /** 问题条目点击回调（如跳转到对应行） */
-  onIssueClick?: (issue: EditorIssue) => void;
   /** Runtime facade only provides semantic workspace resources, not legacy file APIs. */
   runtimeProductMode?: boolean;
   /** Authenticated product fetch for book-scoped auxiliary panels. */
@@ -241,12 +233,13 @@ export interface IdeWorkbenchProps {
 // ── ViewContainer 定义（VS Code 风格：每个 Sidebar 视图的元数据） ──
 
 const SIDEBAR_VIEWS: { id: SidebarView; icon: LucideIcon; label: string; title: string }[] = [
-  // 资源：写正文分区的章节目录（含原始文件），章节/文件/工具标签都落在这里。
+  // resources 是唯一仍可见的内层面板：写正文分区的章节目录（含原始文件），章节/文件/工具标签都落在这里。
   { id: "resources", icon: FolderTree, label: "资源", title: "章节目录" },
-  // 作者语言入口：作品基础统一角色册与世界录，故事推进统一章节/语境/演进。
-  { id: "characters-lore", icon: BookOpen, label: "作品基础", title: "角色册、人物表与设定条目" },
-  { id: "storyline", icon: Route, label: "故事推进", title: "章节、语境与故事演进" },
-  { id: "skills-style", icon: Feather, label: "技能文风", title: "写作技能与文风" },
+  // 以下三项是历史视图名：内层窄侧栏面板已下线，label/title 改为对应的真实外层创作分区，
+  // 仅用于空态兜底文案与覆盖层标题（这些视图实际由分区全屏工作区承载）。
+  { id: "characters-lore", icon: BookOpen, label: "设定与地图", title: "角色册、人物表与设定条目" },
+  { id: "storyline", icon: Route, label: "大纲与脉络", title: "章节、语境与故事演进" },
+  { id: "skills-style", icon: Feather, label: "拆书与文风", title: "写作技能与文风" },
 ];
 
 function filePathOf(node: WorkbenchResourceNode): string {
@@ -362,8 +355,6 @@ export function IdeWorkbench({
   activeSessionId,
   onSwitchSession,
   onCreateSession,
-  issues,
-  onIssueClick,
   runtimeProductMode = false,
   runtimeFetch,
   selectionCandidate,
@@ -772,15 +763,10 @@ export function IdeWorkbench({
     return root.children ?? [];
   }, []);
 
-  const chapterTreeNodes = useMemo(() => collectChapterTreeNodes(fileTree.nodes), [fileTree.nodes]);
   const outlineTreeNodes = useMemo(() => collectCategoryNodes(jingweiSections, "outline"), [jingweiSections]);
-  // 「推进」分区（伏笔 / 矛盾 / 关系 / 时间线 / 章摘要…）整组交给故事推进侧栏，按分类分页展示。
-  const progressTreeNodes = useMemo(
-    () => jingweiSections.filter((section) => section.metadata?.workspace === "progress"),
-    [jingweiSections],
-  );
-  // 外部（命令面板、写作视图一键修、对话结果卡）要求故事推进侧栏落在某一页。
-  const [storylineFocus, setStorylineFocus] = useState<SidebarFocusRequest<StorylineSubTab> | null>(null);
+  // 外部（命令面板、写作视图一键修、对话结果卡）要求「大纲与脉络」全屏分区落在某一页：
+  // 不再唤醒被隐藏的旧「故事推进」窄侧栏，而是以 seq 递增的请求驱动 StoryProgressionCanvas 切页签。
+  const [outlineFocus, setOutlineFocus] = useState<{ view: StoryProgressionView; seq: number }>({ view: "overview", seq: 0 });
   // 章后事实中央面板节点（IA 收敛后的唯一权威入口；侧栏只放轻量摘要卡）。
   const memoryCenterNode = useMemo(() => (bookId ? createMemoryCenterNode(bookId) : null), [bookId]);
   // 故事推进大屏画布的默认节点（evolution 视图）；侧栏跳转会以带 preferredView 的节点覆盖缓存。
@@ -973,19 +959,15 @@ export function IdeWorkbench({
       }
       return rawNode;
     })();
-    // 核心不变量：Tab 按 toTabView(node) 归属到对应工作区，而 EditorTabs/主区只渲染
-    // 当前 ActivityBar 视图的 tab。因此打开后必须把侧栏切到 tab 归属的工作区，
-    // 否则跨视图点击（写作页/搜索/故事推进里点角色卡、章节、伏笔等）tab 隐身，
-    // 主区看起来"没有反应"。
+    // 核心不变量：标签落在「点开它的工作区」（跟随当前分区同步出的 activeView）。
+    // 内层窄侧栏只剩「写正文」的章节目录，不再按节点类型把 activeView 拽去
+    // 已下线的幽灵面板（characters-lore / storyline / skills-style）。
     const revealTab = (kind: TabKind, view: TabView) => {
       // 标签标题用作者语言：章节显示「第 N 章 标题」，「资源」的文件树里仍是真实文件名。
       ideTabsRef.current.openTab(node.id, resourceDisplayTitle(node), kind, view);
-      if (view !== activeViewRef.current) showPanel(view);
       if (idePanesUseOverlay(layoutModeRef.current)) {
         setSidebarVisible(false);
         setChatVisible(false);
-      } else if (view !== activeViewRef.current) {
-        setSidebarVisible(true);
       }
     };
     // Write 刚提取路径时文件还不存在，不能等文件读取后才打开流式稿纸。
@@ -1064,10 +1046,10 @@ export function IdeWorkbench({
       );
       setWorldMapFocusEntryId(typeof node.metadata.focusMapEntryId === "string" ? node.metadata.focusMapEntryId : null);
     }
-    // 章节同上：留在点开它的工作区（资源树里的章节点开时当前视图本就是资源，行为不变）。
-    if (node.capabilities.open) revealTab(toTabKind(node), node.kind === "chapter" ? activeViewRef.current : toTabView(node));
+    // 所有标签都落在点开它的工作区：activeView 已由分区同步效果按当前创作分区表态。
+    if (node.capabilities.open) revealTab(toTabKind(node), activeViewRef.current);
     onOpen(node);
-  }, [onOpen, bookId, showPanel, resourceMap, runtimeFetch]);
+  }, [onOpen, bookId, resourceMap, runtimeFetch]);
 
   // 不看 selectedNode：它在后台刷新、保存后都会换成新对象，据它重开会把侧栏拽回资源所在视图。
   const handledOpenRequestRef = useRef<number | null>(null);
@@ -1370,45 +1352,50 @@ export function IdeWorkbench({
   }, [bookRoot?.title, onGuideComplete, onSendToNarrator]);
 
   /**
-   * 切到故事推进侧栏并定位页签（命令面板、对话结果卡「去故事推进看」）。
+   * 切到「大纲与脉络」全屏分区并定位页签（命令面板、对话结果卡、写作视图一键修）。
    *
-   * 角色与设定树分「设定」「推进」两个顶层分区（见 loadLoreSections），
-   * 动态分类（outline 卷纲等）在「推进」分区下，同样可定位。
+   * 旧「故事推进」窄侧栏已随统一侧栏下线（非写正文分区整体隐藏内层侧栏），
+   * 所有跳转统一落到 StoryProgressionCanvas 的真实可见页签：
+   * 时间线 → 编年史时间线；伏笔/剧情线/矛盾/关系/章摘要 → 伏笔中心；
+   * 章后事实 → 章后事实；章节与大纲及其余 → 大纲总览。
    */
   const handleOpenStorylineTab = useCallback((tab: StorylineSubTab) => {
+    const view: StoryProgressionView =
+      tab === "timeline" ? "timeline"
+        : tab === "memory" ? "facts"
+          : tab === "outline" ? "overview"
+            : "clues";
     setShowSettings(false);
-    showPanel("storyline");
-    setSidebarVisible(true);
-    if (idePanesUseOverlay(layoutModeRef.current)) setChatVisible(false);
-    setStorylineFocus((previous) => ({ tab, seq: (previous?.seq ?? 0) + 1 }));
-  }, [showPanel, setShowSettings]);
+    setDissectOpen(false);
+    setOutlineFocus((previous) => ({ view, seq: previous.seq + 1 }));
+    onZoneChange?.("outline");
+    // 宿主未接线分区切换时退回旧行为：至少把内部视图切过去，不让命令完全落空。
+    if (!onZoneChange) {
+      showPanel("storyline");
+      setSidebarVisible(true);
+      if (idePanesUseOverlay(layoutModeRef.current)) setChatVisible(false);
+    }
+  }, [showPanel, setShowSettings, onZoneChange]);
 
   const handleOpenLorePanel = useCallback((category?: string) => {
-    // 随剧情变化的分类（伏笔 / 时间线 / 章摘要…）列在故事推进的对应页签，不在作品基础。
+    // 随剧情变化的分类（伏笔 / 时间线 / 章摘要…）归「大纲与脉络」，静态设定归「设定与地图 › 角色与设定」。
     const storylineTab = category ? storylineTabForCategory(category) : undefined;
     if (storylineTab) {
       handleOpenStorylineTab(storylineTab);
       return;
     }
     setShowSettings(false);
-    showPanel("characters-lore");
-    setSidebarVisible(true);
-    if (idePanesUseOverlay(layoutModeRef.current)) setChatVisible(false);
-    if (category) {
-      const findCategory = (items: readonly WorkbenchResourceNode[]): WorkbenchResourceNode | null => {
-        for (const item of items) {
-          if (item.metadata?.category === category) return item;
-          const nested = item.children ? findCategory(item.children) : null;
-          if (nested) return nested;
-        }
-        return null;
-      };
-      const target = findCategory(jingweiSections);
-      if (target) handleOpen(target);
+    setDissectOpen(false);
+    setLoreSubMode("entries");
+    onZoneChange?.("lore");
+    if (!onZoneChange) {
+      showPanel("characters-lore");
+      setSidebarVisible(true);
+      if (idePanesUseOverlay(layoutModeRef.current)) setChatVisible(false);
     }
-  }, [showPanel, jingweiSections, handleOpen, setShowSettings, handleOpenStorylineTab]);
+  }, [showPanel, setShowSettings, handleOpenStorylineTab, onZoneChange]);
 
-  // 宿主（对话结果卡「去故事推进看」）要求切到故事推进的某一页。
+  // 宿主（对话结果卡「去大纲与脉络看」）要求切到大纲与脉络画布的某一页。
   const handledFocusRequestRef = useRef<number | null>(null);
   useEffect(() => {
     if (!focusRequest || focusRequest.bookId !== bookId || handledFocusRequestRef.current === focusRequest.seq) return;
@@ -1448,7 +1435,23 @@ export function IdeWorkbench({
       activateTab(tabs[(idx - 1 + tabs.length) % tabs.length].id);
     },
     switchView: (view: SidebarView) => {
+      // Ctrl+1/2/3 与命令面板统一落到真实可见的外层创作分区，不再切到被隐藏的内层侧栏面板：
+      // 资源→写正文，作品基础→设定与地图，故事推进→大纲与脉络，技能文风→拆书与文风（文风提炼）。
       setShowSettings(false);
+      if (onZoneChange) {
+        if (view === "skills-style") {
+          setDissectSubMode("style");
+          setDissectOpen(false);
+          revealPanel("skills-style");
+          onZoneChange("dissect");
+          return;
+        }
+        setDissectOpen(false);
+        onZoneChange(view === "resources" ? "write" : view === "characters-lore" ? "lore" : "outline");
+        return;
+      }
+      // 宿主未接线分区切换时退回旧行为。
+      setDissectOpen(false);
       showPanel(view);
       setSidebarVisible(true);
       if (idePanesUseOverlay(layoutModeRef.current)) setChatVisible(false);
@@ -1461,7 +1464,7 @@ export function IdeWorkbench({
       setPaletteMode("files");
       setPaletteOpen(true);
     },
-  }), [handleChatToggle, handleCloseTab, leaveFocusModeWithoutRestore, setShowSettings, showPanel, toggleFocusMode]);
+  }), [handleChatToggle, handleCloseTab, leaveFocusModeWithoutRestore, setShowSettings, showPanel, toggleFocusMode, onZoneChange, revealPanel]);
   useIdeKeybindings(keybindingActions);
 
   // ── 命令面板 ──
@@ -2011,12 +2014,8 @@ export function IdeWorkbench({
     if (effectiveStudioZone === "outline") {
       revealPanel("storyline");
       if (!idePanesUseOverlay(layoutModeRef.current)) setSidebarVisible(true);
-      if (bookId) {
-        const overviewNode = createStoryProgressionNode(bookId, "overview");
-        setLoadedFiles((previous) => new Map(previous).set(loadedFileKey(bookId, overviewNode.id), overviewNode));
-        ideTabsRef.current.openTab(overviewNode.id, overviewNode.title, toTabKind(overviewNode), "storyline");
-        onOpen(overviewNode);
-      }
+      // 中央直接渲染 StoryProgressionCanvas 全屏画布（initialView 由 outlineFocus 定位），
+      // 不再额外开一个看不见的「故事画布」标签。
       return;
     }
     if (effectiveStudioZone === "lore") {
@@ -2231,7 +2230,8 @@ export function IdeWorkbench({
                     aria-selected={writeCenterMode === mode.id}
                     data-testid={`write-mode-tab-${mode.id}`}
                     onClick={() => setWriteCenterMode(mode.id)}
-                    className={`nf-card-transition inline-flex min-h-7 items-center rounded px-2.5 py-1 font-medium ${
+                    onKeyDown={handleTabArrowKeys}
+                    className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium ${
                       writeCenterMode === mode.id
                         ? "bg-card text-foreground shadow-2xs"
                         : "text-muted-foreground hover:text-foreground"
@@ -2273,7 +2273,8 @@ export function IdeWorkbench({
                           handleOpen(createLoreTreesNode(bookId, { initialKind: item.id }));
                         }
                       }}
-                      className={`nf-card-transition inline-flex min-h-7 items-center rounded px-2.5 py-1 font-medium ${
+                      onKeyDown={handleTabArrowKeys}
+                      className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium ${
                         active ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                       }`}
                     >
@@ -2297,7 +2298,8 @@ export function IdeWorkbench({
                     setDissectSubMode("dissect");
                     setDissectOpen(true);
                   }}
-                  className={`nf-card-transition inline-flex min-h-7 items-center rounded px-2.5 py-1 font-medium ${
+                  onKeyDown={handleTabArrowKeys}
+                  className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium ${
                     dissectSubMode === "dissect" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
@@ -2310,9 +2312,9 @@ export function IdeWorkbench({
                   onClick={() => {
                     setDissectSubMode("style");
                     setDissectOpen(false);
-                    revealPanel("skills-style");
                   }}
-                  className={`nf-card-transition inline-flex min-h-7 items-center rounded px-2.5 py-1 font-medium ${
+                  onKeyDown={handleTabArrowKeys}
+                  className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium ${
                     dissectSubMode === "style" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
@@ -2375,7 +2377,7 @@ export function IdeWorkbench({
                 className="flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-2xs font-medium text-primary-foreground hover:bg-primary/90"
               >
                 <PenLine className="size-3.5" />
-                <span>回码字台</span>
+                <span>写正文</span>
               </button>
             )}
           </div>
@@ -2452,54 +2454,10 @@ export function IdeWorkbench({
                   />,
                 getContainer("resources")!
               )}
-              {/* 角色与设定：彻底统一经纬设定与角色当前时态 */}
-              {panelsReady && getContainer("characters-lore") && createPortal(
-                bookId
-                  ? <CharactersAndLoreSidebarPanel
-                      bookId={bookId}
-                      nodes={jingweiSections}
-                      facts={entityFacts}
-                      selectedNodeId={activeNode?.id ?? null}
-                      onOpen={handleOpen}
-                      onAction={handleResourceAction}
-                      onChanged={() => void loadLoreSections()}
-                    />
-                  : <div className="flex h-full items-center justify-center p-4 text-center">
-                      <span className="text-xs text-muted-foreground">先打开一本书，再查看角色与设定。</span>
-                    </div>,
-                getContainer("characters-lore")!
-              )}
-               {/* 故事推进：章节与大纲、章后事实，顶部打开故事画布（下一章 / 推进 / 故事树） */}
-              {panelsReady && getContainer("storyline") && createPortal(
-                bookId
-                  ? <StorylineAndPlanningSidebarPanel
-                      bookId={bookId}
-                      chapterTreeNodes={chapterTreeNodes}
-                      outlineTreeNodes={outlineTreeNodes}
-                      progressTreeNodes={progressTreeNodes}
-                      focusRequest={storylineFocus}
-                      selectedNodeId={activeNode?.id ?? null}
-                      onOpen={handleOpen}
-                      onAction={handleResourceAction}
-                      onOpenEntityDetail={handleOpenEntityFromGraph}
-                      onSendToNarrator={onSendToNarrator}
-                      bookTargetChapters={bookTargetChapters}
-                      onJumpToChapter={handleJumpToChapter}
-                    />
-                  : <div className="flex h-full items-center justify-center p-4 text-center">
-                      <span className="text-xs text-muted-foreground">先打开一本书，再查看故事推进。</span>
-                    </div>,
-                getContainer("storyline")!
-              )}
-              {panelsReady && getContainer("skills-style") && createPortal(
-                bookId
-                  ? <SkillsAndStyleSidebarPanel bookId={bookId} />
-                  : <div className="flex h-full items-center justify-center p-4 text-center">
-                      <span className="text-xs text-muted-foreground">先打开一本书，再查看技能与文风。</span>
-                    </div>,
-                getContainer("skills-style")!
-              )}
-
+              {/* 角色与设定 / 故事推进 / 技能文风三块旧内层侧栏已下线：
+                  统一侧栏后非「写正文」分区隐藏整根窄栏，这些挂载作者永远看不见；
+                  对应功能由全屏分区承接——设定与地图中央区、大纲与脉络全屏画布、
+                  拆书与文风中央区与「本书设置 › 写作技能」。 */}
             </div>
           </Allotment.Pane>
 
@@ -2539,7 +2497,7 @@ export function IdeWorkbench({
                     ) : effectiveStudioZone === "outline" && bookId ? (
                       <StoryProgressionCanvas
                         bookId={bookId}
-                        initialView="overview"
+                        initialView={outlineFocus}
                         currentChapter={derivedWorkflowChapter}
                         onOpenChapter={(ch) => {
                           setWriteCenterMode("draft");
@@ -2704,13 +2662,6 @@ export function IdeWorkbench({
                     )}
                   </EditorErrorBoundary>
                   </div>
-                  {/* Task C: 底部"问题"面板（VS Code Problems 风格） */}
-                  {issues && issues.length > 0 && (
-                    <ProblemsPanel
-                      issues={issues}
-                      onIssueClick={onIssueClick}
-                    />
-                  )}
                 </div>
               </Allotment.Pane>
 
@@ -2720,8 +2671,8 @@ export function IdeWorkbench({
                   <div className="flex h-full flex-col overflow-hidden border-l border-border">
                     <div className="flex h-[35px] shrink-0 items-center justify-between border-b border-border bg-secondary/40 px-3">
                       <span className="text-xs text-foreground truncate">{splitNode.title}</span>
-                      <button type="button" onClick={() => setSplitNodeId(null)} className="flex size-5 items-center justify-center rounded hover:bg-muted" title="关闭分屏">
-                        <X className="size-3" />
+                      <button type="button" onClick={() => setSplitNodeId(null)} className="flex size-8 items-center justify-center rounded hover:bg-muted" aria-label="关闭分屏" title="关闭分屏">
+                        <X className="size-3.5" />
                       </button>
                     </div>
                     <div className="flex-1 min-h-0 overflow-y-auto">
@@ -2991,12 +2942,12 @@ function formatRelativeTime(dateStr: string): string {
 
 const EMPTY_TIPS: { text: string }[] = [
   { text: "第一次使用？在「学习中心」看看教程" },
-  { text: "先把核心设定录进作品基础，叙述者写得会更准" },
+  { text: "先把核心设定录进设定与地图，叙述者写得会更准" },
   { text: "试试说「帮我写下一章」，叙述者会按大纲和设定起草" },
   { text: "写好的章节可以在章节编辑器里继续修" },
   { text: "写作卡壳？说「给我三个推进方向」" },
   { text: "直接粘贴大纲，让叙述者拆成章节" },
-  { text: "时间线、关系变化和伏笔推进在「故事推进」里看" },
+  { text: "时间线、关系变化和伏笔推进在「大纲与脉络」里看" },
   { text: "说「检查一致性」，让叙述者查前后矛盾" },
   { text: "一本书可以开多个对话，写作和讨论分开更清楚" },
   { text: "对话太长变慢时，新建一个对话" },
@@ -3020,14 +2971,16 @@ const VIEW_EMPTY_COPY: Record<SidebarView, { steps: readonly string[] }> = {
   resources: {
     steps: ["在左侧章节目录里点开一章继续写", "或点「新建章节」铺开新稿纸"],
   },
+  // 旧内层侧栏已下线：角色设定、故事推进、技能文风各自的分区直接渲染全屏工作区，
+  // 以下空态实际上不可达，保留仅为兜底文案（不再指向已删除的左侧窄侧栏）。
   "characters-lore": {
-    steps: ["在左侧「角色册」「人物表」或「设定条目」点开一项即可编辑", "「草案」里是拆书抽出、等你确认的条目"],
+    steps: ["在「设定与地图 › 角色与设定」点开角色卡或设定条目编辑", "「草案」里是拆书抽出、等你确认的条目"],
   },
   storyline: {
-    steps: ["在左侧点「打开故事画布」，看下一章建议和伏笔账本", "或在「章节与大纲」「伏笔」「时间线」等页签里点开一条"],
+    steps: ["「大纲与脉络」中央的画布汇总下一章建议与伏笔账本", "页签里可切换大纲总览、伏笔中心、编年史时间线与章后事实"],
   },
   "skills-style": {
-    steps: ["在左侧打开文风预设、文风金库或某个写作技能"],
+    steps: ["在「拆书与文风 › 文风提炼」里管理文风预设、文风金库与写作技能"],
   },
 };
 

@@ -9,11 +9,11 @@ import { Button } from "@/components/ui/button";
 import { ToolResultSurface } from "./ToolResultSurface";
 import { asRecord, getNumber, getString, getToolResultData, type ToolResultArtifact, type ToolResultRenderer, type ToolResultRendererContext } from "./types";
 
-/** 「去时间线看」：写作工作台据此把侧栏切到故事推进 › 时间线。 */
+/** 「去时间线看」：写作工作台据此把侧栏切到大纲与脉络 › 时间线。 */
 const STORYLINE_TIMELINE_ARTIFACT: ToolResultArtifact = {
   kind: WORKBENCH_VIEW_ARTIFACT_KIND,
   id: storylineViewArtifactId("timeline"),
-  title: "故事推进 › 时间线",
+  title: "大纲与脉络 › 时间线",
 };
 
 /**
@@ -209,7 +209,7 @@ export const LoreTreeCard: ToolResultRenderer = (context: ToolResultRendererCont
         <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground" data-testid="tool-result-lore-tree-events">
           <span>
             另有 {events.count} 个叙事事件（第 {events.chapters[0]}–{events.chapters[events.chapters.length - 1]} 章），
-            按章排在「故事推进 › 时间线」的「按章走势」里。
+            按章排在「大纲与脉络 › 时间线」的「按章走势」里。
           </span>
           {/* 只有挂在写作工作台里的对话能切侧栏；独立对话页没有侧栏，只给文字说明 */}
           {context.onOpenArtifact ? (
