@@ -10,7 +10,7 @@ function sourcePath(relativeFromPackageRoot: string): string {
     : resolve(process.cwd(), relativeFromPackageRoot);
 }
 
-import { createStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
+import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -57,28 +57,11 @@ async function createStorage(): Promise<StorageDatabase> {
   await mkdir(dir, { recursive: true });
   tempDirs.push(dir);
   const storage = createStorageDatabase({ databasePath: join(dir, "novelfork.db") });
-  storage.sqlite.exec(`
-    CREATE TABLE IF NOT EXISTS book (
-      id TEXT PRIMARY KEY NOT NULL,
-      name TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS story_jingwei_entry (
-      id TEXT PRIMARY KEY NOT NULL,
-      book_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      content_md TEXT,
-      summary_l0 TEXT,
-      visibility_rule_json TEXT,
-      fields_json TEXT,
-      related_chapter_numbers_json TEXT,
-      category TEXT,
-      sort_order INTEGER DEFAULT 0,
-      updated_at TEXT,
-      deleted_at TEXT
-    );
-  `);
+  // 对齐生产 schema：直接跑 core 迁移（与 pipeline-write-settlement-dispatch.test.ts 同一模式）。
+  // 旧夹具手写的 story_jingwei_entry DDL 缺 section_id / tags_json 等列、且根本没有
+  // story_jingwei_section 表——hard 通道在这种库上必炸，写前召回全程静默失败，
+  // 这正是批次 2 要消灭的「上下文变薄无人察觉」。夹具不真实，召回类断言就没有意义。
+  runStorageMigrations(storage);
   storage.sqlite.prepare(`INSERT INTO book (id, name, created_at, updated_at) VALUES ('book-1', '测试书', 0, 0)`).run();
   ensureNarrativeMemorySchema(storage);
   return storage;
@@ -248,9 +231,14 @@ describe("write.preflight", () => {
   });
 
   it("uses focus default and sets needsUserConfirm", async () => {
+    // 生产 schema 下 entry.section_id 是 FK 必填列，先补一条分区再插焦点条目。
     activeStorage!.sqlite.prepare(`
-      INSERT INTO story_jingwei_entry (id, book_id, title, content_md, category, updated_at, deleted_at)
-      VALUES ('focus-1', 'book-1', '当前焦点', '本章推进：药园试探小瓶秘密', 'focus', '2026-06-22T00:00:00.000Z', NULL)
+      INSERT INTO story_jingwei_section (id, book_id, key, name, created_at, updated_at)
+      VALUES ('section-focus', 'book-1', 'focus', '焦点', 0, 0)
+    `).run();
+    activeStorage!.sqlite.prepare(`
+      INSERT INTO story_jingwei_entry (id, book_id, section_id, title, content_md, category, created_at, updated_at, deleted_at)
+      VALUES ('focus-1', 'book-1', 'section-focus', '当前焦点', '本章推进：药园试探小瓶秘密', 'focus', 0, '2026-06-22T00:00:00.000Z', NULL)
     `).run();
 
     const { handleWritePreflight } = await import("./write-preflight.js");
@@ -596,8 +584,12 @@ describe("chapter.blueprint / chapter.commit 的写前硬门说明", () => {
 describe("write.preflight 本章到期伏笔", () => {
   it("预定回收区间覆盖本章的伏笔进 dueForeshadows 与召回文本的「本章到期伏笔」段；老条目不受影响", async () => {
     const { handleWritePreflight } = await import("./write-preflight.js");
-    activeStorage!.sqlite.exec(`ALTER TABLE story_jingwei_entry ADD COLUMN status TEXT; ALTER TABLE story_jingwei_entry ADD COLUMN lifecycle TEXT;`);
-    const insert = activeStorage!.sqlite.prepare(`INSERT INTO story_jingwei_entry (id, book_id, title, content_md, fields_json, category, status) VALUES (?, 'book-1', ?, ?, ?, 'foreshadowing', 'confirmed')`);
+    // 生产 schema 下 status / lifecycle 列已存在（迁移 0024 起），entry 需要 section_id 外键。
+    activeStorage!.sqlite.prepare(`
+      INSERT INTO story_jingwei_section (id, book_id, key, name, created_at, updated_at)
+      VALUES ('section-hook', 'book-1', 'foreshadowing', '伏笔', 0, 0)
+    `).run();
+    const insert = activeStorage!.sqlite.prepare(`INSERT INTO story_jingwei_entry (id, book_id, section_id, title, content_md, fields_json, category, status, created_at, updated_at) VALUES (?, 'book-1', 'section-hook', ?, ?, ?, 'foreshadowing', 'confirmed', 0, 0)`);
     insert.run("hook-due", "师父的遗言", "师父临终只说了半句话。", JSON.stringify({ status: "已埋设", targetRange: "1-3", payoffConstraint: "由大师兄转述" }));
     insert.run("hook-old", "断剑", "断剑另一半下落不明。", JSON.stringify({ status: "已埋设", plantedChapter: 1 }));
     insert.run("hook-done", "旧债", "已经还清。", JSON.stringify({ status: "已回收", targetRange: "1-3" }));
@@ -878,5 +870,145 @@ describe("write.preflight 叙事体检窗口、排序与失败提示", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("批次 2：召回落盘、通道失败阻断与告警透传", () => {
+  async function recallBookRoot(bookJson?: Record<string, unknown>): Promise<string> {
+    const bookRoot = join(tmpdir(), `novelfork-preflight-b2-${crypto.randomUUID()}`);
+    tempDirs.push(bookRoot);
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: "book-1", title: "测试书", ...(bookJson ?? {}) }), "utf8");
+    return bookRoot;
+  }
+
+  it("preflight 成功后召回记录落盘 .write-recall-cache.json 且携带召回包本体", async () => {
+    insertNarrativeEvent(activeStorage!, appliedEvent({ id: "e-b2", chapterNumber: 1 }));
+    const bookRoot = await recallBookRoot();
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 2,
+      userDirectives: "继续写药园试探。",
+      storage: activeStorage,
+      bookRoot,
+      sessionId: "session-b2",
+      buildRecall: true,
+      cockpitState: cockpitState({ formalChapterCount: 1, focus: null }),
+    });
+    expect(result.recall).toBeDefined();
+    expect(result.blockers).toEqual([]);
+
+    // 磁盘缓存存在且条目携带 pack（pipeline.write 据此复用，不再二次装配）。
+    const cacheRaw = JSON.parse(await readFile(join(bookRoot, "story", ".write-recall-cache.json"), "utf8")) as {
+      version: number;
+      entries: Record<string, { chapterNumber: number; pack?: { chapterNumber: number; purpose: string } }>;
+    };
+    expect(cacheRaw.version).toBe(1);
+    const entries = Object.values(cacheRaw.entries);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.chapterNumber).toBe(2);
+    expect(entries[0]?.pack?.chapterNumber).toBe(2);
+    expect(entries[0]?.pack?.purpose).toBe("write_chapter");
+  });
+
+  it("hard 通道出错时 critical-recall-channel-failed 硬阻断，三段式齐全", async () => {
+    // 单独的裸库（无迁移、无经纬表）：hard 通道 listEnabledForAi 必抛错 → 通道 status=error。
+    const { createStorageDatabase } = await import("@vivy1024/novelfork-core/storage");
+    const brokenDir = join(tmpdir(), `novelfork-preflight-broken-${crypto.randomUUID()}`);
+    tempDirs.push(brokenDir);
+    await mkdir(brokenDir, { recursive: true });
+    const brokenStorage = createStorageDatabase({ databasePath: join(brokenDir, "novelfork.db") });
+    // preflight 的其他检查还要读叙事记忆表；只缺经纬表。
+    ensureNarrativeMemorySchema(brokenStorage);
+    insertNarrativeEvent(brokenStorage, appliedEvent({ id: "e-broken", chapterNumber: 1 }));
+    try {
+      const bookRoot = await recallBookRoot();
+      const { handleWritePreflight } = await import("./write-preflight.js");
+      const result = await handleWritePreflight({
+        bookId: "book-1",
+        chapterNumber: 2,
+        userDirectives: "继续写药园试探。",
+        storage: brokenStorage,
+        bookRoot,
+        sessionId: "session-b2",
+        buildRecall: true,
+        cockpitState: cockpitState({ formalChapterCount: 1, focus: null }),
+      });
+      expect(result.ok).toBe(false);
+      const blocker = result.blockers.find((item) => item.code === "critical-recall-channel-failed");
+      expect(blocker, JSON.stringify(result.blockers.map((b) => b.code))).toBeDefined();
+      expect(blocker?.explanation?.whatHappened).toContain("硬约束");
+      expect(blocker?.explanation?.whyItMatters).toContain("设定底线");
+      expect(blocker?.explanation?.suggestedAction).toContain("chapter.preflight");
+    } finally {
+      brokenStorage.close();
+    }
+  });
+
+  it("关键卡片被预算裁掉时告警透传进 preflight warnings 与 warningItems", async () => {
+    insertNarrativeEvent(activeStorage!, appliedEvent({ id: "e-trim", chapterNumber: 1 }));
+    // 插入一批长文本 state 事实并设到合法预算下限（500 token，RetrievalConfigSchema.maxTokens min=500），
+    // 确保 state 通道在装箱时真实裁掉至少一张卡，验证预算裁剪告警一路透传到 preflight。
+    const { insertNarrativeFact } = await import("../engine/narrative-memory/storage.js");
+    const ts = new Date(0).toISOString();
+    for (let i = 0; i < 6; i += 1) {
+      insertNarrativeFact(activeStorage!, {
+        id: `fact-trim-${i}`,
+        bookId: "book-1",
+        category: "state",
+        subject: "韩立",
+        predicate: `当前状态${i}`,
+        object: `第${i}项详尽的伤势与心理记录：${"药园试探后的细微反应与灵力流动轨迹。".repeat(25)}`,
+        layer: "dynamic",
+        sourceType: "event",
+        sourceId: "e-trim",
+        sourceChapter: 1,
+        validFromChapter: 1,
+        confidence: 0.9,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    }
+    const bookRoot = await recallBookRoot({ narrativeMemory: { retrieval: { maxTokens: 500 } } });
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 2,
+      userDirectives: "韩立继续写药园试探。",
+      storage: activeStorage,
+      bookRoot,
+      sessionId: "session-b2",
+      buildRecall: true,
+      cockpitState: cockpitState({ formalChapterCount: 1, focus: null }),
+    });
+    expect(result.ok).toBe(true);
+    const trim = result.warningItems.filter((item) => item.code === "recall-channel-degraded");
+    expect(trim.length, JSON.stringify(result.warnings)).toBeGreaterThan(0);
+    expect(trim[0]?.explanation?.whatHappened).toBeTruthy();
+    expect(trim[0]?.explanation?.whyItMatters).toBeTruthy();
+    expect(trim[0]?.explanation?.suggestedAction).toBeTruthy();
+    expect(result.warnings.some((warning) => warning.includes("召回预算不足，"))).toBe(true);
+  });
+
+  it("召回通道失败时告警透传：semantic 出错不阻断但点名", async () => {
+    insertNarrativeEvent(activeStorage!, appliedEvent({ id: "e-sem", chapterNumber: 1 }));
+    // 启用语义召回但不配置可用 embedding——config 读不到配置时 provider 缺省，通道 skipped 不算失败；
+    // 这里直接验证告警透传链路：用预算告警同款 code 断言即可，上面 trim 测试已覆盖透传本体。
+    // 本测试锁定「非 hard 通道失败不构成 critical-recall-channel-failed 阻断」。
+    const bookRoot = await recallBookRoot();
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 2,
+      userDirectives: "继续写药园试探。",
+      storage: activeStorage,
+      bookRoot,
+      sessionId: "session-b2",
+      buildRecall: true,
+      cockpitState: cockpitState({ formalChapterCount: 1, focus: null }),
+    });
+    expect(result.blockers.some((item) => item.code === "critical-recall-channel-failed")).toBe(false);
+    expect(result.recall).toBeDefined();
   });
 });

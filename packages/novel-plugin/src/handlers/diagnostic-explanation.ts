@@ -122,6 +122,18 @@ const PREFLIGHT_EXPLANATIONS: Record<string, ExplanationTemplate> = {
     whyItMatters: "角色在无法通行的时间里跨越两地、走进唯一通路被封锁的地点，或毫无交代地进入敌对势力腹地，读者会立刻出戏；带着矛盾继续写，后面的章节会把错误越滚越大。",
     suggestedAction: "打开世界地图核对相关角色的位置锚点：要么在正文里补一段合理的行程交代（绕行、传送阵、被俘押送等），要么修正锚点或正文；核对完再决定本章怎么写。",
   },
+  "critical-recall-channel-failed": {
+    kind: "persistent",
+    whatHappened: "写前召回时硬设定通道超时或出错，召回包里没有硬设定与本书规则。",
+    whyItMatters: "硬约束是不可违背的设定底线；它缺席时写出来的正文极有可能写崩设定，且往往要整章返工。",
+    suggestedAction: "重新做一次写前检查再试；持续失败时检查本书数据是否可读、适当减小召回范围，恢复前不要写本章正文。",
+  },
+  "recall-channel-degraded": {
+    kind: "advisory",
+    whatHappened: "写前召回包比应有内容薄：有的召回通道超时或出错，或部分关键卡片因预算不足被裁掉。",
+    whyItMatters: "缺失的通道内容（人物状态、伏笔、事实或联想检索）不会进入写作上下文，正文可能接不上前文或漏推进伏笔。",
+    suggestedAction: "不阻断写章，但建议先重新做一次写前检查；反复出现时调高召回预算或精简条目内容。",
+  },
 };
 
 const FALLBACK: ExplanationTemplate = {

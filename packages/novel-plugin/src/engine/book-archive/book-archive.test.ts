@@ -435,6 +435,8 @@ describe("坏档案一律拒收", () => {
 
     const FORBIDDEN_IN_EXPORT = [
       "story/writing-injection-preserved.json",
+      // 写前召回磁盘缓存（批次 2）：本机派生物、绑定源会话，换机无意义且会挡住正当的重新召回。
+      "story/.write-recall-cache.json",
       "AGENTS.md",
       "claude.md",
       "AGENTS.override.md",
@@ -463,6 +465,8 @@ describe("坏档案一律拒收", () => {
 
     it.each([
       ["story/writing-injection-preserved.json", "chapters"],
+      // 导入档案若夹带写前召回磁盘缓存，缓存里的过期/外机召回记录会「复活」，整份拒收。
+      ["story/.write-recall-cache.json", "chapters"],
       ["AGENTS.md", "chapters"],
       ["Claude.MD", "chapters"],
       ["agents.override.md", "chapters"],

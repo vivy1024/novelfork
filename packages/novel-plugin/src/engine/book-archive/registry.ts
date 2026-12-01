@@ -6,6 +6,7 @@
  * 「未包含」，不会被悄悄丢掉。
  */
 
+import { WRITE_RECALL_CACHE_FILE } from "../../handlers/recall-token.js";
 import { WRITING_INJECTION_PRESERVE_FILE } from "../narrative-memory/writing-injection-preserve.js";
 
 export const BOOK_ARCHIVE_FORMAT = "novelfork-book-archive";
@@ -178,6 +179,12 @@ const SENSITIVE_BASENAME = /^(id_rsa(\.pub)?|credentials)$/iu;
  */
 const WRITING_INJECTION_PRESERVE_PATH = `story/${WRITING_INJECTION_PRESERVE_FILE}`;
 /**
+ * 写前召回磁盘缓存（批次 2）：按会话记的临时凭证与召回包快照，进程重启后供 commit 恢复。
+ * 它是本机会话派生物——缓存里的记录绑定源机器的叙述者会话，换机后无意义且会挡住正当的重新召回，
+ * 导出打包会让缓存记录在新机器上「复活」。与保留件同一处理：导出不打包，导入出现即拒收。
+ */
+const WRITE_RECALL_CACHE_PATH = `story/${WRITE_RECALL_CACHE_FILE}`;
+/**
  * Runtime 从叙述者工作目录（即作品根）读取的项目指令文件，取第一个存在的注入系统提示「## Project Instructions」
  * （narrafork-runtime 的 server/lib/global-prompt-paths.ts PROJECT_PROMPT_FILENAMES，由 narrator-prompt.ts 读取）。
  * 档案若能写入这些文件，导入一份档案就能改写叙述者的系统指令，所以作品根这一层一律不导出、不导入；
@@ -229,6 +236,9 @@ export function classifyBookFile(relativePath: string): BookFileClass {
   }
   if (effectiveName(relativePath) === WRITING_INJECTION_PRESERVE_PATH) {
     return { kind: "excluded", explanation: "写作注入保留件是最近一次写作召回的派生快照，导入后由新书的写作召回重新生成，不随作品迁移。" };
+  }
+  if (effectiveName(relativePath) === WRITE_RECALL_CACHE_PATH) {
+    return { kind: "excluded", explanation: "写前召回磁盘缓存是本机写作会话的临时凭证与召回包快照，导入后由新书的写前召回重新生成，不随作品迁移。" };
   }
   if (first.startsWith(".")) {
     if (first === ".novelfork") {

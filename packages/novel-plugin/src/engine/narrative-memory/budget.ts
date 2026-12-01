@@ -292,6 +292,27 @@ export function packNarrativeContext(cards: readonly NarrativeContextCard[], pol
     warnings.push(`本章出场实体设定未能注入：发生了什么：${droppedEntityCanon.length} 条出场实体的 canon 设定（${droppedEntityCanon.map((card) => card.title).join("、")}）降到最简档后仍装不进召回预算，被裁掉。为什么要看：模型写这些角色/地点时看不到它们的设定，可能写走样。建议怎么做：调高本书召回预算（retrieval.maxTokens），或精简这些条目的正文与摘要。`);
   }
 
+  /**
+   * 关键内容通道被整卡裁掉必须点名（批次 2）：state / hooks / facts 被裁意味着正文可能丢状态、
+   * 漏伏笔或与前文事实矛盾，此前只在 droppedCardIds 里静默记 id。按通道汇总：条数 + 前 3 条标题。
+   * entity-canon 卡已有上面那档专属告警，这里不重复点名；「因旧被丢」的可解释告警在下面另有一档，
+   * 两者视角不同（通道影响 vs 落选原因），允许同一张卡同时出现。
+   */
+  const DROPPED_CHANNEL_WARNINGS: ReadonlyArray<readonly [NarrativeContextChannel, string, string]> = [
+    ["state", "角色当前状态", "正文里人物的伤势、位置、心态可能接不上前文"],
+    ["hooks", "伏笔线索", "正文可能漏推进或误回收伏笔"],
+    ["facts", "已发生事实", "正文可能与前文既成事实矛盾"],
+  ];
+  for (const [channel, label, impact] of DROPPED_CHANNEL_WARNINGS) {
+    const dropped = droppedCards.filter((card) => card.channel === channel && !isEntityCanonCard(card));
+    if (dropped.length === 0) continue;
+    const titles = dropped.slice(0, 3).map((card) => `《${card.title}》`).join("、");
+    const suffix = dropped.length > 3 ? ` 等，共 ${dropped.length} 条` : dropped.length > 1 ? `，共 ${dropped.length} 条` : "";
+    warnings.push(
+      `召回预算不足，${label}通道有内容未注入：${titles}${suffix}。${impact}。建议调高本书召回预算（retrieval.maxTokens），或精简这些条目的正文与摘要。`,
+    );
+  }
+
   // 可解释：新近变动加权（子项2）让长期未变动的旧内容在同配额竞争中吃负加权，
   // 因而更容易被降级/丢弃。这里点名「谁因为旧而落选」，便于诊断与作者复查。
   // hard 通道从不吃旧惩罚（canon 不失效），因此不会出现在这里。

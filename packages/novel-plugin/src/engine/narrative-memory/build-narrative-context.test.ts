@@ -917,3 +917,81 @@ describe("buildNarrativeContext 七栏写前上下文按 N-1 截断章后状态"
     }
   });
 });
+
+describe("通道超时/出错显式告警（批次 2：不许静默变薄）", () => {
+  it("semantic 通道出错时 diagnostics.warnings 点名通道、错误与影响，其余通道照常召回", async () => {
+    const storage = await createStorage();
+    try {
+      runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+      const throwingProvider: NarrativeEmbeddingProvider = {
+        modelId: "fake-embedding-v1",
+        dim: 4,
+        async embed() {
+          throw new Error(" embedding 服务 502 ");
+        },
+      };
+      const result = await buildNarrativeContext({
+        storage,
+        bookId: "book-1",
+        purpose: "write_chapter",
+        chapterNumber: 3,
+        sceneText: "主角回到山门。",
+        entities: ["主角"],
+        semanticConfig: { enabled: true },
+        semanticProvider: throwingProvider,
+        persistRetrievalLog: false,
+      });
+      const stat = result.diagnostics.channelStats.find((entry) => entry.channel === "semantic");
+      expect(stat?.status).toBe("error");
+      const warning = result.diagnostics.warnings.find((entry) => entry.includes("召回通道「语义联想检索」"));
+      expect(warning, JSON.stringify(result.diagnostics.warnings)).toBeTruthy();
+      expect(warning).toContain("出错");
+      expect(warning).toContain("辅助通道");
+      // 告警是给作者看的行动指引：必须带「建议」。
+      expect(warning).toContain("建议");
+      // 通道失败不影响整包产出——告警的意义正是「继续写但知情」。
+      expect(result.sections).toBeTruthy();
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("全部通道正常时不混入通道失败告警；hard 出错时告警为最重一档", async () => {
+    const storage = await createStorage();
+    try {
+      runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+      const healthy = await buildNarrativeContext({
+        storage,
+        bookId: "book-1",
+        purpose: "write_chapter",
+        chapterNumber: 3,
+        sceneText: "主角回到山门。",
+        persistRetrievalLog: false,
+      });
+      expect(healthy.diagnostics.warnings.filter((entry) => entry.startsWith("召回通道「"))).toEqual([]);
+    } finally {
+      storage.close();
+    }
+
+    // hard 通道出错：没有迁移的裸库上经纬表不存在，listEnabledForAi 必抛错。
+    const bare = await createStorage();
+    try {
+      const broken = await buildNarrativeContext({
+        storage: bare,
+        bookId: "book-1",
+        purpose: "write_chapter",
+        chapterNumber: 3,
+        sceneText: "主角回到山门。",
+        persistRetrievalLog: false,
+      });
+      const stat = broken.diagnostics.channelStats.find((entry) => entry.channel === "hard");
+      expect(stat?.status).toBe("error");
+      const warning = broken.diagnostics.warnings.find((entry) => entry.includes("召回通道「硬约束」"));
+      expect(warning, JSON.stringify(broken.diagnostics.warnings)).toBeTruthy();
+      expect(warning).toContain("硬设定");
+      expect(warning).toContain("写崩设定");
+    } finally {
+      bare.close();
+    }
+  });
+});

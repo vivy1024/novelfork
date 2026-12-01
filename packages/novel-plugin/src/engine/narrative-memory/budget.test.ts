@@ -181,3 +181,46 @@ describe("层级前情档位与实体型 canon（长篇）", () => {
     expect(result.warnings.some((warning) => warning.includes("出场实体设定未能注入") && warning.includes("角色甲"))).toBe(true);
   });
 });
+
+describe("关键通道裁剪点名告警（批次 2：state/hooks/facts 被裁不许静默）", () => {
+  it("state/hooks/facts 被整卡裁掉时按通道分别汇总：条数、前 3 条标题、预算建议", () => {
+    const result = packNarrativeContext([
+      card({ id: "state-a", channel: "state", title: "韩立的伤势", content: "x".repeat(400), estimatedTokens: 300, priority: 10, score: 10 }),
+      card({ id: "state-b", channel: "state", title: "墨大夫的位置", content: "x".repeat(400), estimatedTokens: 300, priority: 9, score: 9 }),
+      card({ id: "state-c", channel: "state", title: "小瓶的秘密", content: "x".repeat(400), estimatedTokens: 300, priority: 8, score: 8 }),
+      card({ id: "state-d", channel: "state", title: "第四条状态", content: "x".repeat(400), estimatedTokens: 300, priority: 7, score: 7 }),
+      card({ id: "hook-1", channel: "hooks", title: "师父的遗言", content: "x".repeat(400), estimatedTokens: 300, priority: 6, score: 6 }),
+      card({ id: "fact-1", channel: "facts", title: "药园被毁", content: "x".repeat(400), estimatedTokens: 300, priority: 5, score: 5 }),
+    ], {
+      maxTokens: 1,
+      channelBudgets: { state: 1, hooks: 1, facts: 1 },
+    });
+
+    const stateWarning = result.warnings.find((warning) => warning.includes("角色当前状态"));
+    expect(stateWarning, JSON.stringify(result.warnings)).toBeTruthy();
+    // 前 3 条标题点名 + 真实总数（4 条）。
+    expect(stateWarning).toContain("《韩立的伤势》");
+    expect(stateWarning).toContain("《墨大夫的位置》");
+    expect(stateWarning).toContain("《小瓶的秘密》");
+    expect(stateWarning).toContain("共 4 条");
+    expect(stateWarning).not.toContain("《第四条状态》");
+    expect(stateWarning).toContain("调高本书召回预算");
+
+    const hookWarning = result.warnings.find((warning) => warning.includes("伏笔线索"));
+    expect(hookWarning).toBeTruthy();
+    expect(hookWarning).toContain("《师父的遗言》");
+    expect(hookWarning).toContain("漏推进或误回收伏笔");
+
+    const factWarning = result.warnings.find((warning) => warning.includes("已发生事实"));
+    expect(factWarning).toBeTruthy();
+    expect(factWarning).toContain("《药园被毁》");
+    expect(factWarning).toContain("与前文既成事实矛盾");
+  });
+
+  it("没有卡片被裁时不产生这类告警；entity-canon 卡走专属告警不重复点名", () => {
+    const packed = packNarrativeContext([
+      card({ id: "state-ok", channel: "state", title: "状态", content: "短", brief: "s", estimatedTokens: 10, priority: 90 }),
+    ], { maxTokens: 4000 });
+    expect(packed.warnings.filter((warning) => warning.startsWith("召回预算不足，"))).toEqual([]);
+  });
+});

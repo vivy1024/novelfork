@@ -780,6 +780,9 @@ async function executePipelineWriteUnlocked(
       }
     }
 
+    // 写前召回核验结果在 skipContextGate 之外也可见：命中的记录携带 preflight 装配的召回包，
+    // 后面装配上下文时优先复用（一章只装配一次）。
+    let recallPack: NarrativeContextPackage | undefined;
     // 写前硬门：已有正式章但近章记忆/摘要为空时禁止继续硬写（软质量不在此拦）。
     if (!skipContextGate) {
       try {
@@ -853,7 +856,8 @@ async function executePipelineWriteUnlocked(
       // 写前召回：正文必须在 write.preflight 拿到召回包之后生成。服务端按「会话 + 书 + 章」查 preflight 记下的记录，
       // 模型不传任何凭证。排在上面的硬门之后：高风险待确认、book.json 损坏这类更靠前的根因先报。
       // skipContextGate（只给测试/迁移）同时豁免。
-      const recall = verifyWriteRecall({ sessionId: options.sessionId, bookId, chapterNumber });
+      // 传 bookDir：进程重启后内存记录已丢时，从每书磁盘缓存（story/.write-recall-cache.json）恢复。
+      const recall = verifyWriteRecall({ sessionId: options.sessionId, bookId, chapterNumber, bookRoot: bookDir });
       if (!recall.ok) {
         logger?.warn(`[pipeline.write] write recall missing: ${recall.reason}`);
         return {
@@ -864,6 +868,7 @@ async function executePipelineWriteUnlocked(
           explanation: formatAuthorExplanation(recall.explanation),
         };
       }
+      recallPack = recall.record.pack;
     }
     // Writing Skills 门禁只在出口：本函数末尾按启用技能声明的 checks 校验成品，
     // 硬性违规以 writing-skill-compliance-failed 拒绝保存。入口既不要求原文引用，
@@ -921,10 +926,22 @@ async function executePipelineWriteUnlocked(
       logger?.warn(`[pipeline.write] High-risk pending check itself threw, treating as advisory only: ${detail}`);
     }
 
+    // 批次 2：一章只装配一次召回。preflight 已把召回包随记录保存（内存 + 每书磁盘缓存），
+    // 核验命中后这里直接复用——不再二次调用 buildWriteChapterRecall，也就不再重复写
+    // narrative_retrieval_log、不再二次推动休眠伏笔轮转。写入正文用的上下文与 Agent 在
+    // preflight 看到的那份是同一份，这本身就是召回凭证想证明的事。
+    let reusedPreflightPack = false;
+    if (!narrativeContext && recallPack) {
+      narrativeContext = recallPack;
+      reusedPreflightPack = true;
+      logger?.info(`[pipeline.write] 复用 chapter.preflight 的写前召回包（chapter=${chapterNumber}），不再重复装配。`);
+    }
     if (!narrativeContext) {
       try {
         const { getStorageDatabase } = await import("@vivy1024/novelfork-core");
         // 与 write.preflight 的写前召回同一份口径（write-recall.ts），保证 Agent 看到的召回包与这里判定的一致。
+        // 回退路径（skipContextGate 测试/迁移，或升级前写入的旧记录没有 pack）显式 persistRetrievalLog: false：
+        // 它补的是上下文缺口，不是一次新的写前召回，不该再写一条检索日志或推动伏笔轮转。
         narrativeContext = await buildWriteChapterRecall({
           storage: getStorageDatabase(),
           bookId,
@@ -933,6 +950,7 @@ async function executePipelineWriteUnlocked(
           sceneSpec,
           previousChapterTail,
           memoryConfig,
+          persistRetrievalLog: false,
           logger,
           logPrefix: "[pipeline.write]",
         });
@@ -942,7 +960,7 @@ async function executePipelineWriteUnlocked(
     }
 
     // T4.7：硬核保护资料降档到顶仍超预算时停下报错，不许静默降级继续写。
-    // 对最终 narrativeContext 统一判定（含调用方传入的包）；上面 build 的 catch 不能
+    // 对最终 narrativeContext 统一判定（复用的 preflight 包与调用方传入的包同样生效）；上面 build 的 catch 不能
     // 承担此判定——溢出若被它折叠成 legacy 回退，正是要消灭的静默路径。
     const hardOverflow = narrativeContext ? findHardOverflowWarning(narrativeContext.diagnostics.warnings) : null;
     if (hardOverflow && narrativeContext) {
@@ -957,7 +975,8 @@ async function executePipelineWriteUnlocked(
 
     // T4.7 尾巴：通过保护预算的装配原文保留一份快照（会话压缩后模型仍见原件）。
     // 失败不阻断写作，只告警——原文权威在库，索引卡仍能指路重取。
-    if (narrativeContext && bookDir) {
+    // 复用 preflight 包时跳过：preflight 记召回记录时已把同一份快照落盘，再写一遍只是无意义覆写。
+    if (narrativeContext && bookDir && !reusedPreflightPack) {
       try {
         await preserveLatestWritingInjection(bookDir, narrativeContext);
       } catch (err: unknown) {

@@ -49,6 +49,9 @@ describe("autoCommitBookChapter（章节入库自动 Git Commit）", () => {
     await writeFile(join(root, "chapters", "卷01", "0001_雨夜.md"), "# 第1章 雨夜\n\n正文内容。", "utf8");
     await writeFile(join(root, "chapters", "index.json"), JSON.stringify([{ number: 1, title: "雨夜" }]), "utf8");
     await writeFile(join(root, "scratch.tmp"), "无关草稿不应被自动提交", "utf8");
+    // 批次 2：写前召回磁盘缓存是本机派生物，绝不能进书仓库提交历史。
+    await mkdir(join(root, "story"), { recursive: true });
+    await writeFile(join(root, "story", ".write-recall-cache.json"), JSON.stringify({ version: 1, entries: {} }), "utf8");
 
     const res = await autoCommitBookChapter({
       bookRoot: root,
@@ -69,6 +72,9 @@ describe("autoCommitBookChapter（章节入库自动 Git Commit）", () => {
     expect(committedFiles).toContain("0001_");
     expect(committedFiles).toContain("chapters/index.json");
     expect(committedFiles).not.toContain("scratch.tmp");
+    // 召回缓存与整棵 story/ 都不应出现在提交里（autoCommit 只暂存显式 relativePaths）。
+    expect(committedFiles).not.toContain(".write-recall-cache.json");
+    expect(committedFiles).not.toContain("story/");
 
     // 同一内容重复调用自动跳过，不产生空提交
     const second = await autoCommitBookChapter({

@@ -80,6 +80,8 @@ export interface WritePreflightBlocker {
     | "book-config-unreadable"
     /** 写前召回包超出保护预算（buildRecall=true 时），生成前就停下。 */
     | "memory-budget-overflow"
+    /** 硬约束通道召回超时/出错：硬设定没进上下文，绝不能让 AI 丢硬设定盲写。 */
+    | "critical-recall-channel-failed"
     /** 写前召回本身执行失败（buildRecall=true 时）。 */
     | "recall-failed";
   readonly message: string;
@@ -207,6 +209,8 @@ export interface WritePreflightWarning {
     | "spatial-continuity"
     /** 相关技能未在本会话加载：只告知，不阻断（出口按成品硬拦）。 */
     | "skills-not-acknowledged"
+    /** 召回通道超时/出错或关键卡片被预算裁掉：召回包变薄但可用于写作，显式提醒不静默。 */
+    | "recall-channel-degraded"
     | "other";
   readonly message: string;
   readonly explanation?: DiagnosticExplanation;
@@ -804,6 +808,21 @@ async function buildPreflightRecall(input: {
       }, "persistent"),
     };
   }
+  // hard（硬设定与本书规则）通道超时/出错：召回包里没有硬约束，绝不能让 AI 丢硬设定盲写。
+  // 判据看 channelStats 而不是 sections 文本——hard 通道本来就允许无候选（新书/无规则），空文本不等于失败。
+  const hardStat = pack.diagnostics.channelStats.find((stat) => stat.channel === "hard");
+  if (hardStat && (hardStat.status === "timeout" || hardStat.status === "error")) {
+    const detail = hardStat.status === "timeout"
+      ? "硬约束召回超时没有返回结果"
+      : `硬约束召回出错（${hardStat.error ?? "原因未知"}）`;
+    return {
+      blocker: makeBlocker("critical-recall-channel-failed", "硬设定没有召回成功，本次不能写章。", {
+        whatHappened: `第${input.chapterNumber}章的写前召回中，${detail}，召回包里没有任何硬设定与本书规则。`,
+        whyItMatters: "硬约束是不可违背的设定底线（世界规则、角色铁律、作者禁令）。它缺席时写出来的正文极有可能写崩设定，而且写崩后往往要整章返工；这不是「少一点参考资料」，是「护栏不在」。",
+        suggestedAction: "先重新调用 chapter.preflight 再试一次（超时多为临时抖动）；持续失败时检查本书经纬数据是否可读、适当减小召回范围，恢复前不要写本章正文。",
+      }, "persistent"),
+    };
+  }
   // 留白文字随召回包一起给到 Agent：计入预算与指纹，否则它能绕过超预算拦截，作者改了留白指纹也不变。
   const gapsText = input.gapsText ?? "";
   const dueText = input.dueText ?? "";
@@ -828,6 +847,10 @@ async function buildPreflightRecall(input: {
     bookId: input.bookId,
     chapterNumber: input.chapterNumber,
     packageFingerprint: fingerprint,
+    // 批次 2：召回包本体随记录保存并落盘（每书一份派生缓存）。chapter.commit 核验命中后直接复用这份 pack，
+    // 一章不再装配两次；进程重启后凭磁盘缓存恢复，不必让作者重跑 preflight。
+    bookRoot,
+    pack,
   });
   // 写作注入保留件：会话压缩后模型仍能看到这次召回的原文（与 memory.read write 同一条通道）。
   const warnings = [...pack.diagnostics.warnings];
@@ -1464,6 +1487,18 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
     } else {
       recall = built.recall;
       recallSummary = built.summary;
+      // 批次 2：通道失败与关键卡片裁剪不许只躺在 recall.warnings——预检告警里同样点名，
+      // 否则作者看预检结果以为一切正常，写作上下文却已悄悄变薄。
+      // hard 通道失败走不到这里（上面已作为 critical-recall-channel-failed 阻断），
+      // 这里的通道告警都是非 hard 的重要/辅助通道。
+      for (const recallWarning of recall.warnings) {
+        const isChannelFailure = recallWarning.startsWith("召回通道「");
+        const isTrimWarning = recallWarning.startsWith("召回预算不足，") || recallWarning.startsWith("本章出场实体设定未能注入");
+        if (!isChannelFailure && !isTrimWarning) continue;
+        pushWarning(warnings, warningItems, "recall-channel-degraded", recallWarning, {
+          whatHappened: recallWarning,
+        });
+      }
     }
   } else if (input.includeRecallPreview && input.bookRoot?.trim()) {
     recallSummary = await buildReadOnlyRecallPreview({

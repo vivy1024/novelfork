@@ -181,6 +181,60 @@ function isOptionalChannelEnabled(
   return input.enabledChannels?.[channel] !== false;
 }
 
+/** 召回通道中文名：通道 timeout/error 告警与写前检查的阻断/提醒文案共用这一份，避免两处叫法漂移。 */
+export const NARRATIVE_CHANNEL_LABELS: Readonly<Record<string, string>> = {
+  hard: "硬约束",
+  state: "角色当前状态",
+  timeline: "时间线与前情",
+  hooks: "伏笔线索",
+  facts: "已发生事实",
+  style: "文风",
+  semantic: "语义联想检索",
+  relationship: "人物关系",
+  "scene-spec": "本章蓝图",
+  "character-kernel": "角色内核",
+  "recent-summary": "近章摘要",
+  knowledge: "知情边界",
+  "prose-evidence": "正文证据",
+};
+
+/** 通道失败对本章写作的影响（人话）；hard 单独给出最重的一档。 */
+function channelFailureImpact(channel: string): string {
+  if (channel === "hard") {
+    return "不可违背的硬设定与本书规则没有进入上下文，直接写正文极易写崩设定；这次召回不能用于写章。";
+  }
+  if (channel === "state") return "人物伤势、位置、心态等当前状态缺失，正文容易接不上前文。";
+  if (channel === "hooks") return "伏笔线索缺失，正文容易漏推进或误回收伏笔。";
+  if (channel === "timeline") return "前情与时间线缺失，前后章的时间与因果顺序容易冲突。";
+  if (channel === "facts") return "已发生事实缺失，正文可能与前文既成事实矛盾。";
+  if (channel === "semantic") return "跨章相似桥段与设定的联想召回缺失；这是辅助通道，可以继续写，但建议尽快恢复。";
+  return `「${NARRATIVE_CHANNEL_LABELS[channel] ?? channel}」通道的内容没有进入上下文，本章写作少了一路依据。`;
+}
+
+/**
+ * 把 channelResults 里 timeout / error 的通道逐条汇总成人话告警（批次 2）。
+ * 此前失败只在 channelStats 记一条 status，上下文静默变薄；现在进 diagnostics.warnings 一路透传。
+ */
+export function channelFailureWarnings(channelResults: readonly ChannelResult[]): string[] {
+  const warnings: string[] = [];
+  for (const result of channelResults) {
+    if (result.status !== "timeout" && result.status !== "error") continue;
+    const label = NARRATIVE_CHANNEL_LABELS[result.channel] ?? result.channel;
+    const detail = result.status === "timeout"
+      ? "本次召回超时没有返回结果"
+      : `本次召回出错（${result.error ?? "原因未知"}）`;
+    warnings.push(
+      `召回通道「${label}」${detail}。${channelFailureImpact(result.channel)}建议先重新召回一次；持续失败时减小召回范围或检查该通道的数据源后再写。`,
+    );
+  }
+  return warnings;
+}
+
+/** channelResults 里 hard 通道是否 timeout / error；供写前检查据此硬阻断。 */
+export function hardChannelFailure(channelResults: readonly ChannelResult[]): ChannelResult | undefined {
+  return channelResults.find((result) => result.channel === "hard" && (result.status === "timeout" || result.status === "error"));
+}
+
 function asSceneSpec(value: unknown): SceneSpec | undefined {
   if (!value || typeof value !== "object") return undefined;
   const candidate = value as Partial<SceneSpec>;
@@ -698,7 +752,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
       kind: "degraded" as const,
     })),
   ];
-  const diagnostics = buildNarrativeRetrievalDiagnostics({
+  const diagnosticsBase = buildNarrativeRetrievalDiagnostics({
     startedAt,
     endedAt: performance.now(),
     channelResults: annotateStyleSampleOutcome(channelResults, budget.droppedCards, chapterScenes.error),
@@ -707,6 +761,16 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
     trimReasons,
     writeProfile,
   });
+
+  /**
+   * 通道超时/失败必须显式告警（批次 2）：此前只在 channelStats 里静默记一条 status，
+   * 写手拿到的上下文悄悄变薄，作者与模型都无从察觉。逐条汇总成人话放进 diagnostics.warnings，
+   * 沿召回包一路透传到 write.preflight / pipeline.write 的结果里。
+   */
+  const diagnostics = {
+    ...diagnosticsBase,
+    warnings: [...diagnosticsBase.warnings, ...channelFailureWarnings(channelResults)],
+  };
 
   // 休眠伏笔提醒轮转：写章召回里真正装进包的提醒卡，记下「第 N 章提醒过」，下一章起轮到别的伏笔。
   // 只记写章（write_chapter），诊断 / 审计 / 改稿 / 只读预览的召回不推动轮转；轮转只看本章之前的记录，同章重跑结果不变。

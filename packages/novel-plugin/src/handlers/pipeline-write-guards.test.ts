@@ -17,6 +17,8 @@ const hooks = vi.hoisted(() => ({
   onAudit: null as null | (() => Promise<void>),
   /** 让召回包带上硬通道溢出告警。 */
   forceOverflow: false,
+  /** 统计一章全流程 buildNarrativeContext 被调了几次（批次 2 断言只调 1 次）。 */
+  buildRecallCalls: 0,
 }));
 
 vi.mock("./chapter-audit-v2.js", async (importOriginal) => {
@@ -36,6 +38,7 @@ vi.mock("../engine/narrative-memory/build-narrative-context.js", async (importOr
   return {
     ...actual,
     buildNarrativeContext: async (...args: Parameters<typeof actual.buildNarrativeContext>) => {
+      hooks.buildRecallCalls += 1;
       const pack = await actual.buildNarrativeContext(...args);
       if (!hooks.forceOverflow) return pack;
       return {
@@ -148,6 +151,7 @@ function writeOptions(sessionId: string = SESSION) {
 beforeEach(async () => {
   hooks.onAudit = null;
   hooks.forceOverflow = false;
+  hooks.buildRecallCalls = 0;
   resetWriteRecallsForTest();
   await seedBook();
 });
@@ -242,13 +246,31 @@ describe("问题 2：写前召回（服务端记录，模型不传凭证）", ()
     expect(index.map((entry) => entry.number)).not.toContain(2);
   });
 
-  it("同一会话先 preflight 再写 → 放行保存（pipeline.write 不带任何凭证参数）", async () => {
+  it("同一会话先 preflight 再写 → 放行保存且复用 preflight 召回包，不再二次装配或二次记日志", async () => {
     await preflight(2);
+    expect(hooks.buildRecallCalls).toBe(1);
     const result = await executePipelineWrite(
       { bookId: BOOK, sceneSpec: sceneSpec(2), content: CHAPTER_TEXT },
       writeOptions(),
     );
     expect(result).toMatchObject({ ok: true, chapterNumber: 2 });
+    // 批次 2 核心契约：整章流程只跑 1 次 buildNarrativeContext，retrieval_log 也只有 1 条。
+    expect(hooks.buildRecallCalls).toBe(1);
+    const logRow = storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_retrieval_log").get();
+    expect(logRow?.count).toBe(1);
+  });
+
+  it("preflight 后模拟进程重启清空内存 → 凭磁盘缓存仍放行保存且复用同一份召回包", async () => {
+    await preflight(2);
+    expect(hooks.buildRecallCalls).toBe(1);
+    // 仅清内存 Map，模拟 Runtime 重启。
+    resetWriteRecallsForTest();
+    const result = await executePipelineWrite(
+      { bookId: BOOK, sceneSpec: sceneSpec(2), content: CHAPTER_TEXT },
+      writeOptions(),
+    );
+    expect(result).toMatchObject({ ok: true, chapterNumber: 2 });
+    expect(hooks.buildRecallCalls).toBe(1);
   });
 
   it("召回的是别的章 → recall-required", async () => {
