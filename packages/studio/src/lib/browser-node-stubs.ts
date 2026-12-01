@@ -44,9 +44,11 @@ export const mkdtempSync = unavailable("fs.mkdtempSync");
 export const readFileSync = unavailable("fs.readFileSync") as unknown as (path: string) => string;
 export const readdirSync = unavailable("fs.readdirSync");
 export const realpathSync = unavailable("fs.realpathSync") as unknown as (path: string) => string;
+export const renameSync = unavailable("fs.renameSync");
 export const rmSync = unavailable("fs.rmSync");
 export const statSync = unavailable("fs.statSync");
 export const unlinkSync = unavailable("fs.unlinkSync");
+export const writeFileSync = unavailable("fs.writeFileSync");
 
 // ── node:crypto ─────────────────────────────────────────────────────
 export const createCipheriv = unavailable("crypto.createCipheriv");
