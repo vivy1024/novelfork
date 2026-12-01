@@ -69,6 +69,8 @@ async function createStorage(): Promise<StorageDatabase> {
       book_id TEXT NOT NULL,
       title TEXT NOT NULL,
       content_md TEXT,
+      summary_l0 TEXT,
+      visibility_rule_json TEXT,
       fields_json TEXT,
       related_chapter_numbers_json TEXT,
       category TEXT,
@@ -566,12 +568,8 @@ describe("Writing Skills 入口只告知不阻断", () => {
 });
 
 describe("审修阶段的技能约束来源", () => {
-  it("ReviserAgent 不保留无人传值的 writingSkillConstraints 死参数", async () => {
-    // 管线 v2 已把 Auditor+Reviser 合并为 chapter-audit-v2 的确定性审计，
-    // reviseChapter 没有生产调用方。约束改由 sceneSpec.constraints 流到审计，
-    // 这里锁死「不留永不生效的参数」——留着会让人误以为它在工作。
-    const source = await readFile(sourcePath("src/engine/agents/reviser.ts"), "utf8");
-    expect(source).not.toContain("writingSkillConstraints");
+  it("ReviserAgent 已删除：管线 v2 由 chapter-audit-v2 的确定性审计承担审修", async () => {
+    await expect(readFile(sourcePath("src/engine/agents/reviser.ts"), "utf8")).rejects.toThrow();
   });
 
   it("确定性审计接收 sceneSpec.constraints，约束经此进入审修", async () => {
@@ -755,5 +753,130 @@ describe("write.preflight 带出本章规划留白（T2.6）", () => {
         match: "pinned",
       }),
     );
+  });
+});
+
+describe("write.preflight 近章前情只取本章之前（listRecentMemoryChapterSummaries）", () => {
+  it("改写早期章节时不返回后面章节；取最近 3 章、每章最多 3 条，人物/关系/地点变化优先", async () => {
+    const { listRecentMemoryChapterSummaries } = await import("./write-preflight.js");
+    for (const n of [1, 2, 3, 4, 199, 200]) {
+      insertNarrativeEvent(activeStorage!, appliedEvent({ id: `t-${n}`, chapterNumber: n, subject: "时间", predicate: "推进", object: `第${n}章` }));
+    }
+    insertNarrativeEvent(activeStorage!, { ...appliedEvent({ id: "c4", chapterNumber: 4, subject: "韩立", predicate: "受伤", object: "左臂" }), eventType: "character_state_changed" });
+    insertNarrativeEvent(activeStorage!, { ...appliedEvent({ id: "r4", chapterNumber: 4, subject: "韩立", predicate: "结识", object: "墨大夫" }), eventType: "relationship_changed" });
+    insertNarrativeEvent(activeStorage!, { ...appliedEvent({ id: "l4", chapterNumber: 4, subject: "韩立", predicate: "抵达", object: "药园" }), eventType: "location_changed" });
+
+    const rows = listRecentMemoryChapterSummaries(activeStorage!, "book-1", 5);
+    expect(rows.map((row) => row.number)).toEqual([4, 3, 2]);
+    expect(rows[0]!.summary).toBe("韩立 · 受伤 · 左臂；韩立 · 结识 · 墨大夫；韩立 · 抵达 · 药园");
+    expect(rows[1]!.summary).toBe("时间 · 推进 · 第3章");
+
+    expect(listRecentMemoryChapterSummaries(activeStorage!, "book-1", 1)).toEqual([]);
+  });
+
+  it("handleWritePreflight 改写第 5 章时 recentChapters 不含第 200 章", async () => {
+    for (const n of [3, 4, 200]) insertNarrativeEvent(activeStorage!, appliedEvent({ id: `e-${n}`, chapterNumber: n }));
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 5,
+      userDirectives: "改写第五章，补足药园试探的细节。",
+      storage: activeStorage,
+      cockpitState: cockpitState({ formalChapterCount: 200 }),
+    });
+    expect(result.recentChapters.map((item) => item.number)).toEqual([4, 3]);
+  });
+});
+
+describe("write.preflight 叙事体检窗口、排序与失败提示", () => {
+  afterEach(() => {
+    vi.doUnmock("../engine/narrative-memory/consistency-detect.js");
+    vi.resetModules();
+  });
+
+  it("窗口取节奏档案的中等高潮间隔（默认 10 章）；warning 在前、离本章越近越前", async () => {
+    const { preflightConsistencyWindow, sortPreflightConsistencyFindings } = await import("./write-preflight.js");
+    const { resolvePacingProfile } = await import("../engine/pacing-profile/resolve.js");
+    expect(preflightConsistencyWindow(15)).toEqual([5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    expect(preflightConsistencyWindow(3)).toEqual([1, 2]);
+    expect(preflightConsistencyWindow(1)).toEqual([]);
+    // 每章 6000 字时，30000 字的中等高潮间隔只有 5 章
+    const longChapters = resolvePacingProfile({ bookId: "book-1", bookConfig: { chapterWordCount: 6000 } });
+    expect(preflightConsistencyWindow(15, longChapters)).toEqual([10, 11, 12, 13, 14]);
+    const sorted = sortPreflightConsistencyFindings([
+      { id: "old-warn", severity: "warning" as const, chapterNumber: 2 },
+      { id: "near-info", severity: "info" as const, chapterNumber: 14 },
+      { id: "near-warn", severity: "warning" as const, chapterNumber: 14 },
+      { id: "no-chapter", severity: "warning" as const },
+      { id: "mem-warn", severity: "warning" as const, memoryChapter: 10 },
+    ], 15);
+    expect(sorted.map((item) => item.id)).toEqual(["near-warn", "mem-warn", "old-warn", "no-chapter", "near-info"]);
+  });
+
+  it("只传最近窗口给检测器；超过 5 条时截断并说明剩余条数", async () => {
+    const calls: unknown[] = [];
+    vi.doMock("../engine/narrative-memory/consistency-detect.js", async (importOriginal) => ({
+      ...await importOriginal<typeof import("../engine/narrative-memory/consistency-detect.js")>(),
+      runConsistencyCheck: async (_storage: unknown, input: unknown) => {
+        calls.push(input);
+        const findings = Array.from({ length: 7 }, (_, i) => ({
+          kind: "realm-drift",
+          severity: i === 6 ? "warning" : "info",
+          title: `问题${i}`,
+          detail: `第${i + 5}章`,
+          entity: "x",
+          chapterNumber: i + 5,
+          explanation: { whatHappened: `发生${i}`, whyItMatters: "要紧", suggestedAction: "去看" },
+        }));
+        return { bookId: "book-1", findings, ignored: [], summary: "" };
+      },
+    }));
+    vi.resetModules();
+    insertNarrativeEvent(activeStorage!, appliedEvent({ id: "e-11", chapterNumber: 11 }));
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 12,
+      userDirectives: "继续写药园试探，推进小瓶秘密。",
+      storage: activeStorage,
+      cockpitState: cockpitState({ formalChapterCount: 11 }),
+    });
+    expect(calls).toEqual([expect.objectContaining({ asOfChapter: 11, sceneChapters: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11] })]);
+    const consistencyMessages = result.warnings.filter((w) => w.startsWith("[设定/现状不一致]") || w.startsWith("另有"));
+    expect(consistencyMessages).toHaveLength(6);
+    // warning（第 11 章）排第一，其次离第 12 章最近的 info（第 10 章）
+    expect(consistencyMessages[0]).toContain("问题6");
+    expect(consistencyMessages[1]).toContain("问题5");
+    expect(consistencyMessages[5]).toBe("另有 2 条较早告警未逐条列出，见叙事体检。");
+    const first = result.warningItems.find((item) => item.message.includes("问题6"));
+    expect(first?.explanation?.whatHappened).toBe("发生6");
+  });
+
+  it("检测器抛错时记日志，并在预检结果里给「叙事体检未完成」", async () => {
+    vi.doMock("../engine/narrative-memory/consistency-detect.js", async (importOriginal) => ({
+      ...await importOriginal<typeof import("../engine/narrative-memory/consistency-detect.js")>(),
+      runConsistencyCheck: async () => {
+        throw new Error("数据库被占用");
+      },
+    }));
+    vi.resetModules();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      insertNarrativeEvent(activeStorage!, appliedEvent({ id: "e-3", chapterNumber: 3 }));
+      const { handleWritePreflight } = await import("./write-preflight.js");
+      const result = await handleWritePreflight({
+        bookId: "book-1",
+        chapterNumber: 4,
+        userDirectives: "继续写药园试探，推进小瓶秘密。",
+        storage: activeStorage,
+        cockpitState: cockpitState({ formalChapterCount: 3 }),
+      });
+      expect(result.warnings).toContain("叙事体检未完成：数据库被占用");
+      const item = result.warningItems.find((entry) => entry.message === "叙事体检未完成：数据库被占用");
+      expect(item?.explanation?.whatHappened).toContain("不代表没有矛盾");
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("写前叙事体检失败"));
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

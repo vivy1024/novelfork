@@ -18,6 +18,8 @@ import { normalizeCategory } from "../engine/jingwei/unified-categories.js";
 import { loadSceneVoiceConstraints } from "../engine/writing-layers/character-voice-context.js";
 import { composeCustomConstraintsSection } from "../engine/writing-layers/style-preset-custom-constraints.js";
 import { resolveWritingLayers } from "../engine/writing-layers/layer-store.js";
+import { loadPacingProfile } from "../engine/pacing-profile/resolve.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
 import type { SceneSpec } from "./scene-spec-handler.js";
 
 /** 估算口径已 CJK 感知（budget 注释）：旧 16_000 英文口径 ≈ 新 24_000 真实容量。 */
@@ -41,6 +43,8 @@ export interface WriteChapterRecallInput {
   readonly persistRetrievalLog?: boolean;
   readonly logger?: Logger;
   readonly logPrefix?: string;
+  /** 调用方已解析的节奏档案；不传则现读。 */
+  readonly pacingProfile?: PacingProfile;
 }
 
 function sceneSpecText(sceneSpec: SceneSpec): string {
@@ -59,6 +63,9 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
     ? input.memoryConfig
     : await loadNarrativeMemoryConfig(bookId, bookRoot).catch(() => null);
   const runtimeSnapshot = await loadRuntimeStateSnapshot(bookRoot).catch(() => undefined);
+  // 本书节奏档案（休眠伏笔阈值等）；读失败时下游按规则默认。
+  const pacingProfile = input.pacingProfile
+    ?? await loadPacingProfile({ bookId, bookRoot, currentChapter: input.chapterNumber, storage }).catch(() => undefined);
   // 当前聚焦与本书规则只认经纬；本书规则由 hard 通道直接读经纬「写作规则」条目，这里不再另传一份。
   const writingLayers = await resolveWritingLayers({ bookRoot, storage, bookId }).catch(() => null);
   // 结算后又被改过的章：其摘要与机器事实注入时标注可能过期（现算，读失败不阻断写作）。
@@ -129,15 +136,12 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
     // 原文证据：按可信书根读章节正文；段数 / 字数 / 近章窗口按本书配置。
     bookRoot,
     ...(memoryConfig?.retrieval.proseEvidence ? { proseEvidence: memoryConfig.retrieval.proseEvidence } : {}),
-    // 休眠长线伏笔提醒：按本书配置透传（未配置时 buildNarrativeContext 用默认 30 章 / 3 条）。
+    // 休眠长线伏笔提醒：叙事记忆配置显式值优先，否则按本书节奏档案（读者记忆窗口 / 每次提醒条数）。
     // preflight 与 pipeline.write 都经这里，两边召回包同口径。
-    ...(memoryConfig?.retrieval.dormantHookChapters !== undefined || memoryConfig?.retrieval.dormantHookLimit !== undefined
-      ? {
-        dormantHooks: {
-          ...(memoryConfig?.retrieval.dormantHookChapters !== undefined ? { thresholdChapters: memoryConfig.retrieval.dormantHookChapters } : {}),
-          ...(memoryConfig?.retrieval.dormantHookLimit !== undefined ? { limit: memoryConfig.retrieval.dormantHookLimit } : {}),
-        },
-      }
-      : {}),
+    dormantHooks: {
+      ...(memoryConfig?.retrieval.dormantHookChapters !== undefined ? { thresholdChapters: memoryConfig.retrieval.dormantHookChapters } : {}),
+      ...(memoryConfig?.retrieval.dormantHookLimit !== undefined ? { limit: memoryConfig.retrieval.dormantHookLimit } : {}),
+      ...(pacingProfile ? { pacingProfile } : {}),
+    },
   });
 }

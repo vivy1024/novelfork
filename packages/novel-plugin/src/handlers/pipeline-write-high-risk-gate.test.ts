@@ -47,19 +47,18 @@ function recallDone(chapterNumber = 2): void {
 
 const silentLogger = { info() {}, warn() {}, error() {}, debug() {} };
 
-/** 拦截说明必须写明 NarraFork 通道里的处理流程，且不许出现「只提醒」「继续参数」这类旧口径。 */
+/** 残留高风险事件的说明：不停写，拿不准再问作者；不许回到「逐条审批」「待确认面板」「本书设置」的旧口径。 */
 function expectReleaseFlow(text: string | undefined): void {
   const value = text ?? "";
   expect(value).toContain("发生了什么");
   expect(value).toContain("为什么要看");
   expect(value).toContain("建议怎么做");
+  expect(value).toContain("不影响继续写章");
   expect(value).toContain("AskUserQuestion");
   expect(value).toContain("memory.events");
-  expect(value).toContain("approve");
-  expect(value).toContain("reject");
-  expect(value).toContain("「待确认」面板");
-  expect(value).toContain("不要换别的工具绕过");
-  expect(value).not.toContain("只提醒");
+  expect(value).toContain("「章后事实」");
+  expect(value).not.toContain("「待确认」面板");
+  expect(value).not.toContain("逐条");
   expect(value).not.toContain("本书设置");
 }
 
@@ -247,7 +246,7 @@ describe("pipeline.write 高风险待确认降级为软提醒（阶段 1 模块 
 
     if (!result.ok) throw new Error(`expected ok, got ${result.code}: ${result.error}`);
     expect(result.ok).toBe(true);
-    expect(result.publishHint?.warnings.join("\n") ?? "").toContain("高风险待确认");
+    expect(result.publishHint?.warnings.join("\n") ?? "").toContain("高风险事件还未生效");
   });
 
   it("旧书 book.json 残留 blockWriteOnHighRiskPending=false 时正常读取并顺流写章", async () => {

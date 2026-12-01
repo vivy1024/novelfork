@@ -16,9 +16,9 @@ function tool(name: string) {
   return NOVEL_SESSION_TOOL_DEFINITIONS.find((definition) => definition.name === name);
 }
 
-describe("novel tool registry：26 个核心工具的边界", () => {
-  it("只注册 26 个核心工具，旧入口全部下线", () => {
-    expect(NOVEL_SESSION_TOOL_DEFINITIONS).toHaveLength(26);
+describe("novel tool registry：27 个核心工具的边界", () => {
+  it("只注册 27 个核心工具，旧入口全部下线", () => {
+    expect(NOVEL_SESSION_TOOL_DEFINITIONS).toHaveLength(27);
     expect(NOVEL_SESSION_TOOL_DEFINITIONS.map((definition) => definition.name).sort()).toEqual([
       "book.import",
       "book.overview",
@@ -46,6 +46,7 @@ describe("novel tool registry：26 个核心工具的边界", () => {
       "style.manage",
       "workflow.manage",
       "workflow.step",
+      "writing.method",
     ]);
     // 合并后的旧入口不再单独注册：能力都在上面 25 个工具里，留着就是第二条路径。
     for (const retired of [

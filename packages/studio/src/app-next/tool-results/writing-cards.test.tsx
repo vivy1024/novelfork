@@ -377,7 +377,7 @@ describe("chapter.commit 结果卡", () => {
               "审计仍有必须先改或建议修订的问题，建议人工复核后再发布。",
             ],
           },
-          settlementDispatch: { toolName: "memory.settle_chapter", ok: false, dispatched: "tool-call" },
+          settlementDispatch: { toolName: "memory.settle", ok: false, dispatched: "tool-call" },
           settlementError: "第12章正文已保存。叙事记忆还没跟上这一章。",
         },
       },

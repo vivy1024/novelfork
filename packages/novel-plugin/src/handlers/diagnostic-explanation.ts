@@ -42,7 +42,7 @@ const PREFLIGHT_EXPLANATIONS: Record<string, ExplanationTemplate> = {
     kind: "persistent",
     whatHappened: "存在高风险的待确认叙事事件。",
     whyItMatters: "这些事件尚未成为可信事实；若直接续写，可能把未确认设定当既定事实用。",
-    suggestedAction: "在叙事记忆面板里逐条批准或拒绝后再写。",
+    suggestedAction: "不影响继续写；拿不准作者意图时由叙述者用 AskUserQuestion 一次问清，作者也可在面板随时核对或撤销。",
   },
   "book-not-found": {
     kind: "persistent",

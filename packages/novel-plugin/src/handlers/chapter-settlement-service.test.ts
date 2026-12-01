@@ -19,6 +19,7 @@ import { DEFAULT_NARRATIVE_MEMORY_CONFIG } from "../engine/narrative-memory/conf
 import { applyNarrativeEvents } from "../engine/narrative-memory/reducer.js";
 import { runConsistencyCheck } from "../engine/narrative-memory/consistency-detect.js";
 import { addConsistencyIgnore, removeConsistencyIgnore } from "../engine/narrative-memory/scene-check.js";
+import { listChapterStateDeltas, loadChapterStateProjection } from "@vivy1024/novelfork-core";
 
 const tempDirs: string[] = [];
 
@@ -1533,6 +1534,33 @@ describe("结算后场景校验", () => {
       storage.close();
     }
   });
+
+  it("结算后场景校验收到可信 bookRoot（地图隐藏地点越界检测需要它）", async () => {
+    const storage = await createSceneCheckStorage();
+    const bookRoot = join(tmpdir(), `novelfork-scene-bookroot-${crypto.randomUUID()}`);
+    await mkdir(join(bookRoot, "chapters"), { recursive: true });
+    tempDirs.push(bookRoot);
+    const calls: Array<{ bookRoot?: string }> = [];
+    try {
+      const result = await settleConfirmedChapter(
+        { bookId: "book-1", chapterNumber: 3, content: CH3 },
+        {
+          storage,
+          bookRoot,
+          config: noSummary,
+          llmExtractor: actorExtractor,
+          sceneCheck: async (_storage, input) => {
+            calls.push({ ...(input.bookRoot ? { bookRoot: input.bookRoot } : {}) });
+            return { found: 0, ignored: 0, summary: "场景校验：未发现死亡后行动、地点跳变或未披露设定越界。" };
+          },
+        },
+      );
+      expect(result.status).toBe("completed");
+      expect(calls).toEqual([{ bookRoot }]);
+    } finally {
+      storage.close();
+    }
+  });
 });
 
 describe("故事时间锚随结算落库", () => {
@@ -1582,6 +1610,95 @@ describe("故事时间锚随结算落库", () => {
       const discarded = await handleChapterDiscardRange({ bookId: "book-1", bookRoot, fromChapter: 12, toChapter: 12, confirm: true, storage });
       expect(discarded.ok).toBe(true);
       expect(storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_story_time_anchor").get()?.count).toBe(0);
+    } finally {
+      storage.close();
+    }
+  });
+});
+
+describe("章后状态 delta：改写只保留最新一稿（F：改写旧章不污染当前状态）", () => {
+  function stateExtractor(state: string, hookId?: string) {
+    return async () => [
+      {
+        eventType: "character_state_changed",
+        subject: "韩立",
+        predicate: "状态",
+        object: state,
+        evidenceText: `韩立${state}`,
+        confidence: 0.9,
+        source: "settle",
+      },
+      ...(hookId
+        ? [{
+          eventType: "hook_planted",
+          subject: hookId,
+          predicate: "mystery",
+          object: `${hookId}的来历`,
+          evidenceText: `埋下${hookId}`,
+          confidence: 0.9,
+          source: "settle",
+        }]
+        : []),
+    ];
+  }
+
+  /** 正文必须包含证据原文，否则草案会被当成编造丢弃。 */
+  function chapterText(label: string, state: string, hookId?: string): string {
+    return [`${label}。`, `韩立${state}`, ...(hookId ? [`埋下${hookId}`] : [])].join("\n");
+  }
+
+  async function settleChapter(storage: StorageDatabase, chapterNumber: number, label: string, state: string, hookId?: string) {
+    return settleConfirmedChapter(
+      { bookId: "book-1", chapterNumber, title: `第${chapterNumber}章`, content: chapterText(label, state, hookId), confirmedAt: "2026-07-02T00:00:00.000Z" },
+      { storage, llmExtractor: stateExtractor(state, hookId) },
+    );
+  }
+
+  it("写到第 200 章后改写第 5 章：第 5 章只留新稿 delta，第 200 章人物状态不被覆盖", async () => {
+    const storage = await createStorage();
+    try {
+      expect((await settleChapter(storage, 5, "第五章旧稿正文", "外门杂役", "旧稿伏笔")).status).toBe("completed");
+      expect((await settleChapter(storage, 200, "第两百章正文", "结丹宗主")).status).toBe("completed");
+      const rewritten = await settleChapter(storage, 5, "第五章新稿正文", "外门弟子");
+      expect(rewritten.status).toBe("completed");
+
+      const deltas = listChapterStateDeltas(storage, "book-1");
+      expect(deltas.map((record) => record.chapterNumber)).toEqual([5, 200]);
+      const projection = loadChapterStateProjection(storage, "book-1");
+      expect(projection.characters.find((item) => item.characterId === "韩立")).toMatchObject({ currentState: "结丹宗主", lastChapter: 200 });
+      expect(projection.hooks.map((hook) => hook.hookId)).not.toContain("旧稿伏笔");
+      expect(loadChapterStateProjection(storage, "book-1", { throughChapter: 199 }).characters[0]?.currentState).toBe("外门弟子");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("同一章在抽取期间被另一次结算抢先提交：后到的一次按版本冲突回滚，不覆盖先到的结果", async () => {
+    const storage = await createStorage();
+    try {
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+      const slow = settleConfirmedChapter(
+        { bookId: "book-1", chapterNumber: 7, title: "第7章", content: chapterText("第七章慢稿", "慢稿状态"), confirmedAt: "2026-07-02T00:00:00.000Z" },
+        {
+          storage,
+          llmExtractor: async (...args: Parameters<ReturnType<typeof stateExtractor>>) => {
+            await slowGate;
+            return stateExtractor("慢稿状态")(...args);
+          },
+        },
+      );
+      const fast = await settleChapter(storage, 7, "第七章快稿", "快稿状态");
+      expect(fast.status).toBe("completed");
+      releaseSlow();
+      const late = await slow;
+      expect(late.status).toBe("failed");
+      expect(late.explanation?.whatHappened).toContain("另一次结算");
+
+      const deltas = listChapterStateDeltas(storage, "book-1", { chapterNumber: 7 });
+      expect(deltas).toHaveLength(1);
+      expect(loadChapterStateProjection(storage, "book-1").characters[0]?.currentState).toBe("快稿状态");
+      expect(readChapterSettlementRecord(storage, { bookId: "book-1", chapterNumber: 7 })?.settlementCount).toBe(1);
     } finally {
       storage.close();
     }

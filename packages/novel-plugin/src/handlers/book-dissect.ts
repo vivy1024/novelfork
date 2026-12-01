@@ -786,7 +786,7 @@ export async function handleBatchedBookDissect(input: BookDissectInput): Promise
     `角色 ${characters.length} / 地点 ${locations.length} / 钩子 ${hooks.length}（跨批去重） / 章摘要 ${chapterSummariesTotal} 条`,
     settledCount > 0 ? `动态记忆已结算 ${settledCount}/${batchRanges.length} 批（约 ${settledChapters} 章）` : "动态记忆未结算",
     input.apply ? `实体已写入经纬草稿 ${stagedTotal} 条（待确认）；拒绝 ${rejectedTotal} 条脏候选` : "仅草案未落盘",
-    failedBatches.length > 0 ? `失败批：${failedBatches.join("、")}（正文已导入，可对失败范围重跑 book.dissect）` : "",
+    failedBatches.length > 0 ? `失败批：${failedBatches.join("、")}（正文已导入，可对失败范围重跑 book.import（action=dissect））` : "",
     `每批草稿见 story/dissect_draft_batch_*.json`,
   ].filter(Boolean).join("；");
 

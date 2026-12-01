@@ -1,9 +1,8 @@
 /**
- * 高风险待确认事件的停写闸门（T-13 / T-29）——**所有会覆盖既有章节正文的工具**共用。
+ * 高风险待确认事件的写前检查——**所有会覆盖既有章节正文的工具**共用。
  *
- * 背景：本书存在未被作者处理的高风险章后结算事件时，写章必须停下；放行只能走
- * NarraFork 的权限通道（AskUserQuestion → `memory.events` 的 approve/reject，或
- * 「待确认」面板），模型不得自行跳过，也没有任何本书开关或模型可传的继续参数。
+ * 产品决策（2026-12）：不再用待审状态拦 AI 写入。残留的高风险 pending 事件（置信度低 / 作者手建 /
+ * 旧配置）只作软提醒，不阻断写章；唯一保留的硬阻断是存储读不出来的 fail-closed（见下）。
  *
  * 为什么单独成模块：这条闸门同时服务于 `pipeline.write`（新建整章）与 `chapter.write`
  * （覆盖既有章节）。它们原先是各写一份，结果 `chapter.write` 那条漏了闸门——
@@ -108,7 +107,7 @@ export function checkHighRiskPendingBeforeWrite(
   // 中性措辞：调用方要么把它包装成软提醒（events-pending），要么作为阻断错误（check-failed
   // 不会走到这里）。绝不把「第 X 章没有落盘」这类表述拼进 events-pending 的 summary——
   // 软提醒出现在写入已成功之后，再附上一句「没有落盘」会让模型自相矛盾。
-  const summary = `本书有 ${totalCount} 条高风险待确认事件未处理，需作者逐条批准或驳回；本章正文已正常生成落盘，事件处理可在之后通过 memory.events 完成。`;
+  const summary = `本书有 ${totalCount} 条高风险事件还未生效（不影响写章）；拿不准作者意图时用 AskUserQuestion 一次问清即可。`;
   options.logger?.warn("[high-risk-gate] high-risk pending events present", { bookId, count: totalCount });
   return {
     code: "high-risk-pending",

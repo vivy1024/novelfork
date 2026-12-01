@@ -189,4 +189,31 @@ describe("memory.settle_range", () => {
       storage.close();
     }
   });
+
+  it("purgeTransient：dryRun 只报数量，实际执行清掉旧瞬时噪声，正文未变的章仍幂等跳过", async () => {
+    const { bookRoot, storage } = await createBookWithChapters([{ number: 1, content: "【地点】韩立抵达药园" }]);
+    try {
+      await handleMemorySettleRange({ bookId: "book-1", bookRoot, fromChapter: 1, toChapter: 1, storage, llmExtractor: markerExtractor("【地点】韩立抵达药园") });
+      const { insertNarrativeEvent } = await import("../engine/narrative-memory/storage.js");
+      insertNarrativeEvent(storage, {
+        id: "old-noise", bookId: "book-1", chapterNumber: 1, eventType: "character_state_changed",
+        subject: "王建军", predicate: "情绪", object: "震骇僵住", evidenceText: "韩立", confidence: 0.9,
+        source: "settle", status: "applied", riskLevel: "low", createdAt: "2026-11-24T00:00:00.000Z",
+      });
+      const count = () => storage.sqlite.prepare<{ n: number }>("SELECT COUNT(*) AS n FROM narrative_event WHERE book_id = 'book-1'").get()!.n;
+      expect(count()).toBe(2);
+
+      const dry = await handleMemorySettleRange({ bookId: "book-1", bookRoot, fromChapter: 1, toChapter: 1, dryRun: true, purgeTransient: true, storage });
+      expect(dry.purgedTransient).toEqual({ dryRun: true, events: 1, facts: 0 });
+      expect(dry.summary).toContain("将清理旧瞬时噪声 1 条事件");
+      expect(count()).toBe(2);
+
+      const real = await handleMemorySettleRange({ bookId: "book-1", bookRoot, fromChapter: 1, toChapter: 1, purgeTransient: true, storage, llmExtractor: markerExtractor("【地点】韩立抵达药园") });
+      expect(real.purgedTransient).toEqual({ dryRun: false, events: 1, facts: 0 });
+      expect(real.chaptersSkipped).toBe(1);
+      expect(count()).toBe(1);
+    } finally {
+      storage.close();
+    }
+  });
 });

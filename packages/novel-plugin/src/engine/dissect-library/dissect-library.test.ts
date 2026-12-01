@@ -357,7 +357,8 @@ describe("结构化拆书库", () => {
     expect(timeline).toContain("共 300 处关键节点");
     expect(timeline).toContain("【第1章】");
     expect(timeline).toMatch(/【第35\d章】|【第360章】/);
-  });
+    // 360 章整本构建单跑约 3 秒，全量并发时会超过默认 5 秒，单独放宽。
+  }, 30_000);
 
   it("支持知识书模式（段落指纹、增量复用模型分析与《本书精华》聚合）", async () => {
     const bookText = [

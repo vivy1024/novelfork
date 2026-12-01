@@ -39,6 +39,11 @@ function rng(seed: number): () => number {
 }
 
 const EVENT_TYPES = ["character_state_changed", "relationship_changed", "location_changed", "hook_planted", "hook_progressed", "hook_triggered", "hook_resolved", "world_fact_introduced"];
+/**
+ * 本批草案只用会进入事件流的类型：未登记的新埋伏笔与伏笔回收由作者决定，结算只把它们作为建议返回、
+ * 不进事件流，也就不参与因果历史读取（历史里仍有这些类型的既有事件）。
+ */
+const DRAFT_EVENT_TYPES = EVENT_TYPES.filter((type) => type !== "hook_planted" && type !== "hook_resolved");
 const SUBJECTS = ["薛行之", "方工", "林舟", " 沈青 ", "沈\t青", "小瓶", "铜戒指", "旧城封锁", "药园"];
 
 function seedHistory(chapters: number, seed: number) {
@@ -87,7 +92,7 @@ describe("结算因果历史：只读需要的行，结果与整本读取一致"
     for (let round = 0; round < 25; round += 1) {
       const chapterNumber = 61 + round;
       const drafts = Array.from({ length: 3 }, (_, index) => ({
-        eventType: EVENT_TYPES[(round + index) % EVENT_TYPES.length]!,
+        eventType: DRAFT_EVENT_TYPES[(round + index) % DRAFT_EVENT_TYPES.length]!,
         subject: SUBJECTS[(round * 3 + index) % SUBJECTS.length]!.trim() || "薛行之",
         predicate: "推进",
         object: `本章第${index}件事`,

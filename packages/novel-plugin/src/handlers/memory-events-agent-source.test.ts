@@ -1,11 +1,12 @@
 /**
  * T-29 叙述者 agent 抽取：agent 来源草案的风险分流。
  *
- * 用户决定（10-12）是 agent 抽取 + 自动审批、尽量自动化、高风险必须确认。
- * 分流规则复用既有的 classifyNarrativeEventRisk：
- * - 低风险 agent 草案自动生效：与章后结算同一条路——归约器写 fact 并把事件落 applied，
- *   而不是只把 status 写成 applied 却留下没有 fact 的悬空事件。
- * - 高风险 agent 草案进待确认：只入库为 pending，不写 fact，等作者批准。
+ * 产品决策（2026-12）：AI 写的东西直接生效，不再用待审状态拦住；拿不准时由 AI 在对话里
+ * 用 AskUserQuestion 问作者。分流规则复用 classifyNarrativeEventRisk：
+ * - agent 草案（含 canon/世界规则/关系变化等高风险）直接生效：与章后结算同一条路——归约器写 fact
+ *   并把事件落 applied，而不是只把 status 写成 applied 却留下没有 fact 的悬空事件；
+ *   riskLevel 仍如实标 high，供面板回看与撤销。
+ * - 只有置信度过低（< 0.6）的草案留在待确认。
  * - manual 来源的既有语义不变：作者手动创建的一律 pending，不因本次改动被自动应用。
  */
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -62,7 +63,7 @@ describe("T-29 agent 来源草案的风险分流", () => {
     expect(facts.some((fact) => fact.sourceId === event.id)).toBe(true);
   });
 
-  it("高风险 agent 草案进待确认：只入库 pending，不写 fact", async () => {
+  it("高风险 agent 草案直接生效：事件落 applied、风险如实标 high，并写入 fact", async () => {
     const result = await handleMemoryEvents({
       bookId: "book-1",
       action: "create",
@@ -79,9 +80,52 @@ describe("T-29 agent 来源草案的风险分流", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     const event = result.data.event as { id: string; status: string; riskLevel: string };
-    expect(event.status).toBe("pending");
+    expect(event.status).toBe("applied");
     expect(event.riskLevel).toBe("high");
+    const facts = queryNarrativeFacts(storage, { bookId: "book-1", limit: 0 });
+    expect(facts.some((fact) => fact.sourceId === event.id)).toBe(true);
+  });
+
+  it("置信度过低的 agent 草案仍留待确认：只入库 pending，不写 fact", async () => {
+    const result = await handleMemoryEvents({
+      bookId: "book-1",
+      action: "create",
+      source: "agent",
+      chapterNumber: 1,
+      eventType: "world_fact_introduced",
+      subject: "山门",
+      predicate: "规则",
+      object: "外人入山者死",
+      evidenceText: "似乎听人说过外人入山者死。",
+      confidence: 0.4,
+    }, storage);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const event = result.data.event as { status: string };
+    expect(event.status).toBe("pending");
     expect(queryNarrativeFacts(storage, { bookId: "book-1", limit: 0 })).toHaveLength(0);
+  });
+
+  it("agent 草案里未登记的新埋伏笔与伏笔回收交作者决定：不入库，作为伏笔建议返回并提示 AskUserQuestion", async () => {
+    const result = await handleMemoryEvents({
+      bookId: "book-1",
+      action: "create",
+      source: "agent",
+      events: [
+        { chapterNumber: 3, eventType: "hook_planted", subject: "古井异响", predicate: "埋设", object: "井底有光", evidenceText: "井底传来异响。", confidence: 0.9 },
+        { chapterNumber: 3, eventType: "location_changed", subject: "林舟", predicate: "抵达", object: "古井", evidenceText: "林舟抵达古井。", confidence: 0.9 },
+      ],
+    }, storage);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.summary).toContain("AskUserQuestion");
+    expect(result.data.suggestedForeshadows).toEqual([expect.objectContaining({ kind: "plant", name: "古井异响", chapterNumber: 3 })]);
+    const hooks = storage.sqlite.prepare("SELECT COUNT(*) AS n FROM narrative_event WHERE event_type = 'hook_planted'").get() as { n: number };
+    expect(hooks.n).toBe(0);
+    const moved = storage.sqlite.prepare("SELECT status FROM narrative_event WHERE event_type = 'location_changed'").get() as { status: string };
+    expect(moved.status).toBe("applied");
   });
 
   it("manual 来源语义不变：作者手建的仍是 pending，不会被自动应用", async () => {
@@ -106,7 +150,8 @@ describe("T-29 agent 来源草案的风险分流", () => {
   });
 
   it("同一事件重复提交（改写后重新抽取）不抛数据库异常：复用已有记录，作者的裁决不被翻回", async () => {
-    const draft = {
+    // 直接生效的事件：重复提交复用原记录，保持 applied，不重复归约出第二条 fact。
+    const appliedDraft = {
       bookId: "book-1",
       action: "create" as const,
       source: "agent" as const,
@@ -118,17 +163,35 @@ describe("T-29 agent 来源草案的风险分流", () => {
       evidenceText: "守门人说外人入山者死。",
       confidence: 0.9,
     };
-    const first = await handleMemoryEvents(draft, storage);
+    const first = await handleMemoryEvents(appliedDraft, storage);
     expect(first.ok).toBe(true);
     if (!first.ok) return;
-    const eventId = (first.data.event as { id: string }).id;
+    const appliedId = (first.data.event as { id: string; status: string }).id;
+    expect((first.data.event as { status: string }).status).toBe("applied");
+    const factsAfterFirst = queryNarrativeFacts(storage, { bookId: "book-1", limit: 0 }).length;
+    const appliedAgain = await handleMemoryEvents(appliedDraft, storage);
+    expect(appliedAgain.ok).toBe(true);
+    if (!appliedAgain.ok) return;
+    expect((appliedAgain.data.event as { status: string }).status).toBe("applied");
+    expect(queryNarrativeFacts(storage, { bookId: "book-1", limit: 0 })).toHaveLength(factsAfterFirst);
+    const appliedRows = storage.sqlite.prepare("SELECT COUNT(*) AS n FROM narrative_event WHERE id = ?").get(appliedId) as { n: number };
+    expect(appliedRows.n).toBe(1);
 
-    // 作者驳回了这条高风险草案。
+    // 留在待确认的低置信草案被作者驳回后，重新提交不能把驳回翻回 pending。
+    const lowConfidenceDraft = {
+      ...appliedDraft,
+      object: "外人入山需持令牌",
+      evidenceText: "好像有人提过入山要令牌。",
+      confidence: 0.4,
+    };
+    const pending = await handleMemoryEvents(lowConfidenceDraft, storage);
+    expect(pending.ok).toBe(true);
+    if (!pending.ok) return;
+    const eventId = (pending.data.event as { id: string }).id;
     const rejected = await handleMemoryEvents({ bookId: "book-1", action: "reject", eventId }, storage);
     expect(rejected.ok).toBe(true);
 
-    // 叙述者改写本章后重新抽取，又提交了同一事件：不能抛 UNIQUE 异常，也不能把驳回翻回 pending。
-    const again = await handleMemoryEvents(draft, storage);
+    const again = await handleMemoryEvents(lowConfidenceDraft, storage);
     expect(again.ok).toBe(true);
     if (!again.ok) return;
     expect((again.data.event as { id: string; status: string }).status).toBe("rejected");

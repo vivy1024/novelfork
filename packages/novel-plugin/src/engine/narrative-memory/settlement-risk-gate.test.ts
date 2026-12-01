@@ -29,10 +29,15 @@ describe("settlement risk gate", () => {
     expect(decideSettlementRisk(draft({ eventType: "character_state_changed", subject: "韩立", predicate: "决定", object: "离开山门", confidence: 0.5 }))).toMatchObject({ decision: "pending", riskLevel: "medium" });
   });
 
-  it("keeps high-risk irreversible or canon-level events pending for author history review", () => {
-    expect(decideSettlementRisk(draft({ eventType: "character_state_changed", subject: "厉飞雨", predicate: "死亡", object: "战斗中身亡" }))).toMatchObject({ decision: "pending", riskLevel: "high" });
-    expect(decideSettlementRisk(draft({ eventType: "world_fact_introduced", subject: "世界规则", predicate: "改变", object: "灵根可被后天逆转" }))).toMatchObject({ decision: "pending", riskLevel: "high" });
-    expect(decideSettlementRisk(draft({ eventType: "hook_resolved", subject: "小瓶", predicate: "核心伏笔回收", object: "证明能催熟药草" }))).toMatchObject({ decision: "pending", riskLevel: "high" });
+  // 产品决策：AI 写入直接生效，高风险只如实标 riskLevel=high 供回看/撤销，不再默认扣成待审。
+  it("applies high-risk irreversible or canon-level events directly while tagging them high risk", () => {
+    expect(decideSettlementRisk(draft({ eventType: "character_state_changed", subject: "厉飞雨", predicate: "死亡", object: "战斗中身亡" }))).toMatchObject({ decision: "auto_apply", riskLevel: "high" });
+    expect(decideSettlementRisk(draft({ eventType: "world_fact_introduced", subject: "世界规则", predicate: "改变", object: "灵根可被后天逆转" }))).toMatchObject({ decision: "auto_apply", riskLevel: "high" });
+    expect(decideSettlementRisk(draft({ eventType: "hook_resolved", subject: "小瓶", predicate: "核心伏笔回收", object: "证明能催熟药草" }))).toMatchObject({ decision: "auto_apply", riskLevel: "high" });
+  });
+
+  it("still holds high-risk events pending only when the book explicitly opts in", () => {
+    expect(decideSettlementRisk(draft({ eventType: "world_fact_introduced", subject: "世界规则", predicate: "改变", object: "灵根可被后天逆转" }), { highRiskAlwaysPending: true })).toMatchObject({ decision: "pending", riskLevel: "high" });
   });
 
   it("rejects incomplete drafts without evidence before persistence", () => {

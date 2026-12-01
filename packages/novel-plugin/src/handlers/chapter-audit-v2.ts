@@ -6,7 +6,7 @@
  * - H7: POV violation（角色知道视角外信息）
  *
  * 软约束检查：
- * - S1-S5: 字数范围 / AI 味评分 / 伏笔超期 / 角色弧线 / 节奏模式
+ * - S2-S5: AI 味评分 / 伏笔超期 / 角色弧线 / 节奏模式（S1 字数范围已随「移除章节字数硬限制」删除）
  * - S10-S12: 连续性相关软告警
  * - S13-S17: 文本计量（段长失衡 / 对白流单薄 / 感叹号滥用 / 形容词连击 / 主角名开头重复）
  */
@@ -18,7 +18,6 @@ import { classifyCanonScope, isEntityCanonRelevant } from "../engine/narrative-m
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "../engine/jingwei/repositories/section-repo.js";
 import { detectIntraChapterDupParagraphs } from "../engine/agents/post-write-validator.js";
-import { detectPressureLedgerIssues, type PressureLedgerItem } from "../engine/agents/pressure-ledger-gate.js";
 import {
   checkRegisterGuardrail,
   type CheckRegisterGuardrailInput,
@@ -52,9 +51,6 @@ export interface AuditV2Input {
     }>;
     readonly constraints?: readonly string[];
     readonly wordTarget?: number;
-  };
-  readonly pressureLedger?: {
-    readonly items?: ReadonlyArray<PressureLedgerItem>;
   };
   readonly canonEntries?: ReadonlyArray<{
     readonly title: string;
@@ -202,20 +198,6 @@ function checkSoftConstraints(content: string, input: AuditV2Input): AuditV2Viol
     });
   }
 
-  // S7: 压力账本闸。虚假结清/状态倒退硬拦，遗忘只警告。
-  for (const issue of detectPressureLedgerIssues({
-    chapterNumber: input.chapterNumber,
-    content,
-    items: input.pressureLedger?.items,
-  })) {
-    violations.push({
-      ruleId: "S7",
-      severity: issue.severity === "error" ? "hard" : "soft",
-      description: issue.description,
-      suggestion: issue.suggestion,
-    });
-  }
-
   const wordCount = countWords(content);
 
   // S2: AI 味检测（简单启发式）
@@ -331,6 +313,32 @@ function checkSoftConstraints(content: string, input: AuditV2Input): AuditV2Viol
   return violations;
 }
 
+/**
+ * 连续性检测结果 → 审计违反项（H8 硬约束 / S20 空间软提示 / S21 故事时间 / S22 数值与越界）。
+ * 写章管线结算后补跑空间 / 数值 / 时间检测时复用同一映射，规则口径只此一份。
+ */
+export function mapContinuityFindingsToViolations(findings: readonly AuditContinuityFindingInput[]): {
+  readonly hard: AuditV2Violation[];
+  readonly soft: AuditV2Violation[];
+} {
+  const hard: AuditV2Violation[] = [];
+  const soft: AuditV2Violation[] = [];
+  for (const item of findings) {
+    const base = {
+      ...(item.location ? { location: item.location } : {}),
+      description: item.explanation.whatHappened,
+      suggestion: item.explanation.suggestedAction,
+    };
+    const isHardSpatial = (item.kind === "spatial-unreachable" || item.kind === "spatial-impossible-speed")
+      && item.evidenceComplete === true;
+    if (isHardSpatial) hard.push({ ruleId: "H8", severity: "hard", ...base });
+    else if (item.kind.startsWith("spatial-")) soft.push({ ruleId: "S20", severity: "soft", ...base });
+    else if (item.kind.startsWith("story-time") || item.kind.includes("time")) soft.push({ ruleId: "S21", severity: "soft", ...base });
+    else soft.push({ ruleId: "S22", severity: "soft", ...base });
+  }
+  return { hard, soft };
+}
+
 export function handleChapterAuditV2(input: AuditV2Input): AuditV2Result {
   const { content, canonEntries, sceneSpec, povCharacter, checks } = input;
   const wordCount = countWords(content);
@@ -372,11 +380,6 @@ export function handleChapterAuditV2(input: AuditV2Input): AuditV2Result {
     }))
     : [];
 
-  const ledgerEnabled = !enabledChecks || enabledChecks.has("ledger") || enabledChecks.has("continuity");
-  const ledgerViolations = ledgerEnabled
-    ? checkSoftConstraints(content, input).filter((v) => v.ruleId === "S7")
-    : [];
-
   const registerViolations: AuditV2Violation[] = runRegister
     ? checkRegisterGuardrail({
       content,
@@ -395,55 +398,16 @@ export function handleChapterAuditV2(input: AuditV2Input): AuditV2Result {
     }))
     : [];
 
-  const continuityHardViolations: AuditV2Violation[] = [];
-  const continuitySoftViolations: AuditV2Violation[] = [];
   const runContinuity = !enabledChecks || enabledChecks.has("continuity") || enabledChecks.has("spatial");
-  if (runContinuity && input.continuityFindings && input.continuityFindings.length > 0) {
-    for (const item of input.continuityFindings) {
-      const isHardSpatial = (item.kind === "spatial-unreachable" || item.kind === "spatial-impossible-speed")
-        && item.evidenceComplete === true;
-      if (isHardSpatial) {
-        continuityHardViolations.push({
-          ruleId: "H8",
-          severity: "hard",
-          ...(item.location ? { location: item.location } : {}),
-          description: item.explanation.whatHappened,
-          suggestion: item.explanation.suggestedAction,
-        });
-      } else if (item.kind.startsWith("spatial-")) {
-        continuitySoftViolations.push({
-          ruleId: "S20",
-          severity: "soft",
-          ...(item.location ? { location: item.location } : {}),
-          description: item.explanation.whatHappened,
-          suggestion: item.explanation.suggestedAction,
-        });
-      } else if (item.kind.startsWith("story-time") || item.kind.includes("time")) {
-        continuitySoftViolations.push({
-          ruleId: "S21",
-          severity: "soft",
-          ...(item.location ? { location: item.location } : {}),
-          description: item.explanation.whatHappened,
-          suggestion: item.explanation.suggestedAction,
-        });
-      } else {
-        continuitySoftViolations.push({
-          ruleId: "S22",
-          severity: "soft",
-          ...(item.location ? { location: item.location } : {}),
-          description: item.explanation.whatHappened,
-          suggestion: item.explanation.suggestedAction,
-        });
-      }
-    }
-  }
+  const { hard: continuityHardViolations, soft: continuitySoftViolations } = runContinuity
+    ? mapContinuityFindingsToViolations(input.continuityFindings ?? [])
+    : { hard: [] as AuditV2Violation[], soft: [] as AuditV2Violation[] };
 
   // H2 一律 soft（见 checkCanonViolations 的误报说明），放进 softViolations。
   const canonViolations = runCanon ? checkCanonViolations(content, canonEntries) : [];
   const hardViolations = [
     ...canonViolations.filter((v) => v.severity === "hard"),
     ...(runPov ? checkPovViolations(content, sceneSpec, povCharacter) : []),
-    ...ledgerViolations.filter((v) => v.severity === "hard"),
     ...registerViolations.filter((v) => v.severity === "hard"),
     ...continuityHardViolations,
   ];
@@ -456,9 +420,7 @@ export function handleChapterAuditV2(input: AuditV2Input): AuditV2Result {
     ...proseCraftViolations,
     ...povSelfSightViolations,
     ...checkSoftConstraints(content, input).filter((v) => {
-    if (v.ruleId === "S7") return ledgerEnabled && v.severity === "soft";
     if (!enabledChecks) return true;
-    if (v.ruleId === "S1") return enabledChecks.has("rhythm") || enabledChecks.has("continuity");
     if (v.ruleId === "S2") return enabledChecks.has("ai_taste");
     if (v.ruleId === "S5") return enabledChecks.has("character") || enabledChecks.has("continuity");
     if (v.ruleId === "S6") return enabledChecks.has("repetition") || enabledChecks.has("continuity");

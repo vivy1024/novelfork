@@ -501,7 +501,7 @@ export async function handleWorldMapWrite(
               title: targetLoc.name,
               contentMd: targetLoc.summary ?? `由世界地图自动登记的地点「${targetLoc.name}」。`,
               layer: "dynamic",
-              status: "needs-review",
+              status: "confirmed",
               reason,
               ...(targetLoc.tags?.length ? { tags: [...targetLoc.tags] } : {}),
             },

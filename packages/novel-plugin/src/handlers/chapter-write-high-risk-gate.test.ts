@@ -104,14 +104,15 @@ function seedManyHighRiskPending(count: number): void {
   }
 }
 
-/** 拦截说明必须交代 NarraFork 的放行通道，且不许回到「本书设置 / 继续参数」的旧口径。 */
+/** 残留高风险事件的说明：不停写，拿不准再问作者；不许回到「待确认面板」「本书设置」的旧口径。 */
 function expectReleaseFlow(text: string | undefined): void {
   const value = text ?? "";
   expect(value).toContain("发生了什么");
   expect(value).toContain("为什么要看");
   expect(value).toContain("建议怎么做");
   expect(value).toContain("memory.events");
-  expect(value).toContain("「待确认」面板");
+  expect(value).toContain("「章后事实」");
+  expect(value).not.toContain("「待确认」面板");
   expect(value).not.toContain("本书设置");
 }
 

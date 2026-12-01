@@ -4,7 +4,7 @@
  * 目的：让 agent 写的剧情进结构化字段，而不是只沉淀在叙事记忆的自然语言里。
  *
  * - lore.relate：把角色/势力之间的关系变化写入经纬 relationships 分类
- *   （layer=dynamic、status=needs-review，作者确认后生效）。
+ *   （layer=dynamic、status=confirmed，写入即生效）。
  *   条目 title 是稳定关联键「A × B」，同一对关系的多次变化会 upsert 同一条，
  *   不会每次剧情点都新建一条。
  *
@@ -16,7 +16,7 @@
  * - 只允许推进 defaultLayer=dynamic 的分类（outline / relationships / conflicts /
  *   foreshadowing / timeline / chapter-summaries）。canon 分类（角色人设、世界规则等）
  *   的字段变化必须走 lore.write 并注明理由，经作者确认——机器不能代写 canon。
- * - 机器写入一律 status=needs-review（lore.relate）；lore.progress 保留条目原状态，
+ * - lore.relate 写入即生效（待审已下线），作者手改过的版本不被覆盖、转为冲突待裁决；lore.progress 保留条目原状态，
  *   但每次演变都在 jingwei_progressions 留痕，作者可在经纬条目页查看。
  */
 
@@ -59,7 +59,7 @@ function relationEntryTitle(sourceName: string, targetName: string): string {
  * lore.relate —— 写入/更新一条角色（势力）关系。
  *
  * 与 lore.write 的区别：这里写的是动态关系状态（每章可变），条目固定在
- * relationships 分类 + dynamic 层，机器写入 needs-review 待作者确认；
+ * relationships 分类 + dynamic 层，写入即生效（作者可在经纬历史回滚）；
  * 不碰 canon 设定。
  */
 export function handleLoreRelate(input: LoreRelateInput): LoreRelateResult {

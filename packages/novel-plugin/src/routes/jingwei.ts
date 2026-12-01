@@ -1009,8 +1009,9 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
       bookId,
       query: q,
       limit: 50,
-      // 作者视角：包含 draft / needs-review（Agent 侧默认排除）
+      // 作者视角：包含 draft / needs-review（Agent 侧默认排除），也不按章节披露遮挡未揭示设定
       includeUnconfirmed: true,
+      authorView: true,
     });
     const results = result.items.map((item) => ({
       id: item.id,

@@ -8,7 +8,7 @@
  * - 从 5 次 LLM 调用降到 2 次（Writer + AuditRevise）
  */
 
-import type { Logger, ContextPackage, RuleStack } from "@vivy1024/novelfork-core";
+import type { Logger, ContextPackage } from "@vivy1024/novelfork-core";
 import { StateManager, buildLengthSpec, countChapterLength, loadRuntimeStateSnapshot, findKnowledgeViolations, findTimelineConflicts } from "@vivy1024/novelfork-core";
 import type { BookConfig } from "@vivy1024/novelfork-core";
 import type { RuntimeLoadedSkill } from "@vivy1024/novelfork-core/plugins";
@@ -23,7 +23,18 @@ import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { SceneSpec } from "./scene-spec-handler.js";
 import { renderBeatBudget, checkBeatBudget } from "./beat-budget.js";
-import { handleChapterAuditV2, loadChapterCanonEntries, type AuditCanonEntry } from "./chapter-audit-v2.js";
+import {
+  handleChapterAuditV2,
+  loadChapterCanonEntries,
+  mapContinuityFindingsToViolations,
+  type AuditCanonEntry,
+  type AuditContinuityFindingInput,
+} from "./chapter-audit-v2.js";
+import {
+  runConsistencyCheck,
+  SETTLEMENT_DEPENDENT_DETECTORS,
+  type ConsistencyDetectorGroup,
+} from "../engine/narrative-memory/consistency-detect.js";
 import { handleWritingSkillsCheckCompliance } from "./writing-skill-handlers.js";
 import type { WritingSkillAcknowledgement } from "./writing-skill-acknowledgement.js";
 import { PIPELINE_RECALL_TAGS, wrapRecallData } from "../engine/narrative-memory/diagnostics.js";
@@ -37,6 +48,7 @@ import type { NarrativeContextPackage, NarrativeEvent, NarrativeRetrievalDiagnos
 import { persistChapterAuditLog } from "../engine/tools/health/audit-log-persist.js";
 import { replaceChapterScenes, sceneFromSpec } from "../engine/narrative-memory/scene-store.js";
 import { describeDueForeshadow, loadDueForeshadows } from "../engine/narrative-memory/foreshadow-due.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
 import { loadForeshadowStates } from "../engine/narrative-taxonomy/foreshadow-states.js";
 import { readCurrentFocusDocFromStorage } from "../engine/jingwei/current-focus.js";
 import { ensureLayerAuthorityMigrated } from "../engine/writing-layers/layer-authority.js";
@@ -83,7 +95,7 @@ export interface PipelineWriteInput {
   readonly previousChapterTail?: string;
   readonly autoRevise?: boolean;
   // T-13（D1）：已删除 continueWithHighRiskPending——模型自己传继续参数等于自我放行。
-  // 2026-10-15 起也没有本书开关：存在高风险待确认事件一律停写，放行只走 NarraFork 的通道（见 write-preflight.ts 的 HIGH_RISK_PENDING_RELEASE_STEPS）。
+  // 2026-12 起残留高风险待确认事件只作软提醒、不停写；只有存储读不出来时 fail-closed（见 high-risk-pending-gate.ts）。
   /** 对抗式审查：3 视角独立审查 + 交叉合成（默认 false，回退单 agent） */
   readonly adversarialAudit?: boolean;
   /** 多轮自愈：审查→修订最多 N 轮（默认 1） */
@@ -220,6 +232,39 @@ export interface PipelineWriteError {
   readonly error: string;
   readonly summary?: string;
   readonly explanation?: string;
+}
+
+/**
+ * 本章连续性检测（只查本章；已剔除作者「忽略此条」的项）→ 审计输入。
+ * detectors 决定跑哪几组：结算前只跑未披露越界，结算后补跑空间 / 数值 / 故事时间。
+ */
+export async function collectContinuityFindings(
+  storage: StorageDatabase,
+  input: {
+    readonly bookId: string;
+    readonly chapterNumber: number;
+    readonly bookRoot: string;
+    readonly content: string;
+    readonly detectors: readonly ConsistencyDetectorGroup[];
+  },
+): Promise<AuditContinuityFindingInput[]> {
+  const consistency = await runConsistencyCheck(storage, {
+    bookId: input.bookId,
+    asOfChapter: input.chapterNumber,
+    sceneChapters: [input.chapterNumber],
+    bookRoot: input.bookRoot,
+    detectors: input.detectors,
+    loadChapterText: (ch) => (ch === input.chapterNumber ? input.content : undefined),
+  });
+  return consistency.findings
+    .filter((f) => f.kind.startsWith("spatial-") || f.kind.startsWith("numeric-") || f.kind === "disclosure-leak" || f.kind.includes("time"))
+    .map((f) => ({
+      kind: f.kind,
+      severity: f.severity,
+      explanation: f.explanation,
+      ...(f.evidenceComplete !== undefined ? { evidenceComplete: f.evidenceComplete } : {}),
+      ...(f.sceneLocation ? { location: f.sceneLocation } : {}),
+    }));
 }
 
 export function summarizeAuditIssueCategories(issues: readonly { severity?: string; type?: string; category?: string; ruleId?: string }[]): PipelineAuditIssueCategories {
@@ -590,11 +635,16 @@ function narrativeSectionContext(narrativeContext?: NarrativeContextPackage): Co
 /**
  * 到期伏笔取数：与 write.preflight「本章到期伏笔」同一口径（foreshadow-due：预定回收区间 targetRange /
  * 旧 targetChapter 覆盖、已过或临近本章，且未回收）；已触发未兑现的伏笔排在最前（枪已上膛）。
- * 字典式失败容错：查不到返回空。
+ * 字典式失败容错：查不到返回空。提前量与条数按本书节奏档案（缺省规则默认）。
  */
-function collectDueHooks(storage: StorageDatabase, bookId: string, currentChapter: number): Array<{ title: string; excerpt: string; dueChapter: number; armed?: boolean }> {
+function collectDueHooks(
+  storage: StorageDatabase,
+  bookId: string,
+  currentChapter: number,
+  profile?: PacingProfile,
+): Array<{ title: string; excerpt: string; dueChapter: number; armed?: boolean }> {
   try {
-    const due = loadDueForeshadows(storage, bookId, currentChapter).map((hook) => ({
+    const due = loadDueForeshadows(storage, bookId, currentChapter, profile ? { profile } : {}).map((hook) => ({
       title: hook.title,
       excerpt: describeDueForeshadow(hook),
       dueChapter: hook.range.to,
@@ -660,15 +710,14 @@ async function executePipelineWriteUnlocked(
   input: PipelineWriteInput,
   options: PipelineWriteOptions,
 ): Promise<PipelineWriteResult> {
-  // 产品口径：章后结算默认自动；存在高风险待确认事件一律停写（没有本书开关），放行只走 NarraFork 的通道。
+  // 产品口径：章后结算默认自动；残留的高风险待确认事件只作软提醒、不阻断写章，
+  // 唯一硬阻断是读不出叙事记忆存储时的 fail-closed（见 high-risk-pending-gate.ts 与下方门禁分流）。
   const {
     bookId,
     sceneSpec,
     jingweiContext,
     previousChapterTail,
-    autoRevise = true,
     adversarialAudit = false,
-    maxReviseRounds = 1,
     skipContextGate = false,
     requireFactCheckPass = false,
     factCheckAutoRevise = false,
@@ -938,6 +987,16 @@ async function executePipelineWriteUnlocked(
       logger?.warn(`[pipeline.write] Failed to load control documents: ${err}`);
     }
 
+    // 本书节奏档案：卷内分段（卷目标层）与到期伏笔（提前量 / 条数）共用；读不到按规则默认，不阻断写章。
+    let pacingProfile: PacingProfile | undefined;
+    try {
+      const { getStorageDatabase } = await import("@vivy1024/novelfork-core");
+      const { loadPacingProfile } = await import("../engine/pacing-profile/resolve.js");
+      pacingProfile = await loadPacingProfile({ bookId, bookRoot: bookDir, currentChapter: chapterNumber, storage: getStorageDatabase() });
+    } catch {
+      pacingProfile = undefined;
+    }
+
     // 卷目标层：卷纲此前只出现在 preflight 结果与 UI 标签里，从不进生成上下文。
     // 章号越界是客观可判定的，直接硬拦；卷目标本身作为上下文交给模型理解。
     let volumeFocusDoc = "";
@@ -947,7 +1006,7 @@ async function executePipelineWriteUnlocked(
       const volumeContext = loadCurrentVolumeContext(getStorageDatabase(), bookId, chapterNumber);
       const ranges = volumeContext.volumes.map((volume) => volume.chapterRange);
       volumeRanges = ranges.length > 0 ? ranges : undefined;
-      volumeFocusDoc = renderCurrentVolumeFocus(volumeContext, chapterNumber);
+      volumeFocusDoc = renderCurrentVolumeFocus(volumeContext, chapterNumber, pacingProfile);
       if (volumeContext.inRange === false && volumeContext.current) {
         const { from, to } = volumeContext.current.chapterRange;
         const owner = volumeContext.volumes.find(
@@ -976,7 +1035,7 @@ async function executePipelineWriteUnlocked(
     let dueHooks: ReadonlyArray<{ title: string; excerpt: string; dueChapter: number }> = [];
     try {
       const { getStorageDatabase } = await import("@vivy1024/novelfork-core");
-      dueHooks = collectDueHooks(getStorageDatabase(), bookId, chapterNumber);
+      dueHooks = collectDueHooks(getStorageDatabase(), bookId, chapterNumber, pacingProfile);
       if (dueHooks.length > 0) {
         logger?.info(`[pipeline.write] Due hooks in window: ${dueHooks.map((hook) => `${hook.title}@${hook.dueChapter}`).join(", ")}`);
       }
@@ -996,24 +1055,9 @@ async function executePipelineWriteUnlocked(
       dueHooks,
     });
 
-    // Build structured RuleStack（此前传字符串 + as any，Writer 访问 .activeOverrides 会出错）
-    // hard = 意图约束 + 出口验收项（gateConstraints）：审校/返修照这份逐条核对。
-    const ruleStack: RuleStack = {
-      layers: [{ id: "scene-constraints", name: "Scene Constraints", precedence: 0, scope: "local" }],
-      sections: {
-        hard: [...(sceneSpec.constraints ?? []), ...(sceneSpec.gateConstraints ?? [])],
-        soft: [],
-        diagnostic: [],
-      },
-      overrideEdges: [],
-      activeOverrides: [],
-    };
-
-    const chapterIntent = `按照 Scene Spec 写第${chapterNumber}章「${sceneSpec.title}」`;
-
     const governedContent = input.content.trim();
     if (!governedContent) {
-      return { ok: false, code: "generation-failed", error: "pipeline.write 收到空正文；正文必须由当前 Runtime Agent 显式提交。" };
+      return { ok: false, code: "generation-failed", error: "chapter.commit 读到的正文为空；请先用 Write 把本章正文写进目标章节文件再提交。" };
     }
     const writeOutput = {
       content: governedContent,
@@ -1084,34 +1128,20 @@ async function executePipelineWriteUnlocked(
         explanation,
       };
     }
-    let continuityFindings: Array<{
-      readonly kind: string;
-      readonly severity: "warning" | "info";
-      readonly explanation: { readonly whatHappened: string; readonly whyItMatters: string; readonly suggestedAction: string };
-      readonly evidenceComplete?: boolean;
-      readonly location?: string;
-    }> = [];
+    // 结算前只跑不依赖章后结算数据的未披露越界；空间 / 数值 / 故事时间读的是结算写入的
+    // 状态流水、角色地图锚点与时间锚，结算前跑只会读到旧稿或空数据，改到结算成功后补跑。
+    let continuityFindings: AuditContinuityFindingInput[] = [];
     try {
       const { getStorageDatabase } = await import("@vivy1024/novelfork-core");
-      const { runConsistencyCheck } = await import("../engine/narrative-memory/consistency-detect.js");
-      const consistency = await runConsistencyCheck(getStorageDatabase(), {
+      continuityFindings = await collectContinuityFindings(getStorageDatabase(), {
         bookId,
-        asOfChapter: chapterNumber,
-        sceneChapters: [chapterNumber],
+        chapterNumber,
         bookRoot: bookDir,
-        loadChapterText: (ch) => (ch === chapterNumber ? governedContent : undefined),
+        content: governedContent,
+        detectors: ["disclosure"],
       });
-      // runConsistencyCheck 已自动剔除作者「忽略此条」的 findings
-      continuityFindings = consistency.findings
-        .filter((f) => f.kind.startsWith("spatial-") || f.kind.startsWith("numeric-") || f.kind === "disclosure-leak" || f.kind.includes("time"))
-        .map((f) => ({
-          kind: f.kind,
-          severity: f.severity,
-          explanation: f.explanation,
-          ...(f.evidenceComplete !== undefined ? { evidenceComplete: f.evidenceComplete } : {}),
-          ...(f.sceneLocation ? { location: f.sceneLocation } : {}),
-        }));
-    } catch {
+    } catch (err) {
+      logger?.warn(`[pipeline.write] 第 ${chapterNumber} 章未披露设定越界检测失败（不影响保存）：${err instanceof Error ? err.message : String(err)}`);
       continuityFindings = [];
     }
     const auditV2 = handleChapterAuditV2({
@@ -1124,7 +1154,7 @@ async function executePipelineWriteUnlocked(
       ...(registerGuardrail ? { registerGuardrail } : {}),
       ...(continuityFindings.length > 0 ? { continuityFindings } : {}),
     });
-    const auditResult: AuditResult = {
+    let auditResult: AuditResult = {
       passed: auditV2.passed,
       issues: [...auditV2.hardViolations, ...auditV2.softViolations].map((issue) => ({
         severity: issue.severity === "hard" ? "critical" : "warning",
@@ -1135,30 +1165,28 @@ async function executePipelineWriteUnlocked(
       summary: auditV2.summary,
     };
     let finalContent = governedContent;
+    // 本管线不自动修订正文（正文由叙述者写好后提交，审计问题回给叙述者改），
+    // 返回结构里的 revised / reviseRounds 固定为「未修订」，保留字段只为兼容旧结果卡与调用方。
     const revised = false;
     const reviseRounds = 0;
-    const factCheckRevised = false;
-    const factCheckRound = 0;
     // 不做字数硬校验：只统计真实字数用于索引记录，字数服从剧情自然展开。
     const finalLengthCount = countChapterLength(finalContent, lengthSpec.countingMode);
 
     // 门禁：剩余 S1（致命）→ 阻断采纳送人工复核；S2 也未清完同样需复核
-    const finalGate = evaluateGate(auditResult.issues);
-    const auditIssueCategories = summarizeAuditIssueCategories(auditResult.issues);
+    let finalGate = evaluateGate(auditResult.issues);
+    let auditIssueCategories = summarizeAuditIssueCategories(auditResult.issues);
     // H2（canon 设定一致性）命中只是关键词级粗筛：按 warning 记、不拒存，但一律送人工复核。
     const canonReviewHits = auditV2.softViolations.filter((issue) => issue.ruleId === "H2");
-    const needsHumanReview = finalGate.hasRevisable || canonReviewHits.length > 0;
+    let needsHumanReview = finalGate.hasRevisable || canonReviewHits.length > 0;
     if (needsHumanReview) {
-      logger?.warn(`[pipeline.write] ${reviseRounds} round(s) exhausted, S1=${finalGate.counts.S1} S2=${finalGate.counts.S2} remain → needs human review`);
+      logger?.warn(`[pipeline.write] audit issues remain (no auto-revise), S1=${finalGate.counts.S1} S2=${finalGate.counts.S2} remain → needs human review`);
     }
     if (requireFactCheckPass && auditIssueCategories.critical > 0) {
       const remainingFactIssues = selectFactContinuityIssues(auditResult.issues).length;
       return {
         ok: false,
         code: "fact-check-failed",
-        error: `requireFactCheckPass：仍有 ${auditIssueCategories.critical} 条 critical 问题（其中事实/连续性 ${remainingFactIssues} 条）未清，拒绝保存正式章。${
-          factCheckRevised ? "事实专项修订已执行仍未通过。" : ""
-        }类别：${JSON.stringify(auditIssueCategories.byType)}`,
+        error: `requireFactCheckPass：仍有 ${auditIssueCategories.critical} 条 critical 问题（其中事实/连续性 ${remainingFactIssues} 条）未清，拒绝保存正式章。类别：${JSON.stringify(auditIssueCategories.byType)}`,
       };
     }
 
@@ -1235,7 +1263,6 @@ async function executePipelineWriteUnlocked(
       publishWarnings.push(`正文可能与经纬设定冲突（${canonReviewHits.length} 处，关键词级提示，请人工核对）：`);
       publishWarnings.push(...canonReviewHits.map((issue) => `${issue.location ?? "Canon"}：${issue.description}`));
     }
-    if (factCheckRevised) publishWarnings.push("已执行事实/连续性专项修订，请抽查关键事实。");
     if (writingSkillWarnings.length > 0) {
       // 逐条列出违反了哪个技能的哪条要求：只报数量作者无法据此改稿。
       for (const violation of writingSkillWarnings) {
@@ -1298,6 +1325,7 @@ async function executePipelineWriteUnlocked(
     const chapterId = `chapter:${chapterNumber}`;
     let narrativeSettlement: ChapterSettlementResult | undefined;
     let settlementDispatch: PipelineSettlementDispatch | undefined;
+    let postSettlementContinuity: { readonly status: "ok"; readonly count: number } | { readonly status: "failed"; readonly detail: string } | undefined;
     let savedResource: { readonly metadata: Record<string, unknown> } | null | undefined;
     // 落盘正文指纹：随工具结果返回，会话库里留下的是指纹而不是全文；后续可按它识别过期副本。
     const prose = digestProse(finalContent);
@@ -1312,7 +1340,6 @@ async function executePipelineWriteUnlocked(
         revised,
         reviseRounds,
         ...(needsHumanReview ? { needsHumanReview: true } : {}),
-        ...(factCheckRevised ? { factCheckRevised: true, factCheckRound } : {}),
         ...(adversarialAudit ? { adversarialAudit: true } : {}),
         length: {
           actual: finalLengthCount,
@@ -1386,7 +1413,7 @@ async function executePipelineWriteUnlocked(
 
       // 章后结算不再是本函数内的隐式副作用：正文落盘成功后，由管线显式发起一次
       // memory.settle_chapter 工具调用。这样结算过程走工具调用路径，在叙述者面板
-      // 可见（renderer: narrative-memory.admin），失败也是一次工具调用失败，agent
+      // 可见（renderer: narrative-memory.settle），失败也是一次工具调用失败，agent
       // 天然会重试，而不是靠返回字段里一句人话提示。
       //
       // 顺序保证由数据依赖强制：settle_chapter 只结算已落盘正文，读不到就拒绝结算。
@@ -1404,6 +1431,44 @@ async function executePipelineWriteUnlocked(
         ...(logger ? { logger } : {}),
       });
       narrativeSettlement = settlementDispatch.settlement;
+
+      // 结算成功后补跑依赖结算数据的连续性检测（空间 / 数值 / 故事时间），结果并入本章审计。
+      // 正文已落盘，这里的 H8 不再拒存，只把本章标为需人工复核；结算失败时数据未更新，不跑。
+      if (settlementDispatch.ok) {
+        try {
+          const postFindings = await collectContinuityFindings(storage, {
+            bookId,
+            chapterNumber,
+            bookRoot: bookDir,
+            content: finalContent,
+            detectors: SETTLEMENT_DEPENDENT_DETECTORS,
+          });
+          postSettlementContinuity = { status: "ok", count: postFindings.length };
+          if (postFindings.length > 0) {
+            const { hard, soft } = mapContinuityFindingsToViolations(postFindings);
+            auditResult = {
+              ...auditResult,
+              passed: auditResult.passed && hard.length === 0,
+              issues: [
+                ...auditResult.issues,
+                ...[...hard, ...soft].map((issue) => ({
+                  severity: (issue.severity === "hard" ? "critical" : "warning") as "critical" | "warning",
+                  category: issue.ruleId,
+                  description: issue.description,
+                  suggestion: issue.suggestion ?? "请由当前 Runtime Agent 根据审计结果修订后重新提交。",
+                })),
+              ],
+            };
+            finalGate = evaluateGate(auditResult.issues);
+            auditIssueCategories = summarizeAuditIssueCategories(auditResult.issues);
+            needsHumanReview = needsHumanReview || finalGate.hasRevisable;
+          }
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          postSettlementContinuity = { status: "failed", detail };
+          logger?.warn(`[pipeline.write] 第 ${chapterNumber} 章结算后连续性检测失败（不影响章节）：${detail}`);
+        }
+      }
 
       // T4b：审计落盘——auditResult 明细+正文指纹随正式章保存写入 chapter_audit_log，
       // 激活审计 issue 生命周期（此前 persistChapterAuditLog 是死管道无人调用）。
@@ -1431,7 +1496,8 @@ async function executePipelineWriteUnlocked(
 
     const wordCount = finalLengthCount;
 
-    // 上下文来源：把已经注入 prompt 的 selectedContext 如实回传（只给来源/理由/字符数）。
+    // 上下文来源：入库时按蓝图事后另建的召回包（只给来源/理由/字符数）。正文在提交前已由叙述者写完，
+    // 这份不是写作时模型看到的原样上下文；写作时的召回包以 chapter.preflight 返回的 recall.text 为准。
     const contextSources = contextPackage.selectedContext.map((item) => ({
       source: item.source,
       reason: item.reason,
@@ -1499,6 +1565,17 @@ async function executePipelineWriteUnlocked(
                 : "章后记忆没写上"),
           }]
         : [{ stage: "章后结算", status: "skipped" as const, detail: "本次未派发结算" }]),
+      postSettlementContinuity
+        ? postSettlementContinuity.status === "ok"
+          ? {
+              stage: "结算后连续性体检",
+              status: postSettlementContinuity.count > 0 ? "warning" as const : "ok" as const,
+              detail: postSettlementContinuity.count > 0
+                ? `空间 / 数值 / 故事时间发现 ${postSettlementContinuity.count} 处可能矛盾，已并入审计`
+                : "空间 / 数值 / 故事时间未发现矛盾",
+            }
+          : { stage: "结算后连续性体检", status: "failed" as const, detail: "这次没跑完，可在「叙事体检」里手动再查" }
+        : { stage: "结算后连续性体检", status: "skipped" as const, detail: "章后结算未成功，空间 / 数值 / 故事时间这次没查" },
     ];
 
     const savedPath = typeof savedResource?.metadata.chapterPath === "string" ? savedResource.metadata.chapterPath : undefined;
@@ -1516,8 +1593,6 @@ async function executePipelineWriteUnlocked(
       chapterId,
       reviseRounds,
       publishHint,
-      factCheckRevised,
-      factCheckRound,
       contextSources,
       pipelineStages,
       ...(needsHumanReview ? { needsHumanReview: true } : {}),

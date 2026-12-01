@@ -356,7 +356,7 @@ export function ManuscriptImportDialog({ open, resume, client, createBook, onClo
                   explanation={view.job.settlement.explanation}
                 />
               ) : null}
-              {running ? <p className="text-sm text-muted-foreground">逐章事实进行中，没把握的变化会放进「待确认」。</p> : null}
+              {running ? <p className="text-sm text-muted-foreground">逐章事实进行中，大部分变化直接生效，只有置信度低的留待确认。</p> : null}
               {running && pollFailures >= 3 ? (
                 <p role="status" className="text-sm text-destructive">
                   连续 {pollFailures} 次没刷新到进度（可能断网或服务重启）。后台仍在跑的话进度不会丢；关掉导入页再从书架重新打开即可看到最新状态。
@@ -367,7 +367,7 @@ export function ManuscriptImportDialog({ open, resume, client, createBook, onClo
                   <li key={chapter.index} className="flex flex-wrap items-center justify-between gap-2">
                     <span>第 {chapter.chapterNumber} 章 · {chapter.title}</span>
                     <span className="flex items-center gap-2 text-xs text-muted-foreground">
-                      {chapter.settle.status === "done" && chapter.settle.extracted !== undefined ? `${chapter.settle.extracted} 条事件，待审 ${chapter.settle.pending ?? 0}` : null}
+                      {chapter.settle.status === "done" && chapter.settle.extracted !== undefined ? `${chapter.settle.extracted} 条事件，待确认 ${chapter.settle.pending ?? 0}` : null}
                       <Badge variant={chapter.settle.status === "failed" ? "destructive" : chapter.settle.status === "done" ? "default" : "secondary"}>
                         {chapter.written ? SETTLE_LABEL[chapter.settle.status] : "未写入"}
                       </Badge>
@@ -379,7 +379,7 @@ export function ManuscriptImportDialog({ open, resume, client, createBook, onClo
                 <div className="rounded-lg border p-3 text-sm" data-testid="manuscript-report">
                   <p className="font-medium">导入报告</p>
                   <p className="mt-1">
-                    {view.job.report.chapterCount} 章，已结算 {view.job.report.settledChapters} 章；事件 {view.job.report.eventCount} 条（待审 {view.job.report.pendingEventCount}，其中高风险 {view.job.report.highRiskPendingCount}）；
+                    {view.job.report.chapterCount} 章，已结算 {view.job.report.settledChapters} 章；事件 {view.job.report.eventCount} 条（待确认 {view.job.report.pendingEventCount}，其中高风险 {view.job.report.highRiskPendingCount}）；
                     实体 {view.job.report.entityCount} 个、关系 {view.job.report.relationCount} 条；伏笔 {view.job.report.foreshadow.total} 条；剧情线 {view.job.report.storylines.length} 条；全书待确认 {view.job.report.pendingReviewTotal} 项。
                   </p>
                   {view.job.report.characterDrafts && view.job.report.characterDrafts.pending > 0 ? (
@@ -395,12 +395,12 @@ export function ManuscriptImportDialog({ open, resume, client, createBook, onClo
                       {phase === "published" && bookId ? (
                         <div>
                           <Button size="sm" variant="outline" onClick={() => { onClose(); onOpenBook(bookId); }}>
-                            去待确认处理
+                            去角色卡确认
                           </Button>
-                          <p className="mt-1 text-xs text-muted-foreground">打开工作台后，在「技能文风」顶部的「待确认」里逐个处理人物。</p>
+                          <p className="mt-1 text-xs text-muted-foreground">打开工作台后，在「人物设定」里逐个打开草稿，改为已确认或删掉。</p>
                         </div>
                       ) : (
-                        <p className="text-xs text-muted-foreground">完成导入后，在工作台「技能文风」顶部的「待确认」里处理。</p>
+                        <p className="text-xs text-muted-foreground">完成导入后，在工作台「人物设定」里逐个确认或删掉。</p>
                       )}
                     </div>
                   ) : null}

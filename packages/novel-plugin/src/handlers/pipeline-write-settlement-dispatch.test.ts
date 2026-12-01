@@ -185,6 +185,57 @@ describe("写章管线把章后结算发起为显式工具调用", () => {
     }
   });
 
+  it("数值 / 空间 / 时间检测在结算成功后补跑：读到结算刚写入的状态流水并并入审计", async () => {
+    const { projectRoot, bookRoot } = await createBook();
+    const storage = initializeStorageDatabase({ databasePath: join(projectRoot, "novelfork.db") });
+    runStorageMigrations(storage);
+    ensureNarrativeMemorySchema(storage);
+    seedRecentProgress(storage);
+
+    // 模拟章后结算：把本章「灵石余额跌破零」写进状态流水。结算前这条数据不存在。
+    const dispatchToolCall: PipelineToolCallDispatcher = async () => {
+      storage.sqlite.exec("PRAGMA foreign_keys = OFF");
+      storage.sqlite.prepare(`
+        INSERT INTO narrative_entity (id, book_id, canonical_name, entity_type, created_at, updated_at)
+        VALUES ('ent-linzhou', 'trusted', '林舟', 'character', 0, 0)
+      `).run();
+      storage.sqlite.prepare(`
+        INSERT INTO narrative_state_change (id, book_id, entity_id, fluent, new_value, chapter_number, evidence_text, recorded_at)
+        VALUES ('sc-1', 'trusted', 'ent-linzhou', '灵石', '-50灵石', 4, '倒欠五十灵石', 0)
+      `).run();
+      return { ok: true, summary: "章后结算完成。", data: { settlement: { status: "completed", chapterNumber: 4 } } };
+    };
+
+    const result = await executePipelineWrite(
+      { bookId: "trusted", sceneSpec, content: CHAPTER_TEXT },
+      { root: projectRoot, bookRoot, dispatchToolCall },
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.auditResult.issues.some((issue) => issue.category === "S22" && issue.description.includes("林舟"))).toBe(true);
+      expect(result.pipelineStages.find((stage) => stage.stage === "结算后连续性体检")).toMatchObject({ status: "warning" });
+    }
+  });
+
+  it("结算失败时不补跑结算依赖的检测，阶段如实标为跳过", async () => {
+    const { projectRoot, bookRoot } = await createBook();
+    const storage = initializeStorageDatabase({ databasePath: join(projectRoot, "novelfork.db") });
+    runStorageMigrations(storage);
+    ensureNarrativeMemorySchema(storage);
+    seedRecentProgress(storage);
+
+    const result = await executePipelineWrite(
+      { bookId: "trusted", sceneSpec, content: CHAPTER_TEXT },
+      { root: projectRoot, bookRoot, dispatchToolCall: async () => ({ ok: false, summary: "结算失败" }) },
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.pipelineStages.find((stage) => stage.stage === "结算后连续性体检")).toMatchObject({ status: "skipped" });
+    }
+  });
+
   it("作者手建的同章场景与蓝图场景是同一场：落盘只更新作者版，不追加 workflow 场景，留白保留作者版", async () => {
     const { projectRoot, bookRoot } = await createBook();
     const storage = initializeStorageDatabase({ databasePath: join(projectRoot, "novelfork.db") });

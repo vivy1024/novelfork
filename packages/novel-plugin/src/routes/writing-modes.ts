@@ -322,6 +322,8 @@ export function createWritingModesRouter(ctx: RouterContext): Hono {
   }, 410));
 
   // ---- POST /api/books/:bookId/inline-write ----
+  // 请求体：mode、selectedText、beforeText（光标前文）、afterText、chapterNumber、direction、maxTokens。
+  // 编辑器 Tab 补全只发 beforeText + chapterNumber + 小 maxTokens（见 pages/writing-workbench/tab-complete-request.ts）。
   app.post("/api/books/:bookId/inline-write", async (c) => {
     const body = await readJsonBody(c);
     const bookId = c.req.param("bookId");
@@ -382,7 +384,7 @@ export function createWritingModesRouter(ctx: RouterContext): Hono {
     const response = await generate(generation, { messages: [
       { role: "system", content: writingModeSystemPrompt("请只输出可供用户复制、合并或明确应用到正式章节/多版本流程的正文内容") },
       { role: "user", content: prompt },
-    ], temperature: 0.7, maxTokens: 2048 });
+    ], temperature: 0.7, maxTokens: Math.round(clampNumber(asNumber(body.maxTokens) ?? INLINE_WRITE_MAX_TOKENS, 16, INLINE_WRITE_MAX_TOKENS)) });
 
     return c.json({
       mode: "generated",
@@ -746,6 +748,9 @@ function asNumber(value: unknown): number | undefined {
   }
   return undefined;
 }
+
+/** 内联续写单次生成上限；调用方传更小的 maxTokens（如 Tab 补全）时按调用方的来。 */
+const INLINE_WRITE_MAX_TOKENS = 2048;
 
 function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));

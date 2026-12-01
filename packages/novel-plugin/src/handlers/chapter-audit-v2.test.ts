@@ -47,20 +47,6 @@ describe("chapter-audit-v2 S6 章内重复段落", () => {
     expect(result.softViolations.some((v) => v.ruleId === "S6")).toBe(true);
   });
 
-  it("S7 能拦无证据结清", () => {
-    const result = handleChapterAuditV2({
-      bookId: "test-book",
-      chapterNumber: 16,
-      content: "薛行之把报告合上，转身离开实验室。",
-      pressureLedger: {
-        items: [{ id: "debt-1", kind: "debt", name: "实验债", status: "resolved", lastChapter: 16 }],
-      },
-    });
-    const hit = result.hardViolations.find((v) => v.ruleId === "S7");
-    expect(hit).toBeDefined();
-    expect(hit!.description).toContain("没有对应证据");
-  });
-
   it("checks 不含 continuity 时 S6 不跑", () => {
     const dup = "这段文字重复出现两次。";
     const content = `${dup}\n\n她快走到门口。\n\n${dup}`;

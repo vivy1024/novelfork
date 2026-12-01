@@ -383,7 +383,7 @@ describe("memory.events 事件流卡", () => {
 
     expect(screen.getByTestId("tool-result-memory-events")).toBeTruthy();
     expect(screen.getByText("林舟 · 获得 · 断刃")).toBeTruthy();
-    expect(screen.getByText("待审")).toBeTruthy();
+    expect(screen.getByText("待确认")).toBeTruthy();
   });
 });
 

@@ -1,24 +1,10 @@
 /**
- * 压力账本种类词表与遗忘阈值。
- *
- * 写后闸（pressure-ledger-gate）读这一处的词表与阈值，
- * 「钱/证/仇/债」和 staleAfter=8 不在别处另写一遍。
+ * 钱 / 证 / 仇 / 债资源种类词表：数值流水检查（narrative-memory/numeric-ledger-check）按它分类，
+ * 不在别处另写一遍。原先的写后「压力账本闸」没有任何生产数据源（账本条目、资源台账、本章结清操作都没人产出），已删除。
  */
 
-export type PressureLedgerKind = "money" | "evidence" | "grudge" | "debt" | "hook";
-
-export type PressureResourceKind = Exclude<PressureLedgerKind, "hook">;
-
-export const PRESSURE_LEDGER_KIND_LABEL: Record<PressureLedgerKind, string> = {
-  money: "钱",
-  evidence: "证",
-  grudge: "仇",
-  debt: "债",
-  hook: "伏笔",
-};
-
-/** 超过这个章数没有推进，闸标「可能被遗忘」。 */
-export const PRESSURE_LEDGER_STALE_AFTER_CHAPTERS = 8;
+/** 钱 / 证 / 仇 / 债四类数值资源；数值流水检查（numeric-ledger-check）按它区分余额与欠款。 */
+export type PressureResourceKind = "money" | "evidence" | "grudge" | "debt";
 
 export const PRESSURE_RESOURCE_KIND_HINTS: ReadonlyArray<{
   readonly kind: PressureResourceKind;

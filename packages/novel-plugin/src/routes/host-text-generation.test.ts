@@ -73,6 +73,26 @@ describe("写作模式接宿主文本生成", () => {
     expect(generateText).toHaveBeenCalledTimes(3);
   });
 
+  it("内联续写按 Tab 补全的契约读 beforeText / chapterNumber，并按调用方的 maxTokens 生成", async () => {
+    const root = await tempRoot("nf-host-gen-");
+    const generateText = vi.fn<HostTextGenerator>(async () => ({ text: "门开了。", model: "anthropic:main" }));
+    const app = createWritingModesRouter(routerContext(root, async () => ({ available: true, model: "anthropic:main", generateText })));
+
+    const response = await app.request("/api/books/book-a/inline-write", post({
+      mode: "continuation", beforeText: "雨还在下。她停在门前，", chapterNumber: 7, maxTokens: 80,
+    }));
+    expect(await response.json()).toMatchObject({ mode: "generated", content: "门开了。" });
+    const request = generateText.mock.calls[0]![0];
+    const userPrompt = request.messages.find((message) => message.role === "user")?.content ?? "";
+    expect(userPrompt).toContain("第 7 章");
+    expect(userPrompt).toContain("雨还在下。她停在门前，");
+    expect(request.maxTokens).toBe(80);
+
+    // 超出上限按上限截，不认的值退回默认上限。
+    await app.request("/api/books/book-a/inline-write", post({ mode: "continuation", beforeText: "x", maxTokens: 99999 }));
+    expect(generateText.mock.calls[1]![0].maxTokens).toBe(2048);
+  });
+
   it("没有模型时退回提示词预览并说明原因；execute-prompt 直接 422", async () => {
     const root = await tempRoot("nf-host-gen-");
     const app = createWritingModesRouter(routerContext(root, async () => NOT_CONFIGURED));

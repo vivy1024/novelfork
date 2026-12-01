@@ -18,6 +18,7 @@ describe("tool-results registry", () => {
     ["memory.read", "memory-read"],
     ["memory.graph", "memory-graph"],
     ["memory.events", "memory-events"],
+    ["memory.settle", "memory-settle"],
   ])("%s 的目录名和线上名都解析到 %s", (toolName, renderer) => {
     for (const name of [toolName, toolName.replaceAll(".", "_")]) {
       expect(resolveToolResultRendererKey({ toolName: name, result: { data: {} } })).toBe(renderer);

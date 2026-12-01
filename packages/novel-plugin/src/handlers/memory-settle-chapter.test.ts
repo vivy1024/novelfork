@@ -78,12 +78,12 @@ function markerExtractor(content: string) {
   };
 }
 
-describe("memory.settle_chapter 工具注册", () => {
-  it("以已在 Studio 表态过的 narrative-memory.admin 渲染，不引入未注册 renderer", () => {
+describe("memory.settle 工具注册", () => {
+  it("以 Studio 已注册的结算结果卡 narrative-memory.settle 渲染", () => {
     const entry = NOVEL_RUNTIME_TOOL_CATALOG.find((tool) => tool.name === SETTLE_CHAPTER_TOOL_NAME);
     expect(entry, `${SETTLE_CHAPTER_TOOL_NAME} 必须注册在工具目录里，否则管线发起的结算不会出现在叙述者面板`).toBeDefined();
     expect(entry?.renderer).toBe(SETTLE_CHAPTER_TOOL_RENDERER);
-    expect(entry?.renderer).toBe("narrative-memory.admin");
+    expect(entry?.renderer).toBe("narrative-memory.settle");
     // 结算写入正史，风险等级不能低于 confirmed-write。
     expect(entry?.risk).toBe("confirmed-write");
     expect(entry?.runtimeStatus).toBe("ready");
@@ -132,10 +132,10 @@ describe("memory.settle_chapter 顺序保证", () => {
       expect(result.chapterNumber).toBe(12);
       expect(result.settlement?.status).toBe("completed");
       expect(result.settlement?.extracted).toBeGreaterThan(0);
-      // 面板要能看到「抽出几条 / 几条直接应用 / 几条进待审」。
+      // 面板要能看到「抽出几条 / 几条直接应用」；AI 写入直接生效，不再报「进待审」。
       expect(result.summary).toContain("抽取");
       expect(result.summary).toContain("直接应用");
-      expect(result.summary).toContain("待审");
+      expect(result.summary).not.toContain("待审");
 
       const persisted = storage.sqlite
         .prepare("SELECT COUNT(*) AS c FROM narrative_event WHERE book_id = ? AND chapter_number = ?")

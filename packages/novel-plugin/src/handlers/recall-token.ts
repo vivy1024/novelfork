@@ -1,8 +1,8 @@
 /**
  * 写前召回记录（服务端自记，模型不传任何参数）。
  *
- * write.preflight 通过时把本章召回包交给 Agent，同时在这里记一笔「这个会话、这本书、这一章已召回」；
- * pipeline.write 保存前查这笔记录，证明这一章的正文是在拿到召回包之后生成的，而不是凭对话残留现编。
+ * chapter.preflight 通过时把本章召回包交给 Agent，同时在这里记一笔「这个会话、这本书、这一章已召回」；
+ * chapter.commit（mode=new）入库前查这笔记录，证明这一章的正文是在拿到召回包之后生成的，而不是凭对话残留现编。
  *
  * 为什么不让模型回传凭证：凭证只是服务端自己发、自己验的一次性回执。会话身份（叙述者 id）由宿主
  * 可信传入，书和章号也由服务端确定，让模型抄写一串随机 token 再原样传回只是多一道会出错的手续，
@@ -105,10 +105,10 @@ export type RecallVerdict =
 const RECALL_WHY = "长篇写到后面，模型能看到的前情只来自写前召回：没先召回就写，人物状态、伏笔和设定全凭对话残留去猜，越往后越容易写崩。";
 
 function recallAction(chapterNumber: number): string {
-  return `先调用 write.preflight（chapterNumber=${chapterNumber}），按返回的 recall.text 召回包生成正文，再调用 pipeline.write 保存；不需要传任何凭证参数。`;
+  return `先调用 chapter.preflight（chapterNumber=${chapterNumber}），按返回的 recall.text 召回包写好正文，再调用 chapter.commit 入库；不需要传任何凭证参数。`;
 }
 
-/** pipeline.write 保存前查本会话本章的召回记录。 */
+/** chapter.commit（mode=new）入库前查本会话本章的召回记录。 */
 export function verifyWriteRecall(expected: {
   readonly sessionId?: string;
   readonly bookId: string;
@@ -124,7 +124,7 @@ export function verifyWriteRecall(expected: {
       reason: "missing",
       message: `本会话还没有为第${expected.chapterNumber}章做写前召回。`,
       explanation: {
-        whatHappened: `保存第${expected.chapterNumber}章之前，没有找到本会话对这一章的写前召回记录（write.preflight 没调用、调用的是别的章号，或服务重启后记录已失效）。`,
+        whatHappened: `保存第${expected.chapterNumber}章之前，没有找到本会话对这一章的写前召回记录（chapter.preflight 没调用、调用的是别的章号，或服务重启后记录已失效）。`,
         whyItMatters: RECALL_WHY,
         suggestedAction: recallAction(expected.chapterNumber),
       },

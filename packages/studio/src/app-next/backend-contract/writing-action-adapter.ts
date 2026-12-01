@@ -79,10 +79,10 @@ const DESCRIPTORS: readonly WritingActionDescriptor[] = [
   {
     id: "session-native.write-next",
     label: "Session-native 写下一章",
-    entry: "cockpit.snapshot → AskUserQuestion → pipeline.write",
+    entry: "chapter.preflight → chapter.blueprint → Write → chapter.commit",
     outputBoundary: "chapter-artifact",
     writesFormalChapter: true,
-    chain: ["cockpit.snapshot", "AskUserQuestion", "pipeline.write"],
+    chain: ["chapter.preflight", "chapter.blueprint", "chapter.commit"],
     capability: normalizeCapability({ id: "session-native.write-next", status: "current" }),
   },
   {

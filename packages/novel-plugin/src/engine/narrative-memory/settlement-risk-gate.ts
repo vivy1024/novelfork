@@ -1,5 +1,5 @@
 import type { DiagnosticExplanation } from "../../handlers/diagnostic-explanation.js";
-import type { NarrativeEvent, NarrativeEventRiskLevel, NarrativeEventType } from "./types.js";
+import type { NarrativeEvent, NarrativeEventRiskLevel, NarrativeEventTier, NarrativeEventType, NarrativeStoryDecision } from "./types.js";
 
 export type ChapterSettlementInput = Readonly<{
   bookId: string;
@@ -34,6 +34,37 @@ export type NarrativeEventDraft = Readonly<{
   objectEntryId?: string;
   /** LLM 给出的前驱引用（序号 / 事件 id / subject），结算时解析成事件 id。 */
   causedBy?: readonly string[];
+  /** 重要性分档；缺省视为 state。transient 不进事实台账。 */
+  tier?: NarrativeEventTier;
+  /** 故事决策标记：事实照记，另生成 storyDecisionNotices 问作者。 */
+  storyDecision?: NarrativeStoryDecision;
+}>;
+
+/**
+ * 故事走向提示：正文写出了主线转折 / 人物死亡 / 身份揭晓 / 阵营反转。
+ * 事件照常作为事实生效（正文已写出），只提醒叙述者用 AskUserQuestion 跟作者确认走向，不阻断。
+ */
+export type StoryDecisionNotice = Readonly<{
+  kind: NarrativeStoryDecision;
+  subject: string;
+  summary: string;
+  evidenceText: string;
+  chapterNumber: number;
+}>;
+
+/**
+ * 伏笔建议：章后结算从正文里抽到的新埋伏笔（本书尚未登记）或伏笔回收。
+ * 伏笔的埋设与回收属于故事决策，由作者决定：结算不入库，只随本次结果返回，
+ * 叙述者用 AskUserQuestion 问作者后再登记。
+ */
+export type ForeshadowSuggestion = Readonly<{
+  kind: "plant" | "payoff";
+  name: string;
+  chapterNumber: number;
+  evidenceText: string;
+  description?: string;
+  /** payoff 且命中已登记伏笔时的经纬条目 id。 */
+  entryId?: string;
 }>;
 
 export type SettlementRiskDecision = Readonly<{
@@ -107,6 +138,12 @@ export type ChapterSettlementResult = Readonly<{
   sceneCheck?: Readonly<{ found: number; ignored: number; summary: string }>;
   /** 结算后的世界地图空间连续性体检摘要（收口双写后只读投影）。 */
   spatialCheck?: Readonly<{ found: number; summary: string }>;
+  /** 交作者决定的伏笔建议（新埋 / 回收），未入库；没有时缺省。 */
+  suggestedForeshadows?: readonly ForeshadowSuggestion[];
+  /** 本章是否已进入收敛期或终局（由 foreshadow-phase 按节奏档案的 convergenceRatio / finaleWords 判定），供伏笔建议措辞用。 */
+  convergencePhase?: boolean;
+  /** 本章故事走向变化（已作为事实生效），供叙述者问作者；作者否决过的不再列出。没有时缺省。 */
+  storyDecisionNotices?: readonly StoryDecisionNotice[];
 }>;
 
 const REQUIRED_FIELDS: readonly (keyof Pick<NarrativeEventDraft, "subject" | "predicate" | "object" | "evidenceText">)[] = ["subject", "predicate", "object", "evidenceText"];
@@ -176,8 +213,11 @@ export function decideSettlementRisk(
     return { decision: "reject", riskLevel: "high", reason: "confidence 必须是 0 到 1 之间的数字。" };
   }
 
-  if (highRiskAlwaysPending && (draft.eventType === "world_fact_introduced" || hasHighRiskTerm(draft))) {
-    return { decision: "pending", riskLevel: "high", reason: "高风险事件：可能改变 canon/rules、核心伏笔、时间线或不可逆角色/关系状态；默认进入历史待审队列，不阻断 agent 后续写作。" };
+  const highRisk = draft.eventType === "world_fact_introduced" || hasHighRiskTerm(draft);
+  // 产品决策：AI 写入直接生效，不再默认把高风险事件扣成待审；作者拿不准时由 AI 在对话里问。
+  // highRiskAlwaysPending 仅作为本书显式配置保留（默认 false）。
+  if (highRiskAlwaysPending && highRisk) {
+    return { decision: "pending", riskLevel: "high", reason: "高风险事件：本书配置要求高风险事件先进待确认，不阻断后续写作。" };
   }
 
   if (draft.confidence < minConfidence) {
@@ -196,6 +236,14 @@ export function decideSettlementRisk(
   }
   if (!low && !autoApplyMediumRisk) {
     return { decision: "pending", riskLevel: "medium", reason: "配置关闭了中风险自动应用，事件进入待审。" };
+  }
+
+  if (highRisk) {
+    return {
+      decision: "auto_apply",
+      riskLevel: "high",
+      reason: "章后结算直接生效（高风险：可能改变设定、核心伏笔或不可逆状态）；作者可在叙事记忆历史中回看或撤销。",
+    };
   }
 
   return {

@@ -181,9 +181,9 @@ describe("书架「导入旧稿」", () => {
     expect(drafts.textContent).toContain("实体图谱、关系图与场景校验只认已确认的人物条目");
     expect(drafts.textContent).toContain("林照（7 次）、沈默（4 次）");
     // 发布前只提示去处，发布后给跳转入口
-    expect(screen.queryByRole("button", { name: "去待确认处理" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "去角色卡确认" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "完成导入" }));
-    fireEvent.click(await screen.findByRole("button", { name: "去待确认处理" }));
+    fireEvent.click(await screen.findByRole("button", { name: "去角色卡确认" }));
     expect(onNavigateToBook).toHaveBeenCalledWith("book-1");
   });
 

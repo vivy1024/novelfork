@@ -43,9 +43,9 @@ function readEvents(value: unknown): EventRow[] {
   });
 }
 
-const STATUS_LABEL: Record<string, string> = { pending: "待审", applied: "已写入", rejected: "已拒绝" };
+const STATUS_LABEL: Record<string, string> = { pending: "待确认", applied: "已生效", rejected: "已拒绝" };
 
-/** memory.events 事件流卡：列出 Pending / 单条处理结果的事件三元组、风险等级与证据。 */
+/** memory.events 事件流卡：列出待确认 / 单条处理结果的事件三元组、风险等级与证据。 */
 export const MemoryEventsCard: ToolResultRenderer = (context: ToolResultRendererContext) => {
   const data = asRecord(getToolResultData(context.result));
   if (!data) return null;
@@ -66,7 +66,7 @@ export const MemoryEventsCard: ToolResultRenderer = (context: ToolResultRenderer
       {reason && <p className="text-xs text-muted-foreground">审批理由：{reason}</p>}
 
       {rows.length === 0 ? (
-        <p className="text-xs text-muted-foreground">当前没有可展示的 NarrativeEvent。</p>
+        <p className="text-xs text-muted-foreground">当前没有可展示的叙事事件。</p>
       ) : (
         <ul className="flex flex-col gap-1.5">
           {rows.map((event) => (

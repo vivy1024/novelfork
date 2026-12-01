@@ -1,5 +1,6 @@
 import type { PluginManifest, PluginToolDefinition } from "@vivy1024/novelfork-core";
 import { NOVEL_TOOL_SCHEMAS } from "./tool-schemas.js";
+import { NOVEL_RUNTIME_TOOL_CATALOG } from "./handlers/tool-registry.js";
 
 // Re-export schemas for consumers (e.g. studio session-tool-registry)
 export { NOVEL_TOOL_SCHEMAS } from "./tool-schemas.js";
@@ -89,10 +90,6 @@ export type {
   SceneSpec,
 } from "./handlers/index.js";
 
-// Re-export handler registry (plugin declares which tools it owns)
-export { NOVEL_HANDLER_DECLARATIONS, isNovelPluginTool, getHandlerDeclaration } from "./handler-registry.js";
-export type { NovelHandlerDeclaration } from "./handler-registry.js";
-
 export { getNovelToolPermissionPolicy } from "./handlers/tool-registry.js";
 export type { NovelToolPermissionPolicy } from "./handlers/tool-registry.js";
 export {
@@ -115,46 +112,9 @@ export type {
  */
 export const NOVEL_TOOL_NAMES: readonly string[] = Object.keys(NOVEL_TOOL_SCHEMAS);
 
-/** Tool descriptions for manifest (brief summaries) */
-const NOVEL_TOOL_DESCRIPTIONS: Record<string, string> = {
-  "cockpit.snapshot": "获取驾驶舱快照（进度、伏笔、章节概览）",
-  "memory.read_line": "读取叙事线",
-  "memory.propose_change": "提议叙事线变更",
-  "memory.approve_change": "审批叙事线变更（批准或驳回）",
-  "lore.read": "Lore 静态设定读取（brief/category/search）",
-  "lore.write": "Lore 静态设定写入（含 canon/rules 门禁）",
-  "jingwei.audit": "经纬 / Lore 读取门禁审计",
-  "memory.read": "动态叙事记忆召回",
-  "memory.graph": "动态记忆图谱读取",
-  "memory.events": "Pending NarrativeEvents 管理",
-  "memory.list": "列出 Narrative Memory 条目",
-  "memory.read_entry": "读取单条 Narrative Memory 条目",
-  "memory.search": "搜索 Narrative Memory 条目",
-  "memory.search_text": "按关键词搜索章节正文段落",
-  "memory.update": "更新 Narrative Memory fact/event",
-  "memory.delete": "删除 Narrative Memory fact/event",
-  "memory.dedup": "查找 Narrative Memory 重复候选",
-  "memory.export": "导出 Narrative Memory 数据",
-  "memory.stats": "统计 Narrative Memory 数据",
-  "memory.bulk_approve": "批量批准 Pending NarrativeEvents",
-  "memory.bulk_delete": "批量删除 Narrative Memory fact/event",
-  "chapter.read": "读取章节内容",
-  "chapter.list": "列出章节",
-  "chapter.audit": "审计章节",
-  "pipeline.write": "写作管线（完整生成链路）",
-  "pipeline.import_chapters": "导入章节",
-  "scene.spec": "场景蓝图校验",
-  "character.check_consistency": "检查角色一致性",
-  "hooks.manage": "管理伏笔",
-  "skills.recommend": "推荐 Writing Skills",
-  "skills.check_compliance": "检查 Writing Skills 合规",
-  "skills.import_legacy": "导入旧 Preset/Beat 为 Writing Skills",
-  "resource.manage": "资源管理",
-};
-
-/** Get tool description by name */
+/** 清单里的工具说明取自 tool-registry 目录（唯一权威源），不另维护一份旧工具名映射。 */
 function getToolDescription(name: string): string {
-  return NOVEL_TOOL_DESCRIPTIONS[name] ?? name;
+  return NOVEL_RUNTIME_TOOL_CATALOG.find((tool) => tool.name === name)?.description ?? name;
 }
 
 /** Full tool definitions with complete inputSchema — novel-plugin is the single source of truth */

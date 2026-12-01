@@ -18,10 +18,10 @@ import { backfillHookCausalLinks } from "../engine/narrative-memory/causal-backf
 import { inferHookCausalLinks, parseCausedBy, resolveCausedByRefs } from "../engine/narrative-memory/causal-resolve.js";
 import { refreshBookEntityEmbeddings } from "../engine/narrative-memory/embedding-provider.js";
 import { scoreAndPersistNarrativeStructure } from "../engine/narrative-memory/structure-score.js";
-import { ensureNarrativeMemorySchema, insertNarrativeEvent, pruneSettlementArtifacts, replaceChapterMentions, updateNarrativeEventStatus } from "../engine/narrative-memory/storage.js";
+import { ensureNarrativeMemorySchema, eventTierFieldsFromRow, insertNarrativeEvent, pruneSettlementArtifacts, replaceChapterMentions, updateNarrativeEventStatus } from "../engine/narrative-memory/storage.js";
 import { buildEntityDictionary } from "../engine/narrative-memory/entity-dictionary.js";
 import { loadOpenForeshadowSnapshots } from "../engine/narrative-taxonomy/foreshadow-states.js";
-import { stageForeshadowDrafts } from "./foreshadow-draft-staging.js";
+import { splitForeshadowSuggestions } from "./foreshadow-suggestions.js";
 import { refreshNarrativeEntityIndex } from "../engine/narrative-entity/entity-index.js";
 import { runChapterSceneCheck, type ChapterSceneCheckResult } from "../engine/narrative-memory/consistency-detect.js";
 import { reconcileCharacterKernel, pickRelatedRecords } from "../engine/narrative-memory/kernel-reconciler.js";
@@ -32,6 +32,7 @@ import { scoreChapterTension, TENSION_UNEVALUATED, type TensionDimensions } from
 import {
   decideChapterSettlementIdempotency,
   isTerminalSettlementStatus,
+  readChapterSettlementRecord,
   recordChapterSettlement,
   type ChapterSettlementIdempotencyDecision,
 } from "../engine/narrative-memory/settlement-idempotency.js";
@@ -41,9 +42,15 @@ import {
   type ChapterSettlementInput,
   type ChapterSettlementResult,
   type ChapterSettlementSkipReason,
+  type ForeshadowSuggestion,
   type NarrativeEventDraft,
   type SettlementRiskDecision,
+  type StoryDecisionNotice,
 } from "../engine/narrative-memory/settlement-risk-gate.js";
+import { capSettlementDrafts, effectiveTier } from "../engine/narrative-memory/event-tier.js";
+import { loadRejectedKeys, normalizeRejectionKey, storyDecisionRejectionKey } from "../engine/narrative-memory/author-rejections.js";
+import { loadPacingProfile, pacingValue } from "../engine/pacing-profile/resolve.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
 import { chapterSummaryKey } from "../engine/jingwei/entry-identity.js";
 import { markArcSummariesStaleForChapter } from "../engine/narrative-memory/arc-summary-store.js";
 import { replaceChapterStoryTimeAnchors } from "../engine/narrative-memory/story-time.js";
@@ -73,14 +80,16 @@ export type ChapterSettlementOptions = Readonly<{
     maxTokens?: number;
   }) => Promise<{ text: string }>;
   /**
-   * T2 收敛沙漏分母（BookConfig.targetChapters）。调用方可从 book.json 透传；
-   * 缺省时沙漏守卫按 development 跳过（诚实不猜）。
+   * 收敛沙漏分母（全书目标章数）。缺省时取本书节奏档案的 targetChapters（book.json）；
+   * 两处都没有时沙漏守卫按 development 跳过（诚实不猜）。
    */
   targetChapters?: number;
   /** 结算后场景校验的实现；缺省为 runChapterSceneCheck（测试可注入以模拟失败）。 */
   sceneCheck?: typeof runChapterSceneCheck;
   /** 章摘要写入后排队刷新卷摘要 / 全书梗概；缺省为后台队列 scheduleArcSummaryRefresh（测试可注入）。 */
   arcSummaryScheduler?: ArcSummaryScheduler;
+  /** 每章最多入库事件数；缺省按本书节奏档案 settlementEventsPerChapterMax（默认 8）。 */
+  eventsPerChapterMax?: number;
 }>;
 
 function idPart(value: string): string {
@@ -293,6 +302,8 @@ function materializeEvent(input: ChapterSettlementInput, draft: NarrativeEventDr
     riskLevel: decision.riskLevel,
     ...(draft.subjectEntryId ? { subjectEntryId: draft.subjectEntryId } : {}),
     ...(draft.objectEntryId ? { objectEntryId: draft.objectEntryId } : {}),
+    ...(draft.tier ? { tier: draft.tier } : {}),
+    ...(draft.storyDecision ? { storyDecision: draft.storyDecision } : {}),
     createdAt,
     appliedAt: status === "applied" ? createdAt : undefined,
   });
@@ -316,6 +327,8 @@ function readExistingEvent(storage: StorageDatabase, id: string): NarrativeEvent
       subject_entry_id AS subjectEntryId,
       object_entry_id AS objectEntryId,
       caused_by_json AS causedByJson,
+      tier,
+      story_decision AS storyDecision,
       created_at AS createdAt,
       applied_at AS appliedAt
     FROM narrative_event
@@ -323,11 +336,13 @@ function readExistingEvent(storage: StorageDatabase, id: string): NarrativeEvent
   `).get(id);
   if (!row) return undefined;
   const causedBy = parseCausedBy(row.causedByJson);
+  const { tier: _tier, storyDecision: _storyDecision, ...rest } = row;
   return NarrativeEventSchema.parse({
-    ...row,
+    ...rest,
     subjectEntryId: row.subjectEntryId ?? undefined,
     objectEntryId: row.objectEntryId ?? undefined,
     ...(causedBy.length > 0 ? { causedBy } : {}),
+    ...eventTierFieldsFromRow(row),
     appliedAt: row.appliedAt ?? undefined,
   });
 }
@@ -665,6 +680,30 @@ function explainResettled(
   };
 }
 
+/** 同一章在本次抽取期间已被另一次结算提交（台账变了）。 */
+class ChapterSettlementRaceError extends Error {
+  constructor(bookId: string, chapterNumber: number) {
+    super(`Chapter settlement race for book "${bookId}" chapter ${chapterNumber}: ledger changed during extraction.`);
+    this.name = "ChapterSettlementRaceError";
+  }
+}
+
+function assertSettlementLedgerUnchanged(
+  storage: StorageDatabase,
+  bookId: string,
+  chapterNumber: number,
+  expected: ChapterSettlementIdempotencyDecision["record"],
+): void {
+  const latest = readChapterSettlementRecord(storage, { bookId, chapterNumber });
+  // stale 台账在幂等判定里被规范化过 contentFingerprint，只比对每次登记都会变的次数与时间。
+  const unchanged = !latest && !expected
+    ? true
+    : Boolean(latest && expected
+      && latest.settlementCount === expected.settlementCount
+      && latest.settledAt === expected.settledAt);
+  if (!unchanged) throw new ChapterSettlementRaceError(bookId, chapterNumber);
+}
+
 export async function settleConfirmedChapter(input: ChapterSettlementInput, options: ChapterSettlementOptions = {}): Promise<ChapterSettlementResult> {
   const storage = options.storage ?? getStorageDatabase();
   ensureNarrativeMemorySchema(storage);
@@ -807,33 +846,62 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     reason?: string;
     eventId?: string;
   }> = [];
-  let sandboxIntercepted = 0;
 
-  // T2 收敛沙漏：CONVERGENCE（≥75%）禁开新坑——hook_planted 草稿直接丢弃并告警；
-  // FINALE（≥95%）列出全部未回收伏笔，提示作者集中安排回收（只提示不代收）。
-  // 分母 targetChapters 由调用方从 BookConfig 透传；缺省时诚实跳过守卫。
+  // 伏笔的埋设与回收由作者决定（作者原话：「伏笔得让作者埋，agent 可以给出建议，询问」）：
+  // 未登记的新埋伏笔与伏笔回收不入库、不丢弃，转成伏笔建议随本次结果返回，由叙述者 AskUserQuestion 问作者。
+  let suggestedForeshadows: ForeshadowSuggestion[] = [];
+  // extracted 统计本次从正文抽出的全部草案（含转成伏笔建议的），与此前口径一致。
+  const extractedCount = draftPool.length;
   try {
-    if (options.targetChapters !== undefined && options.targetChapters > 0) {
-      const phase = foreshadowPhase(input.chapterNumber, options.targetChapters);
+    const split = splitForeshadowSuggestions(storage, input.bookId, input.chapterNumber, draftPool, entityDictionary);
+    draftPool = split.kept;
+    suggestedForeshadows = split.suggestions;
+    for (const suggestion of split.suggestions) {
+      evidenceDrafts.push({
+        eventType: suggestion.kind === "plant" ? "hook_planted" : "hook_resolved",
+        subject: suggestion.name,
+        predicate: suggestion.kind === "plant" ? "埋设" : "回收",
+        object: suggestion.description ?? suggestion.name,
+        outcome: "suggested-to-author",
+        reason: "伏笔的埋设与回收由作者决定，已作为建议返回",
+      });
+    }
+    for (const draft of split.skippedDeleted) {
+      evidenceDrafts.push({
+        eventType: draft.eventType,
+        subject: draft.subject,
+        predicate: draft.predicate,
+        object: draft.object,
+        ...(draft.confidence !== undefined ? { confidence: draft.confidence } : {}),
+        outcome: "rejected",
+        reason: "作者删掉过同名伏笔，不再建议",
+      });
+    }
+  } catch (error) {
+    warnings.push(`伏笔建议分流失败（不影响结算主体）：${error instanceof Error ? error.message : String(error)}`);
+    // 分流失败时宁可不记，也不让新埋/回收绕过作者直接生效。
+    draftPool = draftPool.filter((draft) => draft.eventType !== "hook_planted" && draft.eventType !== "hook_resolved");
+  }
+
+  // 收敛沙漏：阶段由 foreshadow-phase 按本书节奏档案判定——距全书终章不足 finaleWords（换算章数）为终局，
+  // 过了当前卷 / 全书的 convergenceRatio 为收敛。收敛期不拦新坑（新坑本来就只作建议交作者决定），只给建议加一句提醒；
+  // 终局列出全部未回收伏笔，提示作者集中安排回收（只提示不代收）。
+  // 分母优先用调用方透传的 targetChapters，否则取本书节奏档案的 targetChapters（book.json）；都没有时跳过守卫。
+  let convergencePhase = false;
+  try {
+    const phaseProfile = await loadSettlementPacingProfile(input, options, storage);
+    const targetChapters = options.targetChapters !== undefined && options.targetChapters > 0
+      ? options.targetChapters
+      : phaseProfile?.targetChapters;
+    if (targetChapters !== undefined && targetChapters > 0) {
+      const phase = foreshadowPhase(input.chapterNumber, targetChapters, phaseProfile);
       if (phase !== "development") {
-        const plantedDrafts = draftPool.filter((draft) => draft.eventType === "hook_planted");
-        if (plantedDrafts.length > 0) {
-          const pct = Math.round((input.chapterNumber / Math.max(1, options.targetChapters)) * 100);
-          draftPool = draftPool.filter((draft) => draft.eventType !== "hook_planted");
-          sandboxIntercepted += plantedDrafts.length;
-          for (const draft of plantedDrafts) {
-            evidenceDrafts.push({
-              eventType: draft.eventType,
-              subject: draft.subject,
-              predicate: draft.predicate,
-              object: draft.object,
-              ...(draft.confidence !== undefined ? { confidence: draft.confidence } : {}),
-              outcome: "intercepted-by-convergence",
-              reason: `收敛沙漏拦截（进度 ${pct}%）`,
-            });
-          }
+        convergencePhase = true;
+        const plantSuggestions = suggestedForeshadows.filter((item) => item.kind === "plant").length;
+        if (plantSuggestions > 0) {
+          const pct = Math.round((input.chapterNumber / Math.max(1, targetChapters)) * 100);
           warnings.push(
-            `收敛沙漏：叙事已进入${phase === "finale" ? "终局" : "收敛"}期（进度 ${pct}%），已拦截 ${plantedDrafts.length} 条新伏笔草案——请优先回收既有坑。`,
+            `收敛期提醒：叙事已进入${phase === "finale" ? "终局" : "收敛"}期（进度 ${pct}%），本章疑似新埋 ${plantSuggestions} 条伏笔，已作为建议交作者决定；若不打算本书回收，可不登记或在伏笔中心标记。`,
           );
         }
         if (phase === "finale") {
@@ -861,6 +929,46 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     }
   } catch (error) {
     warnings.push(`收敛沙漏检查失败（不影响结算主体）：${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  // P1-5 噪声收敛（作者 11-24：「任何一件无关紧要的事件都记录」）：transient 不进事件与事实台账，只留证据；
+  // 再按节奏档案的每章上限截断（plot > state > transient，再按置信度）。作者否决过的伏笔建议不再提。
+  const rejectedForeshadows = loadRejectedKeys(storage, input.bookId, "foreshadow-suggestion");
+  if (rejectedForeshadows.size > 0) {
+    suggestedForeshadows = suggestedForeshadows.filter((item) => !rejectedForeshadows.has(normalizeRejectionKey(item.name)));
+  }
+  {
+    const transient = draftPool.filter((draft) => effectiveTier(draft) === "transient");
+    for (const draft of transient) {
+      evidenceDrafts.push({
+        eventType: draft.eventType,
+        subject: draft.subject,
+        predicate: draft.predicate,
+        object: draft.object,
+        confidence: draft.confidence,
+        outcome: "transient-evidence-only",
+        reason: "瞬时反应（transient），只留证据，不记入长期记忆",
+      });
+    }
+    const capped = capSettlementDrafts(
+      draftPool.filter((draft) => effectiveTier(draft) !== "transient"),
+      await resolveEventsPerChapterMax(input, options, storage),
+    );
+    for (const draft of capped.dropped) {
+      evidenceDrafts.push({
+        eventType: draft.eventType,
+        subject: draft.subject,
+        predicate: draft.predicate,
+        object: draft.object,
+        confidence: draft.confidence,
+        outcome: "dropped-over-limit",
+        reason: "超出每章事件上限，按重要程度舍弃",
+      });
+    }
+    if (capped.dropped.length > 0) {
+      warnings.push(`本章抽出的事件超过每章上限（${capped.kept.length} 条），按重要程度舍弃了 ${capped.dropped.length} 条：${capped.dropped.slice(0, 5).map((draft) => `${draft.subject}/${draft.predicate}`).join("、")}${capped.dropped.length > 5 ? " 等" : ""}。`);
+    }
+    draftPool = capped.kept;
   }
 
   const events: NarrativeEvent[] = [];
@@ -977,6 +1085,8 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     knowledge: [],
     notes: warnings.slice(0, 8),
   };
+  // 结构打分在同步提交事务里跑，本书节奏档案（悬空伏笔线）要在事务前读好；读不到按规则默认。
+  const structurePacingProfile = await loadSettlementPacingProfile(input, options, storage);
   let commit: {
     readonly persisted: PersistedSettlementEvents;
     readonly applied: ReturnType<typeof applyNarrativeEvents>;
@@ -993,6 +1103,10 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
       ...(typeof input.expectedStateRevision === "number" ? { expectedStateRevision: input.expectedStateRevision } : {}),
       now: () => Date.parse(settledAt) || Date.now(),
       project: () => {
+        // 章级乐观校验：幂等判定在抽取（LLM，耗时）之前做，期间若同一章已被另一次结算提交过，
+        // 本次依据的旧台账（作废旧事实、previousRecord）已过期。在提交事务里重读台账，变了就整体回滚，
+        // 按版本冲突让调用方重试。不同章并发结算互不影响：delta 按章归约、同章只留最新一条。
+        assertSettlementLedgerUnchanged(storage, input.bookId, input.chapterNumber, idempotency.record);
         const persisted = persistSettlementEvents(storage, events, warnings);
         const eventResults = [...persisted.all];
 
@@ -1062,9 +1176,10 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
           chapterNumber: input.chapterNumber,
           chapterTitle: input.title ?? null,
           settledAt,
-          sandboxIntercepted,
           /** 机器自动应用（作者没经手）的事件 id；下次改写重结算据此区分可作废的机器派生与作者裁决（T-14①）。 */
           machineAppliedEventIds: [...machineAppliedEventIds],
+          /** 交作者决定的伏笔建议（未入库），仅留档给面板回看。 */
+          ...(suggestedForeshadows.length > 0 ? { suggestedForeshadows } : {}),
           drafts: evidenceDrafts.map((entry) => {
             const eventStatus = entry.eventId ? appliedById.get(entry.eventId) : undefined;
             return {
@@ -1088,17 +1203,8 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
         replaceChapterMentions(storage, input.bookId, input.chapterNumber, extraction.mentionedEntities);
         // 故事时间锚：与出场名单一样按章整批替换（时间轴与矛盾读取时现算）。
         replaceChapterStoryTimeAnchors(storage, input.bookId, input.chapterNumber, extraction.timeAnchors ?? [], Date.parse(settledAt) || Date.now());
-        // 新埋伏笔在经纬里没有条目时写成待审草稿（伏笔唯一权威是经纬条目）；失败不阻断结算
-        try {
-          const drafts = stageForeshadowDrafts(storage, input.bookId, eventResults, entityDictionary);
-          if (drafts.length > 0) {
-            warnings.push(`本章发现 ${drafts.length} 条设定里还没有的新伏笔：${drafts.map((draft) => `「${draft.title}」`).join("、")}。已写成待确认的伏笔草稿，确认后才会参与伏笔追踪与写作注入；不是伏笔就在作品基础里删掉。`);
-          }
-        } catch (error) {
-          warnings.push(`新伏笔草稿写入失败（不影响结算主体）：${error instanceof Error ? error.message : String(error)}`);
-        }
         backfillHookCausalLinks(storage, input.bookId);
-        scoreAndPersistNarrativeStructure(storage, input.bookId, input.chapterNumber, Date.parse(settledAt) || Date.now());
+        scoreAndPersistNarrativeStructure(storage, input.bookId, input.chapterNumber, Date.parse(settledAt) || Date.now(), structurePacingProfile);
 
         return { persisted, applied, eventResults, downgradedPendingIds, record };
       },
@@ -1112,7 +1218,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
       stateFingerprint: committed.fingerprint,
     };
   } catch (error) {
-    if (error instanceof RevisionConflictError) {
+    if (error instanceof RevisionConflictError || error instanceof ChapterSettlementRaceError) {
       return failed(
         input,
         "state-revision-conflict",
@@ -1156,6 +1262,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
       bookId: input.bookId,
       chapterNumber: input.chapterNumber,
       content: input.content,
+      ...(options.bookRoot?.trim() ? { bookRoot: options.bookRoot } : {}),
     });
     if (sceneCheck.found > 0) warnings.push(sceneCheck.summary);
   } catch (error) {
@@ -1311,11 +1418,13 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
         // （卷写完或当前卷每满一段时生成卷摘要，必要时生成全书梗概）。排队即返回，不等模型，失败只记日志、下次重试。
         try {
           markArcSummariesStaleForChapter(storage, input.bookId, input.chapterNumber);
+          const arcPacingProfile = await loadSettlementPacingProfile(input, options, storage);
           (options.arcSummaryScheduler ?? scheduleArcSummaryRefresh)({
             storage,
             bookId: input.bookId,
             generateText: options.kernelGenerateText,
             ...(options.now ? { now: options.now } : {}),
+            ...(arcPacingProfile ? { pacingProfile: arcPacingProfile } : {}),
           });
         } catch (error) {
           console.warn(`[chapter-settlement] 第${input.chapterNumber}章后层级前情刷新未能排队（不影响结算）：${error instanceof Error ? error.message : String(error)}`);
@@ -1363,6 +1472,8 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     }
   }
 
+  const storyDecisionNotices = collectStoryDecisionNotices(storage, input.bookId, eventResults);
+
   const resettled = idempotency.decision === "resettle";
   const idempotencyInfo: ChapterSettlementIdempotency = {
     outcome: resettled ? "resettled" : "first",
@@ -1380,7 +1491,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     bookId: input.bookId,
     chapterId: input.chapterId,
     chapterNumber: input.chapterNumber,
-    extracted: draftPool.length,
+    extracted: extractedCount,
     autoApplied: applied.appliedEventIds.length,
     pending: applied.pendingEventIds.length + downgradedPendingIds.length,
     highRiskPending: eventResults.filter((event) => event.status === "pending" && event.riskLevel === "high").length,
@@ -1392,5 +1503,63 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     ...(sceneCheck ? { sceneCheck: { found: sceneCheck.found, ignored: sceneCheck.ignored, summary: sceneCheck.summary } } : {}),
     ...(spatialCheck ? { spatialCheck } : {}),
     ...(resettled ? { explanation: explainResettled(input, idempotency, persisted.authorDecidedPreserved) } : {}),
+    ...(suggestedForeshadows.length > 0 ? { suggestedForeshadows } : {}),
+    ...(convergencePhase ? { convergencePhase: true } : {}),
+    ...(storyDecisionNotices.length > 0 ? { storyDecisionNotices } : {}),
   };
+}
+
+/** 本书节奏档案（收敛沙漏的终局 / 收敛阈值）；没有书根或读失败时返回 undefined，下游用规则默认。 */
+async function loadSettlementPacingProfile(
+  input: ChapterSettlementInput,
+  options: ChapterSettlementOptions,
+  storage: StorageDatabase,
+): Promise<PacingProfile | undefined> {
+  if (!options.bookRoot?.trim()) return undefined;
+  return loadPacingProfile({ bookId: input.bookId, bookRoot: options.bookRoot, currentChapter: input.chapterNumber, storage }).catch(() => undefined);
+}
+
+/** 每章事件上限：显式选项 > 本书节奏档案 > 规则默认。 */
+async function resolveEventsPerChapterMax(
+  input: ChapterSettlementInput,
+  options: ChapterSettlementOptions,
+  storage: StorageDatabase,
+): Promise<number> {
+  if (typeof options.eventsPerChapterMax === "number") return options.eventsPerChapterMax;
+  if (!options.bookRoot?.trim()) return pacingValue(undefined, "settlementEventsPerChapterMax");
+  try {
+    const profile = await loadPacingProfile({ bookId: input.bookId, bookRoot: options.bookRoot, currentChapter: input.chapterNumber, storage });
+    return pacingValue(profile, "settlementEventsPerChapterMax");
+  } catch {
+    return pacingValue(undefined, "settlementEventsPerChapterMax");
+  }
+}
+
+/**
+ * 故事走向提示：本章已生效事件里带 storyDecision 标记的（死亡、身份揭晓、主线转折、阵营反转）。
+ * 事实照记，不阻断；作者否决过的同主体同种决策不再提。
+ */
+export function collectStoryDecisionNotices(
+  storage: StorageDatabase,
+  bookId: string,
+  events: readonly NarrativeEvent[],
+): StoryDecisionNotice[] {
+  const flagged = events.filter((event) => event.storyDecision && event.status !== "rejected");
+  if (flagged.length === 0) return [];
+  const rejected = loadRejectedKeys(storage, bookId, "story-decision");
+  const seen = new Set<string>();
+  const notices: StoryDecisionNotice[] = [];
+  for (const event of flagged) {
+    const key = storyDecisionRejectionKey(event.subject, event.storyDecision!);
+    if (rejected.has(key) || rejected.has(storyDecisionRejectionKey(event.subject, "*")) || seen.has(key)) continue;
+    seen.add(key);
+    notices.push({
+      kind: event.storyDecision!,
+      subject: event.subject,
+      summary: `${event.subject}${event.predicate}${event.object}`.slice(0, 120),
+      evidenceText: event.evidenceText.slice(0, 200),
+      chapterNumber: event.chapterNumber,
+    });
+  }
+  return notices;
 }

@@ -3,6 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
+import {
+  commitChapterStateDelta,
+  getBookStateRevision,
+  listChapterStateDeltas,
+  loadChapterStateProjection,
+} from "@vivy1024/novelfork-core";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createBookRepository } from "../engine/jingwei/repositories/book-repo.js";
@@ -235,6 +241,52 @@ it("删章后不留孤儿记忆，且被删章关闭的旧事实重新激活（T
     // 结果字段与库内实际变化一致：恰好重新激活 1 条旧事实，清理掉 5 张孤儿表各 1 行。
     expect(result.reactivatedFacts).toBe(1);
     expect(result.deletedOrphans).toBe(5);
+  } finally {
+    storage.close();
+  }
+});
+
+it("删章同步清掉范围内的 chapter_state_delta 与按章忽略项，投影回到删章前", async () => {
+  const { bookRoot, storage } = await createBook([1, 5, 6]);
+  try {
+    const character = (state: string) => [{ characterId: "han-li", name: "韩立", currentState: state, knowledge: [] }];
+    const base = { relationships: [], hooks: [], commitments: [], resources: [], knowledge: [], notes: [] };
+    commitChapterStateDelta(storage, { bookId: "book-1", delta: { chapterNumber: 1, characters: character("入门"), ...base } });
+    commitChapterStateDelta(storage, {
+      bookId: "book-1",
+      delta: {
+        chapterNumber: 5,
+        characters: character("筑基"),
+        ...base,
+        hooks: [{ hookId: "ch5-hook", action: "upsert", type: "mystery", status: "open", expectedPayoff: "", notes: "第5章伏笔" }],
+      },
+    });
+    commitChapterStateDelta(storage, { bookId: "book-1", delta: { chapterNumber: 6, characters: character("结丹"), ...base } });
+    const revisionBefore = getBookStateRevision(storage, "book-1");
+    storage.sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS narrative_consistency_ignore (
+        book_id TEXT NOT NULL, kind TEXT NOT NULL, entity_id TEXT NOT NULL DEFAULT '',
+        chapter_number INTEGER NOT NULL DEFAULT 0, fact_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+        PRIMARY KEY (book_id, kind, entity_id, chapter_number, fact_id)
+      );
+      INSERT INTO narrative_consistency_ignore VALUES ('book-1', 'k', 'e', 5, 'f', 1);
+      INSERT INTO narrative_consistency_ignore VALUES ('book-1', 'k', 'e', 0, 'f', 1);
+    `);
+
+    const result = await handleChapterDiscardRange({ bookId: "book-1", bookRoot, fromChapter: 5, toChapter: 6, confirm: true, storage });
+    expect(result.ok).toBe(true);
+
+    expect(listChapterStateDeltas(storage, "book-1").map((record) => record.chapterNumber)).toEqual([1]);
+    const projection = loadChapterStateProjection(storage, "book-1");
+    expect(projection.characters[0]?.currentState).toBe("入门");
+    expect(projection.hooks).toEqual([]);
+    expect(projection.lastChapter).toBe(1);
+    expect(getBookStateRevision(storage, "book-1")).toBe(revisionBefore + 1);
+    // 按章忽略项随章删除；chapter_number=0 的全局忽略保留
+    const ignores = storage.sqlite.prepare<{ chapter_number: number }>("SELECT chapter_number FROM narrative_consistency_ignore").all();
+    expect(ignores.map((row) => row.chapter_number)).toEqual([0]);
+    // 2 条 delta + 1 条按章忽略项
+    expect(result.deletedOrphans).toBe(3);
   } finally {
     storage.close();
   }

@@ -1,5 +1,5 @@
 /**
- * scene.spec handler — 校验当前 Runtime Agent 提交的结构化写作蓝图（Scene Spec）。
+ * chapter.blueprint handler（内部名 scene-spec）— 校验当前 Runtime Agent 提交的结构化写作蓝图（Scene Spec）。
  *
  * 蓝图必须由外层 Runtime Agent 显式提交；本工具只做确定性校验，不隐藏调用模型。
  */
@@ -136,7 +136,7 @@ export interface SceneSpecInput {
   acceptFocusDefault?: boolean;
   /** 仅测试/迁移：跳过 empty-recent-progress 硬门 */
   skipContextGate?: boolean;
-  /** write.preflight 结果（可选；传入可复用并参与硬门） */
+  /** chapter.preflight 结果（可选；传入可复用并参与硬门） */
   writePreflight?: Record<string, unknown>;
   /** 调用方直接给定的情节点预算（可选；给了就不让 LLM 另拟一套） */
   beatBudget?: unknown;
@@ -181,7 +181,7 @@ export interface SceneSpecSuccess {
      */
     writingSkillConstraints?: WritingSkillConstraintDigest;
     /**
-     * 规划期中观可迁移机制卡辅助参考（仅出现在 scene.spec 返回体供蓝图打磨，绝不进入正文写前 style 通道）。
+     * 规划期中观可迁移机制卡辅助参考（仅出现在 chapter.blueprint 返回体供蓝图打磨，绝不进入正文写前 style 通道）。
      */
     planningMechanisms?: readonly PlanningMechanismReference[];
     /**
@@ -393,7 +393,7 @@ function parseSceneSpecFromLLM(raw: string, chapterNumber: number, wordTarget: n
   }
 }
 
-/** 校验模型显式提交的蓝图结构；scene.spec 与工作流蓝图候选共用这一条判据。 */
+/** 校验模型显式提交的蓝图结构；chapter.blueprint 与工作流蓝图候选共用这一条判据。 */
 export function parseSceneSpecValue(value: unknown, chapterNumber: number, wordTarget: number): SceneSpec | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return parseSceneSpecFromLLM(JSON.stringify(value), chapterNumber, wordTarget);
@@ -403,8 +403,8 @@ export function parseSceneSpecValue(value: unknown, chapterNumber: number, wordT
 
 /**
  * 字数目标：cockpitSnapshot.bookConfig > bookRoot/book.json > 3000。
- * Runtime 派发 scene.spec 时只带 bookRoot、不带 cockpitSnapshot，不读书配置就会把
- * 2200 字的书报成「目标 3000」，与 write.preflight、chapter.audit 的口径不一致。
+ * Runtime 派发 chapter.blueprint 时只带 bookRoot、不带 cockpitSnapshot，不读书配置就会把
+ * 2200 字的书报成「目标 3000」，与 chapter.preflight、chapter.audit 的口径不一致。
  */
 async function extractWordTarget(cockpitSnapshot?: Record<string, unknown>, bookRoot?: string): Promise<number> {
   const bookConfig = cockpitSnapshot?.bookConfig as { chapterWordCount?: number } | undefined;
@@ -515,7 +515,7 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
         return {
           ok: false,
           error: "empty-directives",
-          summary: "userDirectives 为空。请先 write.preflight 或提供本章一句指示。",
+          summary: "userDirectives 为空。请先 chapter.preflight 或提供本章一句指示。",
         };
       } else if (resolvedDirectives.length < 8) {
         return {
@@ -581,7 +581,7 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
       ok: false,
       error: input.sceneSpec === undefined ? "scene-spec-required" : "scene-spec-invalid",
       summary: input.sceneSpec === undefined
-        ? "scene.spec 必须由当前 Runtime Agent 显式提交 sceneSpec 蓝图；工具不会在内部调用模型生成。"
+        ? "chapter.blueprint 必须由当前 Runtime Agent 显式提交 sceneSpec 蓝图；工具不会在内部调用模型生成。"
         : "sceneSpec 蓝图结构无效，请补齐 chapter/title/wordTarget/scenes/constraints 及每个场景的 characters/location/conflict/outcome。注意 protagonistGoal（主角本章主动目标）为必填——答不出这句就没有戏。",
     };
   }

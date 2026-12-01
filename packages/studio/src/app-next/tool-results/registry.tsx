@@ -11,6 +11,7 @@ import { LoreTreeCard } from "./LoreTreeCard";
 import { MediaAssetToolCard } from "./MediaAssetToolCard";
 import { MemoryEventsCard } from "./MemoryEventsCard";
 import { MemoryReadCard } from "./MemoryReadCard";
+import { MemorySettleCard } from "./MemorySettleCard";
 import { NarrativeLineCard } from "./NarrativeLineCard";
 import { OutlineVolumeCard } from "./OutlineVolumeCard";
 import { PipelineChapterResultCard } from "./PipelineChapterResultCard";
@@ -45,6 +46,7 @@ export const RESERVED_TOOL_RESULT_RENDERERS = [
   "memory-read",
   "memory-graph",
   "memory-events",
+  "memory-settle",
   "lore-tree",
   "media-asset",
 ] as const;
@@ -70,6 +72,7 @@ const DEFAULT_RENDERERS: Record<(typeof RESERVED_TOOL_RESULT_RENDERERS)[number],
   // memory.graph 改走树：原来把图数据渲染成三元组文本行，本来是图却画成文字
   "memory-graph": LoreTreeCard,
   "memory-events": MemoryEventsCard,
+  "memory-settle": MemorySettleCard,
   "lore-tree": LoreTreeCard,
   "media-asset": MediaAssetToolCard,
 };
@@ -134,6 +137,11 @@ const EXACT_RUNTIME_RENDERERS: Record<string, (typeof RESERVED_TOOL_RESULT_RENDE
   "memory_events": "memory-events",
   "narrative-memory.events": "memory-events",
   "memory-events": "memory-events",
+  // 章后结算（单章 / 范围补结算）；memory.search 仍走 narrative-memory.admin → generic。
+  "memory.settle": "memory-settle",
+  "memory_settle": "memory-settle",
+  "narrative-memory.settle": "memory-settle",
+  "memory-settle": "memory-settle",
   // 经纬结果卡复用工作台的「故事树」。
   "jingwei_read": "lore-tree",
   "lore-tree": "lore-tree",

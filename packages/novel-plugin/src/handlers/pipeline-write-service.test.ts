@@ -187,8 +187,9 @@ describe("summarizeAuditIssueCategories", () => {
   });
 });
 
-describe("高风险待确认事件的拦截说明", () => {
-  it("逐条列出事件与正文依据，给出 NarraFork 通道里的处理流程，不再说「只提醒」", () => {
+describe("残留高风险待确认事件的说明", () => {
+  // 产品决策：不再用待审拦 AI 写入；残留的高风险 pending 只提示不停写，拿不准时 AskUserQuestion 一次问清。
+  it("逐条列出事件与正文依据，说明不停写、拿不准再问作者，不要求逐条审批", () => {
     const explanation = explainHighRiskPendingBlock([{
       id: "event-1",
       bookId: "book-1",
@@ -213,9 +214,9 @@ describe("高风险待确认事件的拦截说明", () => {
     expect(text).not.toContain("event-1");
     expect(explanation.suggestedAction).toContain("AskUserQuestion");
     expect(explanation.suggestedAction).toContain("memory.events");
-    expect(explanation.suggestedAction).toContain("「待确认」面板");
-    expect(text).not.toContain("只提醒");
-    expect(text).not.toContain("默认不拦");
+    expect(explanation.suggestedAction).toContain("不影响继续写章");
+    expect(text).not.toContain("写章已停");
+    expect(text).not.toContain("逐条");
   });
 });
 

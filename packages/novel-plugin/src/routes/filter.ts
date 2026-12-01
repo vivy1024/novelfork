@@ -1,6 +1,7 @@
 import { Hono, type Context } from "hono";
 import { createKvRepository, getStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core";
 import { checkPublicHttpEndpoint, explainEndpointRejection, type HostResolver } from "../engine/net-guard.js";
+import { defaultResolveHost } from "../engine/outbound-fetch.js";
 import { decryptSecret, encryptSecret, SecretKeyFileError } from "../engine/secret-box.js";
 import { clampZhuqueRetries, clampZhuqueTimeoutMs, getZhuqueConfigFromKv } from "../engine/filter/zhuque/client.js";
 import type { DiagnosticExplanation } from "../handlers/diagnostic-explanation.js";
@@ -12,29 +13,6 @@ export interface CreateFilterRouterOptions {
   /** 测试注入点：域名解析，默认为 node:dns 的 lookup(host, { all: true })。 */
   resolveHost?: HostResolver;
 }
-
-const DNS_LOOKUP_TIMEOUT_MS = 5_000;
-
-/**
- * 默认域名解析：node:dns 的 lookup(host, { all: true })，返回全部地址供逐个核对。
- * 懒加载 node:dns，避免把 Node 内置模块带进经 routes barrel 进入浏览器打包的路径；
- * 解析超时视为失败（调用方按「不可用」处理）。
- */
-const defaultResolveHost: HostResolver = async (hostname) => {
-  const { lookup } = await import("node:dns/promises");
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const answers = await Promise.race([
-      lookup(hostname, { all: true, verbatim: true }),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("dns lookup timeout")), DNS_LOOKUP_TIMEOUT_MS);
-      }),
-    ]);
-    return answers.map((answer) => answer.address);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-};
 
 function explainedError(c: Context, status: 400 | 500, code: string, error: string, explanation: DiagnosticExplanation) {
   return c.json({ error, code, explanation }, status);

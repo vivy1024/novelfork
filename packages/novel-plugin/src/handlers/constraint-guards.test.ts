@@ -41,14 +41,14 @@ describe("constraint-driven v2 guards", () => {
       expect(result.softViolations.some((v) => v.ruleId === "H2")).toBe(false);
     });
 
-    it("detects soft violation (S1) when word count is too low", () => {
+    it("不再按字数目标告警（S1 已随「移除章节字数硬限制」删除）", () => {
       const result = handleChapterAuditV2({
         bookId: "test",
         chapterNumber: 1,
         content: "短章。",
         wordTarget: 3000,
       });
-      expect(result.softViolations.some((v) => v.ruleId === "S1")).toBe(true);
+      expect(result.softViolations.some((v) => v.ruleId === "S1")).toBe(false);
     });
 
     it("detects scene spec character missing (S5)", () => {

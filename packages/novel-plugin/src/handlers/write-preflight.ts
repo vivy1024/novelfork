@@ -1,5 +1,5 @@
 /**
- * write.preflight — 写章前最小上下文包与硬门。
+ * chapter.preflight（handler 内部名 write-preflight）— 写章前最小上下文包与硬门。
  *
  * 把「focus / 近章事实 / 伏笔 / 用户一句指示」从叙述者自觉变成可机器校验的就绪检查。
  */
@@ -13,6 +13,8 @@ import type { RuntimeLoadedSkill } from "@vivy1024/novelfork-core/plugins";
 
 import { countHighRiskPendingNarrativeEvents, ensureNarrativeMemorySchema, listHighRiskPendingNarrativeEvents } from "../engine/narrative-memory/storage.js";
 import { runConsistencyCheck } from "../engine/narrative-memory/consistency-detect.js";
+import { DEFAULT_PACING_PROFILE, pacingChapters } from "../engine/pacing-profile/resolve.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
 import { ensureJingweiLedgerSchema } from "./jingwei-ledger-store.js";
 import { listStaleChapters } from "./audit-freshness.js";
 import type { NarrativeEvent } from "../engine/narrative-memory/types.js";
@@ -100,7 +102,7 @@ export interface WritePreflightInput {
   readonly bookRoot?: string;
   /**
    * 叙述者会话 id（宿主可信传入，模型不能提供）。写前召回记录按「会话 + 书 + 章」记在服务端，
-   * pipeline.write 用同一个会话查记录，模型不传任何凭证。
+   * chapter.commit（mode=new）用同一个会话查记录，模型不传任何凭证。
    */
   readonly sessionId?: string;
   readonly storage?: StorageDatabase;
@@ -113,11 +115,11 @@ export interface WritePreflightInput {
   /** 用于筛选当前任务相关技能的可信任务文本。 */
   readonly taskText?: string;
   /**
-   * 通过时装配本章写作召回包并记下本会话的召回记录（write.preflight 工具入口打开）。
-   * 其他共用本 handler 的内部路径（pipeline 写前硬门、scene.spec、拆书、写前就绪路由）不需要召回包，默认关闭。
+   * 通过时装配本章写作召回包并记下本会话的召回记录（chapter.preflight 工具入口打开）。
+   * 其他共用本 handler 的内部路径（pipeline 写前硬门、chapter.blueprint、拆书、写前就绪路由）不需要召回包，默认关闭。
    */
   readonly buildRecall?: boolean;
-  /** 已有蓝图时按蓝图召回（与 pipeline.write 同口径）；没有时按 resolvedDirective 召回。 */
+  /** 已有蓝图时按蓝图召回（与 chapter.commit（mode=new）同口径）；没有时按 resolvedDirective 召回。 */
   readonly sceneSpec?: SceneSpec;
   /** 作者在筹备台显式点选优先注入的范文 ID 列表（支持 `sourceId:sampleId` 或 `sampleId`）。 */
   readonly pinnedSampleIds?: readonly string[];
@@ -174,11 +176,11 @@ export interface WritePreflightRecallSummary {
   readonly trimWarnings: readonly string[];
 }
 
-/** write.preflight 的写前召回包：Agent 生成正文时直接使用 text。 */
+/** chapter.preflight 的写前召回包：Agent 生成正文时直接使用 text。 */
 export interface WritePreflightRecall {
   /** 渲染好的召回原文（各通道数据区按序拼接），直接作为生成正文的前情资料。 */
   readonly text: string;
-  /** 召回记录的有效期；在此之前用 pipeline.write 保存本章，服务端自己核对，不需要传凭证。 */
+  /** 召回记录的有效期；在此之前用 chapter.commit 入库本章，服务端自己核对，不需要传凭证。 */
   readonly expiresAt: string;
   /** 召回包指纹（sections 原文 sha256）。 */
   readonly fingerprint: string;
@@ -251,7 +253,7 @@ export interface WritePreflightResult {
   readonly missingRelevantSkills: readonly string[];
   /**
    * 已启用技能的硬性约束摘要（结构化条目，不含技能正文）。
-   * 与出口 `skills.check_compliance` 同源，可直接下发给 scene.spec / 修稿。
+   * 与出口 `skills.check_compliance` 同源，可直接下发给 chapter.blueprint / 修稿。
    */
   readonly writingSkillConstraints: WritingSkillConstraintDigest;
   /** 兼容旧字段：纯文本 warnings */
@@ -353,45 +355,88 @@ function countRows(
   }
 }
 
-function listRecentMemoryChapterSummaries(
+/** 近章前情里事件类型的优先级：人物状态 > 关系 > 地点 > 其他（数值越小越靠前）。 */
+const RECENT_EVENT_TYPE_PRIORITY: Readonly<Record<string, number>> = {
+  character_state_changed: 0,
+  relationship_changed: 1,
+  location_changed: 2,
+};
+const RECENT_EVENTS_PER_CHAPTER = 3;
+
+/**
+ * 叙事记忆侧的近章前情：只取当前章之前（< chapterNumber）的最近 limit 章，
+ * 每章最多取 3 条事件，按类型（人物状态 → 关系 → 地点 → 其他）与置信度排序后拼成一句摘要。
+ * 改写早期章节时不会把后面章节的事件当成「前情」。
+ */
+export function listRecentMemoryChapterSummaries(
   storage: StorageDatabase,
   bookId: string,
-  limit = 2,
+  chapterNumber: number,
+  limit = 3,
 ): Array<{ number: number; summary: string }> {
   try {
-    const rows = storage.sqlite.prepare(`
-      SELECT chapter_number AS chapterNumber, subject, predicate, object, evidence_text AS evidenceText
+    const chapterRows = storage.sqlite.prepare(`
+      SELECT DISTINCT chapter_number AS chapterNumber
       FROM narrative_event
       WHERE book_id = ?
         AND status IN ('applied', 'pending')
         AND chapter_number IS NOT NULL
-      ORDER BY chapter_number DESC, created_at DESC
-      LIMIT 40
-    `).all(bookId) as Array<{
+        AND chapter_number < ?
+      ORDER BY chapter_number DESC
+      LIMIT ?
+    `).all(bookId, chapterNumber, limit) as Array<{ chapterNumber: number }>;
+    const chapters = chapterRows
+      .map((row) => Number(row.chapterNumber))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (chapters.length === 0) return [];
+
+    const placeholders = chapters.map(() => "?").join(", ");
+    const rows = storage.sqlite.prepare(`
+      SELECT chapter_number AS chapterNumber, event_type AS eventType, subject, predicate, object,
+        evidence_text AS evidenceText, confidence
+      FROM narrative_event
+      WHERE book_id = ?
+        AND status IN ('applied', 'pending')
+        AND chapter_number IN (${placeholders})
+      ORDER BY chapter_number DESC, created_at DESC, rowid DESC
+    `).all(bookId, ...chapters) as Array<{
       chapterNumber: number;
+      eventType?: string;
       subject?: string;
       predicate?: string;
       object?: string;
       evidenceText?: string;
+      confidence?: number;
     }>;
 
-    const byChapter = new Map<number, string>();
+    const byChapter = new Map<number, typeof rows>();
     for (const row of rows) {
       const n = Number(row.chapterNumber);
-      if (!Number.isFinite(n) || byChapter.has(n)) continue;
-      const summary = [
-        row.subject,
-        row.predicate,
-        row.object,
-      ].filter((part) => typeof part === "string" && part.trim()).join(" · ")
-        || firstNonEmptyLine(row.evidenceText ?? "", 160)
-        || `第${n}章已有结算事件`;
-      byChapter.set(n, summary);
-      if (byChapter.size >= limit) break;
+      const list = byChapter.get(n) ?? [];
+      list.push(row);
+      byChapter.set(n, list);
     }
-    return [...byChapter.entries()]
-      .sort((a, b) => b[0] - a[0])
-      .map(([number, summary]) => ({ number, summary }));
+    const result: Array<{ number: number; summary: string }> = [];
+    for (const n of [...chapters].sort((a, b) => b - a)) {
+      const list = (byChapter.get(n) ?? [])
+        .map((row, index) => ({ row, index }))
+        .sort((a, b) =>
+          (RECENT_EVENT_TYPE_PRIORITY[a.row.eventType ?? ""] ?? 9) - (RECENT_EVENT_TYPE_PRIORITY[b.row.eventType ?? ""] ?? 9)
+          || (Number(b.row.confidence) || 0) - (Number(a.row.confidence) || 0)
+          || a.index - b.index)
+        .map(({ row }) => row);
+      const parts: string[] = [];
+      for (const row of list) {
+        const triple = [row.subject, row.predicate, row.object]
+          .filter((part) => typeof part === "string" && part.trim())
+          .join(" · ")
+          || firstNonEmptyLine(row.evidenceText ?? "", 160);
+        if (triple && !parts.includes(triple)) parts.push(triple);
+        if (parts.length >= RECENT_EVENTS_PER_CHAPTER) break;
+      }
+      result.push({ number: n, summary: parts.join("；") || `第${n}章已有结算事件` });
+    }
+    return result;
   } catch {
     return [];
   }
@@ -400,14 +445,16 @@ function listRecentMemoryChapterSummaries(
 function mergeRecentChapters(
   jingwei: readonly CockpitChapterSummaryItem[],
   memory: readonly { number: number; summary: string }[],
-  limit = 2,
+  limit = 3,
+  beforeChapter?: number,
 ): Array<{ number: number; summary: string }> {
+  const isPrior = (n: number) => n > 0 && (beforeChapter === undefined || n < beforeChapter);
   const map = new Map<number, string>();
   for (const item of jingwei) {
-    if (item.number > 0 && item.summary.trim()) map.set(item.number, item.summary.trim());
+    if (isPrior(item.number) && item.summary.trim()) map.set(item.number, item.summary.trim());
   }
   for (const item of memory) {
-    if (item.number > 0 && item.summary.trim() && !map.has(item.number)) {
+    if (isPrior(item.number) && item.summary.trim() && !map.has(item.number)) {
       map.set(item.number, item.summary.trim());
     }
   }
@@ -415,6 +462,42 @@ function mergeRecentChapters(
     .sort((a, b) => b[0] - a[0])
     .slice(0, limit)
     .map(([number, summary]) => ({ number, summary }));
+}
+
+/** 写前预检最多逐条列出的一致性告警数（沿用改动前的 slice(0, 5)）。 */
+const PREFLIGHT_CONSISTENCY_LIMIT = 5;
+
+/**
+ * 写前一致性检测只看本章之前最近一个「中等高潮间隔」（节奏档案 climaxMidWords 换算成章数，
+ * 默认 30000 字 ÷ 3000 字/章 = 10 章）的新问题，升序返回 N-窗口..N-1。
+ * 没有书籍上下文时用 DEFAULT_PACING_PROFILE。
+ */
+export function preflightConsistencyWindow(chapterNumber: number, profile?: PacingProfile): number[] {
+  const windowSize = pacingChapters(profile ?? DEFAULT_PACING_PROFILE, "climaxMidWords");
+  const to = chapterNumber - 1;
+  const from = Math.max(1, chapterNumber - windowSize);
+  const chapters: number[] = [];
+  for (let n = from; n <= to; n += 1) chapters.push(n);
+  return chapters;
+}
+
+/** 排序：warning > info；同级按章号离本章越近越前；没有章号的排在同级最后。稳定排序保留检测器原顺序。 */
+export function sortPreflightConsistencyFindings<T extends {
+  readonly severity: "warning" | "info";
+  readonly chapterNumber?: number;
+  readonly memoryChapter?: number;
+}>(findings: readonly T[], chapterNumber: number): T[] {
+  const distance = (finding: T): number => {
+    const chapter = finding.chapterNumber ?? finding.memoryChapter;
+    return typeof chapter === "number" ? Math.abs(chapterNumber - chapter) : Number.POSITIVE_INFINITY;
+  };
+  return findings
+    .map((finding, index) => ({ finding, index }))
+    .sort((a, b) =>
+      (a.finding.severity === "warning" ? 0 : 1) - (b.finding.severity === "warning" ? 0 : 1)
+      || distance(a.finding) - distance(b.finding)
+      || a.index - b.index)
+    .map(({ finding }) => finding);
 }
 
 /**
@@ -453,27 +536,23 @@ function makeBlocker(
 }
 
 /**
- * 高风险待确认事件的放行办法（作者 2026-10-15 的决定：按 NarraFork 的权限来，不自己开权限系统）。
+ * 残留的高风险待确认事件怎么处理（产品决策 2026-12：不再用待审状态拦 AI 写入）。
  *
- * 存在未处理的高风险待确认事件（pending 且 high）时，write.preflight 与 pipeline.write 一律停写，没有本书开关。
- * 放行只走 NarraFork 的通道：AskUserQuestion 请作者逐条选「批准 / 驳回」，再按选择调 memory.events 的
- * approve / reject（confirmed-write，是否还要作者点确认由 Runtime 的权限模式决定），或作者直接在「待确认」面板处理。
- * NovelFork 这里不做任何「代替作者批准」「按权限模式自动放行」的判断：是否自动作答、是否自动执行，
- * 只由 Runtime 的权限模式与问题反思决定。
+ * AI 写入的事件默认直接生效；仍处于 pending 的高风险事件只可能是置信度过低、作者手建或本书显式开启了
+ * highRiskAlwaysPending 的旧配置。它们只提示、不停写；叙述者拿不准时用 AskUserQuestion 一次问清，
+ * 不要求作者去面板逐条审批。
  */
 export const HIGH_RISK_PENDING_RELEASE_STEPS = [
-  "先处理这些事件再写，按以下步骤：",
-  "① 用 memory.events（action=list）取出待确认的高风险事件，再用 AskUserQuestion 把它们逐条摘要列给作者（同步等作者回答，不要用异步提问；每次最多 4 条，多了分批问），每条让作者选「批准」或「驳回」；",
-  "② 按作者的选择逐条调用 memory.events 的 approve 或 reject（是否还需要作者再点确认由 NarraFork 的权限模式决定：全部运行模式下自动执行，其他模式会请求确认）；",
-  "③ 作者也可以直接在「待确认」面板逐条处理；",
-  "④ 全部处理完再重新写前检查、再写章。不要跳过这一步，不要换别的工具绕过，也不要替作者做选择。",
+  "不影响继续写章。",
+  "若其中有你拿不准作者意图的设定变化（改写正典、角色死亡、关系反转等），用 AskUserQuestion 一次问清，按作者的回答用 memory.events 记下或撤销；",
+  "作者也可以在故事推进侧栏「章后事实」里随时核对或撤销。",
 ].join("\n");
 
 /** 拦截说明里逐条列出的高风险事件条数上限；超出的只报数量。 */
 const HIGH_RISK_PENDING_PREVIEW_LIMIT = 5;
 
 /**
- * 高风险待确认事件拦截的三段式说明，write.preflight 的 blocker 与 pipeline.write 的停写结果共用。
+ * 残留高风险待确认事件的三段式说明，chapter.preflight 的软提醒与写章工具的软提醒共用。
  * 只列章号、事件内容与正文依据，不列内部 id（叙述者用 memory.events 的 list 取 id）。
  * `events` 是用于预览的列表（可能有 limit）；`totalCount` 是真实总数，省略时退回列表长度。
  */
@@ -492,11 +571,11 @@ export function explainHighRiskPendingBlock(
     : [];
   return {
     whatHappened: [
-      `本书有 ${total} 条章后结算抽出的高风险事件还在待确认，写章已停。`,
+      `本书有 ${total} 条高风险事件还未生效（置信度低或作者手建）。`,
       ...items,
       ...more,
     ].join("\n"),
-    whyItMatters: "高风险事件可能改写世界规则、核心设定或造成不可逆变化；作者确认前它们不是既定事实，直接续写可能把未确认的内容当成设定写进正文，后面大范围返工。",
+    whyItMatters: "这些事件可能涉及世界规则、核心设定或不可逆变化；未生效前它们不算既定事实，写作时不要当成设定引用。",
     suggestedAction: HIGH_RISK_PENDING_RELEASE_STEPS,
   };
 }
@@ -550,7 +629,7 @@ function loadChapterSceneGaps(
 }
 
 /**
- * 写前召回：与 pipeline.write 同一份 buildNarrativeContext 口径（write-recall.ts）。
+ * 写前召回：与 chapter.commit（mode=new）同一份 buildNarrativeContext 口径（write-recall.ts）。
  * 超出保护预算 → memory-budget-overflow blocker（生成前拦下，不白写一章）；
  * 召回本身失败 → recall-failed blocker（拿不到召回包就不记召回记录，不能放 Agent 盲写）。
  */
@@ -685,7 +764,7 @@ async function buildPreflightRecall(input: {
       blocker: makeBlocker("recall-failed", "缺少可信的书籍目录，无法装配写前召回包。", {
         whatHappened: "这次写前检查没有拿到本书的可信目录，读不到召回所需的配置与写作层。",
         whyItMatters: "没有召回包就写，正文只能凭对话残留猜前情，长篇越往后越容易写崩。",
-        suggestedAction: "在已绑定书籍的叙述者会话里重新调用 write.preflight；仍失败时报告绑定问题，不要跳过召回直接写。",
+        suggestedAction: "在已绑定书籍的叙述者会话里重新调用 chapter.preflight；仍失败时报告绑定问题，不要跳过召回直接写。",
       }, "persistent"),
     };
   }
@@ -710,7 +789,7 @@ async function buildPreflightRecall(input: {
       blocker: makeBlocker("recall-failed", `写前召回执行失败：${detail}`, {
         whatHappened: `装配第${input.chapterNumber}章的写前召回包时出错（${detail}）。`,
         whyItMatters: "没有召回包就写，正文只能凭对话残留猜前情，长篇越往后越容易写崩。",
-        suggestedAction: "稍后重试 write.preflight；反复失败时检查叙事记忆与经纬数据是否可读，不要跳过召回直接写。",
+        suggestedAction: "稍后重试 chapter.preflight；反复失败时检查叙事记忆与经纬数据是否可读，不要跳过召回直接写。",
       }, "persistent"),
     };
   }
@@ -1002,15 +1081,15 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
         warnings,
         warningItems,
         "focus-default-only",
-        "未提供用户指示，已用 currentFocus 生成默认目标；scene.spec 需 acceptFocusDefault=true 或补一句用户指示。",
+        "未提供用户指示，已用 currentFocus 生成默认目标；chapter.blueprint 需 acceptFocusDefault=true 或补一句用户指示。",
       );
     }
   } else {
     blockers.push(makeBlocker("missing-directive", "无用户本章指示，且作品基础中无可用当前焦点/大纲，无法确定写章方向。"));
   }
 
-  const memorySummaries = listRecentMemoryChapterSummaries(storage, bookId, 2);
-  const recentChapters = mergeRecentChapters(snapshot.recentChapterSummaries.items, memorySummaries, 2);
+  const memorySummaries = listRecentMemoryChapterSummaries(storage, bookId, chapterNumber, 3);
+  const recentChapters = mergeRecentChapters(snapshot.recentChapterSummaries.items, memorySummaries, 3, chapterNumber);
 
   const eventCount = countRows(
     storage,
@@ -1119,7 +1198,7 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
 
   // 有正式章进度，但近章摘要/timeline 全空 → 记忆未活，禁止继续硬写。
   if (formalChapterCount >= 1 && recentChapters.length === 0 && memoryHealth.timeline === "empty") {
-    blockers.push(makeBlocker("empty-recent-progress", `已有 ${formalChapterCount} 章进度，但近章摘要/时间线记忆为空。请先 memory.settle_range / book.dissect(settle=true) 回填，或 pipeline.import_chapters 后 autoSettle。`));
+    blockers.push(makeBlocker("empty-recent-progress", `已有 ${formalChapterCount} 章进度，但近章摘要/时间线记忆为空。请先用 memory.settle 传 fromChapter+toChapter 做范围补结算，或 book.import（action=dissect，settle=true）回填；旧书正文用 book.import（action=import_chapters，默认 autoSettle）导入时会自动结算。`));
   }
 
   // 高风险待确认事件降级为软提醒（不阻断写章）：安全撤回网就绪后，作者可随时事后核对或撤销，
@@ -1131,7 +1210,7 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
       warnings,
       warningItems,
       "high-risk-pending",
-      `当前有 ${total} 条待裁决叙事事件（不阻断写章，可在「最近改动与冲突」面板随时核对或撤销）。`,
+      `当前有 ${total} 条高风险事件还未生效（不阻断写章，可在故事推进侧栏「章后事实」的待确认队列里随时核对或撤销）。`,
       explainHighRiskPendingBlock(highRisk, total),
     );
   }
@@ -1238,34 +1317,78 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
       "经纬 outline 中未设置卷纲；长篇建议用 outline.volume(action=suggest→set) 设定本卷目标。",
     );
   }
-  // 越界在 pipeline.write 是硬拦，这里提前预警，避免作者把一次生成浪费在被拦的章号上。
+  // 越界在 chapter.commit 是硬拦，这里提前预警，避免作者把一次生成浪费在被拦的章号上。
   if (volumeContext.inRange === false && volumeContext.current) {
     const { from, to } = volumeContext.current.chapterRange;
     pushWarning(
       warnings,
       warningItems,
       "volume-range-drift",
-      `第 ${chapterNumber} 章不在当前卷《${volumeContext.current.title}》区间（第 ${from}-${to} 章）内，pipeline.write 会以 volume-range-violation 拦下；请先用 outline.volume 修正卷区间或切换 active 卷。`,
+      `第 ${chapterNumber} 章不在当前卷《${volumeContext.current.title}》区间（第 ${from}-${to} 章）内，chapter.commit 会以 volume-range-violation 拦下；请先用 outline.volume 修正卷区间或切换 active 卷。`,
     );
   }
 
+  // 本书节奏档案：一致性窗口与「本章到期伏笔」共用；读不到按规则默认，不阻断写前预检。
+  let pacingProfile: PacingProfile = DEFAULT_PACING_PROFILE;
+  if (input.bookRoot?.trim()) {
+    try {
+      const { loadPacingProfile } = await import("../engine/pacing-profile/resolve.js");
+      pacingProfile = await loadPacingProfile({ bookId, bookRoot: input.bookRoot, currentChapter: chapterNumber, storage });
+    } catch {
+      pacingProfile = DEFAULT_PACING_PROFILE;
+    }
+  }
+
   // 经纬设定 × 叙事记忆现状一致性（纰漏）软提醒：只提示分歧，不自动改任何一边。
-  try {
-    const consistency = await runConsistencyCheck(storage, {
-      bookId,
-      asOfChapter: chapterNumber,
-      ...(input.bookRoot?.trim() ? { bookRoot: input.bookRoot } : {}),
-    });
-    for (const finding of consistency.findings.slice(0, 5)) {
+  // 只看本章之前最近一个节奏窗口（见 preflightConsistencyWindow）的新问题（每章全书扫描在长书上是 O(N²)），
+  // 全书体检留给「叙事体检」面板。排序：warning 在前，离本章越近越前；截断时说明剩余条数。
+  if (chapterNumber > 1) {
+    const windowChapters = preflightConsistencyWindow(chapterNumber, pacingProfile);
+    try {
+      const consistency = await runConsistencyCheck(storage, {
+        bookId,
+        asOfChapter: chapterNumber - 1,
+        sceneChapters: windowChapters,
+        ...(input.bookRoot?.trim() ? { bookRoot: input.bookRoot } : {}),
+      });
+      const sorted = sortPreflightConsistencyFindings(consistency.findings, chapterNumber);
+      for (const finding of sorted.slice(0, PREFLIGHT_CONSISTENCY_LIMIT)) {
+        pushWarning(
+          warnings,
+          warningItems,
+          "other",
+          `[设定/现状不一致] ${finding.title}：${finding.detail}`,
+          finding.explanation,
+        );
+      }
+      if (sorted.length > PREFLIGHT_CONSISTENCY_LIMIT) {
+        pushWarning(
+          warnings,
+          warningItems,
+          "other",
+          `另有 ${sorted.length - PREFLIGHT_CONSISTENCY_LIMIT} 条较早告警未逐条列出，见叙事体检。`,
+          {
+            whatHappened: `第 ${windowChapters[0]}-${windowChapters[windowChapters.length - 1]} 章及当前设定共检出 ${sorted.length} 条可能矛盾，这里只列了最紧要的 ${PREFLIGHT_CONSISTENCY_LIMIT} 条。`,
+            suggestedAction: "打开「叙事体检」查看全部条目（含全书范围），逐条处理或标记「忽略此条」。",
+          },
+        );
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.warn(`[write.preflight] 第${chapterNumber}章写前叙事体检失败：${reason}`);
+      // 让作者区分「体检没跑」和「体检通过、没有矛盾」。
       pushWarning(
         warnings,
         warningItems,
         "other",
-        `[设定/现状不一致] ${finding.title}：${finding.detail}`,
+        `叙事体检未完成：${reason}`,
+        {
+          whatHappened: `写前的设定/现状一致性检查这次没有跑完（${reason}），下面没有列出矛盾不代表没有矛盾。`,
+          whyItMatters: "体检失败与体检通过在结果里看起来一样，容易让人误以为前文没有问题。",
+          suggestedAction: "可以继续写章；写完后在「叙事体检」里手动再查一次。",
+        },
       );
     }
-  } catch {
-    // 一致性检测失败不阻断写前检查，只静默跳过。
   }
 
   // 世界地图空间连续性（阶段 4）：截至本章的角色位置矛盾 → 非阻断软警告；
@@ -1309,8 +1432,8 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
   const loadedGaps = loadChapterSceneGaps(storage, bookId, chapterNumber);
   const sceneGaps = loadedGaps.scenes;
   if (loadedGaps.warning) pushWarning(warnings, warningItems, "other", loadedGaps.warning);
-  // 本章到期伏笔：经纬伏笔条目的预定回收区间（targetRange / targetChapter）覆盖或临近本章。
-  const dueForeshadows = loadDueForeshadows(storage, bookId, chapterNumber);
+  // 本章到期伏笔：经纬伏笔条目的预定回收区间（targetRange / targetChapter）覆盖或临近本章；提前量与条数按本书节奏档案。
+  const dueForeshadows = loadDueForeshadows(storage, bookId, chapterNumber, { profile: pacingProfile });
   if (dueForeshadows.length > 0) {
     pushWarning(
       warnings,
@@ -1418,7 +1541,7 @@ export function assertDirectiveReady(input: {
     return {
       ok: false,
       error: "missing-directive",
-      summary: `本章指示过短或为空（需 ≥${MIN_DIRECTIVE_CHARS} 字）。请先 write.preflight 或提供 userDirectives。`,
+      summary: `本章指示过短或为空（需 ≥${MIN_DIRECTIVE_CHARS} 字）。请先 chapter.preflight 或提供 userDirectives。`,
     };
   }
   return { ok: true, directive };

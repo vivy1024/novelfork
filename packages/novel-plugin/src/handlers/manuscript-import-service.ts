@@ -6,9 +6,9 @@
  *   与写作台保存同一套附带动作（applyChapterContentChange）。
  * - 逐章事实：handleMemorySettleChapter（与 POST …/chapters/:n/resettle 同一实现），
  *   模型由调用方注入（Runtime 默认模型）；没有模型时停在这一步并说明原因，不用规则冒充。
- *   高风险事件照常进待审队列，由统一待确认收口。
- * - 全书综合：rebuildNarrativeEntityIndex、backfillHookCausalLinks、伏笔阶段与剧情线读取、
- *   collectPendingReview，只调用不改；另从正文统计反复出现的人物，起草待确认的经纬人物条目
+ *   事件按置信度直接生效，只有低置信的留待确认。
+ * - 全书综合：rebuildNarrativeEntityIndex、backfillHookCausalLinks、伏笔阶段与剧情线读取，
+ *   只调用不改；另从正文统计反复出现的人物，起草待确认的经纬人物条目
  *   （engine/manuscript-import/character-drafts.ts），作者确认后经纬条目接口回填出场并重建实体索引。
  */
 import type { StorageDatabase } from "@vivy1024/novelfork-core";
@@ -46,7 +46,6 @@ import { listStorylines } from "../engine/narrative-memory/scene-store.js";
 import { rebuildNarrativeEntityIndex } from "../engine/narrative-entity/entity-index.js";
 import { loadForeshadowStates } from "../engine/narrative-taxonomy/foreshadow-states.js";
 import { readBookConfigFile, updateBookConfig } from "../engine/book-config/book-config-lock.js";
-import { collectPendingReview } from "../routes/pending-review.js";
 import {
   listPendingManuscriptCharacterDrafts,
   MIN_CHARACTER_DRAFT_OCCURRENCES,
@@ -589,7 +588,7 @@ export async function synthesizeManuscriptImport(context: ManuscriptImportContex
       ? {
           whatHappened: `从正文里统计到 ${pendingCharacters.length} 个反复出现的人物，已起草为待你确认的人物条目（出现 ${MIN_CHARACTER_DRAFT_OCCURRENCES} 次以上才起草，地点与势力没有起草）。`,
           whyItMatters: "实体图谱、关系图与场景校验只认已确认的人物条目；确认之前，这些人物的出场和事件都关联不上，图谱里看不到他们。",
-          suggestedAction: "到「待确认 › 人物」逐个打开，把状态改为已确认；不是人物或不需要建档的直接删掉，之后不会再起草。确认后会自动回填历史出场并重建实体索引。",
+          suggestedAction: "到工作台「人物设定」逐个打开草稿，把状态改为已确认；不是人物或不需要建档的直接删掉，之后不会再起草。确认后会自动回填历史出场并重建实体索引。",
         }
       : {
           whatHappened: stagedCharacters === 0 && entityCount === 0
@@ -636,13 +635,8 @@ export async function synthesizeManuscriptImport(context: ManuscriptImportContex
     warnings.push(`剧情线汇总失败：${error instanceof Error ? error.message : String(error)}`);
   }
 
-  let pendingReviewTotal = pendingEventCount;
-  try {
-    const pending = await collectPendingReview({ storage, bookId: context.bookId, resolveBookRoot: () => context.bookRoot });
-    pendingReviewTotal = pending.total;
-  } catch (error) {
-    warnings.push(`待确认汇总失败，下面的待确认数只含待审事件：${error instanceof Error ? error.message : String(error)}`);
-  }
+  // 待审聚合已下线：报告里的待确认数 = 仍待确认的事件（低置信）+ 待作者确认的人物草稿。
+  const pendingReviewTotal = pendingEventCount + pendingCharacters.length;
 
   const settled = job.chapters.filter((chapter) => chapter.settle.status === "done" || chapter.settle.status === "skipped");
   const failed = job.chapters.filter((chapter) => chapter.settle.status === "failed");

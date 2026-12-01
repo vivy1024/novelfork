@@ -128,6 +128,15 @@ describe("面向模型的文本门禁", () => {
       /\bchapter\.read\b/u,
       /\bchapter_read\b/u,
       /\bworkflow_get_current_step\b/u,
+      // 写章闭环合并前的旧工具名：现在分别是 chapter.preflight / chapter.blueprint / chapter.commit /
+      // memory.settle / book.import；旧名出口翻译不了，模型照着调会直接报工具不存在。
+      /\bwrite[._]preflight\b/u,
+      /\bpipeline[._]write\b/u,
+      /\bscene[._]spec\b/u,
+      /\bmemory[._]settle[._](?:range|chapter)\b/u,
+      /\bpipeline[._]import_chapters\b/u,
+      /\bbook[._]dissect\b/u,
+      /\bchapter[._]propose_revision\b/u,
     ];
     const allTexts: Array<[string, string]> = [
       ...modelFacingTexts(),

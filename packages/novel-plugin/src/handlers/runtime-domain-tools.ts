@@ -32,6 +32,9 @@ import { writeFileAtomic } from "../engine/writing-resource/atomic-write.js";
 import { withChapterIndexLock } from "../engine/writing-resource/chapter-index-lock.js";
 import { executePipelineWrite, type PipelineWriteInput, type PipelineWriteOptions } from "./pipeline-write-service.js";
 import { createRuntimeChapterEventExtractor } from "../engine/narrative-memory/chapter-event-extractor.js";
+import { DEFAULT_PACING_PROFILE } from "../engine/pacing-profile/profile.js";
+import type { PacingProfile } from "../engine/pacing-profile/types.js";
+import { buildForeshadowDebts, foreshadowDebtThresholdsFromProfile } from "../engine/narrative-taxonomy/foreshadow-debts.js";
 import { handleSceneSpec, getCachedSceneSpec, type SceneSpec } from "./scene-spec-handler.js";
 import { executeWorkflowRecipeTool } from "./workflow-recipe-tools.js";
 import { executeWorkflowRunTool } from "./workflow-run-tools.js";
@@ -40,6 +43,7 @@ import { getActiveWorkflowRunForNarrator } from "../engine/workflows/run-store.j
 import { executeStyleDistillationTool } from "./style-distill-tools.js";
 import { handleWorldMapWrite, type WorldMapWriteInput } from "./world-map-write-handler.js";
 import { handleMediaManage } from "./media-manage-handler.js";
+import { handleWritingMethod } from "./writing-method-handler.js";
 import { BookTextFileError, readBookTextFile } from "../engine/writing-layers/source-file-index.js";
 import { MAX_MANUSCRIPT_CHAPTERS } from "../engine/manuscript-import/manuscript-import.js";
 import { executeMechanismDistillTool, executeStyleConsolidateTool } from "./mechanism-distill-tools.js";
@@ -63,6 +67,7 @@ import {
 } from "../engine/writing-resource/chapter-layout.js";
 import { createChapterFileResolver } from "../engine/writing-resource/chapter-path-guard.js";
 import { autoCommitBookChapter } from "../engine/writing-resource/book-git-commit.js";
+import { formatForeshadowSuggestionPrompt, formatStoryDecisionNoticePrompt } from "./foreshadow-suggestions.js";
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 
 export interface TrustedRuntimeBookBinding {
@@ -145,6 +150,21 @@ async function readBookConfig(binding: TrustedRuntimeBookBinding): Promise<Recor
     throw new Error("book.json 不是有效对象。");
   }
   return parsed as Record<string, unknown>;
+}
+
+/** 本书节奏档案（作者覆写 > 写作法锚点 > 规则默认）；读不到时返回规则默认，不阻断工具。 */
+async function loadBindingPacingProfile(binding: TrustedRuntimeBookBinding, currentChapter?: number): Promise<PacingProfile> {
+  try {
+    const { loadPacingProfile } = await import("../engine/pacing-profile/resolve.js");
+    return await loadPacingProfile({
+      bookId: binding.bookId,
+      bookRoot: binding.root,
+      storage: getStorageDatabase(),
+      ...(currentChapter !== undefined ? { currentChapter } : {}),
+    });
+  } catch {
+    return DEFAULT_PACING_PROFILE;
+  }
 }
 
 async function readChapterIndex(binding: TrustedRuntimeBookBinding): Promise<ChapterIndexRecord[]> {
@@ -279,7 +299,7 @@ async function chapterAudit(
     const storage = getStorageDatabase();
     let scores = listStructureScores(storage, binding.bookId, chapterNumber);
     if (scores.length === 0) {
-      scores = scoreAndPersistNarrativeStructure(storage, binding.bookId, chapterNumber);
+      scores = scoreAndPersistNarrativeStructure(storage, binding.bookId, chapterNumber, Date.now(), await loadBindingPacingProfile(binding, chapterNumber));
     }
     structureScores = scores;
     const warnings = scores.filter((row) => typeof row.deviation === "number" && row.deviation > 0.2);
@@ -778,21 +798,53 @@ async function hooksManage(
 
   if (action === "check_due") {
     const chapterNumber = optionalPositiveInteger(input.chapterNumber);
-    const dueHooks = listed.filter((hook) => !hook.done && (!chapterNumber || (() => {
-      if (hook.plantedChapter) {
-        return chapterNumber - hook.plantedChapter >= 10;
-      }
-      const planted = hook.text.match(/第(\d+)章/)?.[1];
-      return planted ? chapterNumber - Number(planted) >= 10 : false;
-    })()));
-    return ok(`${dueHooks.length} 个伏笔到期。`, {
+    if (!chapterNumber) {
+      // 没给章号无法判定到期：列出全部未兑现伏笔，交叙述者按章号再查。
+      const openHooks = listed.filter((hook) => !hook.done);
+      return ok(`${openHooks.length} 个未兑现伏笔（未给 chapterNumber，无法判断是否到期）。`, {
+        chapterNumber,
+        dueHooks: openHooks.map((h) => ({
+          id: h.id,
+          done: h.done,
+          text: h.text + (h.plantedChapter ? `（埋设于第${h.plantedChapter}章）` : ""),
+        })),
+      });
+    }
+    // 判定口径收敛到 foreshadow-debts：约定了回收章（targetRange / targetChapter）的伏笔按自己的窗口，
+    // 其余按本书节奏档案的伏笔留意线 / 逾期线（作者覆写 > 写作法锚点 > 规则默认）。
+    const thresholds = foreshadowDebtThresholdsFromProfile(await loadBindingPacingProfile(binding, chapterNumber));
+    const debts = buildForeshadowDebts(
+      rawEntries.map((entry) => ({ id: entry.id, title: entry.title, fields: entry.fields })),
       chapterNumber,
-      dueHooks: dueHooks.map((h) => ({
-        id: h.id,
-        done: h.done,
-        text: h.text + (h.plantedChapter ? `（埋设于第${h.plantedChapter}章）` : ""),
-      })),
-    });
+      thresholds,
+    );
+    const hookById = new Map(listed.map((hook) => [hook.id, hook]));
+    const flagged = debts.filter((debt) => debt.status !== "paid_off" && (
+      debt.urgency === "overdue"
+      // 临近：有约定回收区间，或记了埋设章（没有埋设章的「待查」不算临近）
+      || (debt.urgency === "watch" && (debt.targetRange !== undefined || debt.chaptersPending !== undefined))
+    ));
+    const overdueCount = flagged.filter((debt) => debt.urgency === "overdue").length;
+    const ordered = [...flagged].sort((a, b) => (a.urgency === b.urgency ? 0 : a.urgency === "overdue" ? -1 : 1));
+    return ok(
+      `${overdueCount} 个伏笔到期，${flagged.length - overdueCount} 个临近到期（本书逾期线 ${thresholds.overdueChapters} 章、留意线 ${thresholds.watchChapters} 章；约定了回收章的按约定区间判定，提前 ${thresholds.dueWindowChapters ?? 0} 章提醒）。`,
+      {
+        chapterNumber,
+        thresholds,
+        dueHooks: ordered.map((debt) => {
+          const hook = hookById.get(debt.entryId);
+          return {
+            id: debt.entryId,
+            done: false,
+            text: (hook?.text ?? debt.title) + (debt.plantedChapter ? `（埋设于第${debt.plantedChapter}章）` : ""),
+            urgency: debt.urgency,
+            reason: debt.reason,
+            ...(debt.targetRange ? { targetRange: debt.targetRange } : {}),
+            ...(debt.chaptersPending !== undefined ? { chaptersPending: debt.chaptersPending } : {}),
+          };
+        }),
+      },
+    );
   }
 
   return withBookLock(binding, async () => {
@@ -880,6 +932,7 @@ async function memorySettle(
         ? { source: input.source as "accepted-resources" | "chapter-files" }
         : {}),
       ...(typeof input.dryRun === "boolean" ? { dryRun: input.dryRun } : {}),
+      ...(input.purgeTransient === true ? { purgeTransient: true } : {}),
       ...(context.generateText ? { llmExtractor: createRuntimeChapterEventExtractor(context.generateText) } : {}),
     });
     if (!result.ok) return fail(result.error ?? "settle-range-failed", result.summary, result);
@@ -1202,7 +1255,7 @@ async function chapterCommit(
   const settlementSummary = settlementFailed
     ? ` 章后结算未完成（${result.settlementDispatch.toolName}）：正文已保存，需重试结算。`
     : result.narrativeSettlement
-      ? ` Narrative Memory：抽取 ${result.narrativeSettlement.extracted} 条，自动沉淀 ${result.narrativeSettlement.autoApplied} 条，pending ${result.narrativeSettlement.pending} 条。`
+      ? ` 叙事记忆：抽取 ${result.narrativeSettlement.extracted} 条，直接生效 ${result.narrativeSettlement.autoApplied} 条${result.narrativeSettlement.pending > 0 ? `，${result.narrativeSettlement.pending} 条置信度过低暂未生效` : ""}。${formatForeshadowSuggestionPrompt(result.narrativeSettlement.suggestedForeshadows, { convergence: result.narrativeSettlement.convergencePhase })}${formatStoryDecisionNoticePrompt(result.narrativeSettlement.storyDecisionNotices)}`
       : "";
   const auditCat = result.auditIssueCategories;
   const auditSummary = auditCat
@@ -1365,14 +1418,33 @@ export async function executeRuntimeDomainTool(
     case "workflow_manage":
       return executeWorkflowRecipeTool(toolName, input, binding, context);
     case "media_manage": {
-      const turnKey = context.sessionId
-        ? `${context.sessionId}:${(context as unknown as { turnId?: string; messageId?: string }).turnId ?? (context as unknown as { messageId?: string }).messageId ?? "current"}`
-        : undefined;
+      // ToolExecutionContext 没有单轮标识（只有 sessionId = 叙述者），防重按「会话 + 同参数指纹」做：
+      // 相同 prompt 与参数的重复调用幂等复用，参数不同的生成照常放行。
+      // 未显式传 jobManager：handleMediaManage 会取产品 Runtime 登记的共享管理器
+      // （getSharedMediaJobManager，与媒体路由 / 工作流同一实例），工具返回后任务继续执行。
       const result = await handleMediaManage(input, {
         bookId: binding.bookId,
         bookRoot: binding.root,
         storage: getStorageDatabase(),
-        ...(turnKey ? { turnKey } : {}),
+        ...(context.sessionId ? { dedupScope: `${binding.bookId}:${context.sessionId}` } : {}),
+      });
+      return result.ok
+        ? ok(result.summary, { renderer: result.renderer, ...result.data })
+        : fail(result.error, result.summary, { renderer: result.renderer, ...(result.data ?? {}) });
+    }
+    case "writing_method": {
+      // suggest / inspire 只返回建议不写入；set 只改 book.json writingMethodId。
+      let storage: ReturnType<typeof getStorageDatabase> | undefined;
+      try {
+        storage = getStorageDatabase();
+      } catch {
+        storage = undefined;
+      }
+      const result = await handleWritingMethod(input, {
+        bookId: binding.bookId,
+        bookRoot: binding.root,
+        ...(storage ? { storage } : {}),
+        ...(context.generateText ? { generateText: context.generateText } : {}),
       });
       return result.ok
         ? ok(result.summary, { renderer: result.renderer, ...result.data })

@@ -1,10 +1,13 @@
 /**
- * 整章改动「采用」接口（T5.3）。
+ * 整章改动「采用」接口（T5.3）与章节 Git 历史 / 回滚接口。
  *
- * 叙述者的大写操作一律先经 chapter.propose_revision 产候选（artifact 带 originalHash
- * 与新正文）；这条接口是它们的唯一落盘点：用 handleChapterWrite 的 expectedHash
- * 乐观锁校验「采用那一刻的正文，确实还是候选生成时看到的那一版」，
- * 不一致就 409 告知原因，绝不悄悄覆盖。
+ * revision-apply 由 Studio 的整章改动候选卡（ChapterRevisionCard，artifact 带 originalHash
+ * 与新正文）点「采用」时调用：用 handleChapterWrite 的 expectedHash 乐观锁校验
+ * 「采用那一刻的正文，确实还是候选生成时看到的那一版」，不一致就 409 告知原因，绝不悄悄覆盖。
+ *
+ * 现状：当前叙述者工具里没有产整章候选的工具（旧的整章候选工具已下线）。叙述者改旧章走原生
+ * Read/Edit/Write + chapter.commit（mode=revision），划词改写走 chapter.propose_selection；
+ * 这条接口只服务历史会话里留下的整章候选卡。采用后走 chapter-change-effects 的改稿副作用，不自动重结算。
  */
 
 import { Hono } from "hono";

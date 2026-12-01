@@ -71,7 +71,7 @@ describe("writing action contract adapter", () => {
     ]);
     expect(descriptors[0]).toMatchObject({
       outputBoundary: "chapter-artifact",
-      chain: ["cockpit.snapshot", "AskUserQuestion", "pipeline.write"],
+      chain: ["chapter.preflight", "chapter.blueprint", "chapter.commit"],
       writesFormalChapter: true,
       capability: { status: "current" },
     });

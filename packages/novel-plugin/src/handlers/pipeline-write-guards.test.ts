@@ -233,7 +233,9 @@ describe("问题 2：写前召回（服务端记录，模型不传凭证）", ()
       writeOptions(),
     );
     expect(result).toMatchObject({ ok: false, code: "recall-required" });
-    expect(result.ok === false && result.explanation).toContain("write.preflight");
+    expect(result.ok === false && result.explanation).toContain("chapter.preflight");
+    expect(result.ok === false && result.explanation).toContain("chapter.commit");
+    expect(result.ok === false && result.explanation).not.toMatch(/write\.preflight|pipeline\.write/u);
     expect(result.ok === false && result.explanation).toContain("为什么要看");
     expect(result.ok === false && result.explanation).toContain("不需要传任何凭证");
     const index = JSON.parse(await readFile(join(bookRoot, "chapters", "index.json"), "utf8")) as { number: number }[];

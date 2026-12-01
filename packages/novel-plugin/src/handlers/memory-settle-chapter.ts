@@ -1,9 +1,9 @@
 /**
- * memory.settle_chapter — 单章章后结算，是 pipeline.write 落盘后的正常结算路径。
+ * memory.settle 的单章结算实现：chapter.commit 落盘后自动派发的正常结算路径，也用于重试与改稿重结。
  *
- * 与 memory.settle_range（历史补结算）的分工：
- * - settle_chapter：一章一次，正文来源必须是**已落盘**的正式章节；是写章闭环的正常步骤。
- * - settle_range：范围补救，用于回填历史空洞。
+ * 与范围补结算（memory.settle 传 fromChapter+toChapter，实现见 memory-settle-range.ts）的分工：
+ * - 单章：一章一次，正文来源必须是**已落盘**的正式章节；是写章闭环的正常步骤。
+ * - 范围：补救用，回填历史空洞。
  *
  * 为什么坚持从已落盘正文读取，而不接受调用方传入的正文字符串：
  * 「先保存正文，再更新记忆」的顺序由此变成**数据依赖**而不是代码书写顺序的约定。
@@ -19,11 +19,12 @@ import type { ChapterSettlementResult } from "../engine/narrative-memory/settlem
 import { handleChapterRead } from "./chapter-read.js";
 import { settleConfirmedChapter } from "./chapter-settlement-service.js";
 import { formatAuthorExplanation } from "./diagnostic-explanation.js";
+import { formatForeshadowSuggestionPrompt, formatStoryDecisionNoticePrompt } from "./foreshadow-suggestions.js";
 
 /** 工具名与 renderer 的单一来源；tool-registry 的声明必须与之一致（见 memory-settle-chapter.test.ts）。 */
 export const SETTLE_CHAPTER_TOOL_NAME = "memory.settle";
-/** 复用已在 Studio 侧表态过的 Narrative Memory 管理渲染器，不新增未注册的 renderer 名。 */
-export const SETTLE_CHAPTER_TOOL_RENDERER = "narrative-memory.admin";
+/** 结算结果卡的 renderer（Studio tool-results/registry.tsx 注册为 MemorySettleCard，单章与范围补结算共用）。 */
+export const SETTLE_CHAPTER_TOOL_RENDERER = "narrative-memory.settle";
 
 export interface MemorySettleChapterInput {
   readonly bookId: string;
@@ -74,12 +75,14 @@ function summarizeSettlement(chapterNumber: number, settlement: ChapterSettlemen
     resettled
       ? `第${chapterNumber}章正文已改写，重新结算完成（第 ${settlement.idempotency?.settlementCount ?? 2} 次）：抽取 ${settlement.extracted} 条事件，`
       : `第${chapterNumber}章章后结算完成：抽取 ${settlement.extracted} 条事件，`,
-    `直接应用 ${settlement.autoApplied} 条，进入待审 ${settlement.pending} 条`,
-    settlement.highRiskPending > 0 ? `（其中高风险待审 ${settlement.highRiskPending} 条）` : "",
+    `直接应用 ${settlement.autoApplied} 条`,
+    settlement.pending > 0 ? `，${settlement.pending} 条置信度过低暂未生效` : "",
     "。",
     resettled && (settlement.idempotency?.authorDecidedPreserved ?? 0) > 0
       ? `已保留你此前裁决过的 ${settlement.idempotency?.authorDecidedPreserved} 条事件。`
       : "",
+    formatForeshadowSuggestionPrompt(settlement.suggestedForeshadows, { convergence: settlement.convergencePhase }),
+    formatStoryDecisionNoticePrompt(settlement.storyDecisionNotices),
   ].join("");
 }
 

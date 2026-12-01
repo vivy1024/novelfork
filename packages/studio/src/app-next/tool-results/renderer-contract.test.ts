@@ -53,7 +53,7 @@ describe("tool renderer 契约", () => {
 
   it("能从 tool-registry 读到 renderer 声明", () => {
     const source = readFileSync(TOOL_REGISTRY_PATH, "utf8");
-    expect([...source.matchAll(/^\s+name:\s*"([^"]+)"/gmu)]).toHaveLength(26);
+    expect([...source.matchAll(/^\s+name:\s*"([^"]+)"/gmu)]).toHaveLength(27);
     expect(renderers).toContain("write.preflight");
     expect(renderers).toContain("media.asset");
   });

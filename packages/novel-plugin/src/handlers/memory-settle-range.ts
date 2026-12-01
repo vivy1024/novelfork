@@ -1,5 +1,5 @@
 /**
- * memory.settle_range — 对历史章节批量/补结算 Narrative Memory。
+ * memory.settle 的范围补结算实现（传 fromChapter+toChapter）：对历史章节批量/补结算 Narrative Memory。
  * 包装 settleConfirmedChapter，不重写抽取逻辑。
  */
 
@@ -10,6 +10,8 @@ import type { ChapterSettlementResult } from "../engine/narrative-memory/settlem
 import type { ChapterEventExtractorInput } from "../engine/narrative-memory/chapter-event-extractor.js";
 import { handleChapterRead } from "./chapter-read.js";
 import { settleConfirmedChapter } from "./chapter-settlement-service.js";
+import { purgeTransientNoise, type PurgeTransientResult } from "../engine/narrative-memory/purge-transient.js";
+import { refreshNarrativeEntityIndex } from "../engine/narrative-entity/entity-index.js";
 
 export interface MemorySettleRangeInput {
   readonly bookId: string;
@@ -18,6 +20,11 @@ export interface MemorySettleRangeInput {
   /** 正文来源：accepted-resources 优先正式资源，否则回落 chapters/*.md */
   readonly source?: "accepted-resources" | "chapter-files";
   readonly dryRun?: boolean;
+  /**
+   * 结算前清掉范围内旧结算留下的瞬时噪声事件（tier=transient，或无分档且谓词属于情绪/表情/一次性动作）与派生事实。
+   * 默认 false；dryRun 时只报告数量。正文未变的章仍会被幂等跳过，清理本身不依赖重新抽取。
+   */
+  readonly purgeTransient?: boolean;
   readonly bookRoot?: string;
   readonly storage?: StorageDatabase;
   readonly llmExtractor?: ChapterEventExtractorInput["llmExtractor"];
@@ -46,6 +53,8 @@ export interface MemorySettleRangeResult {
   readonly totalAutoApplied: number;
   readonly totalPending: number;
   readonly results: readonly MemorySettleRangeChapterResult[];
+  /** purgeTransient=true 时的清理结果。 */
+  readonly purgedTransient?: Pick<PurgeTransientResult, "dryRun" | "events" | "facts">;
   readonly summary: string;
   readonly error?: string;
 }
@@ -81,7 +90,7 @@ export async function handleMemorySettleRange(input: MemorySettleRangeInput): Pr
     return fail("invalid-range", "fromChapter/toChapter 无效：需满足 1 ≤ from ≤ to。", { bookId, fromChapter, toChapter });
   }
   if (toChapter - fromChapter > 200) {
-    return fail("range-too-large", "单次 settle_range 最多 200 章，请缩小范围。", { bookId, fromChapter, toChapter });
+    return fail("range-too-large", "单次范围补结算最多 200 章，请缩小范围。", { bookId, fromChapter, toChapter });
   }
 
   const dryRun = Boolean(input.dryRun);
@@ -93,6 +102,24 @@ export async function handleMemorySettleRange(input: MemorySettleRangeInput): Pr
   let totalExtracted = 0;
   let totalAutoApplied = 0;
   let totalPending = 0;
+
+  let purged: PurgeTransientResult | undefined;
+  if (input.purgeTransient) {
+    purged = purgeTransientNoise(storage, { bookId, fromChapter, toChapter, dryRun, ...(input.now ? { now: input.now } : {}) });
+    if (!dryRun && purged.events > 0) {
+      // 派生事实变了，实体索引（状态流水、关系边）跟着重算；失败不影响清理结果。
+      try {
+        refreshNarrativeEntityIndex(storage, bookId, { incremental: false });
+      } catch {
+        // 下一次结算会再刷新。
+      }
+    }
+  }
+  const purgeNote = purged
+    ? purged.dryRun
+      ? `将清理旧瞬时噪声 ${purged.events} 条事件、${purged.facts} 条事实。`
+      : `已清理旧瞬时噪声 ${purged.events} 条事件（进回收站可撤销）、${purged.facts} 条事实。`
+    : "";
 
   for (let chapterNumber = fromChapter; chapterNumber <= toChapter; chapterNumber++) {
     const read = await handleChapterRead(
@@ -191,11 +218,12 @@ export async function handleMemorySettleRange(input: MemorySettleRangeInput): Pr
     totalAutoApplied,
     totalPending,
     results,
-    summary: dryRun
+    ...(purged ? { purgedTransient: { dryRun: purged.dryRun, events: purged.events, facts: purged.facts } } : {}),
+    summary: purgeNote + (dryRun
       ? `dryRun：范围内 ${chaptersAttempted} 章，可结算 ${results.filter((item) => item.reason?.startsWith("dryRun")).length} 章，缺正文 ${results.filter((item) => item.skipped && !item.reason?.startsWith("dryRun")).length} 章。`
       : [
-          `已结算 ${chaptersSettled}/${chaptersAttempted} 章：抽取 ${totalExtracted}，自动沉淀 ${totalAutoApplied}，pending ${totalPending}，跳过 ${chaptersSkipped}。`,
+          `已结算 ${chaptersSettled}/${chaptersAttempted} 章：抽取 ${totalExtracted}，直接生效 ${totalAutoApplied}，${totalPending > 0 ? `置信度过低暂未生效 ${totalPending}，` : ""}跳过 ${chaptersSkipped}。`,
           chaptersFailed > 0 ? `失败 ${chaptersFailed} 章（未写入记忆、未登记结算）；重新调用本工具重试，已结算章会被幂等跳过，只补失败章。` : "",
-        ].join(" "),
+        ].join(" ")),
   };
 }

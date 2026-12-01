@@ -6,7 +6,7 @@ import { copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:
 import { dirname, join } from "node:path";
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
-import { getStorageDatabase } from "@vivy1024/novelfork-core";
+import { deleteChapterStateDeltasInRange, getStorageDatabase } from "@vivy1024/novelfork-core";
 
 import { rebuildNarrativeEntityIndex } from "../engine/narrative-entity/entity-index.js";
 import { deleteChapterPassagesInRange } from "../engine/narrative-memory/chapter-passage-index.js";
@@ -262,6 +262,21 @@ function factInDiscardRangeSql(alias: string, fromChapter: number, toChapter: nu
   )`;
 }
 
+function deleteRowsInChapterRangeIfTableExists(
+  storage: StorageDatabase,
+  table: "narrative_consistency_ignore",
+  bookId: string,
+  from: number,
+  to: number,
+): number {
+  const exists = storage.sqlite.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table);
+  if (!exists) return 0;
+  return storage.sqlite.prepare(`
+    DELETE FROM ${table}
+    WHERE book_id = ? AND chapter_number >= ? AND chapter_number <= ?
+  `).run(bookId, from, to).changes;
+}
+
 function deleteMemoryInRange(
   storage: StorageDatabase,
   bookId: string,
@@ -358,6 +373,12 @@ function deleteMemoryInRange(
         WHERE book_id = ? AND chapter_number >= ? AND chapter_number <= ?
       `).run(bookId, from, to).changes;
     }
+    // 章后状态 delta（七栏写前上下文 / 弧线 / 叙事线的投影来源）：不删的话，已删章的人物状态、伏笔、
+    // 故事时间会一直留在投影里，后面重写同号章节时还会和新稿叠在一起。删到了会把 book.state_revision 加一。
+    deletedOrphans += deleteChapterStateDeltasInRange(storage, bookId, from, to);
+    // 一致性检测的「忽略此项」按章记：删章后新写的同号章节不该继承对旧稿问题的忽略。
+    // chapter_number = 0 表示不限章的全局忽略，不在范围内，保留。
+    deletedOrphans += deleteRowsInChapterRangeIfTableExists(storage, "narrative_consistency_ignore", bookId, from, to);
     // 原文段落检索索引（派生物，不存原文）：随章一起删，不然搜索还会命中已删章的偏移。
     deletedOrphans += deleteChapterPassagesInRange(storage, bookId, from, to);
     // 故事时间锚按章派生：删章后时间轴不能还算着已删章的「三天后」。
@@ -637,6 +658,6 @@ export async function handleChapterDiscardRange(input: ChapterDiscardRangeInput)
     hooksReset: hookResult.hooksReset,
     hooksNotes: hookResult.hooksNotes,
     details,
-    summary: `已丢弃第 ${fromChapter}-${toChapter} 章：资源 ${archivedResources}，文件 ${fileResult.deletedChapterFiles}，events ${deletedEvents}，facts ${deletedFacts}，hooks ${hookResult.hooksReset}。后续 write.preflight 应显示无该段近章记忆。`,
+    summary: `已丢弃第 ${fromChapter}-${toChapter} 章：资源 ${archivedResources}，文件 ${fileResult.deletedChapterFiles}，events ${deletedEvents}，facts ${deletedFacts}，hooks ${hookResult.hooksReset}。后续 chapter.preflight 应显示无该段近章记忆。`,
   };
 }

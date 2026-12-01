@@ -19,6 +19,7 @@ import { Separator } from "@/components/ui/separator";
 
 import { ArtifactOpenButton } from "./ArtifactOpenButton";
 import { SecondaryModelCalls } from "./SecondaryModelCalls";
+import { readForeshadowSuggestions, readStoryDecisionNotices, SettlementDecisionList } from "./SettlementDecisionList";
 import {
   asRecord,
   getNumber,
@@ -128,7 +129,8 @@ const PIPELINE_RECOVERY: Record<string, { readonly title: string; readonly actio
   "beat-budget-invalid": { title: "情节点预算不合规", action: "回到场景蓝图重排情节点字数，不要硬写。" },
   "context-not-ready": { title: "近章记忆未就绪", action: "先让叙述者补结算近章记忆；若这些章是废稿，先清掉空进度再写。" },
   "preflight-execution-failed": { title: "写前预检未能执行", action: "预检失败即拒绝保存。修好写前检查后再重试。" },
-  "high-risk-pending": { title: "高风险待审事件阻断", action: "先在叙事记忆里处理待审条目，确认后再写。" },
+  // 残留的高风险待确认事件只作软提醒；这个码现在只在读不出叙事记忆存储时返回（fail-closed）。
+  "high-risk-pending": { title: "读不出叙事记忆存储", action: "按上面的说明确认数据目录可访问后，让叙述者重新提交这一章。" },
   "length-out-of-range": { title: "字数超出硬范围", action: "按本书硬范围改字数后重新提交。正文未保存。" },
   "writing-skill-compliance-failed": { title: "写作技能硬性违规", action: "按错误里的技能条目改稿后重新提交。" },
   "fact-check-failed": { title: "事实/连续性未通过", action: "修订关键事实后重新提交；开启强制过检时不会保存。" },
@@ -233,6 +235,7 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
   const factCheckRound = getNumber(payload.factCheckRound) ?? 0;
   const needsHumanReview = payload.needsHumanReview === true;
   const settlement = asRecord(payload.narrativeSettlement);
+  const settlementPending = getNumber(settlement?.pending) ?? 0;
   const settlementDispatch = asRecord(payload.settlementDispatch);
   const publishHint = asRecord(payload.publishHint);
   const publishWarnings = getStringArray(publishHint?.warnings);
@@ -330,12 +333,22 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
         )}
 
         {settlement && (
-          <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+          <div className="flex flex-wrap gap-2 text-xs tabular-nums text-muted-foreground" data-testid="pipeline-settlement-counts">
             <span className="font-medium text-foreground">章后事实</span>
             <span>抽取 {getNumber(settlement.extracted) ?? 0}</span>
-            <span>自动沉淀 {getNumber(settlement.autoApplied) ?? 0}</span>
-            <span>待审 {getNumber(settlement.pending) ?? 0}</span>
+            <span>直接生效 {getNumber(settlement.autoApplied) ?? 0}</span>
+            {settlementPending > 0 && <span>暂未生效 {settlementPending}（在「章后事实」待确认队列里）</span>}
           </div>
+        )}
+
+        {settlement && (
+          <SettlementDecisionList
+            suggestions={readForeshadowSuggestions(settlement.suggestedForeshadows)}
+            notices={readStoryDecisionNotices(settlement.storyDecisionNotices)}
+            convergence={settlement.convergencePhase === true}
+            askedByNarrator
+            testId="pipeline-settlement-decisions"
+          />
         )}
 
         {settlementDispatch && (

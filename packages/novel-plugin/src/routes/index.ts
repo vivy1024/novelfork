@@ -54,21 +54,10 @@ export {
   type CreateWorkflowRunsRouterOptions,
 } from "./workflow-runs.js";
 export { createNarrativeLineRouter, type CreateNarrativeLineRouterOptions } from "./narrative-line.js";
-export {
-  createPendingReviewRouter,
-  collectPendingReview,
-  PENDING_REVIEW_KINDS,
-  PENDING_REVIEW_LABELS,
-  type CreatePendingReviewRouterOptions,
-  type PendingReviewGroup,
-  type PendingReviewItem,
-  type PendingReviewKind,
-  type PendingReviewSummary,
-  type PendingReviewTarget,
-  type PendingReviewWarning,
-} from "./pending-review.js";
 export { createBookArchiveRouter, type BookArchiveImportRequest, type BookArchiveImportResult, type CreateBookArchiveRouterOptions } from "./book-archive.js";
 export { createWorldMapRouter, type CreateWorldMapRouterOptions } from "./world-map.js";
+export { createPacingProfileRouter, type CreatePacingProfileRouterOptions } from "./pacing-profile.js";
+export { createWritingMethodRouter, type CreateWritingMethodRouterOptions } from "./writing-method.js";
 export { createMediaProvidersRouter, type CreateMediaProvidersRouterOptions } from "./media-providers.js";
 export { createMediaAssetsRouter, type CreateMediaAssetsRouterOptions } from "./media-assets.js";
 export type {

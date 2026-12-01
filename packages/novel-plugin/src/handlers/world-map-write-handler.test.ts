@@ -77,7 +77,7 @@ describe("handleWorldMapWrite (Slice 1B-1)", () => {
         title: "青云城",
         category: "locations",
         layer: "dynamic",
-        status: "needs-review",
+        status: "confirmed",
       });
 
       // 第二次写入产生历史快照，且串行并发两笔都成功落盘

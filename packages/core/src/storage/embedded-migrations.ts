@@ -1800,7 +1800,7 @@ CREATE INDEX IF NOT EXISTS "idx_narrative_story_time_anchor_chapter"
   },
   {
     name: "0044_media_jobs_and_workflow_claims.sql",
-    legacyHashes: [],
+    legacyHashes: ["05d3e04319255c7911cc2720033e2efdbd04aa4589092cbd4c2e8cb08e204c92","3fdd646c1b3398f5ab2d4c76ec51b05557bf819510e448051e65056a0f18d6bb"],
     sql: `-- 0044 统一媒体生成任务与工作流 Runner 并发认领表（Slice 2A / 2B）。
 --
 -- media_jobs：持久化追踪所有异步生图 / 图生图 / 生视频 / ComfyUI / Webhook 任务，
@@ -1829,9 +1829,10 @@ CREATE TABLE IF NOT EXISTS "media_jobs" (
   "attempt"         INTEGER NOT NULL DEFAULT 1,
   "created_at"      INTEGER NOT NULL,
   "updated_at"      INTEGER NOT NULL,
-  "finished_at"     INTEGER,
-  FOREIGN KEY ("book_id") REFERENCES "book"("id") ON DELETE CASCADE
+  "finished_at"     INTEGER
 );
+-- 不对 book 表建外键：认领接入的旧书不一定有 book 行，外键会让这些书的媒体任务写入失败；
+-- 删书时由产品层按 book_id 统一清理本表（purgeBookScopedStorage）。运行时兜底建表同口径。
 
 CREATE INDEX IF NOT EXISTS "idx_media_jobs_book_created"
   ON "media_jobs"("book_id", "created_at" DESC);
@@ -1856,6 +1857,34 @@ CREATE TABLE IF NOT EXISTS "workflow_run_step_claims" (
 
 CREATE INDEX IF NOT EXISTS "idx_workflow_run_step_claims_job"
   ON "workflow_run_step_claims"("job_id");
+`,
+  },
+  {
+    name: "0045_narrative_event_tier_and_author_rejection.sql",
+    legacyHashes: ["5e659b89a3b0b3080e9fd9d1d2ad6ecfb6a6d93623c6a3eac7fcbd27236835e5","bddc3e24257bf4c41699f62e892a3d2a767bfc9ef7421248a01088ddbe1500fc"],
+    sql: `-- 0045 事件分档与作者否决记忆。
+--
+-- 1. narrative_event / narrative_event_trash 新增 tier（plot / state / transient）与 story_decision
+--    （turning-point / death / identity-reveal / allegiance-flip）两列。这两张表由 ensureNarrativeMemorySchema 维护，
+--    不在编号迁移里建表（同 0034），实际加列走 ensureNarrativeMemorySchema 的 ALTER。
+-- 2. narrative_author_rejection：作者否决过的 AI 建议（伏笔建议 / 故事走向确认 / 写作建议）。
+--    只记作者裁决，键 = 种类 + 规范化标题（或实体+谓词）；AI 下次给建议前按键过滤，命中不再提。
+--    叙事体检的「忽略此条」（0041）键是实体 id + 章号 + 事实 id，装不下建议原文，所以另建表。
+
+CREATE TABLE IF NOT EXISTS "narrative_author_rejection" (
+  "id"             TEXT PRIMARY KEY NOT NULL,
+  "book_id"        TEXT NOT NULL,
+  "kind"           TEXT NOT NULL,
+  "rejection_key"  TEXT NOT NULL,
+  "text"           TEXT NOT NULL DEFAULT '',
+  "chapter_number" INTEGER,
+  "created_at"     TEXT NOT NULL
+);
+-- 不对 book 表建外键：认领接入的旧书不一定有 book 行，外键会让作者否决写不进去；
+-- 删书时由产品层按 book_id 统一清理本表（purgeBookScopedStorage）。运行时兜底建表同口径。
+
+CREATE UNIQUE INDEX IF NOT EXISTS "idx_narrative_author_rejection_key"
+  ON "narrative_author_rejection"("book_id", "kind", "rejection_key");
 `,
   },
 ];
