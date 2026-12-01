@@ -147,12 +147,12 @@ export function deleteNarrativeMemoryEntries(
       const insertTrash = storage.sqlite.prepare(`
         INSERT INTO narrative_event_trash (
           id, book_id, chapter_number, event_type, subject, predicate, object, evidence_text, confidence,
-          source, status, risk_level, subject_entry_id, object_entry_id, caused_by_json, created_at, applied_at,
+          source, status, risk_level, subject_entry_id, object_entry_id, caused_by_json, tier, story_decision, created_at, applied_at,
           deleted_at, deleted_reason
         )
         SELECT
           id, book_id, chapter_number, event_type, subject, predicate, object, evidence_text, confidence,
-          source, status, risk_level, subject_entry_id, object_entry_id, caused_by_json, created_at, applied_at,
+          source, status, risk_level, subject_entry_id, object_entry_id, caused_by_json, tier, story_decision, created_at, applied_at,
           ?, ?
         FROM narrative_event WHERE book_id = ? AND id = ?
       `);

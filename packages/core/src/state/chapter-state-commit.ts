@@ -28,6 +28,8 @@ export interface ChapterStateCommitContext {
   readonly resultingRevision: number;
   readonly deltaId: string;
   readonly committedAt: number;
+  /** 被本次提交作废（删除）的同章旧 delta id。 */
+  readonly supersededDeltaIds: readonly string[];
 }
 
 export interface CommitChapterStateInput<TProjection = void> {
@@ -55,6 +57,8 @@ export interface CommitChapterStateResult<TProjection = void> {
   readonly idempotent: boolean;
   readonly deltaId: string;
   readonly committedAt: number;
+  /** 被本次提交作废（删除）的同章旧 delta id；幂等命中时为空。 */
+  readonly supersededDeltaIds: readonly string[];
   readonly projection?: TProjection;
 }
 
@@ -141,7 +145,12 @@ export function getChapterStateDeltaByFingerprint(
 export function listChapterStateDeltas(
   storage: StorageDatabase,
   bookId: string,
-  options: { readonly chapterNumber?: number; readonly limit?: number } = {},
+  options: {
+    readonly chapterNumber?: number;
+    /** 只列出 chapter_number ≤ throughChapter 的 delta（写第 N 章时传 N-1）。 */
+    readonly throughChapter?: number;
+    readonly limit?: number;
+  } = {},
 ): ChapterStateDeltaRecord[] {
   ensureChapterStateDeltaSchema(storage);
   let sql = `
@@ -154,7 +163,13 @@ export function listChapterStateDeltas(
     sql += ` AND chapter_number = ?`;
     params.push(options.chapterNumber);
   }
-  sql += ` ORDER BY resulting_revision ASC`;
+  if (typeof options.throughChapter === "number") {
+    sql += ` AND chapter_number <= ?`;
+    params.push(Math.trunc(options.throughChapter));
+  }
+  // 归约顺序是故事顺序而不是提交顺序：改写第 5 章（新 revision）不能排到第 200 章后面去覆盖当前状态。
+  // 同章内按 revision 先后，最后一条是最新一次结算。
+  sql += ` ORDER BY chapter_number ASC, resulting_revision ASC`;
   if (typeof options.limit === "number") {
     sql += ` LIMIT ?`;
     params.push(options.limit);
@@ -193,6 +208,7 @@ function applyChapterStateCommit<TProjection>(
       idempotent: true,
       deltaId: existing.id,
       committedAt: existing.createdAt,
+      supersededDeltaIds: [],
     };
   }
 
@@ -220,6 +236,18 @@ function applyChapterStateCommit<TProjection>(
 
   const nextRevision = currentRevision + 1;
   const deltaId = crypto.randomUUID();
+
+  // 一章只保留最新一次结算的 delta：改写/强制重结算时同章旧稿 delta 作废（同事务删除）。
+  // 放在 CAS 校验之后：版本冲突时什么都不动；project 回调抛错时随事务一起回滚。
+  // book.state_revision 仍单调递增，CAS 语义不变。
+  const supersededDeltaIds = storage.sqlite.prepare(`
+    SELECT id FROM chapter_state_delta WHERE book_id = ? AND chapter_number = ?
+  `).all(bookId, delta.chapterNumber).map((row) => String((row as { id: unknown }).id));
+  if (supersededDeltaIds.length > 0) {
+    storage.sqlite.prepare(`
+      DELETE FROM chapter_state_delta WHERE book_id = ? AND chapter_number = ?
+    `).run(bookId, delta.chapterNumber);
+  }
 
   storage.sqlite.prepare(`
     INSERT INTO chapter_state_delta (
@@ -249,6 +277,7 @@ function applyChapterStateCommit<TProjection>(
     resultingRevision: nextRevision,
     deltaId,
     committedAt: now,
+    supersededDeltaIds,
   });
 
   return {
@@ -261,6 +290,7 @@ function applyChapterStateCommit<TProjection>(
     idempotent: false,
     deltaId,
     committedAt: now,
+    supersededDeltaIds,
     ...(projection === undefined ? {} : { projection }),
   };
 }
@@ -270,7 +300,7 @@ function applyChapterStateCommit<TProjection>(
  * 在单次 SQLite 事务中完成：
  * 1. 内容指纹幂等拦截（相同 delta 直接返回已提交版本）
  * 2. expectedStateRevision CAS 版本并发校验（不匹配抛 409 冲突）
- * 3. 写入 chapter_state_delta 记录
+ * 3. 作废同章旧 delta（一章只留最新一次结算），写入 chapter_state_delta 记录
  * 4. 递增并更新 book.state_revision
  * 5. 可选投影回调与 delta 同事务提交，出错全部回滚
  */
@@ -292,4 +322,29 @@ export function commitChapterStateDelta<TProjection = void>(
   ));
 
   return executeCommit();
+}
+
+/**
+ * 删除章节范围内的 chapter_state_delta（删章/丢弃章节用）。
+ * 删到了就把 book.state_revision 加一：投影变了，持有旧版本号的并发提交应当 CAS 失败。
+ * 调用方负责事务边界（可嵌在外层事务里）。
+ */
+export function deleteChapterStateDeltasInRange(
+  storage: StorageDatabase,
+  bookId: string,
+  fromChapter: number,
+  toChapter: number,
+  now: number = Date.now(),
+): number {
+  ensureChapterStateDeltaSchema(storage);
+  const deleted = storage.sqlite.prepare(`
+    DELETE FROM chapter_state_delta
+    WHERE book_id = ? AND chapter_number >= ? AND chapter_number <= ?
+  `).run(bookId, fromChapter, toChapter).changes;
+  if (deleted > 0) {
+    storage.sqlite.prepare(`
+      UPDATE book SET state_revision = state_revision + 1, updated_at = ? WHERE id = ?
+    `).run(now, bookId);
+  }
+  return deleted;
 }

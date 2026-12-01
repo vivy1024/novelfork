@@ -6,7 +6,8 @@
  *
  * 纪律：
  * - 只从角色卡已有内容与该角色的对白样本**提取**，不创造；依据不足的字段标「待补充」。
- * - 机器产物（规则初稿、模型增补）一律 status=needs-review，作者逐项确认后才进入写作约束。
+ * - 机器产物（规则初稿、模型增补）直接写成 status=confirmed 并进入写作约束；作者可随时改写，
+ *   或把某项降回 needs-review 让它暂不注入。作者已确认的字段不被后续草稿覆盖。
  * - 模型给出的每个字段必须附带能在材料里原样找到的摘录，否则丢弃。
  */
 
@@ -787,13 +788,13 @@ export function extractCharacterDialogue(
 
 export interface MergeVoiceDraftResult {
   readonly voice: CharacterVoice;
-  /** 这次写入为待审的字段 */
+  /** 这次由草稿写入（直接生效）的字段 */
   readonly appliedKeys: readonly CharacterVoiceFieldKey[];
   /** 已确认、因此未被草稿覆盖的字段 */
   readonly keptConfirmedKeys: readonly CharacterVoiceFieldKey[];
 }
 
-/** 草稿只写未确认的字段；已确认的作者设定一律保留。 */
+/** 草稿只写未确认的字段（写入即生效）；已确认的设定一律保留。 */
 export function mergeVoiceDraft(existing: CharacterVoice, draft: CharacterVoiceDraft, now: Date = new Date()): MergeVoiceDraftResult {
   const fields = { ...existing.fields } as Record<CharacterVoiceFieldKey, CharacterVoiceField>;
   const appliedKeys: CharacterVoiceFieldKey[] = [];

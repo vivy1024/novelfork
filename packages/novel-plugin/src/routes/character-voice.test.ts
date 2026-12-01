@@ -86,7 +86,7 @@ describe("角色声线 HTTP", () => {
     expect((await server.request("/api/books/book-1/jingwei/entries/missing/voice")).status).toBe(404);
   });
 
-  it("生成草稿：扫描近章与粘贴样本，写成待审且不动其他字段与条目状态", async () => {
+  it("生成草稿：扫描近章与粘贴样本，直接生效且不动其他字段与条目状态", async () => {
     const server = app();
     const lu = await createEntry(server, { title: "陆沉", category: "characters", layer: "canon", status: "confirmed", fields: { personality: "沉默寡言", core_belief: "只信手里的剑", goal: "报仇" } });
     await createEntry(server, { title: "苏晚晴", category: "characters", fields: {} });
@@ -102,8 +102,8 @@ describe("角色声线 HTTP", () => {
     const body = await response.json();
     expect(body.version).toBe(lu.version + 1);
     expect(body.draft).toMatchObject({ chapterSampleCount: 2, scannedChapters: 1, sampleCount: 4, modelUsed: false });
-    expect(body.voice.fields.catchphrases).toMatchObject({ value: ["啧"], status: "needs-review", source: "dialogue" });
-    expect(body.voice.fields.sentenceLength.status).toBe("needs-review");
+    expect(body.voice.fields.catchphrases).toMatchObject({ value: ["啧"], status: "confirmed", source: "dialogue" });
+    expect(body.voice.fields.sentenceLength.status).toBe("confirmed");
     expect(body.voice.fields.whenLying.status).toBe("missing");
     expect(body.warnings.map((item: { code: string }) => item.code)).toContain("FIELDS_MISSING");
     // 苏晚晴的台词不应被归到陆沉名下。
@@ -114,11 +114,11 @@ describe("角色声线 HTTP", () => {
     ).get(lu.id)!;
     const fields = JSON.parse(row.fields_json);
     expect(fields).toMatchObject({ personality: "沉默寡言", core_belief: "只信手里的剑", goal: "报仇" });
-    expect(fields.voice.fields.catchphrases.status).toBe("needs-review");
+    expect(fields.voice.fields.catchphrases.status).toBe("confirmed");
     expect(row).toMatchObject({ status: "confirmed", layer: "canon", participates_in_ai: 1 });
   });
 
-  it("确认保存要求版本，旧版本 409，逐项确认后才进入写作约束", async () => {
+  it("保存要求版本，旧版本 409；草稿直接进入写作约束，作者可随时改写或降回待审", async () => {
     const server = app();
     const lu = await createEntry(server, { title: "陆沉", category: "characters", fields: { personality: "沉默寡言" } });
     const drafted = await (await server.request(`${voicePath(lu.id)}/draft`, json({ expectedVersion: lu.version, dialogueSamples: ["啧。滚。", "啧，别碰它。", "不必。", "走。"] }))).json();
@@ -138,7 +138,7 @@ describe("角色声线 HTTP", () => {
     expect(saved.version).toBe(drafted.version + 1);
     expect(saved.voice.fields.catchphrases).toMatchObject({ status: "confirmed", source: "dialogue" });
     expect(saved.voice.fields.whenLying).toMatchObject({ status: "confirmed", source: "author" });
-    expect(saved.voice.fields.sentenceLength.status).toBe("needs-review");
+    expect(saved.voice.fields.sentenceLength.status).toBe("confirmed");
 
     // 再次生成草稿不覆盖已确认项。
     const redraft = await (await server.request(`${voicePath(lu.id)}/draft`, json({ expectedVersion: saved.version, dialogueSamples: ["哈哈哈，好。", "哈哈哈，行。", "哈哈哈。"] }))).json();
@@ -150,16 +150,17 @@ describe("角色声线 HTTP", () => {
     const text = buildVoiceConstraintText(profiles, [lu.id]);
     expect(text).toContain("撒谎时反而话多");
     expect(text).toContain("「啧」");
-    expect(text).not.toContain("长短句倾向");
+    // AI 草稿直接生效：未经作者改动的草稿字段也进入写作约束。
+    expect(text).toContain("长短句倾向");
   });
 
-  it("请求模型增补：可用时写成待审模型来源，不可用或失败时带解释回退规则初稿", async () => {
+  it("请求模型增补：可用时直接生效并标模型来源，不可用或失败时带解释回退规则初稿", async () => {
     const generateText = vi.fn(async () => ({ text: JSON.stringify({ fields: { underAnger: { value: "越气话越少", evidence: ["沉默寡言"] } } }) }));
     const server = app({ resolveGenerateText: async () => generateText });
     const lu = await createEntry(server, { title: "陆沉", category: "characters", fields: { personality: "沉默寡言" } });
     const withModel = await (await server.request(`${voicePath(lu.id)}/draft`, json({ expectedVersion: lu.version, useModel: true }))).json();
     expect(withModel.draft.modelUsed).toBe(true);
-    expect(withModel.voice.fields.underAnger).toMatchObject({ value: "越气话越少", source: "model", status: "needs-review" });
+    expect(withModel.voice.fields.underAnger).toMatchObject({ value: "越气话越少", source: "model", status: "confirmed" });
     expect(withModel.warnings.map((item: { code: string }) => item.code)).toContain("FEW_DIALOGUE_SAMPLES");
 
     const noModel = app({ resolveGenerateText: async () => undefined });
@@ -167,7 +168,7 @@ describe("角色声线 HTTP", () => {
     const fallback = await (await noModel.request(`${voicePath(other.id)}/draft`, json({ expectedVersion: other.version, useModel: true }))).json();
     expect(fallback.draft.modelUsed).toBe(false);
     expect(fallback.warnings.find((item: { code: string }) => item.code === "MODEL_UNAVAILABLE")).toMatchObject({ explanation: { whatHappened: expect.any(String) } });
-    expect(fallback.voice.fields.positioning.status).toBe("needs-review");
+    expect(fallback.voice.fields.positioning.status).toBe("confirmed");
 
     const failing = app({ resolveGenerateText: async () => async () => { throw new Error("超时"); } });
     const third = await createEntry(failing, { title: "顾长风", category: "characters", fields: { personality: "圆滑" } });
@@ -224,7 +225,7 @@ describe("角色声线 HTTP", () => {
     const aq = await createEntry(server, { title: "阿Q", category: "characters", fields: {} });
     const body = await (await server.request(`${voicePath(aq.id)}/draft`, json({ expectedVersion: aq.version, useModel: true, dialogueSamples: ["记着罢，妈妈的……", "畜生！", "没有。"] }))).json();
     expect(body.draft).toMatchObject({ modelUsed: true, modelStatus: "applied" });
-    expect(body.voice.fields.underAnger).toMatchObject({ value: "一急就骂“妈妈的”", source: "model", status: "needs-review" });
+    expect(body.voice.fields.underAnger).toMatchObject({ value: "一急就骂“妈妈的”", source: "model", status: "confirmed" });
   });
 
   it("不请模型时，缺字段说明是规则初稿没找到直接依据，并提示可请模型增补", async () => {

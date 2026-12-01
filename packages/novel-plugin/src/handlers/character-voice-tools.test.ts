@@ -72,7 +72,7 @@ describe("叙述者角色声线工具", () => {
     expect(result.summary).toContain("已确认 1 项");
   });
 
-  it("草稿走会话模型并扫描近章，写成待审且不进入注入预览；旧版本返回冲突", async () => {
+  it("草稿走会话模型并扫描近章，直接生效并进入注入预览；旧版本返回冲突", async () => {
     const lu = await createCharacter("陆沉", { personality: "沉默寡言" });
     await createCharacter("苏晚晴", {});
     await writeFile(join(binding.root, "chapters", "第一卷", "0001_初见.md"), [
@@ -88,10 +88,11 @@ describe("叙述者角色声线工具", () => {
     const data = drafted.data as { expectedVersion: number; draft: { chapterSampleCount: number; modelUsed: boolean }; fields: { key: string; status: string; source?: string }[]; constraintPreview: string };
     expect(data.expectedVersion).toBe(lu.version + 1);
     expect(data.draft).toMatchObject({ chapterSampleCount: 2, modelUsed: true });
-    expect(data.fields.find((field) => field.key === "underAnger")).toMatchObject({ status: "needs-review", source: "模型增补" });
-    expect(data.fields.find((field) => field.key === "catchphrases")).toMatchObject({ status: "needs-review" });
-    expect(data.constraintPreview).toBe("");
-    expect(drafted.summary).toContain("作者在角色卡「声线」区块逐项确认");
+    expect(data.fields.find((field) => field.key === "underAnger")).toMatchObject({ status: "confirmed", source: "模型增补" });
+    expect(data.fields.find((field) => field.key === "catchphrases")).toMatchObject({ status: "confirmed" });
+    expect(data.constraintPreview).toContain("越气话越少");
+    expect(drafted.summary).toContain("已直接生效");
+    expect(drafted.summary).not.toContain("逐项确认");
 
     const stale = await run("character.voice.draft", { entryId: lu.id, expectedVersion: lu.version });
     expect(stale).toMatchObject({ ok: false, error: "CHARACTER_VOICE_CONFLICT", data: { status: 409, explanation: { suggestedAction: expect.any(String) } } });

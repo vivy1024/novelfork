@@ -95,6 +95,7 @@ export const ARCHIVE_TABLES: readonly ArchiveTableSpec[] = [
   { name: "narrative_scene", module: "narrative" },
   { name: "narrative_scene_storyline", module: "narrative", parent: { table: "narrative_scene", column: "scene_id" } },
   { name: "narrative_structure_score", module: "narrative" },
+  { name: "narrative_author_rejection", module: "narrative" },
   { name: "narrative_tag", module: "narrative" },
   { name: "narrative_card_tag", module: "narrative" },
   { name: "narrative_tag_edge", module: "narrative" },

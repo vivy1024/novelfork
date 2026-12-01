@@ -25,6 +25,8 @@ interface FactRow {
   sourceChapter: number | null;
   validUntilChapter: number | null;
   updatedAt: string;
+  /** 来源事件是主线节点（plot 档 / 故事决策）时为 1。 */
+  isPlot?: number;
 }
 
 const DEFAULT_MAX_SUBJECTS = 8;
@@ -40,11 +42,21 @@ function formatFact(fact: FactRow): string {
   return span ? `${relation}（${span}）` : relation;
 }
 
-/** 主体排序权重：事实越多、最近更新越新的主体排前面。 */
+/** 主体排序权重：带主线节点的主体优先，其次事实越多、最近更新越新的排前面。 */
 function subjectScore(facts: readonly FactRow[], now: number): number {
   const latest = facts.reduce((max, fact) => Math.max(max, Date.parse(fact.updatedAt) || 0), 0);
   const recency = latest > 0 ? (now - latest) / 86_400_000 : 0;
-  return facts.length * 100 - recency;
+  const plot = facts.some((fact) => fact.isPlot === 1) ? 10_000 : 0;
+  return plot + facts.length * 100 - recency;
+}
+
+function eventHasTierColumns(storage: StorageDatabase): boolean {
+  try {
+    const columns = storage.sqlite.prepare<{ name: string }>("PRAGMA table_info(narrative_event)").all().map((row) => row.name);
+    return columns.includes("tier") && columns.includes("story_decision");
+  } catch {
+    return false;
+  }
 }
 
 export function buildStorylineStateCard(
@@ -55,16 +67,24 @@ export function buildStorylineStateCard(
   const maxSubjects = Math.max(1, input.maxSubjects ?? DEFAULT_MAX_SUBJECTS);
   const maxFacts = Math.max(1, input.maxFactsPerSubject ?? DEFAULT_MAX_FACTS_PER_SUBJECT);
 
+  // 主线节点（plot 档事件派生的事实）排前面：只排序，不过滤 state 档。旧库没有分档列时按原口径。
+  const withTier = eventHasTierColumns(storage);
+  const plotExpr = withTier
+    ? `CASE WHEN f.source_type = 'event' AND EXISTS (
+        SELECT 1 FROM narrative_event e
+        WHERE e.book_id = f.book_id AND e.id = f.source_id AND (e.tier = 'plot' OR e.story_decision IS NOT NULL)
+      ) THEN 1 ELSE 0 END`
+    : "0";
   const rows = storage.sqlite.prepare(`
-    SELECT subject, predicate, object, source_chapter AS sourceChapter,
-      valid_until_chapter AS validUntilChapter, updated_at AS updatedAt
-    FROM narrative_fact
-    WHERE book_id = ?
-      AND (? IS NULL OR (valid_from_chapter IS NULL OR valid_from_chapter <= ?))
-      AND (? IS NULL OR (valid_until_chapter IS NULL OR valid_until_chapter >= ?))
-      AND subject <> ''
-      AND object <> ''
-    ORDER BY updated_at DESC
+    SELECT f.subject AS subject, f.predicate AS predicate, f.object AS object, f.source_chapter AS sourceChapter,
+      f.valid_until_chapter AS validUntilChapter, f.updated_at AS updatedAt, ${plotExpr} AS isPlot
+    FROM narrative_fact f
+    WHERE f.book_id = ?
+      AND (? IS NULL OR (f.valid_from_chapter IS NULL OR f.valid_from_chapter <= ?))
+      AND (? IS NULL OR (f.valid_until_chapter IS NULL OR f.valid_until_chapter >= ?))
+      AND f.subject <> ''
+      AND f.object <> ''
+    ORDER BY isPlot DESC, f.updated_at DESC
     LIMIT 400
   `).all(
     input.bookId,

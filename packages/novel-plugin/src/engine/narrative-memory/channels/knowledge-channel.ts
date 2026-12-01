@@ -94,8 +94,12 @@ export function createKnowledgeChannel(): NarrativeRetrievalChannel<KnowledgeCha
       const maxEntities = Math.max(1, input.maxEntities ?? KNOWLEDGE_MAX_ENTITIES);
       const statePerEntity = Math.max(1, input.statePerEntity ?? KNOWLEDGE_STATE_PER_ENTITY);
       const unawarePerEntity = Math.max(1, input.unawarePerEntity ?? KNOWLEDGE_UNAWARE_PER_ENTITY);
-      // 与 state 通道同规则：写第 N 章时只能看到第 N-1 章及之前的记忆
-      const visibleChapter = input.currentChapter === undefined ? undefined : Math.max(1, input.currentChapter - 1);
+      // 与 state 通道同规则：写第 N 章时只能看到第 N-1 章及之前的记忆。
+      // 写第 1 章时可见章为 0：没有任何前情（此前取 max(1, …) 会把第 1 章旧稿的事实当前情）。
+      const visibleChapter = input.currentChapter === undefined ? undefined : Math.max(0, input.currentChapter - 1);
+      if (visibleChapter === 0) {
+        return { status: "skipped", cards: [], warnings: ["knowledge channel 为空：写第 1 章，没有前情可供知情边界。"] };
+      }
 
       let resolved: KnowledgeEntity[];
       try {

@@ -214,7 +214,9 @@ describe("幂等门：ledger-orphaned", () => {
     insertNarrativeEvent(storage, event("p-1", 4, "pending"));
     recordChapterSettlement(storage, { bookId: BOOK, chapterNumber: 4, contentFingerprint: fingerprint, eventIds: ["p-1"], settledAt: "2026-06-22T00:00:00.000Z" });
     storage.sqlite.exec(`
-      INSERT INTO narrative_event_trash SELECT id, book_id, chapter_number, event_type, subject, predicate, object, evidence_text, confidence,
+      INSERT INTO narrative_event_trash (id, book_id, chapter_number, event_type, subject, predicate, object, evidence_text, confidence,
+        source, status, risk_level, subject_entry_id, object_entry_id, caused_by_json, created_at, applied_at, deleted_at, deleted_reason)
+      SELECT id, book_id, chapter_number, event_type, subject, predicate, object, evidence_text, confidence,
         source, status, risk_level, subject_entry_id, object_entry_id, caused_by_json, created_at, applied_at, '2099-01-01T00:00:00.000Z', '丢弃'
       FROM narrative_event WHERE id = 'p-1';
       DELETE FROM narrative_event WHERE id = 'p-1';

@@ -15,6 +15,8 @@ import { resolveJingweiReadCategory } from "./category-map.js";
 import { buildJingweiIndexFromItems } from "./build-jingwei-index.js";
 import { applyTokenBudgetWithDegradation, type DegradableItem, type JingweiBudgetDetailLevel } from "./token-budget.js";
 import { estimateTokens as estimateJingweiTokens } from "../context/token-budget.js";
+import { applyReadDisclosure } from "../context/visibility-filter.js";
+import { describeDefaultReadChapter, resolveDefaultReadChapter } from "../context/default-read-chapter.js";
 
 export interface BuildJingweiBriefInput {
   readonly bookId: string;
@@ -23,6 +25,8 @@ export interface BuildJingweiBriefInput {
   readonly chapterIntent?: string;
   readonly tokenBudget?: number;
   readonly storage?: StorageDatabase;
+  /** 可信书籍目录：未传 chapterNumber 时据章节索引推算「正在写的章」。 */
+  readonly bookRoot?: string;
 }
 
 interface CandidateItem {
@@ -41,13 +45,6 @@ function normalize(text: string | undefined): string {
 function containsAny(haystack: string, needles: readonly string[]): boolean {
   const normalizedHaystack = normalize(haystack);
   return needles.some((needle) => normalizedHaystack.includes(normalize(needle)));
-}
-
-function isVisibleAtChapter(entry: StoryJingweiEntryRecord, currentChapter: number): boolean {
-  const { visibleAfterChapter, visibleUntilChapter } = entry.visibilityRule;
-  if (visibleAfterChapter !== undefined && currentChapter < visibleAfterChapter) return false;
-  if (visibleUntilChapter !== undefined && currentChapter > visibleUntilChapter) return false;
-  return true;
 }
 
 function isCoreSection(section: StoryJingweiSectionRecord): boolean {
@@ -199,11 +196,17 @@ export async function buildJingweiBrief(input: BuildJingweiBriefInput): Promise<
   const book = await createBookRepository(storage).getById(input.bookId);
   if (!book) throw new Error(`Book not found: ${input.bookId}`);
 
-  const currentChapter = input.chapterNumber ?? book.currentChapter;
+  const defaultChapter = input.chapterNumber === undefined
+    ? await resolveDefaultReadChapter({ storage, bookId: input.bookId, bookRoot: input.bookRoot, bookCurrentChapter: book.currentChapter })
+    : undefined;
+  const currentChapter = input.chapterNumber ?? defaultChapter!.chapter;
   const sections = await createStoryJingweiSectionRepository(storage).listEnabledForAi(input.bookId);
   const sectionById = new Map(sections.map((section) => [section.id, section]));
-  const entries = (await createStoryJingweiEntryRepository(storage).listForAi(input.bookId, sections.map((section) => section.id)))
-    .filter((entry) => isVisibleAtChapter(entry, currentChapter));
+  // 章节披露：hidden / 已退场剔除，传闻期只给标题 + 传闻文案（脱敏副本），已揭示照常。
+  const { entries } = applyReadDisclosure(
+    await createStoryJingweiEntryRepository(storage).listForAi(input.bookId, sections.map((section) => section.id)),
+    currentChapter,
+  );
   const sceneText = input.sceneText ?? "";
   const chapterIntent = input.chapterIntent ?? "";
 
@@ -252,9 +255,12 @@ export async function buildJingweiBrief(input: BuildJingweiBriefInput): Promise<
     return toJingweiReadableItem(entry, section, source, "summary");
   }).filter((item): item is NonNullable<typeof item> => item !== null));
 
-  const nextStepHint = omittedEntries.length > 0
-    ? '部分条目因预算未展开（已列在 omittedEntries）；需要完整正文时调用 jingwei.read(scope="entry", entryId="...")。'
-    : undefined;
+  const hintParts: string[] = [];
+  if (omittedEntries.length > 0) {
+    hintParts.push(`部分条目因预算未展开（已列在 omittedEntries）；需要完整正文时调用 jingwei.read(scope="entry", entryId="...", chapterNumber=${currentChapter})。`);
+  }
+  if (defaultChapter) hintParts.push(describeDefaultReadChapter(defaultChapter));
+  const nextStepHint = hintParts.length > 0 ? hintParts.join(" ") : undefined;
 
   return {
     ok: true,

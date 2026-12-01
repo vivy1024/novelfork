@@ -15,6 +15,8 @@ import { isJingweiReadCategory } from "./category-map.js";
 import { getEntryL0, getEntrySummaryMd, toJingweiReadableItem } from "./entry-summary.js";
 import { toFtsQuery, verifyMatch } from "../search/grams.js";
 import { ensureBookFtsFresh, searchFtsCandidates } from "../search/fts-index.js";
+import { applyReadDisclosure } from "../context/visibility-filter.js";
+import { describeDefaultReadChapter, resolveDefaultReadChapter } from "../context/default-read-chapter.js";
 
 export interface SearchJingweiInput {
   readonly bookId: string;
@@ -32,6 +34,13 @@ export interface SearchJingweiInput {
    * 默认 false（AI 只读已确认条目）；作者侧搜索传 true。
    */
   readonly includeUnconfirmed?: boolean;
+  /** 可信书籍目录：未传 chapterNumber 时据章节索引推算「正在写的章」。 */
+  readonly bookRoot?: string;
+  /**
+   * 作者视角：不做章节披露过滤（作者要能搜到自己写的未揭示设定）。
+   * 只给作者侧 HTTP 路由用；Agent 工具链路不得传。
+   */
+  readonly authorView?: boolean;
 }
 
 interface RankedItem {
@@ -41,11 +50,13 @@ interface RankedItem {
   readonly ftsScore: number;
 }
 
-function isVisibleAtChapter(entry: StoryJingweiEntryRecord, currentChapter: number): boolean {
-  const { visibleAfterChapter, visibleUntilChapter } = entry.visibilityRule;
-  if (visibleAfterChapter !== undefined && currentChapter < visibleAfterChapter) return false;
-  if (visibleUntilChapter !== undefined && currentChapter > visibleUntilChapter) return false;
-  return true;
+/**
+ * 章节披露：hidden / 已退场返回 null（剔除），传闻期返回脱敏副本（只剩标题 + 传闻文案），已揭示原样返回。
+ * 传闻期条目的命中校验也只看脱敏副本，正文里的词搜不出它。
+ */
+function disclosedEntry(entry: StoryJingweiEntryRecord, currentChapter: number | null): StoryJingweiEntryRecord | null {
+  if (currentChapter === null) return entry;
+  return applyReadDisclosure([entry], currentChapter).entries[0] ?? null;
 }
 
 function visibilitySource(entry: StoryJingweiEntryRecord): JingweiContextSource {
@@ -115,7 +126,11 @@ export async function searchJingwei(input: SearchJingweiInput): Promise<JingweiS
   const book = await createBookRepository(storage).getById(input.bookId);
   if (!book) throw new Error(`Book not found: ${input.bookId}`);
 
-  const currentChapter = input.chapterNumber ?? book.currentChapter;
+  const defaultChapter = input.chapterNumber === undefined && !input.authorView
+    ? await resolveDefaultReadChapter({ storage, bookId: input.bookId, bookRoot: input.bookRoot, bookCurrentChapter: book.currentChapter })
+    : undefined;
+  // null = 作者视角，不做披露过滤。
+  const currentChapter: number | null = input.authorView ? null : input.chapterNumber ?? defaultChapter!.chapter;
   const limit = Math.max(1, input.limit ?? 20);
   const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset > 0
     ? Math.trunc(input.offset)
@@ -143,13 +158,14 @@ export async function searchJingwei(input: SearchJingweiInput): Promise<JingweiS
   // 4) 精确校验 + 过滤（status / participates_in_ai / lifecycle / 可见性 / 分类）
   const ranked: RankedItem[] = [];
   for (const candidate of candidates) {
-    const entry = entryById.get(candidate.entryId);
+    const rawEntry = entryById.get(candidate.entryId);
+    if (!rawEntry) continue;
+    if (input.entryKey && rawEntry.entryKey !== input.entryKey) continue;
+    if (!rawEntry.participatesInAi) continue;
+    if (rawEntry.lifecycle !== "active") continue;
+    if (!input.includeUnconfirmed && rawEntry.status !== "confirmed") continue;
+    const entry = disclosedEntry(rawEntry, currentChapter);
     if (!entry) continue;
-    if (input.entryKey && entry.entryKey !== input.entryKey) continue;
-    if (!entry.participatesInAi) continue;
-    if (entry.lifecycle !== "active") continue;
-    if (!input.includeUnconfirmed && entry.status !== "confirmed") continue;
-    if (!isVisibleAtChapter(entry, currentChapter)) continue;
     const section = sectionById.get(entry.sectionId);
     if (!section) continue;
     const readable = toJingweiReadableItem(entry, section, visibilitySource(entry), detailLevel);
@@ -200,12 +216,14 @@ export async function searchJingwei(input: SearchJingweiInput): Promise<JingweiS
   const omittedEntries: JingweiOmittedEntryIndex[] = sliced
     .filter((item) => droppedIdSet.has(item.id) || droppedIdSet.has(item.entryId))
     .map((item) => {
+      // 用披露后的条目取摘要：传闻期条目的原文摘要不能从 omittedEntries 漏出去。
       const raw = entryById.get(item.entryId);
+      const disclosed = raw ? disclosedEntry(raw, currentChapter) : null;
       return {
         entryId: item.entryId,
         title: item.title,
         category: item.category,
-        snippet: raw ? getEntryL0(raw) : item.summaryMd.slice(0, 60),
+        snippet: disclosed ? getEntryL0(disclosed) : item.summaryMd.slice(0, 60),
       };
     });
   const hasMore = offset + sliced.length < sorted.length;
@@ -217,6 +235,7 @@ export async function searchJingwei(input: SearchJingweiInput): Promise<JingweiS
   if (hasMore && nextOffset !== null) {
     hintParts.push(`共匹配 ${sorted.length} 条，传 offset=${nextOffset} 可继续翻页。`);
   }
+  if (defaultChapter) hintParts.push(describeDefaultReadChapter(defaultChapter));
 
   return {
     ok: true,
@@ -243,7 +262,7 @@ export async function searchJingwei(input: SearchJingweiInput): Promise<JingweiS
 async function fallbackLikeSearch(
   input: SearchJingweiInput,
   storage: StorageDatabase,
-  currentChapter: number,
+  currentChapter: number | null,
   categoryFilter: Set<JingweiReadCategory> | null,
   sectionById: Map<string, StoryJingweiSectionRecord>,
   repo: ReturnType<typeof createStoryJingweiEntryRepository>,
@@ -260,9 +279,10 @@ async function fallbackLikeSearch(
   if (terms.length === 0) return [];
 
   const ranked: RankedItem[] = [];
-  for (const entry of entries) {
-    if (input.entryKey && entry.entryKey !== input.entryKey) continue;
-    if (!isVisibleAtChapter(entry, currentChapter)) continue;
+  for (const rawEntry of entries) {
+    if (input.entryKey && rawEntry.entryKey !== input.entryKey) continue;
+    const entry = disclosedEntry(rawEntry, currentChapter);
+    if (!entry) continue;
     const section = sectionById.get(entry.sectionId);
     if (!section) continue;
     const readable = toJingweiReadableItem(entry, section, visibilitySource(entry), detailLevel);

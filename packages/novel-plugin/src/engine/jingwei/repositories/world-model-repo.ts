@@ -119,5 +119,3 @@ export function createJingweiWorldModelRepository(storage: StorageDatabase) {
     },
   };
 }
-
-/** @deprecated Use createJingweiWorldModelRepository instead */

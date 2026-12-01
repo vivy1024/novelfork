@@ -4,7 +4,8 @@
 import { getStorageDatabase } from "@vivy1024/novelfork-core";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
-import { disclosureAtChapter } from "../engine/jingwei/context/visibility-filter.js";
+import { disclosureAtChapter, rumoredLineOf } from "../engine/jingwei/context/visibility-filter.js";
+import { describeDefaultReadChapter, resolveDefaultReadChapter } from "../engine/jingwei/context/default-read-chapter.js";
 import {
   detectSpatialContinuityIssues,
   findShortestPath,
@@ -524,6 +525,7 @@ export async function handleJingweiRead(input: JingweiReadInput): Promise<Jingwe
         sceneText: input.sceneText,
         chapterIntent: input.chapterIntent,
         tokenBudget: input.tokenBudget,
+        ...(input.bookRoot ? { bookRoot: input.bookRoot } : {}),
       };
       return handleJingweiReadBrief(briefInput);
     }
@@ -545,6 +547,7 @@ export async function handleJingweiRead(input: JingweiReadInput): Promise<Jingwe
         limit: input.limit,
         tokenBudget: input.tokenBudget,
         detailLevel: input.detailLevel,
+        ...(input.bookRoot ? { bookRoot: input.bookRoot } : {}),
       };
       return handleJingweiReadCategory(categoryInput);
     }
@@ -567,6 +570,7 @@ export async function handleJingweiRead(input: JingweiReadInput): Promise<Jingwe
         limit: input.limit,
         offset: input.offset,
         detailLevel: input.detailLevel,
+        ...(input.bookRoot ? { bookRoot: input.bookRoot } : {}),
       };
       return handleJingweiSearch(searchInput);
     }
@@ -582,6 +586,11 @@ export async function handleJingweiRead(input: JingweiReadInput): Promise<Jingwe
       }
       const storage = input.storage ?? getStorageDatabase();
       const repo = createStoryJingweiEntryRepository(storage);
+      // 不传 chapterNumber 也做披露过滤：按「正在写的章 = 已写最大章 + 1」判定（与 brief/category/search 同口径）。
+      const defaultChapter = input.chapterNumber === undefined
+        ? await resolveDefaultReadChapter({ storage, bookId: input.bookId, ...(input.bookRoot ? { bookRoot: input.bookRoot } : {}) })
+        : undefined;
+      const readChapter = input.chapterNumber ?? defaultChapter!.chapter;
       const entries = [];
       const missingEntryIds: string[] = [];
       const withheldEntryIds: string[] = [];
@@ -591,31 +600,30 @@ export async function handleJingweiRead(input: JingweiReadInput): Promise<Jingwe
           missingEntryIds.push(id);
           continue;
         }
-        if (input.chapterNumber !== undefined) {
-          const disclosure = disclosureAtChapter(record, input.chapterNumber);
-          if (disclosure.retired || disclosure.state === "hidden") {
-            withheldEntryIds.push(id);
-            continue;
-          }
-          if (disclosure.state === "rumored") {
-            entries.push({
-              entryId: record.id,
-              title: record.title,
-              category: record.category,
-              layer: record.layer,
-              status: record.status,
-              version: record.version,
-              disclosureState: "rumored" as const,
-              contentMd: `【传闻】${record.title}：${record.summaryL0?.trim() || "（传闻阶段，细节尚未揭示）"}`,
-              summaryMd: record.summaryL0 ?? null,
-              fields: {},
-              aliases: record.aliases,
-              tags: record.tags,
-              relatedEntryIds: [],
-              updatedAt: record.updatedAt.toISOString(),
-            });
-            continue;
-          }
+        const disclosure = disclosureAtChapter(record, readChapter);
+        if (disclosure.retired || disclosure.state === "hidden") {
+          withheldEntryIds.push(id);
+          continue;
+        }
+        if (disclosure.state === "rumored") {
+          const rumorLine = rumoredLineOf(record);
+          entries.push({
+            entryId: record.id,
+            title: record.title,
+            category: record.category,
+            layer: record.layer,
+            status: record.status,
+            version: record.version,
+            disclosureState: "rumored" as const,
+            contentMd: `【传闻】${record.title}：${rumorLine}`,
+            summaryMd: record.summaryL0?.trim() ? rumorLine : null,
+            fields: {},
+            aliases: record.aliases,
+            tags: record.tags,
+            relatedEntryIds: [],
+            updatedAt: record.updatedAt.toISOString(),
+          });
+          continue;
         }
         entries.push({
           entryId: record.id,
@@ -633,24 +641,25 @@ export async function handleJingweiRead(input: JingweiReadInput): Promise<Jingwe
           updatedAt: record.updatedAt.toISOString(),
         });
       }
+      const defaultHint = defaultChapter ? ` ${describeDefaultReadChapter(defaultChapter)}` : "";
       if (entries.length === 0) {
         if (withheldEntryIds.length > 0 && missingEntryIds.length === 0) {
           return {
             ok: true,
-            summary: `所请求条目在第 ${input.chapterNumber} 章尚未揭示或已退场，已按披露规则屏蔽（${withheldEntryIds.length} 条）。`,
+            summary: `所请求条目在第 ${readChapter} 章尚未揭示或已退场，已按披露规则屏蔽（${withheldEntryIds.length} 条）。${defaultHint}`,
             data: { bookId: input.bookId, entries: [], missingEntryIds, withheldEntryIds },
           };
         }
         return { ok: false, summary: `找不到指定的经纬条目：${missingEntryIds.join("、")}。`, error: "entry-not-found" };
       }
       const extraParts: string[] = [];
-      if (withheldEntryIds.length > 0) extraParts.push(`${withheldEntryIds.length} 条在第 ${input.chapterNumber} 章未揭示已屏蔽`);
+      if (withheldEntryIds.length > 0) extraParts.push(`${withheldEntryIds.length} 条在第 ${readChapter} 章未揭示已屏蔽`);
       if (missingEntryIds.length > 0) extraParts.push(`${missingEntryIds.length} 条未找到：${missingEntryIds.join("、")}`);
       return {
         ok: true,
-        summary: extraParts.length > 0
+        summary: (extraParts.length > 0
           ? `已读取 ${entries.length} 条经纬条目（另有 ${extraParts.join("；")}）。`
-          : `已读取 ${entries.length} 条经纬条目完整内容。`,
+          : `已读取 ${entries.length} 条经纬条目完整内容。`) + defaultHint,
         data: { bookId: input.bookId, entries, missingEntryIds, ...(withheldEntryIds.length > 0 ? { withheldEntryIds } : {}) },
       };
     }

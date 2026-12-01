@@ -180,5 +180,3 @@ export function createJingweiConflictRepository(storage: StorageDatabase) {
     },
   };
 }
-
-/** @deprecated Use createJingweiConflictRepository instead */

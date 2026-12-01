@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { createStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { runConsistencyCheck, runChapterSceneCheck, detectRealmDrift, detectOrphanLocation } from "./consistency-detect.js";
+import { saveWorldMap } from "../world-map/store.js";
+import { createEmptyWorldMap } from "../world-map/types.js";
+import { runConsistencyCheck, runChapterSceneCheck, detectRealmDrift, detectOrphanLocation, detectDisclosureLeaks } from "./consistency-detect.js";
 import { addConsistencyIgnore } from "./scene-check.js";
 import { ensureNarrativeMemorySchema, insertNarrativeFact } from "./storage.js";
 import type { NarrativeFact } from "./types.js";
@@ -341,13 +343,20 @@ describe("narrative memory consistency detection", () => {
       expect(check6.findings[0]?.explanation.whyItMatters.length).toBeGreaterThan(8);
       expect(check6.findings[0]?.explanation.suggestedAction).toContain("忽略此条");
 
-      // 结算章后校验同步检出
+      // 结算章后校验同步检出（三字标题命中）
       const settle6 = await runChapterSceneCheck(storage, {
+        bookId: "book-1",
+        chapterNumber: 6,
+        content: "少年听说玄冥殿曾在此现身。",
+      });
+      expect(settle6.found).toBe(1);
+      // 两字别名单独出现、附近没有其他特征词：降为 info，不计入结算告警
+      const settleAlias = await runChapterSceneCheck(storage, {
         bookId: "book-1",
         chapterNumber: 6,
         content: "少年听说黑殿曾在此现身。",
       });
-      expect(settle6.found).toBe(1);
+      expect(settleAlias.found).toBe(0);
 
       // 第 10 章进入传闻期（rumoredFromChapter=8）：不报越界
       const check10 = await runConsistencyCheck(storage, {
@@ -366,6 +375,67 @@ describe("narrative memory consistency detection", () => {
       });
       expect(afterIgnore.findings).toHaveLength(0);
       expect(afterIgnore.ignored).toHaveLength(1);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("两字常用词标题不参与越界扫描；两字别名无佐证降为 info，附近有特征词才报 warning", async () => {
+    const storage = await createStorage();
+    try {
+      insertJingweiEntry(storage, {
+        id: "entry-tiandao",
+        category: "factions",
+        title: "天道",
+        visibilityRule: { type: "tracked", visibleAfterChapter: 50 },
+      });
+      insertJingweiEntry(storage, {
+        id: "entry-xuanming",
+        category: "factions",
+        title: "玄冥殿主",
+        aliases: ["黑殿"],
+        visibilityRule: { type: "tracked", visibleAfterChapter: 50, keywords: ["幽火令"] },
+      });
+      const scan = (text: string) => detectDisclosureLeaks(storage, {
+        bookId: "book-1",
+        chapters: [5],
+        loadChapterText: () => text,
+      });
+
+      // 「天道」在停用表：不报；「黑殿」两字别名无佐证 → info
+      const weak = await scan("天道无情，少年路过一座黑殿，殿门紧闭。");
+      expect(weak.map((f) => [f.jingweiEntryId, f.severity])).toEqual([["entry-xuanming", "info"]]);
+
+      // 两字别名附近出现关键词「幽火令」→ warning
+      const corroborated = await scan("黑殿深处，一枚幽火令悄然亮起。");
+      expect(corroborated.map((f) => f.severity)).toEqual(["warning"]);
+
+      // 三字及以上标题直接 warning
+      const strong = await scan("他听人说起玄冥殿主的名号。");
+      expect(strong.map((f) => f.severity)).toEqual(["warning"]);
+
+      // 结算章后校验只计 warning：无佐证的两字别名不进结算告警
+      const settle = await runChapterSceneCheck(storage, { bookId: "book-1", chapterNumber: 5, content: "少年路过一座黑殿。" });
+      expect(settle.found).toBe(0);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("结算章后校验传入 bookRoot 时检出世界地图隐藏地点越界", async () => {
+    const storage = await createStorage();
+    const bookRoot = join(tmpdir(), `novelfork-consistency-map-${crypto.randomUUID()}`);
+    await mkdir(bookRoot, { recursive: true });
+    tempDirs.push(bookRoot);
+    try {
+      const map = createEmptyWorldMap();
+      map.locations.push({ id: "L1", name: "归墟海眼", kind: "wilderness", x: 0, y: 0, disclosure: { revealedFromChapter: 40 } });
+      await saveWorldMap(bookRoot, { map });
+      const content = "众人谈起归墟海眼，无不色变。";
+      const withoutRoot = await runChapterSceneCheck(storage, { bookId: "book-1", chapterNumber: 3, content });
+      expect(withoutRoot.found).toBe(0);
+      const withRoot = await runChapterSceneCheck(storage, { bookId: "book-1", chapterNumber: 3, content, bookRoot });
+      expect(withRoot.found).toBe(1);
     } finally {
       storage.close();
     }

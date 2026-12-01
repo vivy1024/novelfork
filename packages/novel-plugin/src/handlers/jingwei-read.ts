@@ -38,6 +38,8 @@ export interface JingweiReadContextResult {
 
 export interface JingweiReadBriefInput {
   bookId: string;
+  /** 可信书籍目录（宿主注入）：未传 chapterNumber 时据章节索引推算正在写的章。 */
+  bookRoot?: string;
   chapterNumber?: number;
   sceneText?: string;
   chapterIntent?: string;
@@ -53,6 +55,8 @@ export interface JingweiReadBriefResponse {
 
 export interface JingweiReadCategoryInput {
   bookId: string;
+  /** 可信书籍目录（宿主注入）：未传 chapterNumber 时据章节索引推算正在写的章。 */
+  bookRoot?: string;
   category: string;
   chapterNumber?: number;
   sceneText?: string;
@@ -71,6 +75,8 @@ export interface JingweiReadCategoryResponse {
 
 export interface JingweiSearchInput {
   bookId: string;
+  /** 可信书籍目录（宿主注入）：未传 chapterNumber 时据章节索引推算正在写的章。 */
+  bookRoot?: string;
   query: string;
   entryKey?: string;
   categories?: string[];

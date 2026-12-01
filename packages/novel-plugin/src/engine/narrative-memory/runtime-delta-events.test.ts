@@ -50,7 +50,7 @@ describe("runtimeDeltaToNarrativeEvents", () => {
     expect(events.every((event) => event.chapterNumber === 12)).toBe(true);
   });
 
-  it("returns stable event ids and pending risk for world facts", () => {
+  it("returns stable event ids and applies world facts directly while tagging high risk", () => {
     const events = runtimeDeltaToNarrativeEvents({
       bookId: "book-1",
       delta: {
@@ -68,7 +68,7 @@ describe("runtimeDeltaToNarrativeEvents", () => {
 
     expect(events).toHaveLength(1);
     expect(events[0]?.id).toContain("runtime-delta:book-1:12:world_fact_introduced");
-    expect(events[0]?.status).toBe("pending");
+    expect(events[0]?.status).toBe("applied");
     expect(events[0]?.riskLevel).toBe("high");
   });
 });

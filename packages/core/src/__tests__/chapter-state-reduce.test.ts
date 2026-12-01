@@ -5,10 +5,16 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { ChapterStateDelta } from "../models/chapter-state-delta.js";
-import { commitChapterStateDelta } from "../state/chapter-state-commit.js";
+import {
+  commitChapterStateDelta,
+  deleteChapterStateDeltasInRange,
+  getBookStateRevision,
+  listChapterStateDeltas,
+} from "../state/chapter-state-commit.js";
 import {
   loadChapterStateProjection,
   reduceChapterStateDeltas,
+  reduceChapterStateRecords,
 } from "../state/chapter-state-reduce.js";
 import { createStorageDatabase } from "../storage/db.js";
 import { runStorageMigrations } from "../storage/migrations-runner.js";
@@ -250,6 +256,150 @@ describe("loadChapterStateProjection", () => {
       expect(projection.characters[0]?.currentState).toBe("抵达药园");
       expect(projection.hooks[0]?.status).toBe("progressing");
       expect(projection.timeline).toHaveLength(2);
+    } finally {
+      storage.close();
+    }
+  });
+});
+
+function chapterDelta(chapterNumber: number, state: string, extra: Partial<ChapterStateDelta> = {}): ChapterStateDelta {
+  return {
+    chapterNumber,
+    origin: `test:${chapterNumber}:${state}`,
+    characters: [{ characterId: "han-li", name: "韩立", currentState: state, knowledge: [] }],
+    relationships: [],
+    hooks: [],
+    timeline: { chapter: chapterNumber, storyTime: `第${chapterNumber}章时`, label: state, durationFromPrev: "" },
+    commitments: [],
+    resources: [],
+    knowledge: [],
+    notes: [],
+    ...extra,
+  };
+}
+
+describe("改写旧章与状态投影", () => {
+  it("改写第 5 章（新 revision）不覆盖第 200 章的人物当前状态", async () => {
+    const storage = await createStorage();
+    try {
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(5, "外门杂役") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(200, "结丹宗主") });
+      // 写到第 200 章后回头改写第 5 章，revision 比第 200 章新
+      const rewrite = commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(5, "外门杂役（改）") });
+      expect(rewrite.resultingRevision).toBe(3);
+
+      const projection = loadChapterStateProjection(storage, "book-1");
+      expect(projection.characters[0]).toMatchObject({ currentState: "结丹宗主", lastChapter: 200, firstChapter: 5 });
+      expect(projection.lastChapter).toBe(200);
+      expect(projection.stateRevision).toBe(3);
+      expect(projection.characters[0]?.beats.map((beat) => beat.chapter)).toEqual([5, 200]);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("改写后旧稿 delta 被作废：旧稿抽出的人物/伏笔不再出现在投影里", async () => {
+    const storage = await createStorage();
+    try {
+      commitChapterStateDelta(storage, {
+        bookId: "book-1",
+        delta: chapterDelta(5, "旧稿状态", {
+          characters: [
+            { characterId: "han-li", name: "韩立", currentState: "旧稿状态", knowledge: [] },
+            { characterId: "old-only", name: "旧稿路人", currentState: "只在旧稿", knowledge: [] },
+          ],
+          hooks: [{ hookId: "old-hook", action: "upsert", type: "mystery", status: "open", expectedPayoff: "", notes: "旧稿伏笔" }],
+        }),
+      });
+      const first = listChapterStateDeltas(storage, "book-1");
+      const rewrite = commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(5, "新稿状态") });
+      expect(rewrite.supersededDeltaIds).toEqual([first[0]!.id]);
+
+      const rows = listChapterStateDeltas(storage, "book-1");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.id).toBe(rewrite.deltaId);
+      const projection = loadChapterStateProjection(storage, "book-1");
+      expect(projection.characters.map((item) => item.characterId)).toEqual(["han-li"]);
+      expect(projection.characters[0]?.currentState).toBe("新稿状态");
+      expect(projection.hooks).toEqual([]);
+      expect(getBookStateRevision(storage, "book-1")).toBe(2);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("版本冲突时不作废同章旧 delta", async () => {
+    const storage = await createStorage();
+    try {
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(5, "旧稿") });
+      expect(() => commitChapterStateDelta(storage, {
+        bookId: "book-1",
+        delta: chapterDelta(5, "新稿"),
+        expectedStateRevision: 0,
+      })).toThrow(/revision conflict/u);
+      expect(loadChapterStateProjection(storage, "book-1").characters[0]?.currentState).toBe("旧稿");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("存量库里同章堆积的多条旧稿 delta：读侧只取每章最新一条", () => {
+    const records = [
+      { delta: chapterDelta(5, "旧稿"), resultingRevision: 1 },
+      { delta: chapterDelta(200, "结丹宗主"), resultingRevision: 2 },
+      { delta: chapterDelta(5, "新稿", { hooks: [] }), resultingRevision: 3 },
+    ].map((item, index) => ({
+      id: `d${index}`,
+      bookId: "book-1",
+      chapterNumber: item.delta.chapterNumber,
+      fingerprint: `f${index}`,
+      baseRevision: item.resultingRevision - 1,
+      resultingRevision: item.resultingRevision,
+      delta: item.delta,
+      createdAt: index,
+    }));
+    const projection = reduceChapterStateRecords(records);
+    expect(projection.characters[0]).toMatchObject({ currentState: "结丹宗主", lastChapter: 200 });
+    expect(projection.characters[0]?.beats.map((beat) => beat.state)).toEqual(["新稿", "结丹宗主"]);
+    expect(projection.stateRevision).toBe(3);
+  });
+
+  it("throughChapter 只归约 chapter_number ≤ throughChapter 的 delta", async () => {
+    const storage = await createStorage();
+    try {
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(3, "入门") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(9, "筑基") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(10, "第十章旧稿") });
+
+      const atNine = loadChapterStateProjection(storage, "book-1", { throughChapter: 9 });
+      expect(atNine.characters[0]?.currentState).toBe("筑基");
+      expect(atNine.lastChapter).toBe(9);
+      expect(atNine.timeline.map((entry) => entry.chapter)).toEqual([3, 9]);
+
+      const none = loadChapterStateProjection(storage, "book-1", { throughChapter: 0 });
+      expect(none.characters).toEqual([]);
+      expect(none.timeline).toEqual([]);
+      expect(none.stateRevision).toBe(3);
+
+      expect(loadChapterStateProjection(storage, "book-1").characters[0]?.currentState).toBe("第十章旧稿");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("deleteChapterStateDeltasInRange 删掉范围内的 delta 并推进 state_revision", async () => {
+    const storage = await createStorage();
+    try {
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(3, "入门") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(9, "筑基") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: chapterDelta(10, "结丹") });
+      expect(deleteChapterStateDeltasInRange(storage, "book-1", 9, 10)).toBe(2);
+      expect(getBookStateRevision(storage, "book-1")).toBe(4);
+      const projection = loadChapterStateProjection(storage, "book-1");
+      expect(projection.characters[0]?.currentState).toBe("入门");
+      expect(projection.lastChapter).toBe(3);
+      expect(deleteChapterStateDeltasInRange(storage, "book-1", 9, 10)).toBe(0);
+      expect(getBookStateRevision(storage, "book-1")).toBe(4);
     } finally {
       storage.close();
     }

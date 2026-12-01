@@ -2,10 +2,13 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { z } from "zod";
 
 import { ensureStoryTimeSchema } from "./story-time.js";
+import { ensureAuthorRejectionSchema } from "./author-rejections.js";
 
 import {
   NarrativeEventSchema,
   NarrativeEventStatusSchema,
+  NarrativeEventTierSchema,
+  NarrativeStoryDecisionSchema,
   NarrativeContextVectorSchema,
   NarrativeFactSchema,
   NarrativeRetrievalDiagnosticsSchema,
@@ -15,6 +18,8 @@ import {
   type NarrativeContextVector,
   type NarrativeEvent,
   type NarrativeEventStatus,
+  type NarrativeEventTier,
+  type NarrativeStoryDecision,
   type NarrativeFact,
   type NarrativeRetrievalDiagnostics,
   type NarrativeRetrievalPurpose,
@@ -75,6 +80,8 @@ interface NarrativeEventRow {
   subjectEntryId: string | null;
   objectEntryId: string | null;
   causedByJson: string | null;
+  tier?: string | null;
+  storyDecision?: string | null;
   createdAt: string;
   appliedAt: string | null;
 }
@@ -251,9 +258,20 @@ function eventRowToRecord(row: NarrativeEventRow): NarrativeEvent {
     subjectEntryId: row.subjectEntryId ?? undefined,
     objectEntryId: row.objectEntryId ?? undefined,
     ...(causedBy.length > 0 ? { causedBy } : {}),
+    ...eventTierFieldsFromRow(row),
     createdAt: row.createdAt,
     appliedAt: row.appliedAt ?? undefined,
   });
+}
+
+/** 行上的 tier / story_decision 列：非法值（手改库、旧版本写入）当缺省，不让整行解析失败。 */
+export function eventTierFieldsFromRow(row: { tier?: unknown; storyDecision?: unknown }): { tier?: NarrativeEventTier; storyDecision?: NarrativeStoryDecision } {
+  const tier = NarrativeEventTierSchema.safeParse(row.tier);
+  const storyDecision = NarrativeStoryDecisionSchema.safeParse(row.storyDecision);
+  return {
+    ...(tier.success ? { tier: tier.data } : {}),
+    ...(storyDecision.success ? { storyDecision: storyDecision.data } : {}),
+  };
 }
 
 function retrievalLogRowToRecord(row: NarrativeRetrievalLogRow): NarrativeRetrievalLogRecord {
@@ -320,6 +338,8 @@ const EVENT_SELECT = `
     subject_entry_id AS subjectEntryId,
     object_entry_id AS objectEntryId,
     caused_by_json AS causedByJson,
+    tier,
+    story_decision AS storyDecision,
     created_at AS createdAt,
     applied_at AS appliedAt
   FROM narrative_event
@@ -345,11 +365,13 @@ const EVENT_COLUMNS = [
   "subject_entry_id",
   "object_entry_id",
   "caused_by_json",
+  "tier",
+  "story_decision",
   "created_at",
   "applied_at",
 ] as const;
 
-const EVENT_COLUMN_LIST = EVENT_COLUMNS.join(", ");
+export const EVENT_COLUMN_LIST = EVENT_COLUMNS.join(", ");
 
 export function ensureNarrativeMemorySchema(storage: StorageDatabase): void {
   storage.sqlite.exec(`
@@ -399,6 +421,8 @@ export function ensureNarrativeMemorySchema(storage: StorageDatabase): void {
       subject_entry_id TEXT,
       object_entry_id TEXT,
       caused_by_json TEXT,
+      tier TEXT,
+      story_decision TEXT,
       created_at TEXT NOT NULL,
       applied_at TEXT
     );
@@ -428,6 +452,8 @@ export function ensureNarrativeMemorySchema(storage: StorageDatabase): void {
       subject_entry_id TEXT,
       object_entry_id TEXT,
       caused_by_json TEXT,
+      tier TEXT,
+      story_decision TEXT,
       created_at TEXT NOT NULL,
       applied_at TEXT,
       deleted_at TEXT NOT NULL,
@@ -554,6 +580,13 @@ export function ensureNarrativeMemorySchema(storage: StorageDatabase): void {
   const eventColumns = existingColumns("narrative_event");
   if (!eventColumns.has("caused_by_json")) {
     storage.sqlite.exec(`ALTER TABLE narrative_event ADD COLUMN caused_by_json TEXT`);
+  }
+  // 事件分档（plot/state/transient）与故事决策标记（同步自迁移 0045）。主表与回收站共用 EVENT_COLUMNS，两边都要补。
+  for (const table of ["narrative_event", "narrative_event_trash"]) {
+    const columns = table === "narrative_event" ? eventColumns : existingColumns(table);
+    for (const column of ["tier", "story_decision"]) {
+      if (!columns.has(column)) storage.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+    }
   }
 
   const factColumns = existingColumns("narrative_fact");
@@ -730,6 +763,8 @@ export function ensureNarrativeMemorySchema(storage: StorageDatabase): void {
 
   // 故事时间锚（同步自迁移 0043），见 story-time.ts。
   ensureStoryTimeSchema(storage);
+  // 作者否决记忆（同步自迁移 0045），见 author-rejections.ts。
+  ensureAuthorRejectionSchema(storage);
 }
 
 /** 每个数据库连接只做一次存量谓词归一的 slot_key 重算。 */
@@ -998,9 +1033,11 @@ export function insertNarrativeEvent(storage: StorageDatabase, event: NarrativeE
       subject_entry_id,
       object_entry_id,
       caused_by_json,
+      tier,
+      story_decision,
       created_at,
       applied_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     parsed.id,
     parsed.bookId,
@@ -1017,6 +1054,8 @@ export function insertNarrativeEvent(storage: StorageDatabase, event: NarrativeE
     parsed.subjectEntryId ?? null,
     parsed.objectEntryId ?? null,
     parsed.causedBy && parsed.causedBy.length > 0 ? JSON.stringify(parsed.causedBy) : null,
+    parsed.tier ?? null,
+    parsed.storyDecision ?? null,
     parsed.createdAt,
     parsed.appliedAt ?? null,
   );
@@ -1066,6 +1105,8 @@ export function updateNarrativeEvent(storage: StorageDatabase, event: NarrativeE
         subject_entry_id = ?,
         object_entry_id = ?,
         caused_by_json = ?,
+        tier = ?,
+        story_decision = ?,
         applied_at = ?
     WHERE book_id = ? AND id = ?
   `).run(
@@ -1082,6 +1123,8 @@ export function updateNarrativeEvent(storage: StorageDatabase, event: NarrativeE
     parsed.subjectEntryId ?? null,
     parsed.objectEntryId ?? null,
     parsed.causedBy && parsed.causedBy.length > 0 ? JSON.stringify(parsed.causedBy) : null,
+    parsed.tier ?? null,
+    parsed.storyDecision ?? null,
     parsed.appliedAt ?? null,
     parsed.bookId,
     parsed.id,
@@ -1156,6 +1199,8 @@ const EVENT_TRASH_SELECT = `
     subject_entry_id AS subjectEntryId,
     object_entry_id AS objectEntryId,
     caused_by_json AS causedByJson,
+    tier,
+    story_decision AS storyDecision,
     created_at AS createdAt,
     applied_at AS appliedAt,
     deleted_at AS deletedAt,

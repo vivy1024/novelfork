@@ -121,5 +121,3 @@ export function createJingweiEventRepository(storage: StorageDatabase) {
     },
   };
 }
-
-/** @deprecated Use createJingweiEventRepository instead */

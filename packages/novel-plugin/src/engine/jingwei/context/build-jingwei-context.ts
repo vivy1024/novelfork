@@ -16,6 +16,8 @@ import {
   type ComposedJingweiContextResult,
 } from "./compose-context.js";
 import { resolveNestedRefs } from "./nested-resolver.js";
+import { applyReadDisclosure } from "./visibility-filter.js";
+import { resolveDefaultReadChapter } from "./default-read-chapter.js";
 import { estimateTokens, type DroppedEntryPointer } from "./token-budget.js";
 import { getEntryReadableContent, toJingweiReadableItem } from "../read-model/entry-summary.js";
 import { resolveJingweiReadCategory, type JingweiCategory } from "../read-model/category-map.js";
@@ -33,13 +35,6 @@ interface CanonicalCandidate extends ComposableJingweiContextItem {
 
 function normalize(text: string | undefined): string {
   return (text ?? "").trim().toLowerCase();
-}
-
-function isVisibleAtChapter(entry: StoryJingweiEntryRecord, currentChapter: number): boolean {
-  const { visibleAfterChapter, visibleUntilChapter } = entry.visibilityRule;
-  if (visibleAfterChapter !== undefined && currentChapter < visibleAfterChapter) return false;
-  if (visibleUntilChapter !== undefined && currentChapter > visibleUntilChapter) return false;
-  return true;
 }
 
 function matchesScene(entry: StoryJingweiEntryRecord, sceneText: string): boolean {
@@ -108,8 +103,11 @@ async function loadCanonicalCandidates(
 ): Promise<CanonicalCandidate[]> {
   const sections = await createStoryJingweiSectionRepository(storage).listEnabledForAi(bookId);
   const sectionById = new Map(sections.map((section) => [section.id, section]));
-  const entries = (await createStoryJingweiEntryRepository(storage).listForAi(bookId, sections.map((section) => section.id)))
-    .filter((entry) => isVisibleAtChapter(entry, currentChapter));
+  // 章节披露：hidden / 已退场剔除，传闻期只给标题 + 传闻文案（脱敏副本，关联条目也清空，不会顺着嵌套带出正文）。
+  const { entries } = applyReadDisclosure(
+    await createStoryJingweiEntryRepository(storage).listForAi(bookId, sections.map((section) => section.id)),
+    currentChapter,
+  );
   const nestedRefs = buildNestedRefs(entries);
 
   const candidates = entries.flatMap((entry): CanonicalCandidate[] => {
@@ -158,16 +156,22 @@ function filterByCategories(candidates: CanonicalCandidate[], categories: readon
   return candidates.filter((candidate) => accepted.has(candidate.readCategory));
 }
 
+async function defaultChapterOf(storage: StorageDatabase, bookId: string, currentChapter: number): Promise<number> {
+  return (await resolveDefaultReadChapter({ storage, bookId, bookCurrentChapter: currentChapter })).chapter;
+}
+
 export async function injectPremise(options: { storage: StorageDatabase; bookId: string }): Promise<ComposableJingweiContextItem[]> {
   const book = await createBookRepository(options.storage).getById(options.bookId);
   if (!book) return [];
-  return filterByCategories(await loadCanonicalCandidates(options.storage, options.bookId, book.currentChapter), ["premise", "outline"]);
+  const chapter = await defaultChapterOf(options.storage, options.bookId, book.currentChapter);
+  return filterByCategories(await loadCanonicalCandidates(options.storage, options.bookId, chapter), ["premise", "outline"]);
 }
 
 export async function injectWorldModel(options: { storage: StorageDatabase; bookId: string }): Promise<ComposableJingweiContextItem[]> {
   const book = await createBookRepository(options.storage).getById(options.bookId);
   if (!book) return [];
-  return filterByCategories(await loadCanonicalCandidates(options.storage, options.bookId, book.currentChapter), ["world-model"]);
+  const chapter = await defaultChapterOf(options.storage, options.bookId, book.currentChapter);
+  return filterByCategories(await loadCanonicalCandidates(options.storage, options.bookId, chapter), ["world-model"]);
 }
 
 export async function injectConflicts(options: { storage: StorageDatabase; bookId: string; currentChapter: number }): Promise<ComposableJingweiContextItem[]> {
@@ -190,7 +194,8 @@ export async function buildJingweiContext(input: BuildJingweiLegacyContextOption
   if (!book) throw new Error(`Book not found: ${input.bookId}`);
 
   const mode: JingweiMode = book.jingweiMode;
-  const currentChapter = input.currentChapter ?? book.currentChapter;
+  // 未传章号按「正在写的章 = 已写最大章 + 1」判定披露（book.current_chapter 基本无人维护，只作兜底）。
+  const currentChapter = input.currentChapter ?? await defaultChapterOf(storage, input.bookId, book.currentChapter);
   const candidates = await loadCanonicalCandidates(storage, input.bookId, currentChapter);
   const globals = candidates.filter((candidate) => candidate.entry.visibilityRule.type === "global");
 

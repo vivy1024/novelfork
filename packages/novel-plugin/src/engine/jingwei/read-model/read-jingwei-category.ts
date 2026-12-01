@@ -13,6 +13,8 @@ import type {
 import { isJingweiReadCategory, resolveCategory, JINGWEI_READ_CATEGORIES } from "./category-map.js";
 import { getEntryL0, toJingweiReadableItem } from "./entry-summary.js";
 import { applyTokenBudget, paginateItems } from "./token-budget.js";
+import { applyReadDisclosure } from "../context/visibility-filter.js";
+import { describeDefaultReadChapter, resolveDefaultReadChapter } from "../context/default-read-chapter.js";
 
 export interface ReadJingweiCategoryInput {
   readonly bookId: string;
@@ -24,13 +26,8 @@ export interface ReadJingweiCategoryInput {
   readonly tokenBudget?: number;
   readonly detailLevel?: JingweiDetailLevel;
   readonly storage?: StorageDatabase;
-}
-
-function isVisibleAtChapter(entry: StoryJingweiEntryRecord, currentChapter: number): boolean {
-  const { visibleAfterChapter, visibleUntilChapter } = entry.visibilityRule;
-  if (visibleAfterChapter !== undefined && currentChapter < visibleAfterChapter) return false;
-  if (visibleUntilChapter !== undefined && currentChapter > visibleUntilChapter) return false;
-  return true;
+  /** 可信书籍目录：未传 chapterNumber 时据章节索引推算「正在写的章」。 */
+  readonly bookRoot?: string;
 }
 
 function visibilitySource(entry: StoryJingweiEntryRecord): JingweiContextSource {
@@ -60,14 +57,20 @@ export async function readJingweiCategory(input: ReadJingweiCategoryInput): Prom
   const book = await createBookRepository(storage).getById(input.bookId);
   if (!book) throw new Error(`Book not found: ${input.bookId}`);
 
-  const currentChapter = input.chapterNumber ?? book.currentChapter;
+  const defaultChapter = input.chapterNumber === undefined
+    ? await resolveDefaultReadChapter({ storage, bookId: input.bookId, bookRoot: input.bookRoot, bookCurrentChapter: book.currentChapter })
+    : undefined;
+  const currentChapter = input.chapterNumber ?? defaultChapter!.chapter;
   const sections = await createStoryJingweiSectionRepository(storage).listEnabledForAi(input.bookId);
   const sectionById = new Map(sections.map((section) => [section.id, section]));
   const repo = createStoryJingweiEntryRepository(storage);
 
   // 分类过滤下推到 SQL（避免全量载入后内存过滤）
-  const allEntries = (await repo.listForAi(input.bookId, sections.map((section) => section.id), { category }))
-    .filter((entry) => isVisibleAtChapter(entry, currentChapter));
+  // 章节披露：hidden / 已退场剔除，传闻期只给标题 + 传闻文案（脱敏副本）。
+  const allEntries = applyReadDisclosure(
+    await repo.listForAi(input.bookId, sections.map((section) => section.id), { category }),
+    currentChapter,
+  ).entries;
   const detailLevel = input.detailLevel ?? "summary";
   const sceneText = input.sceneText ?? "";
 
@@ -104,6 +107,7 @@ export async function readJingweiCategory(input: ReadJingweiCategoryInput): Prom
   if (paged.hasMore && paged.nextPage !== undefined) {
     hintParts.push(`还有更多条目，传 page=${paged.nextPage} 翻到下一页。`);
   }
+  if (defaultChapter) hintParts.push(describeDefaultReadChapter(defaultChapter));
 
   return {
     ok: true,

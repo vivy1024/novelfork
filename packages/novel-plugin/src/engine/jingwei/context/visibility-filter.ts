@@ -1,4 +1,4 @@
-import type { JingweiVisibilityRule, VisibilityRule } from "../types.js";
+import type { JingweiVisibilityRule, StoryJingweiEntryRecord, VisibilityRule } from "../types.js";
 
 export type VisibilityRuleLike = VisibilityRule | JingweiVisibilityRule;
 
@@ -126,4 +126,67 @@ export function isVisibleAtChapter(entry: VisibilityRuleEntry, currentChapter: n
 
 export function filterEntriesVisibleAtChapter<TEntry extends VisibilityRuleEntry>(entries: readonly TEntry[], currentChapter: number): TEntry[] {
   return entries.filter((entry) => isVisibleAtChapter(entry, currentChapter));
+}
+
+/** 传闻期没有作者写的一句话传闻（summaryL0）时的占位文案；与写前上下文装配同口径。 */
+export const RUMORED_FALLBACK_TEXT = "（传闻阶段，细节尚未揭示）";
+
+/** 传闻文案只取作者存的 summaryL0；绝不从正文派生（派生摘要会把正文首句带出去）。 */
+export function rumoredLineOf(entry: { readonly summaryL0?: string | null }): string {
+  return entry.summaryL0?.trim() || RUMORED_FALLBACK_TEXT;
+}
+
+function pickNonSecretFields(source: Record<string, unknown>): Record<string, unknown> {
+  // 只留分类与章号（用于归类 / 章摘要窗口），其余结构化字段可能写着正文细节。
+  const kept: Record<string, unknown> = {};
+  for (const key of ["category", "chapterNumber", "chapter_number"]) {
+    if (source[key] !== undefined) kept[key] = source[key];
+  }
+  return kept;
+}
+
+/**
+ * 传闻期条目的脱敏副本：标题照旧，正文 / 摘要 / 一句话摘要统一换成「【传闻】传闻文案」，
+ * 结构化字段、关联条目与出处引用一并清空。经纬读取各入口拿它代替原条目，任何详细度都只能读到传闻。
+ */
+export function maskRumoredEntry(entry: StoryJingweiEntryRecord): StoryJingweiEntryRecord {
+  const text = `【传闻】${rumoredLineOf(entry)}`;
+  return {
+    ...entry,
+    contentMd: text,
+    summaryMd: text,
+    summaryL0: text,
+    fields: pickNonSecretFields(entry.fields ?? {}),
+    customFields: pickNonSecretFields(entry.customFields ?? {}),
+    relatedEntryIds: [],
+    sourceRefs: [],
+  };
+}
+
+export interface ReadDisclosureResult {
+  /** 可返回的条目：已揭示的原样，传闻期的为脱敏副本；隐藏与已退场的已剔除。 */
+  readonly entries: StoryJingweiEntryRecord[];
+  readonly rumoredIds: ReadonlySet<string>;
+  readonly withheldIds: readonly string[];
+}
+
+/** 经纬读取（brief / category / search / 旧 context）共用的章节披露过滤。 */
+export function applyReadDisclosure(entries: readonly StoryJingweiEntryRecord[], currentChapter: number): ReadDisclosureResult {
+  const kept: StoryJingweiEntryRecord[] = [];
+  const rumoredIds = new Set<string>();
+  const withheldIds: string[] = [];
+  for (const entry of entries) {
+    const disclosure = disclosureAtChapter(entry, currentChapter);
+    if (disclosure.retired || disclosure.state === "hidden") {
+      withheldIds.push(entry.id);
+      continue;
+    }
+    if (disclosure.state === "rumored") {
+      rumoredIds.add(entry.id);
+      kept.push(maskRumoredEntry(entry));
+      continue;
+    }
+    kept.push(entry);
+  }
+  return { entries: kept, rumoredIds, withheldIds };
 }

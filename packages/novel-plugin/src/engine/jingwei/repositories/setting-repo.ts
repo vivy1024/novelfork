@@ -108,5 +108,3 @@ export function createJingweiSettingRepository(storage: StorageDatabase) {
     },
   };
 }
-
-/** @deprecated Use createJingweiSettingRepository instead */

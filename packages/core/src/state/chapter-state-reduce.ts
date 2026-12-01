@@ -106,13 +106,16 @@ export function emptyChapterStateProjection(
 }
 
 /**
- * 将按提交顺序排列的 ChapterStateDelta 归约为当前剧情事实。
+ * 将 ChapterStateDelta 按故事顺序（章节号升序；同章保持传入顺序）归约为当前剧情事实。
+ * 不按提交顺序：改写旧章产生的新 delta 不能覆盖后面章节的状态。
  * 纯函数：不读库、不写库。手工备注不属于这里。
  */
 export function reduceChapterStateDeltas(
-  deltas: readonly ChapterStateDelta[],
+  inputDeltas: readonly ChapterStateDelta[],
   options: { readonly stateRevision?: number } = {},
 ): ChapterStateProjection {
+  // Array.prototype.sort 稳定：同章多条按传入顺序。
+  const deltas = [...inputDeltas].sort((left, right) => left.chapterNumber - right.chapterNumber);
   const characters = new Map<string, MutableCharacter>();
   const relationships = new Map<string, MutableRelationship>();
   const hooks = new Map<string, MutableHook>();
@@ -198,21 +201,50 @@ export function reduceChapterStateDeltas(
   };
 }
 
+/**
+ * 每章只取最新一次结算（resulting_revision 最大）的 delta，按章节号升序返回。
+ * 新提交会在同事务里删掉同章旧 delta；这里兜住修复前已经堆积了多条旧稿 delta 的存量库。
+ */
+export function latestChapterStateRecords(
+  records: readonly ChapterStateDeltaRecord[],
+): ChapterStateDeltaRecord[] {
+  const latest = new Map<number, ChapterStateDeltaRecord>();
+  for (const record of records) {
+    const existing = latest.get(record.chapterNumber);
+    if (!existing || record.resultingRevision > existing.resultingRevision) {
+      latest.set(record.chapterNumber, record);
+    }
+  }
+  return [...latest.values()].sort((left, right) => left.chapterNumber - right.chapterNumber);
+}
+
 export function reduceChapterStateRecords(
   records: readonly ChapterStateDeltaRecord[],
   options: { readonly stateRevision?: number } = {},
 ): ChapterStateProjection {
-  const lastRevision = records.length > 0 ? records[records.length - 1]!.resultingRevision : 0;
-  return reduceChapterStateDeltas(records.map((record) => record.delta), {
+  const lastRevision = records.reduce((max, record) => Math.max(max, record.resultingRevision), 0);
+  return reduceChapterStateDeltas(latestChapterStateRecords(records).map((record) => record.delta), {
     stateRevision: options.stateRevision ?? lastRevision,
   });
+}
+
+export interface LoadChapterStateProjectionOptions {
+  /**
+   * 只归约 chapter_number ≤ throughChapter 的 delta。
+   * 写/修第 N 章的上下文传 N-1（与其它记忆通道同一可见章口径）；全书视图/面板不传。
+   */
+  readonly throughChapter?: number;
 }
 
 export function loadChapterStateProjection(
   storage: StorageDatabase,
   bookId: string,
+  options: LoadChapterStateProjectionOptions = {},
 ): ChapterStateProjection {
-  const records = listChapterStateDeltas(storage, bookId);
+  const throughChapter = typeof options.throughChapter === "number" && Number.isFinite(options.throughChapter)
+    ? Math.max(0, Math.trunc(options.throughChapter))
+    : undefined;
+  const records = listChapterStateDeltas(storage, bookId, throughChapter === undefined ? {} : { throughChapter });
   return reduceChapterStateRecords(records, {
     stateRevision: getBookStateRevision(storage, bookId),
   });

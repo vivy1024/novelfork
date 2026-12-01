@@ -1,7 +1,7 @@
 import { chatCompletion, type LLMClient } from "@vivy1024/novelfork-core";
 
 import { modelJsonFailureAdvice, parseModelJson, type ModelJsonFailureReason } from "../model-output/lenient-json.js";
-import { NarrativeEventTypeSchema } from "./types.js";
+import { NarrativeEventTierSchema, NarrativeEventTypeSchema, NarrativeStoryDecisionSchema } from "./types.js";
 import type { NarrativeEventDraft } from "./settlement-risk-gate.js";
 import { parseCausedBy } from "./causal-resolve.js";
 import { formatEntityDictionaryForPrompt, resolveEntity, type EntityDictionary } from "./entity-dictionary.js";
@@ -168,7 +168,7 @@ const CANONICAL_STATE_PREDICATE_PROMPT = [
 const EXTRACTOR_SYSTEM_PROMPT = [
   "你是网文小说叙事记忆结算器。只从用户提供的正式章节正文中抽取「跨章持续生效的净变化」，严禁事无巨细记流水账。",
   "返回严格 JSON 对象，不要输出解释。字段：",
-  "1. events：数组（每章精选最重要的 ≤8 条净变化，宁缺毋滥）。每项字段 eventType, subject, predicate, object, evidenceText, confidence, source, causedBy。",
+  "1. events：数组（每章精选最重要的 ≤8 条净变化，宁缺毋滥）。每项字段 eventType, subject, predicate, object, evidenceText, confidence, source, causedBy, tier, storyDecision。",
   "2. mentionedEntities：字符串数组。本章出场的全部实体（人物/地点/势力/物品），含未发生状态变化的配角。这一项要全量，与增量事件无关。",
   "3. timeAnchors：数组，本章正文里的故事内时间说法（没有就给空数组）。每项字段 kind, expression, evidenceText, confidence，按 kind 补充：",
   "   absolute=历法时间（「天元三年春」「腊月初八」），补 calendar: { era?, year?, season?(春/夏/秋/冬), month?, day? }，只填正文写明的部分；",
@@ -181,6 +181,8 @@ const EXTRACTOR_SYSTEM_PROMPT = [
   "【只抽跨章净变化】只记录写下一章必须知道的事实：位置移动、持久伤势/境界/身份/所属变更、获得或失去关键物品/证据/债务、公开关系或立场实质转变、人物新得知的重要秘密、伏笔的新埋/推进/触发/回收、以及章末留给下一章必须立刻承接的突发危局或承诺。",
   "eventType 只能是 character_state_changed, relationship_changed, location_changed, hook_planted, hook_progressed, hook_triggered, hook_resolved, world_fact_introduced, timeline_advanced。",
   "evidenceText 必须是章节正文中的原文短摘录，source 固定为 settle。没有证据就不要输出该事件。",
+  "tier 分档：plot=改变故事走向的主线节点；state=跨章持续的状态/关系/位置/物品/伤势/境界；transient=只影响本场的瞬时反应，一般不要输出。",
+  "storyDecision 可选，只在本章正文确实写出时标：turning-point 主线转折 / death 人物死亡 / identity-reveal 身份揭晓 / allegiance-flip 阵营反转；其余省略。",
   "causedBy 是可选字符串数组：只填本章或台账里真正导致本事件的前驱。可用同批 events 的 0 起始序号、subject，或 subject|predicate。对不上就省略，禁止猜测。",
   "若用户消息提供了「官方实体名单」：subject、object 与 mentionedEntities 必须优先使用名单中的名字或其列出的称呼；名单中没有的新实体才使用正文原名称。",
   "不要写入静态 Lore/canon；只提出 NarrativeEvent 草案。",
@@ -314,6 +316,9 @@ function parseUnknownDraft(raw: unknown): NarrativeEventDraft | null {
   if (!parsedType.success) return null;
   if (record.source !== "settle") return null;
   const causedBy = parseCausedBy(record.causedBy);
+  // 分档与故事决策是可选增强字段：非法值只丢该字段，不丢事件。
+  const tier = NarrativeEventTierSchema.safeParse(normalizeText(record.tier));
+  const storyDecision = NarrativeStoryDecisionSchema.safeParse(normalizeText(record.storyDecision));
   return {
     eventType: parsedType.data,
     subject: normalizeText(record.subject),
@@ -323,6 +328,8 @@ function parseUnknownDraft(raw: unknown): NarrativeEventDraft | null {
     confidence: confidence(record.confidence),
     source: "settle",
     ...(causedBy.length > 0 ? { causedBy } : {}),
+    ...(tier.success ? { tier: tier.data } : {}),
+    ...(storyDecision.success ? { storyDecision: storyDecision.data } : {}),
   };
 }
 

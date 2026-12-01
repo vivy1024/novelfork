@@ -100,7 +100,17 @@ export interface ConsistencyCheckInput {
   readonly loadChapterText?: (chapterNumber: number) => Promise<string | undefined> | string | undefined;
   /** 可信书籍目录（存在时启用世界地图空间连续性检测）。 */
   readonly bookRoot?: string;
+  /**
+   * 只跑这些检测组；缺省全跑。空间 / 数值 / 故事时间读的是章后结算写入的数据，
+   * 写章管线在结算前跳过它们、结算后再补跑，避免读到旧稿或空数据。
+   */
+  readonly detectors?: readonly ConsistencyDetectorGroup[];
 }
+
+export type ConsistencyDetectorGroup = "jingwei" | "scene" | "time" | "disclosure" | "spatial" | "numeric";
+
+/** 依赖章后结算数据（状态流水、角色地图锚点、故事时间锚）的检测组。 */
+export const SETTLEMENT_DEPENDENT_DETECTORS: readonly ConsistencyDetectorGroup[] = ["time", "spatial", "numeric"];
 
 export interface ConsistencyCheckResult {
   readonly bookId: string;
@@ -269,8 +279,89 @@ function collectChapterNumbersForDisclosureScan(storage: StorageDatabase, input:
 }
 
 /**
+ * 两字常用称谓/泛称停用表：这类词在仙侠/玄幻正文里几乎每章都出现，
+ * 作为隐藏设定的标题或别名时单独命中不构成越界证据，直接不参与扫描。
+ */
+export const DISCLOSURE_COMMON_TWO_CHAR_TERMS: ReadonlySet<string> = new Set([
+  "天道", "魔尊", "宗门", "师尊", "陛下", "大人", "长老", "掌门", "仙人", "魔族", "妖族", "皇帝", "太子", "公主",
+  "少爷", "小姐", "师父", "师傅", "师兄", "师姐", "师妹", "师弟", "宗主", "城主", "家主", "族长", "道友", "前辈",
+  "晚辈", "老祖", "仙尊", "神尊", "魔王", "妖王", "天帝", "神明", "仙界", "魔界", "人间", "天庭", "皇宫", "朝廷",
+  "江湖", "门派", "弟子", "圣女", "圣子", "殿下", "娘娘", "王爷", "将军", "先生", "夫人", "老爷", "公子", "天地",
+]);
+
+/** 弱词（两字词）命中时，在命中处前后这么多字内找条目的其他特征词作为佐证。 */
+const DISCLOSURE_CONTEXT_WINDOW = 40;
+
+type DisclosureTermStrength = "strong" | "weak";
+
+interface DisclosureTermHit {
+  readonly term: string;
+  readonly index: number;
+  readonly severity: "warning" | "info";
+}
+
+/** 三字及以上为强词；两字且不在停用表为弱词；其余不参与。 */
+function classifyDisclosureTerm(term: string): DisclosureTermStrength | undefined {
+  const length = [...term].length;
+  if (length >= 3) return "strong";
+  if (length === 2 && !DISCLOSURE_COMMON_TWO_CHAR_TERMS.has(term)) return "weak";
+  return undefined;
+}
+
+function indexesOf(content: string, term: string): number[] {
+  const result: number[] = [];
+  let from = 0;
+  while (from <= content.length) {
+    const index = content.indexOf(term, from);
+    if (index === -1) break;
+    result.push(index);
+    from = index + term.length;
+  }
+  return result;
+}
+
+/**
+ * 在正文中找隐藏设定的命中：
+ * - 强词（≥3 字）命中即 warning；
+ * - 弱词（两字、非常用词）命中处附近出现该条目其他特征词（其他标题/别名/关键词）时 warning，否则 info；
+ * - 停用表里的两字词与单字词不参与。
+ * 强词优先；都没有时返回 undefined。
+ */
+function findDisclosureHit(
+  content: string,
+  terms: readonly string[],
+  featureWords: readonly string[],
+): DisclosureTermHit | undefined {
+  const strong: string[] = [];
+  const weak: string[] = [];
+  for (const term of terms) {
+    const strength = classifyDisclosureTerm(term);
+    if (strength === "strong") strong.push(term);
+    else if (strength === "weak") weak.push(term);
+  }
+  for (const term of strong) {
+    const index = content.indexOf(term);
+    if (index !== -1) return { term, index, severity: "warning" };
+  }
+  let infoHit: DisclosureTermHit | undefined;
+  for (const term of weak) {
+    const others = featureWords.filter((word) => word !== term && [...word].length >= 2 && !word.includes(term));
+    for (const index of indexesOf(content, term)) {
+      const windowText = content.slice(
+        Math.max(0, index - DISCLOSURE_CONTEXT_WINDOW),
+        Math.min(content.length, index + term.length + DISCLOSURE_CONTEXT_WINDOW),
+      );
+      if (others.some((word) => windowText.includes(word))) return { term, index, severity: "warning" };
+      infoHit ??= { term, index, severity: "info" };
+    }
+  }
+  return infoHit;
+}
+
+/**
  * 确定性未披露设定越界扫描（disclosure-leak）：
- * 仅扫描作者显式设了可见窗口且在对应章处于 hidden 态的经纬条目，按标题（去括号）与长度 ≥ 2 的别名做字面匹配。
+ * 仅扫描作者显式设了可见窗口且在对应章处于 hidden 态的经纬条目，按标题（去括号）与别名做字面匹配：
+ * 三字及以上直接报 warning；两字词须不在常用词停用表里，且命中处附近有条目其他特征词才报 warning，否则降为 info。
  * 传闻期（rumored）与已揭示（revealed）均不报；无 loadChapterText 时直接跳过。
  */
 export async function detectDisclosureLeaks(
@@ -337,41 +428,43 @@ export async function detectDisclosureLeaks(
     for (const entry of hiddenEntries) {
       const disclosure = disclosureAtChapter(entry, chapter);
       const baseTitle = (stripParentheticalSuffix(entry.title) || entry.title).trim();
-      const candidates = [...new Set([baseTitle, ...entry.aliases.map((a) => a.trim())])]
-        .filter((term) => term.length >= 2);
-      for (const term of candidates) {
-        const hitIndex = content.indexOf(term);
-        if (hitIndex === -1) continue;
-        findings.push({
-          kind: "disclosure-leak",
-          severity: "warning",
-          title: `未披露设定提前出现：${entry.title}`,
-          detail: `第 ${chapter} 章正文命中了作者设为隐藏状态的设定「${entry.title}」（命中「${term}」）。`,
-          entity: entry.title,
-          jingweiEntryId: entry.id,
-          entityId: entry.id,
-          chapterNumber: chapter,
-          evidenceText: extractEvidenceSnippet(content, hitIndex, term.length),
-          explanation: explainDisclosureLeak({
-            title: entry.title,
-            chapter,
-            ...(disclosure.visibleAfterChapter !== undefined ? { visibleAfterChapter: disclosure.visibleAfterChapter } : {}),
-            ...(disclosure.rumoredFromChapter !== undefined ? { rumoredFromChapter: disclosure.rumoredFromChapter } : {}),
-            hitText: term,
-          }),
-        });
-        break;
-      }
+      const candidates = [...new Set([baseTitle, ...entry.aliases.map((a) => a.trim())])].filter(Boolean);
+      const featureWords = [
+        ...candidates,
+        ...(entry.visibilityRule.keywords ?? []).map((keyword) => keyword.trim()).filter(Boolean),
+      ];
+      const hit = findDisclosureHit(content, candidates, featureWords);
+      if (!hit) continue;
+      findings.push({
+        kind: "disclosure-leak",
+        severity: hit.severity,
+        title: `未披露设定提前出现：${entry.title}`,
+        detail: hit.severity === "warning"
+          ? `第 ${chapter} 章正文命中了作者设为隐藏状态的设定「${entry.title}」（命中「${hit.term}」）。`
+          : `第 ${chapter} 章正文出现了「${hit.term}」，与隐藏设定「${entry.title}」同名，但附近没有该设定的其他特征词，可能只是同字面的普通用法。`,
+        entity: entry.title,
+        jingweiEntryId: entry.id,
+        entityId: entry.id,
+        chapterNumber: chapter,
+        evidenceText: extractEvidenceSnippet(content, hit.index, hit.term.length),
+        explanation: explainDisclosureLeak({
+          title: entry.title,
+          chapter,
+          ...(disclosure.visibleAfterChapter !== undefined ? { visibleAfterChapter: disclosure.visibleAfterChapter } : {}),
+          ...(disclosure.rumoredFromChapter !== undefined ? { rumoredFromChapter: disclosure.rumoredFromChapter } : {}),
+          hitText: hit.term,
+        }),
+      });
     }
 
     for (const loc of hiddenMapLocs) {
-      const term = loc.name.trim();
-      if (term.length < 2) continue;
-      const hitIndex = content.indexOf(term);
-      if (hitIndex === -1) continue;
+      const hit = findDisclosureHit(content, [loc.name.trim()], []);
+      if (!hit) continue;
+      const term = hit.term;
+      const hitIndex = hit.index;
       findings.push({
         kind: "disclosure-leak",
-        severity: "warning",
+        severity: hit.severity,
         title: `未披露地图地点提前出现：${loc.name}`,
         detail: `第 ${chapter} 章正文命中了地图中设为隐藏状态的地点「${loc.name}」。`,
         entity: loc.name,
@@ -530,8 +623,9 @@ export function fromStoryTimeConflict(conflict: StoryTimeConflict): Omit<Consist
 }
 
 export async function runConsistencyCheck(storage: StorageDatabase, input: ConsistencyCheckInput): Promise<ConsistencyCheckResult> {
-  let jingweiFindings: ConsistencyFinding[];
-  try {
+  const enabled = (group: ConsistencyDetectorGroup): boolean => !input.detectors || input.detectors.includes(group);
+  let jingweiFindings: ConsistencyFinding[] = [];
+  if (enabled("jingwei")) try {
     jingweiFindings = [
       ...(await detectRealmDrift(storage, input)),
       ...(await detectOrphanLocation(storage, input)),
@@ -540,8 +634,8 @@ export async function runConsistencyCheck(storage: StorageDatabase, input: Consi
     // 经纬旧表结构缺列时 entry-repo 会失败；一致性检测是软提醒，静默降级。
     jingweiFindings = [];
   }
-  let sceneFindings: Omit<ConsistencyFinding, "ignoreKey">[];
-  try {
+  let sceneFindings: Omit<ConsistencyFinding, "ignoreKey">[] = [];
+  if (enabled("scene")) try {
     sceneFindings = (await runSceneChecks(storage, {
       bookId: input.bookId,
       ...(input.asOfChapter !== undefined ? { asOfChapter: input.asOfChapter } : {}),
@@ -552,8 +646,8 @@ export async function runConsistencyCheck(storage: StorageDatabase, input: Consi
     // 场景校验只提示不拦截；读失败时按「未检出」降级，不影响经纬侧检测。
     sceneFindings = [];
   }
-  let timeFindings: Omit<ConsistencyFinding, "ignoreKey">[];
-  try {
+  let timeFindings: Omit<ConsistencyFinding, "ignoreKey">[] = [];
+  if (enabled("time")) try {
     timeFindings = readStoryTimeline(storage, input.bookId, input.asOfChapter).conflicts
       .filter((conflict) => !input.sceneChapters || input.sceneChapters.includes(conflict.chapterNumber))
       .map(fromStoryTimeConflict);
@@ -561,8 +655,8 @@ export async function runConsistencyCheck(storage: StorageDatabase, input: Consi
     // 时间线读失败按「未检出」降级。
     timeFindings = [];
   }
-  let disclosureFindings: Omit<ConsistencyFinding, "ignoreKey">[];
-  try {
+  let disclosureFindings: Omit<ConsistencyFinding, "ignoreKey">[] = [];
+  if (enabled("disclosure")) try {
     const scanChapters = collectChapterNumbersForDisclosureScan(storage, input);
     disclosureFindings = await detectDisclosureLeaks(storage, {
       bookId: input.bookId,
@@ -573,14 +667,14 @@ export async function runConsistencyCheck(storage: StorageDatabase, input: Consi
   } catch {
     disclosureFindings = [];
   }
-  let spatialFindings: Omit<ConsistencyFinding, "ignoreKey">[];
-  try {
+  let spatialFindings: Omit<ConsistencyFinding, "ignoreKey">[] = [];
+  if (enabled("spatial")) try {
     spatialFindings = await detectSpatialFindings(storage, input);
   } catch {
     spatialFindings = [];
   }
-  let numericFindings: Omit<ConsistencyFinding, "ignoreKey">[];
-  try {
+  let numericFindings: Omit<ConsistencyFinding, "ignoreKey">[] = [];
+  if (enabled("numeric")) try {
     numericFindings = detectNumericLedgerFindings(storage, {
       bookId: input.bookId,
       ...(input.asOfChapter !== undefined ? { asOfChapter: input.asOfChapter } : {}),
@@ -617,6 +711,8 @@ export interface ChapterSceneCheckInput {
   readonly chapterNumber: number;
   /** 本章正文（结算时手上就有）。 */
   readonly content: string;
+  /** 可信书籍目录（存在时同时检查世界地图里隐藏地点的越界）。 */
+  readonly bookRoot?: string;
 }
 
 export interface ChapterSceneCheckResult {
@@ -644,11 +740,13 @@ export async function runChapterSceneCheck(storage: StorageDatabase, input: Chap
       bookId: input.bookId,
       chapters: [input.chapterNumber],
       loadChapterText: (chapter) => (chapter === input.chapterNumber ? input.content : undefined),
+      ...(input.bookRoot?.trim() ? { bookRoot: input.bookRoot } : {}),
     });
   } catch {
     disclosureRaw = [];
   }
-  const raw = [...sceneRaw, ...disclosureRaw];
+  // 弱词（两字别名）无佐证的 info 级越界只留在叙事体检面板里，不进结算告警，避免每章刷屏。
+  const raw = [...sceneRaw, ...disclosureRaw.filter((finding) => finding.severity === "warning")];
   const ignoredKeys = new Set(listConsistencyIgnores(storage, input.bookId).map(ignoreKeyString));
   const ignored = raw.filter((finding) => ignoredKeys.has(ignoreKeyString(consistencyIgnoreKeyOf(finding)))).length;
   const found = raw.length - ignored;

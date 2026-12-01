@@ -160,7 +160,8 @@ describe("writing resource chapter-result narrative events", () => {
     }
   });
 
-  it("keeps high-risk canon/world narrativeEvents pending", async () => {
+  // 产品决策：AI 写入直接生效，高风险 canon/世界设定只如实标 riskLevel=high，不再扣成待审。
+  it("applies high-risk canon/world narrativeEvents directly while keeping the high risk tag", async () => {
     const storage = await createStorage();
     try {
       const event = createNarrativeEvent({
@@ -178,11 +179,12 @@ describe("writing resource chapter-result narrative events", () => {
 
       const result = await applyNarrativeEventsForChapterResult(storage, "book-1", { narrativeEvents: [event] });
 
-      expect(result?.pendingEventIds).toEqual([event.id]);
+      expect(result?.pendingEventIds).toEqual([]);
+      expect(result?.appliedEventIds).toEqual([event.id]);
       const factRows = storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_fact").get();
-      expect(factRows?.count).toBe(0);
-      const eventRow = storage.sqlite.prepare<{ status: string }>("SELECT status FROM narrative_event WHERE id = ?").get(event.id);
-      expect(eventRow?.status).toBe("pending");
+      expect(factRows?.count).toBe(1);
+      const eventRow = storage.sqlite.prepare<{ status: string; riskLevel: string }>("SELECT status, risk_level AS riskLevel FROM narrative_event WHERE id = ?").get(event.id);
+      expect(eventRow).toEqual({ status: "applied", riskLevel: "high" });
     } finally {
       storage.close();
     }

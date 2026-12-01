@@ -126,5 +126,3 @@ export function createJingweiCharacterArcRepository(storage: StorageDatabase) {
     },
   };
 }
-
-/** @deprecated Use createJingweiCharacterArcRepository instead */

@@ -32,14 +32,16 @@ describe("Narrative events", () => {
     });
   });
 
-  it("keeps canon and world fact events pending", () => {
-    expect(classifyNarrativeEventRisk({ eventType: "character_state_changed", layer: "canon", confidence: 0.95 })).toEqual(expect.objectContaining({ riskLevel: "high", status: "pending" }));
-    expect(classifyNarrativeEventRisk({ eventType: "world_fact_introduced", layer: "dynamic", confidence: 0.95 })).toEqual(expect.objectContaining({ riskLevel: "high", status: "pending" }));
+  // 产品决策：AI 写入直接生效，不用待审拦截；高风险只如实标 riskLevel 供回看/撤销。
+  it("applies canon and world fact events directly while still tagging them high risk", () => {
+    expect(classifyNarrativeEventRisk({ eventType: "character_state_changed", layer: "canon", confidence: 0.95 })).toEqual(expect.objectContaining({ riskLevel: "high", status: "applied" }));
+    expect(classifyNarrativeEventRisk({ eventType: "world_fact_introduced", layer: "dynamic", confidence: 0.95 })).toEqual(expect.objectContaining({ riskLevel: "high", status: "applied" }));
   });
 
-  it("keeps low confidence and relationship changes pending", () => {
+  it("applies relationship changes directly and only keeps very low confidence events pending", () => {
     expect(classifyNarrativeEventRisk({ eventType: "hook_resolved", layer: "dynamic", confidence: 0.4 }).status).toBe("pending");
-    expect(classifyNarrativeEventRisk({ eventType: "relationship_changed", layer: "dynamic", confidence: 0.95 })).toEqual(expect.objectContaining({ riskLevel: "high", status: "pending" }));
+    expect(classifyNarrativeEventRisk({ eventType: "world_fact_introduced", layer: "canon", confidence: 0.4 }).status).toBe("pending");
+    expect(classifyNarrativeEventRisk({ eventType: "relationship_changed", layer: "dynamic", confidence: 0.95 })).toEqual(expect.objectContaining({ riskLevel: "high", status: "applied" }));
   });
 
   it("creates events with evidence text, confidence and deterministic defaults", () => {

@@ -1,5 +1,6 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
+import { loadPlotEventIds } from "../event-tier.js";
 import type { SceneSpec } from "../../../handlers/scene-spec-handler.js";
 import type { NarrativeRetrievalChannel } from "../channels.js";
 import { expandFactsOneHop, factToContextCard } from "../facts.js";
@@ -105,11 +106,24 @@ export function createFactsChannel(): NarrativeRetrievalChannel<FactsChannelInpu
         facts = ledger.items.filter((fact) => fact.predicate !== "情绪");
       }
 
-      const cards: NarrativeContextCard[] = facts.map((fact) => {
+      // 主线节点（plot 档事件派生的事实）排前面并略提优先级；只排序，不过滤 state 档。
+      const plotEventIds = loadPlotEventIds(
+        input.storage,
+        input.bookId,
+        facts.filter((fact) => fact.sourceType === "event" && fact.sourceId).map((fact) => fact.sourceId!),
+      );
+      const isPlotFact = (fact: NarrativeFact) => fact.sourceType === "event" && fact.sourceId !== undefined && plotEventIds.has(fact.sourceId);
+      const ordered = plotEventIds.size > 0
+        ? [...facts.filter(isPlotFact), ...facts.filter((fact) => !isPlotFact(fact))]
+        : facts;
+      const cards: NarrativeContextCard[] = ordered.map((fact) => {
         const reason = isFallbackRecent
           ? `facts channel 自动兜底返回近期活跃台账事实：${fact.subject}/${fact.predicate}`
           : buildReason(fact.subject, fact.object, queryEntities);
-        const card = factToContextCard(fact, reason);
+        const base = factToContextCard(fact, reason);
+        const card = isPlotFact(fact)
+          ? { ...base, priority: base.priority + 10, tags: [...base.tags, "plot"], reason: `${base.reason}；主线节点，优先召回。` }
+          : base;
         return isStaleSourceFact(fact, staleChapters) ? markStaleFactCard(card) : card;
       });
 

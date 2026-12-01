@@ -2,11 +2,11 @@
  * 叙述者角色声线工具（T2.3）。
  *
  * - character.voice.read：只读，返回声线各字段状态、依据与当前会注入写作的约束文本。
- * - character.voice.draft：生成待审草稿（规则初稿 + 可选会话模型增补），只写未确认字段。
+ * - character.voice.draft：生成声线草稿（规则初稿 + 可选会话模型增补），只写作者未确认的字段，写入即生效。
  *
  * 两个工具都在进程内调用 routes/character-voice.ts 的同一路由，不另写一套草稿流程；
- * 书籍只取宿主可信绑定，模型只用当前会话的 generateText。叙述者没有「确认」声线的能力，
- * 确认留给作者在角色卡里逐项完成。
+ * 书籍只取宿主可信绑定，模型只用当前会话的 generateText。AI 草稿直接生效（产品决策：不用待审拦 AI 写入），
+ * 作者可随时在角色卡「声线」区块改写；作者改过的字段不会被后续草稿覆盖。
  */
 
 import { getStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core";
@@ -214,7 +214,7 @@ export async function executeCharacterVoiceTool(
   // 模型增补失败时不能说成「没有依据」：规则初稿之外的字段是没生成，不是材料里没有。
   const modelFailed = body.draft?.modelStatus === "failed";
   const summary = appliedKeys.length > 0
-    ? `已为「${body.name}」写入 ${appliedKeys.length} 项待审声线草稿（${counts}）。${modelFailed ? "这次模型增补失败，写入的只是规则初稿，可重试。" : ""}待审项需作者在角色卡「声线」区块逐项确认后才会约束写作。`
+    ? `已为「${body.name}」写入 ${appliedKeys.length} 项声线，已直接生效并约束写作（${counts}）。${modelFailed ? "这次模型增补失败，写入的只是规则初稿，可重试。" : ""}作者可随时在角色卡「声线」区块改写。`
     : modelFailed
       ? `模型增补失败，规则初稿也没有新内容，「${body.name}」的声线未改动（${counts}）。可重试或换一个模型。`
       : `没有找到新的依据，「${body.name}」的声线未改动（${counts}）。`;

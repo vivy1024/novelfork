@@ -67,6 +67,19 @@ export const NarrativeEventTypeSchema = z.enum([
 ]);
 export type NarrativeEventType = z.infer<typeof NarrativeEventTypeSchema>;
 
+/**
+ * 事件重要性分档（缺省视为 state，兼容旧数据）：
+ * - plot：改变故事走向的主线节点，写前召回优先；
+ * - state：跨章持续的状态 / 关系 / 位置 / 物品 / 伤势 / 境界；
+ * - transient：只影响本场的瞬时反应，不进事实台账，只留在结算证据里。
+ */
+export const NarrativeEventTierSchema = z.enum(["plot", "state", "transient"]);
+export type NarrativeEventTier = z.infer<typeof NarrativeEventTierSchema>;
+
+/** 故事决策标记：正文写出了主线转折 / 人物死亡 / 身份揭晓 / 阵营反转。事实照记，另提示叙述者问作者。 */
+export const NarrativeStoryDecisionSchema = z.enum(["turning-point", "death", "identity-reveal", "allegiance-flip"]);
+export type NarrativeStoryDecision = z.infer<typeof NarrativeStoryDecisionSchema>;
+
 const nonEmptyString = z.string().trim().min(1);
 const nonNegativeInteger = z.number().int().min(0);
 const positiveInteger = z.number().int().min(1);
@@ -183,6 +196,10 @@ export const NarrativeEventSchema = z.object({
   objectEntryId: z.string().optional(),
   /** 显式因果前驱（narrative_event.id）。空数组视为缺省。 */
   causedBy: z.array(nonEmptyString).optional(),
+  /** 重要性分档；缺省视为 state。 */
+  tier: NarrativeEventTierSchema.optional(),
+  /** 故事决策标记；只在正文确实写出主线转折 / 死亡 / 身份揭晓 / 阵营反转时有。 */
+  storyDecision: NarrativeStoryDecisionSchema.optional(),
   createdAt: nonEmptyString,
   appliedAt: z.string().optional(),
 });
@@ -204,6 +221,10 @@ export type NarrativeEvent = Readonly<{
   objectEntryId?: string;
   /** 显式因果前驱事件 id；缺省表示本事件没有标注因果。 */
   causedBy?: readonly string[];
+  /** 重要性分档；缺省视为 state。 */
+  tier?: NarrativeEventTier;
+  /** 故事决策标记（主线转折 / 死亡 / 身份揭晓 / 阵营反转）。 */
+  storyDecision?: NarrativeStoryDecision;
   createdAt: string;
   appliedAt?: string;
 }>;

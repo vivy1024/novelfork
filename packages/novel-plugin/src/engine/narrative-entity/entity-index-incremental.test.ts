@@ -218,24 +218,28 @@ describe("实体索引增量推导与整本推导逐行一致", () => {
     ).get(BOOK)!.n;
     expect(closed, "旧「结盟」关系边带上了结束章").toBeGreaterThan(0);
 
-    // 第 5 章：埋下设定里没有的新伏笔 → 写成待审伏笔草稿 → 实体字典变了 → 整本推导
-    await settle(5, [
+    // 第 5 章：伏笔由作者决定——结算只把设定里没有的新伏笔作为建议返回、不建条目；
+    // 作者按建议登记后（实体字典变了），下一次结算走整本推导。
+    const suggested = await settle(5, [
       { eventType: "hook_planted", subject: "古井异响", predicate: "埋设", object: "井底有光" },
       { eventType: "character_state_changed", subject: "方工", predicate: "伤势", object: "重伤" },
     ]);
-    const draftCount = storage.sqlite.prepare<{ n: number }>(
+    expect(suggested.suggestedForeshadows?.map((item) => item.name), "新伏笔只作为建议").toEqual(["古井异响"]);
+    const countForeshadows = () => storage.sqlite.prepare<{ n: number }>(
       "SELECT COUNT(*) AS n FROM story_jingwei_entry WHERE book_id = ? AND category = 'foreshadowing' AND deleted_at IS NULL",
     ).get(BOOK)!.n;
-    expect(draftCount, "新伏笔草稿已写入").toBe(2);
-    await expectEquivalent("第5章（新伏笔草稿）", "full", "dictionary-changed");
+    expect(countForeshadows(), "结算不自动建伏笔条目").toBe(1);
+    await expectEquivalent("第5章（伏笔建议）", "incremental");
+    await entry("古井异响", "foreshadowing");
+    expect(countForeshadows(), "作者登记的伏笔").toBe(2);
 
-    // 第 6 章：伏笔称呼计数（不进链接率分母）、字典稳定后回到增量
+    // 第 6 章：作者登记伏笔后实体字典变了 → 整本推导；伏笔称呼计数（不进链接率分母）
     await settle(6, [
       { eventType: "hook_progressed", subject: "古井异响", predicate: "推进", object: "有人下井" },
       { eventType: "hook_progressed", subject: "小瓶", predicate: "推进", object: "瓶身发烫" },
       { eventType: "character_state_changed", subject: "林舟", predicate: "境界", object: "炼气" },
     ]);
-    await expectEquivalent("第6章", "incremental");
+    await expectEquivalent("第6章（作者登记伏笔后）", "full", "dictionary-changed");
 
     // 结算之间：改一条事实的主体、删一条事件、待审事件进回收站再恢复
     const someFact = storage.sqlite.prepare<{ id: string }>("SELECT id FROM narrative_fact WHERE book_id = ? AND category = 'character_state' ORDER BY id LIMIT 1").get(BOOK)!;

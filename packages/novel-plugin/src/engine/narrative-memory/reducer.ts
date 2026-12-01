@@ -138,6 +138,11 @@ function applyOne(
     return { kind: "pending", id: event.id };
   }
 
+  // 瞬时反应（transient）不进事实台账：章后结算已在入库前分流，这里兜住其他写入路径。
+  if (event.tier === "transient") {
+    return { kind: "skipped", id: event.id };
+  }
+
   const key = tupleKey(event);
   const factId = factIdFor(event);
   if (seenTuples.has(key) || factExists(storage, factId)) {

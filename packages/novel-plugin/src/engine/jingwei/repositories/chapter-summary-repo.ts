@@ -165,5 +165,3 @@ export function createJingweiChapterSummaryRepository(storage: StorageDatabase) 
     },
   };
 }
-
-/** @deprecated Use createJingweiChapterSummaryRepository instead */

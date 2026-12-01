@@ -129,6 +129,24 @@ describe("knowledge channel 内容", () => {
     expect(latest.cards[0]!.content).toContain("所在：青云山");
   });
 
+  it("写第 1 章没有前情：第 1 章旧稿结算出的现状与事实都不注入", async () => {
+    await entry("薛行之", "characters", ["薛小爷"]);
+    await entry("方工", "characters");
+    // 第 1 章旧稿结算出来的状态与秘密
+    event("ev-ch1", 1, "薛行之", "炼气");
+    fact("f-ch1-state", "薛行之", "境界", "炼气", "character_state", 1, "ev-ch1");
+    fact("f-ch1-secret", "方工", "身份", "内鬼", "world_fact", 1);
+    rebuildNarrativeEntityIndex(storage, "book-1");
+
+    const at1 = await runChannel({ storage, bookId: "book-1", currentChapter: 1, entities: ["薛行之"] });
+    expect(at1.status).toBe("skipped");
+    expect(at1.cards).toEqual([]);
+
+    // 写第 2 章时第 1 章的内容是合法前情
+    const at2 = await runChannel({ storage, bookId: "book-1", currentChapter: 2, entities: ["薛行之"] });
+    expect(at2.cards[0]!.content).toContain("炼气");
+  });
+
   it("非 character 实体与归并不到的名字不出卡", async () => {
     await seed();
     const result = await runChannel({ storage, bookId: "book-1", currentChapter: 10, entities: ["青云山", "不存在的人"] });

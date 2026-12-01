@@ -134,5 +134,3 @@ export function createJingweiPremiseRepository(storage: StorageDatabase) {
     },
   };
 }
-
-/** @deprecated Use createJingweiPremiseRepository instead */
