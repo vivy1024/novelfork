@@ -15,7 +15,7 @@
 
 ## 从源码运行
 
-完整步骤见 [README「源码开发」](README.md#option-2-源码开发维护者)，要点：
+完整步骤见 [README「源码开发」](README.md#源码开发)，要点：
 
 1. 不需要额外权限：Runtime fork `NarraFork/novelfork-runtime` 是公开仓库（MPL-2.0）。
 2. `git config core.hooksPath .githooks`：启用提交 / 推送前的公开边界检查。
@@ -84,9 +84,8 @@ pnpm typecheck               # 公开包 + 私有 Runtime 全量类型检查
 `verify:changed` 会在根配置、依赖锁、TypeScript 配置、Runtime/overlay、测试/编译基础设施或启动入口变更时自动回退全量；可用 `pnpm verify:changed --dry-run` 只查看将执行的范围。
 
 如果你在做当前架构或文档相关工作，请优先阅读：
-- `docs/README.md`
-- `docs/01-codewiki/README.md`
-- `docs/04-架构与设计/README.md`
+- [docs/README.md](docs/README.md)：文档目录与维护规则（改了 `docs/` 跑 `pnpm docs:verify`）
+- [docs/architecture/](docs/architecture/README.md)：包与职责、叙述者工具、写作闭环、节奏档案
 
 ---
 
@@ -111,7 +110,7 @@ type(scope): description
 - [ ] `pnpm test` 通过，或说明未通过原因
 - [ ] `pnpm typecheck` 通过
 - [ ] 改动范围聚焦，无无关清理
-- [ ] 文档已同步更新（如适用）
+- [ ] 文档已同步更新（如适用），`pnpm docs:verify` 通过
 
 ---
 

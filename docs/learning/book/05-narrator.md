@@ -50,4 +50,4 @@ routes:
 ## Agent 查阅提示
 
 - 小说工具都绑定当前书，书籍身份由服务端可信绑定解析，不接受模型传入的路径。
-- 机器抽取的设定写 `layer=dynamic`、`status=needs-review`，作者确认后才可升为定稿。
+- 机器抽取的事实写 `layer=dynamic`，写入即生效，作者可在修订历史回退；伏笔埋设与回收、人物生死、身份揭晓这类故事走向先用 AskUserQuestion 问作者。

@@ -1,12 +1,12 @@
 **版本**: v0.1.0
 **创建日期**: 2026-09-28
 **更新日期**: 2026-09-30
-**状态**: 已按 2026-09-29 作者反馈修订；学习中心贡献保留，删除未获确认
-**文档类型**: reference
+**状态**: 已执行，仅留档；当前边界以根 CLAUDE.md 为准
+**文档类型**: archived
 
 # Runtime 0.7.10 边界评估（T1.0 / T1.1）
 
-对应 [路线与任务](../路线与任务.md) 的 T1.0（fork 层瘦身评估）与 T1.1（边界表）。事实来源：宿主库 `packages/.narrafork-runtime-fork-staging/`，fork 分支 `novelfork/integration-v0.6.6`（本地含 `006bf829`），上游 `upstream/main` 的 `24f2436a`（v0.7.10），上游插件设计文档 `docs/plugin-system/`。
+对应 [路线与任务](../../planning/路线与任务.md) 的 T1.0（fork 层瘦身评估）与 T1.1（边界表）。事实来源：宿主库 `packages/.narrafork-runtime-fork-staging/`，fork 分支 `novelfork/integration-v0.6.6`（本地含 `006bf829`），上游 `upstream/main` 的 `24f2436a`（v0.7.10），上游插件设计文档 `docs/plugin-system/`。
 
 ## 作者决策（2026-09-29）
 

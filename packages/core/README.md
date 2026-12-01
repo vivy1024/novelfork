@@ -1,97 +1,36 @@
 # @vivy1024/novelfork-core
 
-核心写作引擎 + Agent 管线。可独立使用，也可被 `@vivy1024/novelfork-studio` 引用。
+NovelFork 的通用基础设施：书籍与章节模型、SQLite 存储与迁移、插件契约、LLM 抽象和一组通用工具函数。小说领域逻辑（叙述者工具、写作管线、经纬、叙事记忆、节奏档案）在 `packages/novel-plugin/`；Agent 循环、权限、会话由 NarraFork Runtime 承担，本包不再包含 Agent 类或写作管线。
 
----
+## 目录
 
-## 目录结构
-
-```
+```text
 src/
-├── agents/          # 13 个专业 Agent 类
-│   ├── architect.ts      # 世界观架构
-│   ├── planner.ts        # 章节规划
-│   ├── composer.ts       # 大纲→正文
-│   ├── writer.ts         # 续写
-│   ├── continuity.ts     # 连续性审计
-│   ├── reviser.ts        # 修订
-│   ├── radar.ts          # 市场扫描
-│   ├── consolidator.ts   # 全书整理
-│   ├── chapter-analyzer.ts # 单章分析
-│   ├── foundation-reviewer.ts # 基础设定审查
-│   ├── length-normalizer.ts # 字数治理
-│   ├── state-validator.ts    # 状态验证
-│   └── fanfic-canon-importer.ts # 同人设定导入
-│
-├── pipeline/        # Agent 管线
-│   ├── agent.ts          # Agent 循环 (runAgentLoop)
-│   ├── agent-prompts.ts  # 5 种 Agent 专属 system prompt
-│   ├── agent-pipeline.ts # 多 Agent 编排
-│   └── runner.ts         # 管线执行器
-│
-├── registry/        # 工具注册表
-│   ├── tool-registry.ts  # ToolRegistry + globalToolRegistry
-│   └── builtin-tools.ts  # 18 个内置工具
-│
-├── llm/             # LLM 抽象层
-│   └── provider.ts       # LLMClient 接口 + chatCompletion
-│
-├── storage/         # 存储层
-│   ├── db.ts             # SQLite (bun:sqlite)
-│   ├── migrations-runner.ts # 迁移执行
-│   └── migrations/       # SQL 迁移文件
-│
-├── models/          # 数据模型
-├── state/           # 状态管理
-├── compliance/      # 合规检查
-├── tools/           # 写作工具 (hooks/POV/节奏/对话/健康)
-├── genres/          # 题材规则
-└── __tests__/       # 测试
+├── models/             书籍、章节、项目、题材、长度治理等 zod schema 与类型（book.ts 含 pacingOverrides）
+├── storage/            SQLite 适配、迁移执行器、仓储；migrations/ 为 SQL 迁移源
+│   └── embedded-migrations.ts   EXE 唯一迁移来源（由脚本生成，不手改）
+├── state/              运行时状态与台账
+├── plugins/            插件生命周期、管理器、Runtime 插件宿主契约
+├── registry/           命令注册与执行
+├── runtime-contracts/  与 Runtime 的契约类型
+├── llm/                LLMClient 抽象（chat / tools / embeddings / 流监控）
+├── mcp/  notify/  relay/  i18n/  hooks/
+└── utils/              章节切分、长度统计、路径守卫、日志、配置加载、上下文过滤等
+genres/                 题材规则 Markdown（生成 bundled-genre-profiles）
 ```
 
----
+导出入口见 `package.json` 的 `exports`：`.`、`./novel`、`./storage`、`./plugins`、`./runtime-contracts`、`./i18n`、`./models/*`、`./registry/*`、`./runtime/process-adapter`。
 
-## 核心概念
-
-### Agent
-
-每个 Agent 类 extends `BaseAgent`，有独立的 `name` 和领域知识。Agent 通过 `PipelineRunner` 执行写作任务。
-
-### 工具
-
-18 个内置工具注册到 `globalToolRegistry`：
-- 创作：`plan_chapter`, `compose_chapter`, `write_draft`, `write_full_pipeline`
-- 审校：`audit_chapter`, `revise_chapter`
-- 知识：`read_jingwei_files`, `write_jingwei_file`, `update_author_intent`, `update_current_focus`
-- 管理：`create_book`, `get_book_status`, `list_books`, `import_chapters`
-- 辅助：`scan_market`, `web_fetch`, `import_style`, `import_canon`
-
-### Agent 循环
-
-`runAgentLoop(config, instruction, options?)` — 完整的 tool-calling 循环，最多 20 轮。支持 `agentId` 参数选择专属 system prompt。
-
-### 编排
-
-`runWritingPipeline(config, bookId, intent)` — 串行执行 Explorer → Planner → Writer → Auditor。
-
----
-
-## 使用
-
-```typescript
-import { runAgentLoop, runWritingPipeline, getAgentSystemPrompt } from "@vivy1024/novelfork-core";
-
-const result = await runAgentLoop(pipelineConfig, "写下一章", {
-  agentId: "writer",
-  maxTurns: 5,
-});
-```
-
----
-
-## 构建
+## 命令
 
 ```bash
-bun run build    # tsc → dist/
-bun test         # vitest
+pnpm --dir packages/core run typecheck
+pnpm --dir packages/core exec vitest run
+pnpm --dir packages/core run build     # tsc + 复制存储迁移
 ```
+
+改了 `src/storage/migrations/` 后运行 `bun scripts/generate-embedded-migrations.ts` 重新生成 `embedded-migrations.ts`；已应用的迁移文件不要再改（见根 [CLAUDE.md](../../CLAUDE.md)）。
+
+## 已知遗留
+
+`src/utils/` 中 hook-policy、hook-health、hook-agenda、long-span-fatigue、toxic-detector 等仍被导出，但产品代码已无调用方，其中写死的伏笔与节奏阈值不受节奏档案管辖（见 [docs/architecture/节奏档案.md](../../docs/architecture/节奏档案.md)）。

@@ -125,7 +125,7 @@ S0 已按用户扩大后的写入范围落地，可供其他代理使用隔离�
 ```powershell
 bun test ./scripts/start-isolated-verify.test.ts ./scripts/start-isolated-verify.postgres-contract.test.ts
 pnpm check:boundary
-git diff --check -- scripts/start-isolated-verify.ts docs/design/Runtime-PostgreSQL-兼容核查.md scripts/start-isolated-verify.postgres-contract.test.ts
+git diff --check -- scripts/start-isolated-verify.ts docs/planning/Runtime-PostgreSQL-兼容核查.md scripts/start-isolated-verify.postgres-contract.test.ts
 ```
 
 前两项本次真实结果分别为 **8 pass / 0 fail / 58 expect**、**通过**。边界检查只查已跟踪路径，不证明新文档内容已自动接受审查；本次新文件需另行检查，且不暂存/提交它们。`git diff` 默认也不包含未跟踪新增文件。
