@@ -33,10 +33,9 @@ Runtime 源头权威（公开仓库，不在本仓库内）
 
 本地辅助（均不提交）
 ├─ packages/.narrafork-runtime-sync/          宿主 git 库：公开上游镜像 + 公开 fork 分支（worktree 从这里开）
-├─ packages/.narrafork-runtime-upgrade-0.9.15/   fork 主线 worktree（novelfork/upgrade-0.9.15）
-├─ packages/.narrafork-runtime-upstream-pr/      向上游提 PR 的 worktree（经 vivy-public = vivy1024/NarraFork）
-│  （升级或专项时按需开 baseline-<版本>（纯上游对照）/ upgrade-<名> / wt-<名>，用完删除）
-└─ .runtime-backup-v0.9.11-20261122/          升级 0.9.15 前的物化目录备份（回滚用；更早的备份已于 2026-12-01 清理）
+└─ packages/.narrafork-runtime-upgrade-0.9.15/   fork 主线 worktree（novelfork/upgrade-0.9.15）
+   （升级或专项时按需开 baseline-<版本>（纯上游对照）/ upgrade-<名> / upstream-pr（经 vivy-public = vivy1024/NarraFork 提上游 PR）/ wt-<名>，用完删除）
+   物化目录备份已于 2026-12-01 全部清理；回滚按 UPSTREAM.lock.json 的 commit 从公开 fork 重新 runtime:sync。
 ```
 
 | 路径 | 角色 | Git |
