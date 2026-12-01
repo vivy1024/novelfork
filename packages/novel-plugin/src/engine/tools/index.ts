@@ -24,7 +24,6 @@ export type { DialogueAnalysis, DialogueChapterType } from "./analysis/dialogue-
 export { analyzeDialogue } from "./analysis/dialogue-analyzer.js";
 export type { BookHealthSummary, ChapterAuditLog } from "./health/health-types.js";
 export { persistChapterAuditLog, type PersistAuditLogInput } from "./health/audit-log-persist.js";
-export { buildBookHealthSummary } from "./health/book-health-summary.js";
 export type { ArcBeat, ArcBeatDirection, ArcBeatSource, ArcType, CharacterArc } from "./arcs/arc-types.js";
 export type { ArcInconsistency, StagnantArc } from "./arcs/character-arc-tracker.js";
 export { detectArcInconsistency, detectStagnantArc } from "./arcs/character-arc-tracker.js";

@@ -7,9 +7,7 @@ import { createStorageDatabase, runStorageMigrations, type StorageDatabase } fro
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { AuditResult } from "../../agents/continuity.js";
-import { recordChapterCompletion } from "../writing-log.js";
 import { persistChapterAuditLog } from "./audit-log-persist.js";
-import { buildBookHealthSummary } from "./book-health-summary.js";
 
 const tempDirs: string[] = [];
 const storages: StorageDatabase[] = [];
@@ -62,47 +60,5 @@ describe("章节健康统计", () => {
       ai_taste_score: 1,
       summary: "需要人工复核",
     });
-  });
-
-  it("以已接受章节的内部写入记录汇总书籍健康数据", async () => {
-    const storage = await createTestStorage();
-    seedBook(storage, "book-1");
-
-    await recordChapterCompletion(storage, {
-      bookId: "book-1", chapterNumber: 1, wordCount: 3000,
-      completedAt: "2026-04-26T10:00:00Z", date: "2026-04-26",
-    });
-    await recordChapterCompletion(storage, {
-      bookId: "book-1", chapterNumber: 2, wordCount: 4000,
-      completedAt: "2026-04-27T10:00:00Z", date: "2026-04-27",
-    });
-    persistChapterAuditLog(storage, {
-      bookId: "book-1",
-      chapterNumber: 1,
-      auditResult: {
-        passed: true,
-        issues: [{ severity: "warning", category: "sensitive-word", description: "d", suggestion: "s" }],
-        summary: "ok",
-      },
-    });
-    persistChapterAuditLog(storage, {
-      bookId: "book-1",
-      chapterNumber: 2,
-      auditResult: {
-        passed: false,
-        issues: [
-          { severity: "critical", category: "ai-tell", description: "d", suggestion: "s" },
-          { severity: "warning", category: "sensitive-word", description: "d", suggestion: "s" },
-        ],
-        summary: "needs-review",
-      },
-    });
-
-    const summary = buildBookHealthSummary(storage, "book-1");
-    expect(summary.totalChapters).toBe(2);
-    expect(summary.totalWords).toBe(7000);
-    expect(summary.consistencyScore).toBe(0.5);
-    expect(summary.aiTasteTrend).toHaveLength(2);
-    expect(summary.sensitiveWordTotal).toBe(2);
   });
 });

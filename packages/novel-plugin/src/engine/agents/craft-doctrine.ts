@@ -33,7 +33,7 @@ export const CRAFT_DOCTRINE_PRINCIPLES: readonly CraftDoctrinePrinciple[] = [
     id: "arch.four-part-checkpoints",
     domain: "architecture",
     directive:
-      "按四段结构推进（布局→反应试错→主动进攻→压力锅解决），25% 第一灾难逼出不可回头决定，50% 中点翻转错误前提，75% 仅设唯一一次看似落败，杜绝前后阶段职责错位。",
+      "节点位置按本书当前写作法的节奏锚点（writing_method get）安排，不套固定比例；用四段结构（故事工程）时按布局→反应试错→主动进攻→压力锅解决推进：第一节点逼出不可回头决定，中点翻转错误前提，看似落败只设一次，杜绝前后阶段职责错位。",
     generation: 1,
   },
   {

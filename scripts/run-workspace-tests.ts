@@ -134,8 +134,8 @@ if (!existsSync(runtimeRoot) || !statSync(runtimeRoot).isDirectory()) {
 }
 
 const pnpm = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-// Do not use `pnpm -r test` here: Bun/pnpm can discover the local reference copy
-// under 酒馆预设兼容/ and execute every public package twice. Keep this list
+// Do not use `pnpm -r test` here: Bun/pnpm can discover local repo copies left
+// under ignored folders (tmp/, reference checkouts) and execute every public package twice. Keep this list
 // explicit so the canonical root entry runs each current public package once.
 const publicWorkspaceFilters = [
 	"@vivy1024/novelfork-core",

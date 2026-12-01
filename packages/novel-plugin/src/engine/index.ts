@@ -13,21 +13,13 @@
 
 // ─── Pipeline ────────────────────────────────────────────────────────────────
 export type { PipelineConfig } from "./pipeline/types.js";
-export { getAgentRole, AGENT_ROLES } from "./pipeline/agent-roles.js";
-export type { AgentRoleConfig } from "./pipeline/agent-roles.js";
 
 
 // ─── Agents ──────────────────────────────────────────────────────────────────
 export { BaseAgent } from "./agents/base.js";
 export type { AgentContext } from "./agents/base.js";
-export { LengthNormalizerAgent } from "./agents/length-normalizer.js";
-export type { NormalizeLengthInput, NormalizeLengthOutput } from "./agents/length-normalizer.js";
 export { ContinuityAuditor } from "./agents/continuity.js";
 export type { AuditResult, AuditIssue } from "./agents/continuity.js";
-export { ReviserAgent, DEFAULT_REVISE_MODE } from "./agents/reviser.js";
-export type { ReviseOutput, ReviseMode } from "./agents/reviser.js";
-export { RadarAgent } from "./agents/radar.js";
-export type { RadarResult, RadarRecommendation } from "./agents/radar.js";
 export { FanqieRadarSource, QidianRadarSource, TextRadarSource } from "./agents/radar-source.js";
 export type { RadarSource, PlatformRankings, RankingEntry } from "./agents/radar-source.js";
 export { readGenreProfile, readBookRules, listAvailableGenres, getBuiltinGenresDir } from "./agents/rules-reader.js";
@@ -38,8 +30,6 @@ export {
   resolveWritingLayers,
 } from "./writing-layers/layer-store.js";
 export type { BookDesignDocuments, ResolvedWritingLayers } from "./writing-layers/layer-store.js";
-export { analyzeAITells } from "./agents/ai-tells.js";
-export type { AITellResult, AITellIssue } from "./agents/ai-tells.js";
 export { analyzeSensitiveWords } from "./agents/sensitive-words.js";
 export type { SensitiveWordResult, SensitiveWordMatch } from "./agents/sensitive-words.js";
 export { analyzeStyle } from "./agents/style-analyzer.js";

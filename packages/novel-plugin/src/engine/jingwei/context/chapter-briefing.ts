@@ -2,7 +2,7 @@ import type { BookConfig, StateManager, StorageDatabase } from "@vivy1024/novelf
 import { computeForeshadowingDebt } from "../foreshadowing-debt.js";
 import {
   debtUrgency,
-  resolveForeshadowDebtThresholds,
+  foreshadowDebtThresholdsForBook,
   type ForeshadowDebtThresholds,
 } from "../../narrative-taxonomy/foreshadow-debts.js";
 import { getJingweiCategoryAliases, sqlInPlaceholders } from "../category-compat.js";
@@ -314,7 +314,7 @@ export async function buildChapterBriefing(
     storage,
     bookId,
     chapterNumber,
-    resolveForeshadowDebtThresholds(bookConfig?.foreshadowDebtThresholds),
+    foreshadowDebtThresholdsForBook(bookConfig),
   );
   if (hitRate !== null) sections.push(`【叙事契约命中率】粗略命中率 ${Math.round(hitRate * 100)}%（已解决 / 已解决+超期未回收）`);
 

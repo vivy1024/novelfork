@@ -183,6 +183,7 @@ export { applyRuntimeStateDelta, findKnowledgeViolations, findTimelineConflicts,
 export {
   RevisionConflictError,
   commitChapterStateDelta,
+  deleteChapterStateDeltasInRange,
   ensureChapterStateDeltaSchema,
   getBookStateRevision,
   getChapterStateDeltaByFingerprint,
@@ -194,10 +195,12 @@ export {
 } from "./state/chapter-state-commit.js";
 export {
   emptyChapterStateProjection,
+  latestChapterStateRecords,
   loadChapterStateProjection,
   reduceChapterStateDeltas,
   reduceChapterStateRecords,
   type ChapterStateProjection,
+  type LoadChapterStateProjectionOptions,
   type DerivedCharacterBeat,
   type DerivedCharacterState,
   type DerivedCommitment,

@@ -36,8 +36,6 @@ export { analyzeCoreShiftImpact, type AnalyzeCoreShiftImpactInput, type CoreShif
 // Long-novel coherence
 export { buildChangeExtractionPrompt, applyChapterChanges, type ChapterChange } from "./context/auto-update.js";
 export { buildChapterBriefing } from "./context/chapter-briefing.js";
-export { updateCausalChainUrgency, createCausalChain, progressCausalChain, type CausalChain, type CausalChainStatus, type CausalChainUrgency } from "./context/causal-chains.js";
-export { updateCharacterLifecycles } from "./context/lifecycle-manager.js";
 
 // Preset reflection
 export { buildPresetReflectionPrompt, parsePresetSuggestions, type PresetSuggestion } from "./context/preset-reflection.js";
