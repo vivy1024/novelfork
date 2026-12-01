@@ -78,7 +78,7 @@ vi.mock("@xyflow/react", () => ({
 }));
 
 import { WorldMapStudio } from "./WorldMapStudio";
-import type { WorldMapDocument } from "./world-map-client-types";
+import { createClientEmptyWorldMap, type WorldMapDocument } from "./world-map-client-types";
 
 const SAMPLE_MAP: WorldMapDocument = {
   schemaVersion: 1,
@@ -86,6 +86,18 @@ const SAMPLE_MAP: WorldMapDocument = {
     unit: "km",
     pixelsPerUnit: 1,
     travelSpeeds: { walk: 4, ride: 15, flight: 120, boat: 8 },
+  },
+  // 显式给出新建默认底图（free 空白画布）：与 createClientDefaultBasemap() 同步，
+  // 新文档不再默认真实地球（阶段 0 返工）
+  basemap: {
+    mode: "free",
+    style: "modern",
+    fantasySeed: 42109,
+    fantasyPreset: "nine-provinces",
+    seaLevel: 0.46,
+    showFactionTerritories: true,
+    worldWidth: 2000,
+    worldHeight: 1000,
   },
   regions: [],
   locations: [
@@ -120,14 +132,15 @@ const SAMPLE_MAP: WorldMapDocument = {
   ],
 };
 
-function setupDefaultApi() {
+function setupDefaultApi(mapOverride?: WorldMapDocument) {
+  const baseMap = mapOverride ?? SAMPLE_MAP;
   mockFetchJson.mockReset();
   mockFetchJson.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
     const method = init?.method ?? "GET";
     if (method === "GET" && url.includes("/world-map?syncJingwei=1")) {
       return {
         ok: true,
-        map: SAMPLE_MAP,
+        map: baseMap,
         revision: "rev-001",
         syncCandidates: {
           locations: [{ id: "ent-new", title: "灵石矿脉", category: "locations" }],
@@ -143,9 +156,9 @@ function setupDefaultApi() {
       return {
         ok: true,
         map: {
-          ...SAMPLE_MAP,
+          ...baseMap,
           locations: [
-            ...SAMPLE_MAP.locations,
+            ...baseMap.locations,
             { id: "loc-new", name: "灵石矿脉", kind: "custom", x: 180, y: 260, jingweiEntryId: "ent-new" },
           ],
         },
@@ -335,21 +348,47 @@ describe("WorldMapStudio", () => {
     await waitFor(() => expect(screen.getByTestId("rf-node-loc-new")).toBeTruthy());
   });
 
-  it("支持默认地球底图搜城落点、切换架空大陆生成、子图钻取与世界时间轴滑块", async () => {
+  it("阶段 0 返工：底图模式/画风切换、一键排图与在线瓦片配置全部隐藏，新建默认底图为 free", async () => {
     setupDefaultApi();
     render(<WorldMapStudio bookId="book-1" />);
     await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
 
-    // 默认地球底图渲染层就绪，可搜索古名「长安」落点为西安
-    expect(screen.getByTestId("world-map-basemap-layer").getAttribute("data-basemap-mode")).toBe("earth");
-    fireEvent.change(screen.getByLabelText("搜索地球城市落点"), { target: { value: "长安" } });
-    expect(screen.getByTestId("earth-city-results")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /西安/ }));
-    expect(screen.getByText(/4 地点/)).toBeTruthy();
+    // 顶栏的底图模式下拉框、快捷切换画风下拉框与一键排图按钮不渲染
+    expect(screen.queryByTestId("basemap-mode-switcher")).toBeNull();
+    expect(screen.queryByTestId("world-map-smart-layout")).toBeNull();
+    expect(screen.queryByLabelText("底图模式")).toBeNull();
+    expect(screen.queryByLabelText("快捷切换画风")).toBeNull();
+    expect(screen.queryByLabelText("舆图画风")).toBeNull();
 
-    // 切换至架空大陆模式并换一颗地形种子
-    fireEvent.change(screen.getByLabelText("底图模式"), { target: { value: "fantasy" } });
-    expect(screen.getByTestId("world-map-basemap-layer").getAttribute("data-basemap-mode")).toBe("fantasy");
+    // 侧栏不引导搜地球城市，也没有在线瓦片配置控件
+    expect(screen.queryByLabelText("搜索地球城市落点")).toBeNull();
+    expect(screen.queryByLabelText("启用在线瓦片")).toBeNull();
+    expect(screen.queryByLabelText("瓦片 URL 模板")).toBeNull();
+
+    // 新建默认底图是 free 空白画布而不是真实地球：
+    // free 模式下底图层本就按设计不渲染地球画布（空白画布），因此直接断言不存在地球渲染产物
+    expect(createClientEmptyWorldMap().basemap?.mode).toBe("free");
+    expect(screen.queryByTestId("earth-atlas-canvas")).toBeNull();
+  });
+
+  it("已有 mode=earth 旧文档仍能加载渲染：地球画布与节点正常、子图钻取与时间轴滑块可用", async () => {
+    // 阶段 0 后新建默认改为 free；本用例显式构造 earth 底图验证旧文档兼容（渲染层保留至阶段 7）
+    const earthMap: WorldMapDocument = {
+      ...SAMPLE_MAP,
+      basemap: { ...SAMPLE_MAP.basemap!, mode: "earth" },
+    };
+    setupDefaultApi(earthMap);
+    render(<WorldMapStudio bookId="book-1" />);
+    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
+
+    // 地球底图渲染层就绪且不报错
+    expect(screen.getByTestId("world-map-basemap-layer").getAttribute("data-basemap-mode")).toBe("earth");
+    expect(screen.getByTestId("earth-atlas-canvas")).toBeTruthy();
+
+    // earth 文档下同样不再出现切模式入口与地球城市快搜
+    expect(screen.queryByTestId("basemap-mode-switcher")).toBeNull();
+    expect(screen.queryByLabelText("搜索地球城市落点")).toBeNull();
+    expect(screen.queryByLabelText("启用在线瓦片")).toBeNull();
 
     // 存在角色锚点时自动出现时间轴滑块
     expect(screen.getByTestId("world-map-timeline-bar")).toBeTruthy();

@@ -32,7 +32,6 @@ import {
   Dice5,
   Download,
   ExternalLink,
-  Globe2,
   History,
   ImagePlus,
   Layers,
@@ -45,9 +44,7 @@ import {
   Route,
   Ruler,
   Save,
-  Search,
   ShieldCheck,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -62,17 +59,13 @@ import { Textarea } from "@/components/ui/textarea";
 
 import {
   canvasToGeo,
-  geoToCanvas,
   haversineKm,
-  searchEarthCities,
-  type EarthPresetCity,
 } from "../../../engine/world-map/earth-data";
 import {
   generateFantasyField,
   inferEdgeTerrainOnFantasy,
 } from "../../../engine/world-map/fantasy-terrain";
 import {
-  BASEMAP_MODE_META,
   createClientDefaultBasemap,
   createClientEmptyWorldMap,
   FACTION_STANCE_META,
@@ -84,7 +77,6 @@ import {
   resolveFactionColor,
   TERRAIN_META,
   TRAVEL_MODE_META,
-  VISUAL_STYLE_META,
   type FantasyLandformPreset,
   type JingweiSyncCandidate,
   type MapShapeType,
@@ -102,15 +94,12 @@ import {
   type WorldMapApiProjectionResponse,
   type WorldMapApiRouteQueryResponse,
   type WorldMapApiSaveResponse,
-  type WorldMapApiSmartLayoutResponse,
   type WorldMapApiSyncResponse,
   type WorldMapBasemap,
-  type WorldMapBasemapMode,
   type WorldMapDocument,
   type WorldMapHistoryEntry,
   type WorldMapShapeAnnotation,
   type WorldMapStrokeAnnotation,
-  type WorldMapVisualStyle,
   type WorldProjectionResult,
   type WorldRouteEdge,
   type WorldRouteTerrain,
@@ -193,8 +182,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
   // AI 底图多版本与地名核验抽屉（Slice 2C）
   const [versionsDrawerOpen, setVersionsDrawerOpen] = useState(false);
 
-  // 底图工坊、城市快搜与两点定标尺
-  const [cityQuery, setCityQuery] = useState("");
+  // 底图工坊与两点定标尺（阶段 0：城市快搜已隐藏，检索状态移除）
   const [calibrating, setCalibrating] = useState(false);
   const [calibrationPoints, setCalibrationPoints] = useState<readonly ScaleCalibrationPoint[]>([]);
   const [calibrationDistanceInput, setCalibrationDistanceInput] = useState("500");
@@ -1396,62 +1384,6 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
     setInspectorOpen(true);
   }
 
-  function handleAddEarthCity(city: EarthPresetCity) {
-    const existing = map.locations.find((loc) => loc.name === city.name);
-    if (existing) {
-      setDrillParentId(existing.parentLocationId ?? null);
-      setSelection({ kind: "location", id: existing.id });
-      setInspectorOpen(true);
-      flashNotice(`「${city.name}」已在图中，已为你定位`);
-      return;
-    }
-    const shortRand = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID().slice(0, 8)
-      : Math.random().toString(36).slice(2, 10);
-    const id = `loc-city-${Date.now().toString(36)}-${shortRand}`;
-    const pt = geoToCanvas({ lat: city.lat, lng: city.lng }, basemap.worldWidth, basemap.worldHeight);
-    mutateMap((current) => ({
-      ...current,
-      basemap: { ...(current.basemap ?? createClientDefaultBasemap()), mode: "earth" },
-      locations: [
-        ...current.locations,
-        {
-          id,
-          name: city.name,
-          kind: city.kind,
-          x: Math.round(pt.x),
-          y: Math.round(pt.y),
-          geo: { lat: city.lat, lng: city.lng },
-          summary: `${city.country} · ${city.region}${city.aliases.length > 0 ? `（别名：${city.aliases.slice(0, 3).join("、")}）` : ""}`,
-        },
-      ],
-    }));
-    setCityQuery("");
-    setDrillParentId(null);
-    setSelection({ kind: "location", id });
-    setInspectorOpen(true);
-    flashNotice(`已按真实经纬度定位「${city.name}」`);
-  }
-
-  async function handleSmartLayout(relayoutExisting = false) {
-    setBusy(true);
-    setError(null);
-    try {
-      const response = await fetchJson<WorldMapApiSmartLayoutResponse>(`${base}/smart-layout`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ map, relayoutExisting, persist: false }),
-      });
-      setMap(response.map);
-      setDirty(true);
-      flashNotice(response.summary || "已完成一键智能排图（请确认后保存）");
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "一键智能排图失败");
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function handleBasemapFileUpload(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
@@ -1760,10 +1692,6 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
   const selectedEdge = selectedEdgeId ? map.edges.find((edge) => edge.id === selectedEdgeId) : undefined;
   const selectedFaction = selectedFactionId ? factionById.get(selectedFactionId) : undefined;
   const pendingSyncCount = syncCandidates.locations.length + syncCandidates.factions.length;
-  const citySearchResults = useMemo(
-    () => (basemap.mode === "earth" && cityQuery.trim().length > 0 ? searchEarthCities(cityQuery, 6) : []),
-    [basemap.mode, cityQuery],
-  );
   const maxTimelineChapter = useMemo(() => {
     const fromProjection = projection?.maxChapter ?? 0;
     const fromPins = map.characterPins.reduce((acc, pin) => Math.max(acc, pin.chapterNumber), 0);
@@ -1780,7 +1708,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
   return (
     <div ref={studioRootRef} className={`relative flex h-full min-h-0 gap-2.5 bg-background ${className ?? ""}`} data-testid="world-map-studio">
       <div className="flex min-w-0 flex-1 flex-col gap-2">
-        {/* 顶栏：视角切换 + 底图模式 + 一键排图 + 工坊开关 + 单一 Primary 保存动作 */}
+        {/* 顶栏：视角切换 + 底图版本/同步/历史 + 单一 Primary 保存动作 */}
         <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-muted/35 px-2 py-1.5">
           <div className="flex shrink-0 rounded-md bg-muted/70 p-0.5" role="tablist" aria-label="世界视图">
             <button
@@ -1819,35 +1747,9 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
             </button>
           </div>
 
-          {view === "geography" ? (
-            <div className="flex shrink-0 items-center gap-1" data-testid="basemap-mode-switcher">
-              <Globe2 className="size-3.5 shrink-0 text-muted-foreground" />
-              <select
-                aria-label="底图模式"
-                value={basemap.mode}
-                onChange={(event) => {
-                  const nextMode = event.target.value as WorldMapBasemapMode;
-                  updateBasemap({ mode: nextMode });
-                }}
-                className="h-7 rounded-md border border-border/70 bg-background px-1.5 text-xs outline-none focus:border-primary"
-              >
-                {Object.entries(BASEMAP_MODE_META).map(([modeKey, meta]) => (
-                  <option key={modeKey} value={modeKey}>{meta.label}</option>
-                ))}
-              </select>
-              <select
-                aria-label="快捷切换画风"
-                value={basemap.style}
-                onChange={(event) => updateBasemap({ style: event.target.value as WorldMapVisualStyle })}
-                className="h-7 rounded-md border border-border/70 bg-background px-1.5 text-xs outline-none focus:border-primary"
-                title="切换舆图画风"
-              >
-                {Object.entries(VISUAL_STYLE_META).map(([styleKey, meta]) => (
-                  <option key={styleKey} value={styleKey}>{meta.label}</option>
-                ))}
-              </select>
-            </div>
-          ) : null}
+          {/* 阶段 0 返工：四种底图模式与画风切换入口整体隐藏，
+              分层地图重做完成前作者不再手动切换底图模式；
+              已有 earth/fantasy/custom-image 文档仍按各自模式渲染。 */}
 
           <span className="shrink-0 whitespace-nowrap text-2xs text-muted-foreground tabular-nums">
             {map.locations.length} 地点 · {map.edges.length} 路线 · {map.factions.length} 势力
@@ -1860,34 +1762,19 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
 
           <div className="ml-auto flex flex-wrap items-center gap-1">
             {view === "geography" ? (
-              <>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1 px-2 text-xs"
-                  disabled={busy}
-                  onClick={() => setVersionsDrawerOpen(true)}
-                  title="管理当前层级的 AI 生成底图版本与地名逐字人工核验"
-                  data-testid="world-map-versions-button"
-                >
-                  <Layers className="size-3.5" />
-                  底图版本
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1 px-2 text-xs"
-                  disabled={busy}
-                  onClick={() => void handleSmartLayout(false)}
-                  title="自动从经纬导入地点，按地球经纬度或架空方位智能排布并补主干路线"
-                  data-testid="world-map-smart-layout"
-                >
-                  <Sparkles className="size-3.5" />
-                  一键排图
-                </Button>
-              </>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1 px-2 text-xs"
+                disabled={busy}
+                onClick={() => setVersionsDrawerOpen(true)}
+                title="管理当前层级的 AI 生成底图版本与地名逐字人工核验"
+                data-testid="world-map-versions-button"
+              >
+                <Layers className="size-3.5" />
+                底图版本
+              </Button>
             ) : null}
             {confirmSyncOverwrite ? (
               <span className="flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs" data-testid="world-map-sync-confirm">
@@ -2521,7 +2408,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6 text-center text-xs text-muted-foreground" data-testid="world-map-empty">
               {drillParentId
                 ? "该地点内部还没有子地点，可在右侧直接新建内部房间、峰脉或街区。"
-                : "地图上还没有地点。可在右侧搜地球城市/直接新建，或点顶部「一键排图」「从经纬同步」。"}
+                : "地图上还没有地点。可在右侧直接新建地点，或点顶部「从经纬同步」把设定里的地点同步进来。"}
             </div>
           ) : null}
           {!loading && view === "factions" && map.factions.length === 0 ? (
@@ -2924,108 +2811,13 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
                 拖动节点即可排布世界格局，双击节点进入内部子图，从底部拖向另一节点顶部即可新建路径。
               </p>
 
-              {/* 底图工坊：地球城市快搜 / 架空大陆参数 / 自定义底图上传与定标尺 */}
+              {/* 底图工坊：仅架空大陆参数 / 自定义底图上传与定标尺。
+                  阶段 0 返工：画风切换、地球城市快搜与在线瓦片配置整体隐藏（阶段 7 再统一清理）。 */}
+              {basemap.mode === "fantasy" || basemap.mode === "custom-image" ? (
               <div className="space-y-2 border-t border-border/50 pt-2.5" data-testid="inspector-basemap-studio">
                 <div className="flex items-center justify-between">
-                  <span className="font-medium text-foreground">底图与画风</span>
-                  <select
-                    aria-label="舆图画风"
-                    value={basemap.style}
-                    onChange={(event) => updateBasemap({ style: event.target.value as WorldMapVisualStyle })}
-                    className="min-h-7 rounded border border-border/70 bg-background px-1.5 text-2xs"
-                  >
-                    {Object.entries(VISUAL_STYLE_META).map(([key, meta]) => (
-                      <option key={key} value={key}>{meta.label}</option>
-                    ))}
-                  </select>
+                  <span className="font-medium text-foreground">底图设置</span>
                 </div>
-
-                {basemap.mode === "earth" ? (
-                  <div className="space-y-1.5">
-                    <div className="relative">
-                      <Search className="pointer-events-none absolute left-2 top-2 size-3.5 text-muted-foreground" />
-                      <Input
-                        aria-label="搜索地球城市落点"
-                        value={cityQuery}
-                        onChange={(event) => setCityQuery(event.target.value)}
-                        placeholder="搜城市一键落点（如 北京 / 长安 / 东京）"
-                        className="h-8 pl-7 text-xs"
-                      />
-                    </div>
-                    {citySearchResults.length > 0 ? (
-                      <ul className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-border/50 bg-background p-1" data-testid="earth-city-results">
-                        {citySearchResults.map((city) => (
-                          <li key={`${city.country}-${city.name}`}>
-                            <button
-                              type="button"
-                              className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-2xs hover:bg-muted"
-                              onClick={() => handleAddEarthCity(city)}
-                            >
-                              <span className="font-medium text-foreground">{city.name}</span>
-                              <span className="text-muted-foreground">{city.country} · {city.region}</span>
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : null}
-                    <div className="space-y-1.5 rounded-md border border-border/50 bg-background/70 p-2 text-2xs">
-                      <label className="flex cursor-pointer items-center justify-between gap-2 font-medium text-foreground">
-                        <span>启用在线 HTTPS 瓦片叠加</span>
-                        <input
-                          type="checkbox"
-                          aria-label="启用在线瓦片"
-                          checked={Boolean(basemap.earthTiles?.enabled)}
-                          onChange={(event) => {
-                            const enabled = event.target.checked;
-                            updateBasemap({
-                              earthTiles: {
-                                enabled,
-                                urlTemplate: basemap.earthTiles?.urlTemplate || "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-                                attribution: basemap.earthTiles?.attribution || "© OpenStreetMap contributors",
-                                maxZoom: basemap.earthTiles?.maxZoom ?? 12,
-                              },
-                            });
-                          }}
-                        />
-                      </label>
-                      <p className="text-2xs leading-snug text-muted-foreground">
-                        离线时使用内置 Natural Earth 110m/50m 矢量底图（不含城市级街道）；开启在线瓦片会产生外部网络请求并自动做等距圆柱重投影对齐，请自备合规瓦片模板并保留署名。
-                      </p>
-                      {basemap.earthTiles?.enabled ? (
-                        <div className="space-y-1.5 pt-1">
-                          <Input
-                            aria-label="瓦片 URL 模板"
-                            value={basemap.earthTiles.urlTemplate}
-                            onChange={(event) =>
-                              updateBasemap({
-                                earthTiles: {
-                                  ...basemap.earthTiles!,
-                                  urlTemplate: event.target.value,
-                                },
-                              })
-                            }
-                            placeholder="https://example.com/{z}/{x}/{y}.png"
-                            className="h-7 text-2xs"
-                          />
-                          <Input
-                            aria-label="瓦片版权署名"
-                            value={basemap.earthTiles.attribution}
-                            onChange={(event) =>
-                              updateBasemap({
-                                earthTiles: {
-                                  ...basemap.earthTiles!,
-                                  attribution: event.target.value,
-                                },
-                              })
-                            }
-                            placeholder="© 瓦片数据提供方署名"
-                            className="h-7 text-2xs"
-                          />
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
-                ) : null}
 
                 {basemap.mode === "fantasy" ? (
                   <div className="space-y-2">
@@ -3118,6 +2910,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
                   </div>
                 ) : null}
               </div>
+              ) : null}
             </section>
           )}
 

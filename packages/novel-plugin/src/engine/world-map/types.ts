@@ -180,9 +180,16 @@ export const WorldMapBasemapSchema = z.object({
 
 export type WorldMapBasemap = z.infer<typeof WorldMapBasemapSchema>;
 
+/**
+ * 新建地图的默认底图（阶段 0 返工后）：空白自由画布 "free"，
+ * 不再默认真实地球（仙侠世界被丢到北美正是默认 earth 引起的）。
+ * 注意：`WorldMapBasemapSchema.mode` 的 zod 缺省仍保留 "earth" 不动——
+ * 那是「旧文档反序列化」的兼容语义：basemap 对象存在但缺 mode 的文档全部诞生于
+ * earth 为唯一底图的时代，必须继续按 earth 解析；「新建默认」只由本函数决定。
+ */
 export function createDefaultWorldMapBasemap(): WorldMapBasemap {
   return {
-    mode: "earth",
+    mode: "free",
     style: "modern",
     fantasySeed: 42109,
     fantasyPreset: "nine-provinces",

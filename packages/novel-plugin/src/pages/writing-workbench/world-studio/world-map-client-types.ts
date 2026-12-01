@@ -146,9 +146,13 @@ export const VISUAL_STYLE_META: Record<WorldMapVisualStyle, { readonly label: st
   ink: { label: "水墨山河" },
 };
 
+/**
+ * 新建地图的客户端默认底图：与后端 `createDefaultWorldMapBasemap()` 一致，
+ * 空白自由画布 "free"，不再默认真实地球（阶段 0 返工）。
+ */
 export function createClientDefaultBasemap(): WorldMapBasemap {
   return {
-    mode: "earth",
+    mode: "free",
     style: "modern",
     fantasySeed: 42109,
     fantasyPreset: "nine-provinces",

@@ -71,6 +71,8 @@ describe("世界地图持久化", () => {
 
   it("earth 模式下带 geo 的地点保存时由 geo 幂等派生 x/y，重复保存 revision 稳定 (Slice 1D)", async () => {
     const map = createEmptyWorldMap();
+    // 阶段 0 后新建默认底图已是 free；本用例是旧 earth 文档的兼容回归，必须显式声明 earth
+    map.basemap = { ...map.basemap!, mode: "earth" };
     map.locations.push({
       id: "loc-bj",
       name: "北京",
