@@ -26,9 +26,10 @@ CREATE TABLE IF NOT EXISTS "media_jobs" (
   "attempt"         INTEGER NOT NULL DEFAULT 1,
   "created_at"      INTEGER NOT NULL,
   "updated_at"      INTEGER NOT NULL,
-  "finished_at"     INTEGER,
-  FOREIGN KEY ("book_id") REFERENCES "book"("id") ON DELETE CASCADE
+  "finished_at"     INTEGER
 );
+-- 不对 book 表建外键：认领接入的旧书不一定有 book 行，外键会让这些书的媒体任务写入失败；
+-- 删书时由产品层按 book_id 统一清理本表（purgeBookScopedStorage）。运行时兜底建表同口径。
 
 CREATE INDEX IF NOT EXISTS "idx_media_jobs_book_created"
   ON "media_jobs"("book_id", "created_at" DESC);

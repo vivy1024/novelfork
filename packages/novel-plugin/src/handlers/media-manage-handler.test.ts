@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { upsertMediaProvider, type MediaProvidersStore } from "../engine/media-providers/index.js";
+import { MediaJobManager, setSharedMediaJobManager } from "../engine/media-jobs/index.js";
 import { createEmptyWorldMap, saveWorldMap, loadWorldMap } from "../engine/world-map/index.js";
 import { handleJingweiRead } from "./jingwei-read-unified.js";
 import { clearMediaManageTurnDedupForTest, handleMediaManage } from "./media-manage-handler.js";
@@ -176,7 +177,7 @@ describe("Slice 2C: cartography closed-loop + media.manage security guards", () 
         prompt: "ignored by plan",
         planToken,
       },
-      { bookId: "book-1", bookRoot, storage, providersStore, turnKey: "turn-1" },
+      { bookId: "book-1", bookRoot, storage, providersStore, dedupScope: "book-1:narr-1" },
     );
     expect(gen.ok).toBe(true);
     assertNoBase64Recursive(gen);
@@ -252,22 +253,78 @@ describe("Slice 2C: cartography closed-loop + media.manage security guards", () 
 
     const first = await handleMediaManage(
       { action: "generate", title: "林舟立绘", prompt: "黑衣少年持断刀" },
-      { bookId: "book-1", bookRoot, storage, providersStore, turnKey: "turn-dedup" },
+      { bookId: "book-1", bookRoot, storage, providersStore, dedupScope: "book-1:narr-1" },
     );
     expect(first.ok).toBe(true);
+    const firstAssetId = (first.data?.asset as { assetId?: string })?.assetId;
 
+    // 同参数指纹：幂等复用，不重复计费
     const same = await handleMediaManage(
       { action: "generate", title: "林舟立绘", prompt: "黑衣少年持断刀" },
-      { bookId: "book-1", bookRoot, storage, providersStore, turnKey: "turn-dedup" },
+      { bookId: "book-1", bookRoot, storage, providersStore, dedupScope: "book-1:narr-1" },
     );
     expect(same.ok).toBe(true);
     expect(same.data?.dedupReused).toBe(true);
+    expect((same.data?.asset as { assetId?: string })?.assetId).toBe(firstAssetId);
 
+    // 不同参数：同一会话内照常放行（不再按会话一刀切拦截）
     const different = await handleMediaManage(
       { action: "generate", title: "换一张", prompt: "白衣仙子御剑" },
-      { bookId: "book-1", bookRoot, storage, providersStore, turnKey: "turn-dedup" },
+      { bookId: "book-1", bookRoot, storage, providersStore, dedupScope: "book-1:narr-1" },
     );
-    expect(different.ok).toBe(false);
-    if (!different.ok) expect(different.error).toBe("turn-duplicate-generation-blocked");
+    expect(different.ok).toBe(true);
+    expect(different.data?.dedupReused).toBeUndefined();
+    expect((different.data?.asset as { assetId?: string })?.assetId).not.toBe(firstAssetId);
+
+    // 仅改 seed 也算不同参数
+    const reseeded = await handleMediaManage(
+      { action: "generate", title: "林舟立绘", prompt: "黑衣少年持断刀", seed: 42 },
+      { bookId: "book-1", bookRoot, storage, providersStore, dedupScope: "book-1:narr-1" },
+    );
+    expect(reseeded.ok).toBe(true);
+    expect(reseeded.data?.dedupReused).toBeUndefined();
+  });
+
+  it("tool path hands jobs to the shared manager and never aborts in-flight jobs after returning", async () => {
+    const { storage, bookRoot, providersStore } = await setupEnv();
+    // 慢速同步 Provider：工具不等完成就返回（waitForCompletion=false），任务必须在返回后继续执行。
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const srv: Server = createServer((_req, res) => {
+      void gate.then(() => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ b64_json: VALID_PNG.toString("base64") }] }));
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => { release(); srv.close(() => resolve()); }));
+    const addr = srv.address();
+    if (!addr || typeof addr === "string") throw new Error("bind failed");
+    await upsertMediaProvider(
+      {
+        id: "oai_slow", name: "Slow", protocol: "openai-image", enabled: true,
+        baseUrl: `http://127.0.0.1:${addr.port}`, model: "gpt-image-1", capabilities: ["text-to-image"], apiKey: "sk-slow",
+      },
+      { store: providersStore },
+    );
+
+    const shared = new MediaJobManager({ storage, resolveBookRoot: () => bookRoot, providersStore });
+    setSharedMediaJobManager(shared);
+    cleanups.push(() => { setSharedMediaJobManager(null); shared.dispose(); });
+
+    const result = await handleMediaManage(
+      { action: "generate", title: "慢图", prompt: "远山", waitForCompletion: false },
+      { bookId: "book-1", bookRoot, storage, providersStore },
+    );
+    expect(result.ok).toBe(true);
+    const jobId = (result.data?.job as { id?: string })?.id;
+    expect(jobId).toBeTruthy();
+    // 任务属于共享管理器，工具返回后仍在执行
+    expect(shared.getJob(jobId!)?.status).toBe("running");
+    expect(shared.activeJobCount).toBe(1);
+
+    release();
+    const final = await shared.waitForJob(jobId!, 5_000);
+    expect(final?.status).toBe("succeeded");
   });
 });

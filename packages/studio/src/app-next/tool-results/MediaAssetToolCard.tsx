@@ -77,6 +77,18 @@ function extractBookIdFromUrl(url: string | undefined): string | null {
   return match?.[1] ? decodeURIComponent(match[1]) : null;
 }
 
+/**
+ * 列表缩略图：媒体资产地址是受鉴权保护的 /api 路径，`<img src>` 直接加载不会带 Bearer 头（401），
+ * 经 useAuthorizedMediaUrl 取回 blob URL 后再渲染；加载完成前显示占位底。
+ */
+function MediaAssetThumbnail({ url, revision, title }: { url: string; revision: number; title: string }) {
+  const resolved = useAuthorizedMediaUrl(`${url}?rev=${revision}`);
+  if (!resolved) {
+    return <div className="h-28 w-full rounded bg-muted/40" aria-hidden="true" data-testid="media-asset-thumbnail-placeholder" />;
+  }
+  return <img src={resolved} alt={title} className="h-28 w-full rounded object-cover" loading="lazy" />;
+}
+
 function MediaAssetCardBody({ context }: { context: ToolResultRendererContext }) {
   const data = asRecord(getToolResultData(context.result));
   const initialAsset = parseReceipt(data?.asset);
@@ -240,7 +252,7 @@ function MediaAssetCardBody({ context }: { context: ToolResultRendererContext })
               <Badge variant="outline" className="text-2xs">{item.status}</Badge>
             </div>
             {item.status === "ready" && item.url ? (
-              <img src={item.url} alt={item.title} className="h-28 w-full rounded object-cover" loading="lazy" />
+              <MediaAssetThumbnail url={item.url} revision={item.revision} title={item.title} />
             ) : null}
             <div className="truncate text-2xs text-muted-foreground">{item.assetId} · v{item.revision}</div>
           </div>

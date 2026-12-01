@@ -1,4 +1,5 @@
 import { isHttpEndpoint } from "../net-guard.js";
+import { fetchWithManualRedirects, OutboundRedirectError } from "../outbound-fetch.js";
 import {
   MediaProviderError,
   type DecryptedMediaProviderConfig,
@@ -61,9 +62,28 @@ function classifyHttpFailure(status: number, bodyText: string, providerName: str
   );
 }
 
+/** 结果下载最多跟随的重定向次数（CDN 临时链接常见 302），每跳都做协议校验。 */
+const MAX_RESULT_REDIRECTS = 3;
+
+/**
+ * 下载供应商返回的临时图片链接。结果链接通常在 CDN 上，不附带 API Key；
+ * 重定向手动跟随（逐跳 http(s) 校验，最多 3 次），不交给 fetch 自动跟随。
+ */
 async function fetchBinaryFromUrl(url: string, signal: AbortSignal): Promise<{ bytes: Uint8Array; mimeType: string }> {
   assertValidEndpoint(url);
-  const res = await fetch(url, { method: "GET", signal });
+  let res: Response;
+  try {
+    res = await fetchWithManualRedirects(url, { method: "GET", signal }, { maxRedirects: MAX_RESULT_REDIRECTS });
+  } catch (error) {
+    if (error instanceof OutboundRedirectError) {
+      throw new MediaProviderError("MEDIA_DOWNLOAD_FAILED", `下载生成结果失败：${error.message}`, false, {
+        whatHappened: "供应商返回的图片链接重定向过多或指向了非 http(s) 地址。",
+        whyItMatters: "未经校验的重定向可能把请求引向本机文件或其他非预期地址。",
+        suggestedAction: "点击重试；若持续出现请检查该供应商或中转站的结果链接配置。",
+      });
+    }
+    throw error;
+  }
   if (!res.ok) {
     throw new MediaProviderError(
       "MEDIA_DOWNLOAD_FAILED",

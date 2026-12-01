@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -93,5 +93,41 @@ describe("media-assets routes (Slice 2A)", () => {
 
     const badRes = await app.request("/api/books/book-1/media-assets/..%2F..%2Fsecret/content");
     expect(badRes.status).toBe(400);
+  });
+
+  it("未预期的 500 错误只返回通用文案，详情（含本机路径）只进日志", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nf-media-route-500-"));
+    const storage = createStorageDatabase({ databasePath: join(dir, "db.sqlite") });
+    runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+    const jobManager = new MediaJobManager({ storage, resolveBookRoot: () => dir });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    cleanups.push(async () => {
+      consoleError.mockRestore();
+      jobManager.dispose();
+      storage.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const secretPath = "D:/Users/author/.novelfork/books/book-1/story/media-assets/index.json";
+    const ctx = { state: new StateManager(dir) } as unknown as RouterContext;
+    const app = createMediaAssetsRouter(ctx, {
+      storage,
+      resolveBookRoot: () => {
+        throw new Error(`EACCES: permission denied, open '${secretPath}'`);
+      },
+      jobManager,
+    });
+
+    const res = await app.request("/api/books/book-1/media-assets");
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    expect(text).not.toContain("EACCES");
+    expect(text).not.toContain("author");
+    expect(text).not.toContain("/Users/");
+    const body = JSON.parse(text) as { code: string; error: string; explanation: { whatHappened: string } };
+    expect(body.code).toBe("MEDIA_ASSET_ERROR");
+    expect(body.error).toBe("处理媒体资产请求时发生内部错误。");
+    expect(consoleError).toHaveBeenCalled();
+    expect(String((consoleError.mock.calls[0]?.[1] as Error | undefined)?.message)).toContain("EACCES");
   });
 });

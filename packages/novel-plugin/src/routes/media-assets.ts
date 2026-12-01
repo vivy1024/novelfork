@@ -68,15 +68,17 @@ function sendError(c: { json: (body: unknown, status?: number) => Response }, er
       400,
     );
   }
-  const msg = error instanceof Error ? error.message : String(error);
+  // 未分类异常（文件系统、数据库等）的 message 可能带本机绝对路径或内部细节：详情只进服务端日志，
+  // 响应只给通用文案。
+  console.error("[media-assets] 未预期的错误", error);
   return c.json(
     {
-      error: msg,
+      error: "处理媒体资产请求时发生内部错误。",
       code: "MEDIA_ASSET_ERROR",
       explanation: {
-        whatHappened: `处理媒体资产请求时出错：${msg}`,
-        whyItMatters: "当前操作未能完成。",
-        suggestedAction: "刷新后重试。",
+        whatHappened: "处理媒体资产请求时发生了内部错误，当前操作未能完成。",
+        whyItMatters: "错误详情已记录在服务端日志中，不在界面上显示，以免泄露本机路径等内部信息。",
+        suggestedAction: "刷新后重试；若反复出现，请查看服务端日志中的 [media-assets] 记录。",
       },
     },
     500,

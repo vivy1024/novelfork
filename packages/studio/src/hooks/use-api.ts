@@ -21,17 +21,19 @@ export {
 /**
  * 为 `<img>` / `<video>` 加载受鉴权保护的 `/api/...` 媒体资源，自动带 Authorization 头并管理 Object URL 生命周期。
  * 外部 URL（http/https/blob/data）直接透传。
+ *
+ * blob URL 与产生它的 src 绑定保存：src 变化后旧 URL 已在 effect 清理里 revoke，
+ * 新 blob 就绪前一律返回 null，不会把已失效的旧地址交给 `<img>`。
  */
 export function useAuthorizedMediaUrl(src: string | null | undefined): string | null {
   const normalized = src?.trim() || null;
   const isProtectedApi = Boolean(normalized && (normalized.startsWith("/api/") || normalized.startsWith("api/")));
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState<{ readonly src: string; readonly url: string } | null>(null);
 
   useEffect(() => {
-    if (!normalized || !isProtectedApi) {
-      setBlobUrl(null);
-      return;
-    }
+    // src 变化时先清掉上一份（其 URL 已在上一轮清理中 revoke）。
+    setLoaded(null);
+    if (!normalized || !isProtectedApi) return;
     const controller = new AbortController();
     let created: string | null = null;
     void fetchAuthorizedMediaBlobUrl(normalized, controller.signal)
@@ -41,10 +43,10 @@ export function useAuthorizedMediaUrl(src: string | null | undefined): string | 
           return;
         }
         created = url;
-        setBlobUrl(url);
+        setLoaded(url ? { src: normalized, url } : null);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setBlobUrl(null);
+        if (!controller.signal.aborted) setLoaded(null);
       });
     return () => {
       controller.abort();
@@ -53,7 +55,8 @@ export function useAuthorizedMediaUrl(src: string | null | undefined): string | 
   }, [normalized, isProtectedApi]);
 
   if (!normalized) return null;
-  return isProtectedApi ? blobUrl : normalized;
+  if (!isProtectedApi) return normalized;
+  return loaded && loaded.src === normalized ? loaded.url : null;
 }
 
 /**

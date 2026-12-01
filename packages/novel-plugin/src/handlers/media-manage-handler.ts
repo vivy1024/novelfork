@@ -16,7 +16,7 @@ import {
   type MediaAssetRecord,
   type ToolSafeMediaAssetReceipt,
 } from "../engine/media-assets/index.js";
-import { MediaJobManager } from "../engine/media-jobs/index.js";
+import { getSharedMediaJobManager, MediaJobManager } from "../engine/media-jobs/index.js";
 import {
   listPublicMediaProviders,
   MEDIA_CAPABILITIES,
@@ -71,8 +71,12 @@ export interface MediaManageDeps {
   readonly storage: StorageDatabase;
   readonly providersStore?: MediaProvidersStore;
   readonly jobManager?: MediaJobManager;
-  /** 单轮会话标识（用于单轮指纹防重：同参幂等返回，异参拒收二次计费）。 */
-  readonly turnKey?: string;
+  /**
+   * 防重作用域（通常是会话 / 叙述者 ID）。同一作用域内 10 分钟内「同参数指纹」的再次生成
+   * 幂等返回已有资产、不重复计费；参数不同的生成照常放行。
+   * Runtime 的工具上下文没有可靠的「单轮」标识，所以不再按会话一刀切地限制为一次。
+   */
+  readonly dedupScope?: string;
 }
 
 export type MediaManageResult =
@@ -90,19 +94,25 @@ export type MediaManageResult =
       readonly data?: Record<string, unknown>;
     };
 
-interface TurnGenerationRecord {
-  readonly fingerprint: string;
+interface GenerationDedupRecord {
   readonly assetId: string;
   readonly jobId: string;
   readonly recordedAt: number;
 }
 
-const TURN_DEDUP_TTL_MS = 10 * 60 * 1000;
-const turnDedupMap = new Map<string, TurnGenerationRecord>();
+const GENERATION_DEDUP_TTL_MS = 10 * 60 * 1000;
+const GENERATION_DEDUP_CAPACITY = 2_000;
+/** 键：`${dedupScope}\u0000${参数指纹}`。 */
+const turnDedupMap = new Map<string, GenerationDedupRecord>();
 
 function pruneTurnDedup(now = Date.now()): void {
   for (const [key, rec] of turnDedupMap.entries()) {
-    if (now - rec.recordedAt > TURN_DEDUP_TTL_MS) turnDedupMap.delete(key);
+    if (now - rec.recordedAt > GENERATION_DEDUP_TTL_MS) turnDedupMap.delete(key);
+  }
+  while (turnDedupMap.size > GENERATION_DEDUP_CAPACITY) {
+    const oldest = turnDedupMap.keys().next().value;
+    if (oldest === undefined) break;
+    turnDedupMap.delete(oldest);
   }
 }
 
@@ -269,7 +279,7 @@ export async function handleMediaManage(
       };
     }
 
-    // 单轮指纹防重（同参幂等返回，异参拒收防重复计费）
+    // 同参数指纹防重：同一作用域内相同 prompt + 参数的重复调用幂等返回，不重复计费
     const fingerprint = computeMediaFingerprint({
       bookId: deps.bookId,
       kind: parsed.kind,
@@ -280,43 +290,44 @@ export async function handleMediaManage(
         capability: parsed.capability,
         size: parsed.size,
         aspectRatio: parsed.aspectRatio,
+        quality: parsed.quality,
+        seed: parsed.seed,
+        negativePrompt: parsed.negativePrompt,
+        style: effectiveStyle,
         referenceAssetId: parsed.referenceAssetId,
         boundEntityRef: effectiveBoundRef,
       },
     });
-    if (deps.turnKey) {
+    const dedupKey = deps.dedupScope ? `${deps.dedupScope}\u0000${fingerprint}` : undefined;
+    if (dedupKey) {
       pruneTurnDedup();
-      const prev = turnDedupMap.get(deps.turnKey);
+      const prev = turnDedupMap.get(dedupKey);
       if (prev) {
-        if (prev.fingerprint === fingerprint) {
-          const existing = await getMediaAssetRecord(deps.bookRoot, prev.assetId).catch(() => null);
-          if (existing) {
-            return {
-              ok: true,
-              renderer: "media.asset",
-              summary: `本轮已生成同参媒体资产「${existing.title}」（幂等复用，未重复计费）。`,
-              data: {
-                action,
-                dedupReused: true,
-                asset: toToolSafeAssetReceipt(existing, deps.bookId),
-                ...(cartographyMeta ? { cartography: cartographyMeta } : {}),
-              },
-            };
-          }
-        } else {
+        const existing = await getMediaAssetRecord(deps.bookRoot, prev.assetId).catch(() => null);
+        // 已失败 / 已取消 / 已删除的旧结果不拦：作者要的就是再来一次。
+        if (existing && existing.status !== "failed" && existing.status !== "cancelled") {
           return {
-            ok: false,
+            ok: true,
             renderer: "media.asset",
-            error: "turn-duplicate-generation-blocked",
-            summary: "单轮对话内仅允许发起一次媒体生成调用，避免未经作者审阅就连续重复计费；请向作者展示已生成的资产后再决定是否重绘。",
-            data: { existingAssetId: prev.assetId },
+            summary: existing.status === "ready"
+              ? `刚刚已用相同参数生成过媒体资产「${existing.title}」（幂等复用，未重复计费）。想要不同结果请调整提示词或参数。`
+              : `相同参数的媒体生成任务仍在进行（${existing.status}），已复用该任务，未重复计费。`,
+            data: {
+              action,
+              dedupReused: true,
+              asset: toToolSafeAssetReceipt(existing, deps.bookId),
+              ...(cartographyMeta ? { cartography: cartographyMeta } : {}),
+            },
           };
         }
+        turnDedupMap.delete(dedupKey);
       }
     }
 
-    const ownsManager = !deps.jobManager;
-    const manager = deps.jobManager ?? new MediaJobManager({
+    // 优先复用产品 Runtime 登记的共享管理器（与媒体路由、工作流同一实例）。只有单测 / 未登记的
+    // 宿主才回退到自建管理器——自建的管理器在本次调用结束后仍需继续执行已提交的付费任务，
+    // 因此这里绝不 dispose 它（dispose 会中断在途任务）；任务结束后实例随之可被回收。
+    const manager = deps.jobManager ?? getSharedMediaJobManager() ?? new MediaJobManager({
       storage: deps.storage,
       resolveBookRoot: () => deps.bookRoot,
       ...(deps.providersStore ? { providersStore: deps.providersStore } : {}),
@@ -341,9 +352,8 @@ export async function handleMediaManage(
         sourceKind: "ai-tool",
       });
 
-      if (deps.turnKey) {
-        turnDedupMap.set(deps.turnKey, {
-          fingerprint,
+      if (dedupKey) {
+        turnDedupMap.set(dedupKey, {
           assetId: asset.assetId,
           jobId: job.id,
           recordedAt: Date.now(),
@@ -435,8 +445,6 @@ export async function handleMediaManage(
           ...(cartographyMeta ? { cartography: cartographyMeta } : {}),
         },
       };
-    } finally {
-      if (ownsManager) manager.dispose();
     }
   }
 

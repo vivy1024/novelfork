@@ -212,6 +212,38 @@ export async function upsertMediaAssetRecord(bookRoot: string, record: MediaAsse
   });
 }
 
+/**
+ * 在写锁内读取 → 按 updater 计算新记录 → 写回，整个过程原子。
+ * 资产不存在或 updater 返回 null 时不写入并返回 null（用于「只有资产仍归属某任务时才更新」，
+ * 避免旧任务覆盖新任务的资产，或把已删除的资产重新插回索引）。
+ */
+export async function updateMediaAssetRecordIf(
+  bookRoot: string,
+  assetId: string,
+  updater: (current: MediaAssetRecord) => MediaAssetRecord | null,
+): Promise<MediaAssetRecord | null> {
+  assertSafeAssetId(assetId);
+  return withMediaAssetsWrite(bookRoot, async () => {
+    const idx = await loadMediaAssetsIndex(bookRoot);
+    const current = idx.assets.find((a) => a.assetId === assetId);
+    if (!current) return null;
+    const next = updater(current);
+    if (!next) return null;
+    const valid = MediaAssetRecordSchema.parse(next);
+    await saveMediaAssetsIndexLocked(bookRoot, {
+      ...idx,
+      assets: idx.assets.map((a) => (a.assetId === assetId ? valid : a)),
+    });
+    return valid;
+  });
+}
+
+/** 删除某个已写入但无处登记的资产二进制（例如落盘时资产已被并发删除）。文件名同样走越界校验。 */
+export async function removeMediaAssetBlob(bookRoot: string, fileName: string): Promise<void> {
+  const filePath = resolveBlobPathChecked(bookRoot, fileName);
+  await unlink(filePath).catch(() => {});
+}
+
 export async function writeMediaAssetBinary(
   bookRoot: string,
   assetId: string,

@@ -199,6 +199,19 @@ export async function resolveMediaProviderForCapability(
   return matched;
 }
 
+/**
+ * Webhook 轮询/取消请求实际发往的 origin：设了模板取模板（{jobId} 占位符替换后解析），
+ * 否则回落到 baseUrl（与 webhook-async-adapter 的 resolveJobUrl 口径一致）。无法解析时返回 null。
+ */
+function effectiveTemplateOrigin(template: string | undefined, baseUrl: string): string | null {
+  const target = template?.trim() ? template.trim().replaceAll("{jobId}", "sample") : baseUrl;
+  try {
+    return new URL(target).origin;
+  } catch {
+    return null;
+  }
+}
+
 export async function upsertMediaProvider(
   patchInput: unknown,
   options: { readonly storage?: StorageDatabase; readonly store?: MediaProvidersStore } = {},
@@ -245,7 +258,16 @@ export async function upsertMediaProvider(
   const previousRow = existingRows.find((r) => r.id === parsed.id);
 
   const normalizedBaseUrl = parsed.baseUrl.trim().replace(/\/+$/u, "");
-  const endpointChanged = Boolean(previousRow && previousRow.baseUrl.trim().replace(/\/+$/u, "") !== normalizedBaseUrl);
+  // 密钥会随请求发往 baseUrl 与 Webhook 轮询/取消模板；任一目标换绑（baseUrl 变化，或模板换到
+  // 其他 origin）都清空已存密钥，要求重新输入，防止把旧密钥带到新地址。
+  const endpointChanged = Boolean(
+    previousRow
+      && (previousRow.baseUrl.trim().replace(/\/+$/u, "") !== normalizedBaseUrl
+        || effectiveTemplateOrigin(previousRow.webhookPollUrlTemplate, previousRow.baseUrl)
+          !== effectiveTemplateOrigin(parsed.webhookPollUrlTemplate, normalizedBaseUrl)
+        || effectiveTemplateOrigin(previousRow.webhookCancelUrlTemplate, previousRow.baseUrl)
+          !== effectiveTemplateOrigin(parsed.webhookCancelUrlTemplate, normalizedBaseUrl)),
+  );
 
   let nextApiKeyCipher: unknown = endpointChanged ? undefined : previousRow?.apiKey;
   if (parsed.apiKey !== undefined) {

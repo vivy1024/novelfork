@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 
 import { isHttpEndpoint } from "../net-guard.js";
+import { fetchWithManualRedirects, isSameOrigin, OutboundRedirectError } from "../outbound-fetch.js";
 import {
   MediaProviderError,
   type DecryptedMediaProviderConfig,
@@ -48,13 +49,37 @@ function resolveJobUrl(
   return `${normalizeBaseUrl(baseUrl)}${fallbackSuffix.replaceAll("{jobId}", encoded)}`;
 }
 
+/** 结果下载最多跟随的重定向次数，每跳都做协议校验。 */
+const MAX_RESULT_REDIRECTS = 3;
+
+/**
+ * 下载 Webhook 产出文件。API Key 只在结果地址与 baseUrl 同源时附带（按 origin 比较，
+ * 不用字符串前缀：`https://api.x.com.evil.net` 会以 `https://api.x.com` 为前缀）；
+ * 重定向手动跟随，跳到其他 origin 时去掉 Authorization。
+ */
 async function downloadResult(url: string, config: DecryptedMediaProviderConfig, signal: AbortSignal): Promise<{ bytes: Uint8Array; mimeType: string }> {
   assertValidEndpoint(url);
   const headers: Record<string, string> = {};
-  if (config.apiKey && url.startsWith(normalizeBaseUrl(config.baseUrl))) {
+  const authorizedOrigin = normalizeBaseUrl(config.baseUrl);
+  if (config.apiKey && isSameOrigin(url, authorizedOrigin)) {
     headers.Authorization = `Bearer ${config.apiKey}`;
   }
-  const res = await fetch(url, { method: "GET", headers, signal });
+  let res: Response;
+  try {
+    res = await fetchWithManualRedirects(url, { method: "GET", headers, signal }, {
+      maxRedirects: MAX_RESULT_REDIRECTS,
+      authorizedOrigin,
+    });
+  } catch (error) {
+    if (error instanceof OutboundRedirectError) {
+      throw new MediaProviderError("WEBHOOK_DOWNLOAD_FAILED", `下载 Webhook 产出文件失败：${error.message}`, false, {
+        whatHappened: "结果链接重定向过多或指向了非 http(s) 地址。",
+        whyItMatters: "未经校验的重定向可能把请求与密钥引向非预期地址。",
+        suggestedAction: "检查对端返回的 resultUrl 后点击重试。",
+      });
+    }
+    throw error;
+  }
   if (!res.ok) {
     throw new MediaProviderError("WEBHOOK_DOWNLOAD_FAILED", `下载 Webhook 产出文件失败（HTTP ${res.status}）。`, res.status >= 500, {
       whatHappened: `拉取媒体结果链接失败（HTTP ${res.status}）。`,

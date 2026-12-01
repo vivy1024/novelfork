@@ -7,6 +7,8 @@ import {
   getMediaAssetRecord,
   MediaAssetError as AssetStoreError,
   readMediaAssetContent,
+  removeMediaAssetBlob,
+  updateMediaAssetRecordIf,
   upsertMediaAssetRecord,
   writeMediaAssetBinary,
   type MediaAssetEntityRef,
@@ -108,8 +110,24 @@ export interface MediaJobManagerOptions {
   readonly providersStore?: MediaProvidersStore;
   readonly minPollIntervalMs?: number;
   readonly maxPollAttempts?: number;
+  /** 单次提交（含同步 Provider 出图）的超时，默认 180 秒。超时记为可重试失败。 */
+  readonly submitTimeoutMs?: number;
+  /** 单次轮询请求的超时，默认 60 秒。 */
+  readonly pollRequestTimeoutMs?: number;
+  /** 异步任务整体轮询时长上限，默认 30 分钟。超时记为可重试失败。 */
+  readonly maxPollDurationMs?: number;
+  /** 上游建议的轮询间隔（pollAfterMs）上限，默认 60 秒，防止上游给出离谱的等待时间。 */
+  readonly maxPollIntervalMs?: number;
   readonly onJobSettled?: MediaJobSettledListener;
 }
+
+export const DEFAULT_MEDIA_SUBMIT_TIMEOUT_MS = 180_000;
+export const DEFAULT_MEDIA_POLL_REQUEST_TIMEOUT_MS = 60_000;
+export const DEFAULT_MEDIA_MAX_POLL_DURATION_MS = 30 * 60_000;
+export const DEFAULT_MEDIA_MAX_POLL_INTERVAL_MS = 60_000;
+
+/** 中断原因：只有作者取消是「静默结束」，其余中断都必须落一个可重试失败状态。 */
+type MediaJobAbortReason = "cancel" | "dispose";
 
 interface MediaJobDbRow {
   id: string;
@@ -160,6 +178,8 @@ export function ensureMediaJobsSchema(storage: StorageDatabase): void {
       "updated_at"      INTEGER NOT NULL,
       "finished_at"     INTEGER
     );
+    -- 与迁移 0044 口径一致：不对 book 表建外键（旧书经认领接入时不一定有 book 行；
+    -- 删书时 purgeBookScopedStorage 按 book_id 统一清理本表）。
     CREATE INDEX IF NOT EXISTS "idx_media_jobs_book_created"
       ON "media_jobs"("book_id", "created_at" DESC);
     CREATE INDEX IF NOT EXISTS "idx_media_jobs_source_step"
@@ -243,6 +263,78 @@ function normalizeJobError(error: unknown): MediaAssetErrorInfo {
   };
 }
 
+/** 资产当前是否仍归属该任务（重试会把资产的 jobId 换成新任务，旧任务结束时不得再覆盖它）。 */
+function assetBelongsToJob(asset: MediaAssetRecord, job: Pick<MediaJobRecord, "id">): boolean {
+  return !asset.jobId || asset.jobId === job.id;
+}
+
+class MediaJobTimeoutError extends MediaProviderError {}
+
+function submitTimeoutError(timeoutMs: number): MediaJobTimeoutError {
+  return new MediaJobTimeoutError("MEDIA_SUBMIT_TIMEOUT", `提交媒体生成请求超过 ${Math.round(timeoutMs / 1000)} 秒仍未返回。`, true, {
+    whatHappened: `媒体 Provider 在 ${Math.round(timeoutMs / 1000)} 秒内没有返回结果，本次请求已中止。`,
+    whyItMatters: "避免任务卡片无限停在「运行中」。上游可能仍在处理并已计费，请先到 Provider 侧确认。",
+    suggestedAction: "确认 Provider 服务状态后点击重试；同步出图较慢时可在设置中调大提交超时。",
+  });
+}
+
+function pollTimeoutError(maxPollDurationMs: number): MediaAssetErrorInfo {
+  return {
+    code: "MEDIA_JOB_TIMEOUT",
+    message: `等待异步媒体生成超过 ${Math.round(maxPollDurationMs / 60_000)} 分钟仍未完成。`,
+    retryable: true,
+    explanation: {
+      whatHappened: "超过整体等待时长上限后，远端任务仍未返回完成状态。",
+      whyItMatters: "避免后台无限轮询占用资源，任务卡片也不会永久停在「运行中」。",
+      suggestedAction: "确认远端 ComfyUI / Webhook 服务正常后点击重试。",
+    },
+  };
+}
+
+function interruptedError(): MediaAssetErrorInfo {
+  return {
+    code: "MEDIA_JOB_INTERRUPTED",
+    message: "媒体生成任务在执行中被服务端中断（任务管理器已释放），已标记为可重试失败。",
+    retryable: true,
+    explanation: {
+      whatHappened: "服务端关闭或释放了正在执行该任务的任务管理器，生成请求被中途中止。",
+      whyItMatters: "避免任务卡片永久卡在「运行中」；上游可能已计费，请先确认 Provider 侧是否已产出。",
+      suggestedAction: "点击资产卡片或工作流节点上的「重试」重新发起生成。",
+    },
+  };
+}
+
+/** 对一次上游调用加超时：超时时中止该调用并抛 MediaJobTimeoutError；外部 signal 中止时照常传递。 */
+async function withCallTimeout<T>(
+  timeoutMs: number,
+  outer: AbortSignal,
+  makeError: () => Error,
+  call: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const ctrl = new AbortController();
+  const onOuterAbort = () => ctrl.abort(outer.reason);
+  if (outer.aborted) ctrl.abort(outer.reason);
+  else outer.addEventListener("abort", onOuterAbort, { once: true });
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort("timeout");
+      reject(makeError());
+    }, Math.max(10, timeoutMs));
+  });
+  try {
+    return await Promise.race([call(ctrl.signal), timeout]);
+  } catch (error) {
+    if (timedOut && !outer.aborted) throw makeError();
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+    outer.removeEventListener("abort", onOuterAbort);
+  }
+}
+
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -303,6 +395,17 @@ export class MediaJobManager {
       .prepare(`SELECT * FROM "media_jobs" WHERE "id" = ?`)
       .get(jobId) as MediaJobDbRow | undefined;
     return row ? rowToJob(row) : null;
+  }
+
+  /**
+   * 取已结束任务的结算事件（任务 + 仍归属它的资产），供工作流驱动器在重启 / 暂停恢复后回收成品。
+   * 任务未结束或不存在时返回 null；资产已删除或已转交给新任务时 asset 为 null。
+   */
+  async getSettledEvent(jobId: string): Promise<MediaJobSettledEvent | null> {
+    const job = this.getJob(jobId);
+    if (!job || job.status === "queued" || job.status === "running") return null;
+    const asset = await getMediaAssetRecord(this.options.resolveBookRoot(job.bookId), job.assetId).catch(() => null);
+    return { job, asset: asset && assetBelongsToJob(asset, job) ? asset : null };
   }
 
   listJobs(
@@ -398,8 +501,8 @@ export class MediaJobManager {
       createdAt: now,
       updatedAt: now,
     };
-    const asset = await upsertMediaAssetRecord(bookRoot, initialAsset);
-
+    // 先写任务行再写资产索引：任务行写入失败（约束/磁盘）时不会留下永远 queued 的孤儿资产；
+    // 资产索引写失败则把刚写的任务行标为可重试失败，不留下永远 queued 的孤儿任务。
     this.db().sqlite
       .prepare(`
         INSERT INTO "media_jobs" (
@@ -428,6 +531,21 @@ export class MediaJobManager {
         now,
       );
 
+    let asset: MediaAssetRecord;
+    try {
+      asset = await upsertMediaAssetRecord(bookRoot, initialAsset);
+    } catch (error) {
+      const info = normalizeJobError(error);
+      this.db().sqlite
+        .prepare(`
+          UPDATE "media_jobs"
+          SET "status" = 'failed', "stage_label" = '生成失败', "error_json" = ?, "updated_at" = ?, "finished_at" = ?
+          WHERE "id" = ? AND "status" IN ('queued', 'running')
+        `)
+        .run(JSON.stringify(info), Date.now(), Date.now(), jobId);
+      throw error;
+    }
+
     const job = this.getJob(jobId)!;
     this.launchExecution(job, provider, false);
     return { job, asset };
@@ -445,6 +563,18 @@ export class MediaJobManager {
         whatHappened: `资产「${assetId}」不存在。`,
         whyItMatters: "无法基于不存在的资产发起重试。",
         suggestedAction: "刷新资产列表后重新发起生成。",
+      });
+    }
+    // 该资产仍有排队/运行中的任务时拒绝重试：否则同一资产会并发两个付费任务（重复计费），
+    // 而且旧任务结束时会覆盖新任务的结果。
+    const inFlight = this.db().sqlite
+      .prepare(`SELECT "id" FROM "media_jobs" WHERE "book_id" = ? AND "asset_id" = ? AND "status" IN ('queued', 'running') LIMIT 1`)
+      .get(bookId, assetId) as { id: string } | undefined;
+    if (inFlight) {
+      throw new AssetStoreError("MEDIA_JOB_IN_PROGRESS", `媒体资产 ${assetId} 仍有进行中的生成任务 ${inFlight.id}，暂不能重试。`, {
+        whatHappened: `资产「${existing.title}」的上一个生成任务（${inFlight.id}）还在排队或运行。`,
+        whyItMatters: "此时重试会再发起一次付费生成，旧任务结束时还会覆盖新结果。",
+        suggestedAction: "等当前任务结束后再重试；不想等可以先取消当前任务。",
       });
     }
     const prevJob = existing.jobId ? this.getJob(existing.jobId) : null;
@@ -494,9 +624,23 @@ export class MediaJobManager {
       return current;
     }
 
+    // 先做条件状态转移再中断执行：与 markSucceeded 的条件转移互斥，谁先落库谁生效，
+    // 取消成功后在途结果一律丢弃，不会再把资产改回 ready。
+    const now = Date.now();
+    const transitioned = this.db().sqlite
+      .prepare(`
+        UPDATE "media_jobs"
+        SET "status" = 'cancelled', "stage_label" = '已取消', "updated_at" = ?, "finished_at" = ?
+        WHERE "id" = ? AND "status" IN ('queued', 'running')
+      `)
+      .run(now, now, jobId);
+    if (Number(transitioned.changes) !== 1) {
+      return this.getJob(jobId);
+    }
+
     const controller = this.activeControllers.get(jobId);
     if (controller) {
-      controller.abort();
+      controller.abort("cancel" satisfies MediaJobAbortReason);
       this.activeControllers.delete(jobId);
     }
 
@@ -516,26 +660,13 @@ export class MediaJobManager {
       }
     }
 
-    const now = Date.now();
-    this.db().sqlite
-      .prepare(`
-        UPDATE "media_jobs"
-        SET "status" = 'cancelled', "stage_label" = '已取消', "updated_at" = ?, "finished_at" = ?
-        WHERE "id" = ? AND "status" IN ('queued', 'running')
-      `)
-      .run(now, now, jobId);
-
     const updatedJob = this.getJob(jobId)!;
     const bookRoot = this.options.resolveBookRoot(current.bookId);
-    let updatedAsset: MediaAssetRecord | null = null;
-    const existingAsset = await getMediaAssetRecord(bookRoot, current.assetId).catch(() => null);
-    if (existingAsset && (existingAsset.status === "queued" || existingAsset.status === "running")) {
-      updatedAsset = await upsertMediaAssetRecord(bookRoot, {
-        ...existingAsset,
-        status: "cancelled",
-        updatedAt: now,
-      }).catch(() => null);
-    }
+    const updatedAsset = await updateMediaAssetRecordIf(bookRoot, current.assetId, (existingAsset) =>
+      assetBelongsToJob(existingAsset, current) && (existingAsset.status === "queued" || existingAsset.status === "running")
+        ? { ...existingAsset, status: "cancelled", updatedAt: Date.now() }
+        : null,
+    ).catch(() => null);
     await this.emitSettled(updatedJob, updatedAsset);
     return updatedJob;
   }
@@ -605,9 +736,19 @@ export class MediaJobManager {
     return { resumed, markedFailed };
   }
 
+  /** 当前仍在本进程内执行的任务数（含提交中与轮询中）。 */
+  get activeJobCount(): number {
+    return this.activePromises.size;
+  }
+
+  /**
+   * 释放管理器：中断全部在途任务，并把它们标为可重试失败（MEDIA_JOB_INTERRUPTED），
+   * 绝不留下永久 running 的任务。只应在进程关闭或测试清理时调用；
+   * 短生命周期的调用方不要自建管理器后 dispose，应使用共享管理器（getSharedMediaJobManager）。
+   */
   dispose(): void {
     for (const ctrl of this.activeControllers.values()) {
-      ctrl.abort();
+      ctrl.abort("dispose" satisfies MediaJobAbortReason);
     }
     this.activeControllers.clear();
   }
@@ -616,11 +757,26 @@ export class MediaJobManager {
     const controller = new AbortController();
     this.activeControllers.set(job.id, controller);
     const promise = this.runJobLoop(job, provider, resumePollOnly, controller.signal)
+      .catch((error: unknown) => {
+        // 收尾写库本身失败（如存储已关闭）只记日志，不抛成未处理的 rejection。
+        console.error(`[media-jobs] 任务 ${job.id} 收尾失败`, error);
+      })
       .finally(() => {
         this.activeControllers.delete(job.id);
         this.activePromises.delete(job.id);
       });
     this.activePromises.set(job.id, promise);
+  }
+
+  /**
+   * 执行被中断后的收尾：作者取消时状态已由 cancelJob 写好，直接结束；
+   * 其他中断（管理器释放等）一律记为可重试失败，不让任务停在 running。
+   */
+  private async settleAborted(jobId: string, signal: AbortSignal): Promise<void> {
+    if (signal.reason === ("cancel" satisfies MediaJobAbortReason)) return;
+    const latest = this.getJob(jobId);
+    if (!latest || (latest.status !== "queued" && latest.status !== "running")) return;
+    await this.markFailed(latest, interruptedError());
   }
 
   private updateJobProgress(
@@ -657,46 +813,89 @@ export class MediaJobManager {
       .run(...params);
   }
 
+  /** 条件状态转移：只有仍处于 queued/running 的任务才能进入终态。返回是否由本次调用完成了转移。 */
+  private transitionToTerminal(
+    jobId: string,
+    status: "succeeded" | "failed" | "cancelled",
+    patch: { readonly stageLabel: string; readonly error?: MediaAssetErrorInfo },
+  ): boolean {
+    const now = Date.now();
+    const res = this.db().sqlite
+      .prepare(`
+        UPDATE "media_jobs"
+        SET "status" = ?, "stage_label" = ?, "error_json" = ?,
+            "progress_pct" = CASE WHEN ? = 'succeeded' THEN 100 ELSE "progress_pct" END,
+            "updated_at" = ?, "finished_at" = ?
+        WHERE "id" = ? AND "status" IN ('queued', 'running')
+      `)
+      .run(status, patch.stageLabel, patch.error ? JSON.stringify(patch.error) : null, status, now, now, jobId);
+    return Number(res.changes) === 1;
+  }
+
+  /**
+   * 成功落盘：先做条件状态转移（与取消 / 删除互斥），转移成功才写二进制与资产索引。
+   * 任务已被取消、资产已被删除或已转交给新任务时，丢弃本次结果，绝不把资产重新插回或覆盖新任务。
+   */
   private async markSucceeded(
     job: MediaJobRecord,
     bytes: Uint8Array,
     revisedPrompt?: string,
   ): Promise<void> {
     const bookRoot = this.options.resolveBookRoot(job.bookId);
-    const written = await writeMediaAssetBinary(bookRoot, job.assetId, bytes, job.request.kind);
-    const now = Date.now();
-    const existing = await getMediaAssetRecord(bookRoot, job.assetId);
-    const nextAsset: MediaAssetRecord = {
-      ...(existing ?? {
-        assetId: job.assetId,
-        bookId: job.bookId,
-        kind: job.request.kind,
-        title: job.request.title,
-        revision: 1,
-        prompt: job.request.prompt,
-        providerId: job.providerId,
-        protocol: job.protocol,
-        model: "",
-        fingerprint: job.fingerprint,
-        createdAt: job.createdAt,
-      }),
-      status: "ready",
-      fileName: written.fileName,
-      mimeType: written.mimeType,
-      byteSize: written.byteSize,
-      ...(revisedPrompt ? { distilledPrompt: revisedPrompt } : {}),
-      error: undefined,
-      updatedAt: now,
-    };
-    const savedAsset = await upsertMediaAssetRecord(bookRoot, nextAsset);
-    this.db().sqlite
-      .prepare(`
-        UPDATE "media_jobs"
-        SET "status" = 'succeeded', "progress_pct" = 100, "stage_label" = '已完成',
-            "error_json" = NULL, "updated_at" = ?, "finished_at" = ?
-        WHERE "id" = ? AND "status" IN ('queued', 'running')
-      `)
-      .run(now, now, job.id);
+    const owner = await getMediaAssetRecord(bookRoot, job.assetId).catch(() => null);
+    if (!owner || !assetBelongsToJob(owner, job)) {
+      // 资产已删除或已交给新任务：结果无处安放，按取消结束，不写任何文件。
+      if (this.transitionToTerminal(job.id, "cancelled", { stageLabel: "资产已删除或已被新任务替换，结果已丢弃" })) {
+        const updated = this.getJob(job.id);
+        if (updated) await this.emitSettled(updated, null);
+      }
+      return;
+    }
+
+    if (!this.transitionToTerminal(job.id, "succeeded", { stageLabel: "已完成" })) {
+      return; // 已被取消 / 删除 / 其他路径结束：丢弃结果
+    }
+
+    let savedAsset: MediaAssetRecord | null;
+    try {
+      const written = await writeMediaAssetBinary(bookRoot, job.assetId, bytes, job.request.kind);
+      savedAsset = await updateMediaAssetRecordIf(bookRoot, job.assetId, (current) =>
+        assetBelongsToJob(current, job)
+          ? {
+              ...current,
+              status: "ready",
+              fileName: written.fileName,
+              mimeType: written.mimeType,
+              byteSize: written.byteSize,
+              ...(revisedPrompt ? { distilledPrompt: revisedPrompt } : {}),
+              error: undefined,
+              updatedAt: Date.now(),
+            }
+          : null,
+      );
+      if (!savedAsset) {
+        // 落盘期间资产被删除或被替换：删掉刚写的文件，不重新插回索引。
+        await removeMediaAssetBlob(bookRoot, written.fileName);
+      }
+    } catch (error) {
+      // 二进制校验 / 写盘失败：任务已转为 succeeded，这里改回可重试失败，资产同步标失败。
+      const info = normalizeJobError(error);
+      const now = Date.now();
+      this.db().sqlite
+        .prepare(`
+          UPDATE "media_jobs"
+          SET "status" = 'failed', "stage_label" = '生成失败', "error_json" = ?, "progress_pct" = 0,
+              "updated_at" = ?, "finished_at" = ?
+          WHERE "id" = ? AND "status" = 'succeeded'
+        `)
+        .run(JSON.stringify(info), now, now, job.id);
+      const failedAsset = await updateMediaAssetRecordIf(bookRoot, job.assetId, (current) =>
+        assetBelongsToJob(current, job) ? { ...current, status: "failed", error: info, updatedAt: now } : null,
+      ).catch(() => null);
+      const failedJob = this.getJob(job.id);
+      if (failedJob) await this.emitSettled(failedJob, failedAsset);
+      return;
+    }
 
     const updatedJob = this.getJob(job.id);
     if (updatedJob && updatedJob.status === "succeeded") {
@@ -705,27 +904,14 @@ export class MediaJobManager {
   }
 
   private async markFailed(job: MediaJobRecord, error: MediaAssetErrorInfo): Promise<void> {
-    const now = Date.now();
-    this.db().sqlite
-      .prepare(`
-        UPDATE "media_jobs"
-        SET "status" = 'failed', "stage_label" = '生成失败', "error_json" = ?,
-            "updated_at" = ?, "finished_at" = ?
-        WHERE "id" = ? AND "status" IN ('queued', 'running')
-      `)
-      .run(JSON.stringify(error), now, now, job.id);
-
-    const bookRoot = this.options.resolveBookRoot(job.bookId);
-    let savedAsset: MediaAssetRecord | null = null;
-    const existing = await getMediaAssetRecord(bookRoot, job.assetId).catch(() => null);
-    if (existing) {
-      savedAsset = await upsertMediaAssetRecord(bookRoot, {
-        ...existing,
-        status: "failed",
-        error,
-        updatedAt: now,
-      }).catch(() => null);
+    if (!this.transitionToTerminal(job.id, "failed", { stageLabel: "生成失败", error })) {
+      return; // 已进入终态（取消 / 成功），不再覆盖
     }
+    const bookRoot = this.options.resolveBookRoot(job.bookId);
+    // 资产已转交给新任务（重试）时不覆盖新任务的资产状态。
+    const savedAsset = await updateMediaAssetRecordIf(bookRoot, job.assetId, (current) =>
+      assetBelongsToJob(current, job) ? { ...current, status: "failed", error, updatedAt: Date.now() } : null,
+    ).catch(() => null);
 
     const updatedJob = this.getJob(job.id);
     if (updatedJob && updatedJob.status === "failed") {
@@ -741,25 +927,29 @@ export class MediaJobManager {
   ): Promise<void> {
     const adapter = getMediaGenerationAdapter(provider.protocol);
     const bookRoot = this.options.resolveBookRoot(initialJob.bookId);
+    const submitTimeoutMs = this.options.submitTimeoutMs ?? DEFAULT_MEDIA_SUBMIT_TIMEOUT_MS;
+    const pollRequestTimeoutMs = this.options.pollRequestTimeoutMs ?? DEFAULT_MEDIA_POLL_REQUEST_TIMEOUT_MS;
+    const maxPollDurationMs = this.options.maxPollDurationMs ?? DEFAULT_MEDIA_MAX_POLL_DURATION_MS;
+    const maxPollIntervalMs = Math.max(10, this.options.maxPollIntervalMs ?? DEFAULT_MEDIA_MAX_POLL_INTERVAL_MS);
+    // 上游建议的轮询间隔一律夹到 [10ms, maxPollIntervalMs]；测试可用 minPollIntervalMs 固定间隔。
+    const clampInterval = (ms: number | undefined): number =>
+      Math.min(maxPollIntervalMs, Math.max(10, this.options.minPollIntervalMs ?? ms ?? 1_500));
 
     try {
-      if (signal.aborted) return;
+      if (signal.aborted) return await this.settleAborted(initialJob.id, signal);
       this.updateJobProgress(initialJob.id, {
         status: "running",
         progressPct: resumePollOnly ? Math.max(15, initialJob.progressPct) : 10,
         stageLabel: resumePollOnly ? "恢复轮询上游进度" : "正在提交生成请求",
       });
-      const existingAsset = await getMediaAssetRecord(bookRoot, initialJob.assetId).catch(() => null);
-      if (existingAsset && existingAsset.status === "queued") {
-        await upsertMediaAssetRecord(bookRoot, {
-          ...existingAsset,
-          status: "running",
-          updatedAt: Date.now(),
-        }).catch(() => {});
-      }
+      await updateMediaAssetRecordIf(bookRoot, initialJob.assetId, (current) =>
+        current.status === "queued" && assetBelongsToJob(current, initialJob)
+          ? { ...current, status: "running", updatedAt: Date.now() }
+          : null,
+      ).catch(() => null);
 
       let externalJobId = initialJob.externalJobId;
-      let pollAfterMs = this.options.minPollIntervalMs ?? 1_500;
+      let pollAfterMs = clampInterval(undefined);
 
       if (!resumePollOnly) {
         let referenceImageBytes: Uint8Array | undefined;
@@ -770,31 +960,36 @@ export class MediaJobManager {
           referenceImageMime = refContent.record.mimeType;
         }
 
-        const receipt = await adapter.submit(
-          provider,
-          {
-            jobId: initialJob.id,
-            capability: initialJob.capability,
-            prompt: initialJob.request.prompt,
-            ...(initialJob.request.negativePrompt ? { negativePrompt: initialJob.request.negativePrompt } : {}),
-            ...(initialJob.request.size ? { size: initialJob.request.size } : {}),
-            ...(initialJob.request.aspectRatio ? { aspectRatio: initialJob.request.aspectRatio } : {}),
-            ...(initialJob.request.quality ? { quality: initialJob.request.quality } : {}),
-            ...(initialJob.request.seed !== undefined ? { seed: initialJob.request.seed } : {}),
-            ...(referenceImageBytes ? { referenceImageBytes, referenceImageMime } : {}),
-            ...(initialJob.request.extraParams ? { extraParams: initialJob.request.extraParams } : {}),
-          },
+        const receipt = await withCallTimeout(
+          submitTimeoutMs,
           signal,
+          () => submitTimeoutError(submitTimeoutMs),
+          (callSignal) => adapter.submit(
+            provider,
+            {
+              jobId: initialJob.id,
+              capability: initialJob.capability,
+              prompt: initialJob.request.prompt,
+              ...(initialJob.request.negativePrompt ? { negativePrompt: initialJob.request.negativePrompt } : {}),
+              ...(initialJob.request.size ? { size: initialJob.request.size } : {}),
+              ...(initialJob.request.aspectRatio ? { aspectRatio: initialJob.request.aspectRatio } : {}),
+              ...(initialJob.request.quality ? { quality: initialJob.request.quality } : {}),
+              ...(initialJob.request.seed !== undefined ? { seed: initialJob.request.seed } : {}),
+              ...(referenceImageBytes ? { referenceImageBytes, referenceImageMime } : {}),
+              ...(initialJob.request.extraParams ? { extraParams: initialJob.request.extraParams } : {}),
+            },
+            callSignal,
+          ),
         );
 
-        if (signal.aborted) return;
+        if (signal.aborted) return await this.settleAborted(initialJob.id, signal);
         if (receipt.mode === "sync") {
           await this.markSucceeded(initialJob, receipt.bytes, receipt.revisedPrompt);
           return;
         }
 
         externalJobId = receipt.externalJobId;
-        pollAfterMs = this.options.minPollIntervalMs ?? receipt.pollAfterMs ?? 1_500;
+        pollAfterMs = clampInterval(receipt.pollAfterMs);
         this.updateJobProgress(initialJob.id, {
           progressPct: 20,
           stageLabel: "上游排队/渲染中",
@@ -810,17 +1005,32 @@ export class MediaJobManager {
         });
       }
 
-      const maxAttempts = this.options.maxPollAttempts ?? 180;
+      // 整体轮询时长从任务创建算起（重启恢复的任务也不会无限续命）；次数上限只作兜底。
+      const pollDeadline = initialJob.createdAt + maxPollDurationMs;
+      const maxAttempts = this.options.maxPollAttempts ?? 10_000;
+      const poll = adapter.poll;
+      const pollJobId = externalJobId;
       for (let i = 0; i < maxAttempts; i += 1) {
-        if (signal.aborted) return;
+        if (signal.aborted) return await this.settleAborted(initialJob.id, signal);
         const latest = this.getJob(initialJob.id);
-        if (!latest || latest.status === "cancelled") return;
+        if (!latest || latest.status !== "running") return;
+        const remaining = pollDeadline - Date.now();
+        if (remaining <= 0) break;
 
-        await sleepAbortable(Math.max(10, this.options.minPollIntervalMs ?? pollAfterMs), signal);
-        if (signal.aborted) return;
+        await sleepAbortable(Math.min(pollAfterMs, Math.max(10, remaining)), signal);
+        if (signal.aborted) return await this.settleAborted(initialJob.id, signal);
 
-        const pollRes = await adapter.poll(provider, externalJobId, signal);
-        if (signal.aborted) return;
+        const pollRes = await withCallTimeout(
+          pollRequestTimeoutMs,
+          signal,
+          () => new MediaJobTimeoutError("MEDIA_POLL_TIMEOUT", "轮询上游任务状态超时。", true, {
+            whatHappened: `查询远端任务 ${pollJobId} 的状态在 ${Math.round(pollRequestTimeoutMs / 1000)} 秒内没有响应。`,
+            whyItMatters: "单次轮询卡死会让任务永久停在「运行中」。",
+            suggestedAction: "确认远端服务正常后点击重试。",
+          }),
+          (callSignal) => poll(provider, pollJobId, callSignal),
+        );
+        if (signal.aborted) return await this.settleAborted(initialJob.id, signal);
 
         if (pollRes.state === "succeeded") {
           await this.markSucceeded(latest, pollRes.bytes);
@@ -839,7 +1049,7 @@ export class MediaJobManager {
           });
           return;
         }
-        pollAfterMs = pollRes.pollAfterMs ?? 1_500;
+        pollAfterMs = clampInterval(pollRes.pollAfterMs);
         this.updateJobProgress(initialJob.id, {
           progressPct: pollRes.progressPct ?? Math.min(95, 25 + i * 3),
           stageLabel: pollRes.stage ?? "渲染处理中",
@@ -847,21 +1057,28 @@ export class MediaJobManager {
       }
 
       const timeoutJob = this.getJob(initialJob.id) ?? initialJob;
-      await this.markFailed(timeoutJob, {
-        code: "MEDIA_JOB_TIMEOUT",
-        message: "等待异步媒体生成超时。",
-        retryable: true,
-        explanation: {
-          whatHappened: "超过最大轮询次数后，远端任务仍未返回完成状态。",
-          whyItMatters: "避免后台无限轮询占用资源。",
-          suggestedAction: "确认远端 ComfyUI / Webhook 服务正常后点击重试。",
-        },
-      });
+      await this.markFailed(timeoutJob, pollTimeoutError(maxPollDurationMs));
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted) return await this.settleAborted(initialJob.id, signal);
       const latest = this.getJob(initialJob.id);
       if (!latest || latest.status === "cancelled") return;
       await this.markFailed(latest, normalizeJobError(error));
     }
   }
+}
+
+// ─── 进程级共享管理器 ────────────────────────────────────────────────────────
+//
+// 产品 Runtime（domain.ts）创建唯一的 MediaJobManager 并在这里登记；领域工具（media_manage）
+// 等拿不到路由层实例的调用方经 getSharedMediaJobManager() 复用同一实例，保证工具发起的任务
+// 与路由 / 工作流共享取消、重启恢复与 settled 回流，也不会被短生命周期管理器中断。
+
+let sharedMediaJobManager: MediaJobManager | null = null;
+
+export function setSharedMediaJobManager(manager: MediaJobManager | null): void {
+  sharedMediaJobManager = manager;
+}
+
+export function getSharedMediaJobManager(): MediaJobManager | null {
+  return sharedMediaJobManager;
 }

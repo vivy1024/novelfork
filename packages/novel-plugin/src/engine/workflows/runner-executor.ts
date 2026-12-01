@@ -7,7 +7,8 @@ import { createStoryJingweiEntryRepository } from "../jingwei/repositories/entry
 import { toToolSafeAssetReceipt } from "../media-assets/index.js";
 import type { MediaJobManager } from "../media-jobs/index.js";
 import { MediaProviderError, type MediaCapability } from "../media-providers/index.js";
-import { isHttpEndpoint } from "../net-guard.js";
+import { explainEndpointRejection, type HostResolver } from "../net-guard.js";
+import { checkUserOutboundUrl, fetchWithManualRedirects, OutboundRedirectError } from "../outbound-fetch.js";
 import { readChapterIndex } from "../writing-resource/chapter-layout.js";
 import type { WorkflowRunnerNode } from "./workflow-graph.js";
 import type {
@@ -21,6 +22,12 @@ export interface CreateWorkflowRunnerExecutorOptions {
   readonly mediaJobManager: MediaJobManager;
   /** 可选文本模型生成回调（供 prompt-distill 把文学描写蒸馏为英文/中文画面分镜提示词）。 */
   readonly generateText?: (prompt: string) => Promise<string | null>;
+  /** 测试注入点：Webhook 执行器使用的 fetch，默认为全局 fetch。 */
+  readonly fetchImpl?: typeof fetch;
+  /** 测试注入点：域名解析，默认为 node:dns 的 lookup(host, { all: true })。 */
+  readonly resolveHost?: HostResolver;
+  /** 是否允许 Webhook 执行器访问内网；缺省读取环境变量 NOVELFORK_ALLOW_PRIVATE_OUTBOUND。 */
+  readonly allowPrivateOutbound?: boolean;
 }
 
 interface StoryboardFrame {
@@ -465,30 +472,67 @@ async function runMultimodalKind(
   };
 }
 
-async function runWebhookKind(input: WorkflowRunnerExecutionInput): Promise<WorkflowRunnerExecutionResult> {
+/**
+ * Webhook 执行器：配方由书籍用户编写（PUT /api/books/:bookId/workflow-recipes），目标地址不可信。
+ * - 发请求前做公网校验：协议白名单、字面内网地址、DNS 解析结果逐个核对（防 SSRF 打本机/内网/云元数据）。
+ *   本机自建自动化服务可通过 NOVELFORK_ALLOW_PRIVATE_OUTBOUND=1 放行，默认关闭。
+ * - 不跟随重定向（redirect: "manual"）：POST 带载荷，跟随等于把请求转发到未经校验的地址，3xx 一律失败。
+ * - 错误信息不回显目标地址与解析结果。
+ */
+async function runWebhookKind(
+  input: WorkflowRunnerExecutionInput,
+  options: CreateWorkflowRunnerExecutorOptions,
+): Promise<WorkflowRunnerExecutionResult> {
   const url = (input.step.commandOrTool || "").trim();
-  if (!isHttpEndpoint(url)) {
-    throw new MediaProviderError("INVALID_WEBHOOK_RUNNER_URL", `Webhook 执行器地址不合法：${url || "(空)"}`, false, {
-      whatHappened: `节点「${input.step.label}」的 Webhook 地址未通过 http(s) 白名单校验。`,
-      whyItMatters: "禁止向 file:// 等非网络协议发送请求。",
-      suggestedAction: "在节点检查器中填写有效的 http:// 或 https:// Webhook 地址。",
-    });
+  const check = await checkUserOutboundUrl(url, {
+    ...(options.resolveHost ? { resolveHost: options.resolveHost } : {}),
+    ...(options.allowPrivateOutbound !== undefined ? { allowPrivate: options.allowPrivateOutbound } : {}),
+  });
+  if (!check.ok) {
+    const explanation = explainEndpointRejection(check.reason, `执行器「${input.step.label}」的 Webhook `);
+    throw new MediaProviderError(
+      "INVALID_WEBHOOK_RUNNER_URL",
+      `Webhook 执行器地址未通过安全校验（${check.reason}）。`,
+      check.reason === "unresolvable",
+      {
+        ...explanation,
+        suggestedAction: check.reason === "internal" || check.reason === "resolves-internal"
+          ? `${explanation.suggestedAction}若确需调用本机自建服务，由管理员设置环境变量 NOVELFORK_ALLOW_PRIVATE_OUTBOUND=1 后重启。`
+          : explanation.suggestedAction,
+      },
+    );
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        runId: input.run.id,
-        bookId: input.bookId,
-        chapterNumber: input.run.chapterNumber,
-        stepId: input.step.stepId,
-        stepLabel: input.step.label,
-      }),
-      signal: controller.signal,
-    });
+    let res: Response;
+    try {
+      res = await fetchWithManualRedirects(
+        url,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            runId: input.run.id,
+            bookId: input.bookId,
+            chapterNumber: input.run.chapterNumber,
+            stepId: input.step.stepId,
+            stepLabel: input.step.label,
+          }),
+          signal: controller.signal,
+        },
+        { maxRedirects: 0, ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}) },
+      );
+    } catch (error) {
+      if (error instanceof OutboundRedirectError) {
+        throw new MediaProviderError("WEBHOOK_RUNNER_REDIRECT", "Webhook 返回了重定向，已按失败处理。", false, {
+          whatHappened: `执行器「${input.step.label}」的 Webhook 返回了 3xx 重定向，系统没有跟随。`,
+          whyItMatters: "跟随重定向会把运行数据转发到未经地址校验的目标。",
+          suggestedAction: "把节点里的 Webhook 地址改成重定向后的最终公网地址后重试。",
+        });
+      }
+      throw error;
+    }
     const text = await res.text().catch(() => "");
     if (!res.ok) {
       throw new MediaProviderError(`WEBHOOK_RUNNER_HTTP_${res.status}`, `Webhook 返回 HTTP ${res.status}：${text.slice(0, 200)}`, res.status >= 500, {
@@ -531,7 +575,7 @@ export function createWorkflowRunnerExecutor(options: CreateWorkflowRunnerExecut
       case "multimodal":
         return runMultimodalKind(input, options);
       case "webhook":
-        return runWebhookKind(input);
+        return runWebhookKind(input, options);
       default:
         throw new MediaProviderError("UNSUPPORTED_RUNNER_KIND", `不支持的执行器类别：${String(kind)}`, false, {
           whatHappened: `节点「${input.step.label}」声明的执行器类型不受支持。`,
