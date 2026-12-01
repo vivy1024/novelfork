@@ -17,6 +17,7 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import { getJingweiCategoryAliases, sqlInPlaceholders } from "../jingwei/category-compat.js";
 import { ratioToChapter, wordsToChapters } from "../pacing-profile/convert.js";
+import { alignVolumeAnchorRatio } from "./pacing.js";
 import type { PacingProfile, PacingVolumeRange } from "../pacing-profile/types.js";
 import type {
   WritingMethod,
@@ -36,8 +37,13 @@ export interface ResolveWritingMethodStageInput {
   readonly profile: PacingProfile;
 }
 
-/** 锚点换算需要的档案字段（PacingProfile 结构上满足它）。 */
-export type AnchorContext = Pick<PacingProfile, "targetChapters" | "chapterWordCount"> & { readonly currentVolume?: PacingVolumeRange };
+/**
+ * 锚点换算需要的档案字段（PacingProfile 结构上满足它）。
+ * 带上 values 时，卷比例锚点按作者对阶段切分 / 收敛期起点的覆写挪位（见 alignVolumeAnchorRatio）。
+ */
+export type AnchorContext = Pick<PacingProfile, "targetChapters" | "chapterWordCount">
+  & Partial<Pick<PacingProfile, "values">>
+  & { readonly currentVolume?: PacingVolumeRange };
 
 type AnchorChapter = WritingMethodStageInfo["anchors"][number];
 
@@ -63,13 +69,19 @@ export function anchorToChapter(
 
 export function resolveWritingMethodAnchors(method: WritingMethod, context: AnchorContext): AnchorChapter[] {
   return method.pacingAnchors
-    .map((anchor) => ({
-      anchorId: anchor.id,
-      label: anchor.label,
-      chapter: anchorToChapter(anchor, context),
-      expectation: anchor.expectation,
-      scope: anchor.scope,
-    }))
+    .map((anchor) => {
+      // 卷比例锚点随作者覆写的阶段切分 / 收敛期起点挪位；全书锚点与字数锚点不受这两条规则约束。
+      const aligned = anchor.scope === "volume" && typeof anchor.ratio === "number"
+        ? { ...anchor, ratio: alignVolumeAnchorRatio(anchor.ratio, method, context) }
+        : anchor;
+      return {
+        anchorId: anchor.id,
+        label: anchor.label,
+        chapter: anchorToChapter(aligned, context),
+        expectation: anchor.expectation,
+        scope: anchor.scope,
+      };
+    })
     .sort((a, b) => a.chapter - b.chapter);
 }
 

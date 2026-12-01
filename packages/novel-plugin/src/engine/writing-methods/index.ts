@@ -37,6 +37,7 @@ export {
   type ResolveWritingMethodStageInput,
 } from "./stage.js";
 export {
+  alignVolumeAnchorRatio,
   describeWritingMethodPacingChanges,
   formatPacingValue,
   volumeStageIndex,

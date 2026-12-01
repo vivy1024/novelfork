@@ -18,6 +18,7 @@ import {
   SNOWFLAKE_METHOD,
   STORY_ENGINEERING_METHOD,
   WEBNOVEL_QIDIAN_METHOD,
+  alignVolumeAnchorRatio,
   anchorToChapter,
   describeWritingMethodPacingChanges,
   getBookWritingMethod,
@@ -25,6 +26,7 @@ import {
   getWritingMethodPacingOverride,
   listWritingMethods,
   nextWritingMethodAnchor,
+  resolveWritingMethodAnchors,
   resolveWritingMethodStage,
   validateWritingMethod,
   volumeStageIndex,
@@ -309,6 +311,40 @@ describe("阶段判定", () => {
     // 6000 字 ÷ 每章 2000 字 = 第 3 章（book.json 的 3000 字会得出第 2 章）
     expect(stage.anchors[0]).toMatchObject({ anchorId: "protagonist-on-stage", chapter: 3 });
     expect(stage.anchors.find((anchor) => anchor.anchorId === "reader-decides")?.chapter).toBe(15);
+  });
+
+  it("作者改了阶段切分 / 收敛期起点后，卷锚点跟着挪，首尾锚点仍与四段分界同章", async () => {
+    const volume = { from: 1, to: 40 };
+    const overrides = { pacingOverrides: { stageCheckpointRatio: 0.2, convergenceRatio: 0.8 } };
+    const profile = profileFor(STORY_ENGINEERING_METHOD, { targetChapters: 80, ...overrides }, volume);
+    expect(profile.values.convergenceRatio).toMatchObject({ value: 0.8, origin: "author" });
+    const stage = await resolveWritingMethodStage({ method: STORY_ENGINEERING_METHOD, bookRoot: root, bookId: "book-1", currentChapter: 1, profile });
+    const byId = new Map(stage.anchors.map((anchor) => [anchor.anchorId, anchor.chapter]));
+    // 默认 0.25 / 0.5 / 0.75 → 第 10 / 20 / 30 章；改成 0.2 / 0.8 后：第一情节点第 8 章、中点第 20 章、第二情节点第 32 章。
+    expect(byId.get("plot-point-1")).toBe(8);
+    expect(byId.get("midpoint")).toBe(20);
+    expect(byId.get("plot-point-2")).toBe(32);
+    const layout = volumeStageLayout(profile);
+    expect(byId.get("plot-point-1")).toBe(Math.round(layout.setupEnd * 40));
+    expect(byId.get("plot-point-2")).toBe(Math.round(layout.convergence * 40));
+    // 关键点在盒内按比例挪：3/8 落在 [0.2, 0.8] 的 0.25 处 → 0.35 → 第 14 章。
+    expect(byId.get("pinch-1")).toBe(14);
+  });
+
+  it("没有作者覆写时卷锚点不挪：麦基的最后一幕仍按写作法自己的 83%", () => {
+    const volume = { from: 1, to: 60 };
+    const anchors = resolveWritingMethodAnchors(MCKEE_THREE_ACT_METHOD, profileFor(MCKEE_THREE_ACT_METHOD, { targetChapters: 200 }, volume));
+    expect(anchors.find((anchor) => anchor.anchorId === "last-act")?.chapter).toBe(50);
+    expect(alignVolumeAnchorRatio(0.83, MCKEE_THREE_ACT_METHOD)).toBe(0.83);
+  });
+
+  it("作者只改收敛期起点时，麦基的最后一幕跟到作者值；全书锚点不动", () => {
+    const volume = { from: 1, to: 60 };
+    const profile = profileFor(MCKEE_THREE_ACT_METHOD, { targetChapters: 200, pacingOverrides: { convergenceRatio: 0.9 } }, volume);
+    const anchors = resolveWritingMethodAnchors(MCKEE_THREE_ACT_METHOD, profile);
+    expect(anchors.find((anchor) => anchor.anchorId === "last-act")?.chapter).toBe(54);
+    expect(anchors.find((anchor) => anchor.anchorId === "act-one-end")?.chapter).toBe(15);
+    expect(anchors.find((anchor) => anchor.anchorId === "book-act-one-end")?.chapter).toBe(50);
   });
 
   it("麦基的最后一幕锚点按当前卷套用，与收敛期起点同章", async () => {

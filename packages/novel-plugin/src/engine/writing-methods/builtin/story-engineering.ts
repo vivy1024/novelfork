@@ -87,8 +87,13 @@ export const STORY_ENGINEERING_METHOD: WritingMethod = {
       label: "第二情节点",
       ratio: 0.75,
       scope: "volume",
-      expectation: "最后一块信息到位，之后不再引入新的关键信息，进入收束。",
-      source: src(STORY_ENGINEERING, "第 26 节"),
+      expectation: "最后一块信息到位，主角拿到收束所需的一切；此后不再引入新的说明性信息（新人物、新规则、新底牌），结局只用前文已经摆出来的东西。",
+      // 本地摘录没有这句；按布鲁克斯本人对第二情节点的定义（多处转引一致）写，原书核对前保留英文原话备查。
+      source: src(
+        STORY_ENGINEERING,
+        "第 26 节；作者对第二情节点的定义",
+        "the final injection of new information into the story, after which no new expository information may enter the story",
+      ),
     },
   ],
   // 不覆写节奏规则：四盒各约四分之一、第二情节点在 75%，规则默认的阶段切分 0.25 与收敛期起点 0.75

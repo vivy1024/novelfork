@@ -6,6 +6,7 @@
  * 四段分界口径：第一段到「阶段摘要切分」（stageCheckpointRatio，四盒的第一盒），第四段从「收敛期起点」
  * （convergenceRatio）开始，中点取二者正中（第二幕的中间）。两条规则都按「作者覆写 > 写作法 > 默认」解析，
  * 所以作者改值或换写作法（例如麦基把收敛期起点推到 83%）时，四段位置随之变化。
+ * - alignVolumeAnchorRatio：作者覆写这两条规则后，写作法的卷比例锚点跟着挪，不和四段分界打架。
  */
 import { DEFAULT_PACING_PROFILE } from "../pacing-profile/profile.js";
 import { wordsToChapters } from "../pacing-profile/convert.js";
@@ -123,6 +124,36 @@ export function volumeStageLayout(profile?: PacingProfile): VolumeStageLayout {
     convergence,
     basis: `第一段至 ${pct(setupEnd)}（${originText(stage)}）；中点约 ${pct(midpoint)}；第四段自 ${pct(convergence)} 起（${originText(converge)}）`,
   };
+}
+
+/** 阶段切分不小于收敛期起点时的兜底：第一段取收敛期起点的三分之一（与 volumeStageLayout 同口径）。 */
+function orderedSplit(stage: number, convergence: number): { readonly stage: number; readonly convergence: number } {
+  return { stage: stage < convergence ? stage : convergence / 3, convergence };
+}
+
+/**
+ * 卷比例锚点跟随作者覆写：写作法的卷锚点是按它自己的阶段切分 / 收敛期起点排的
+ * （单测保证首个卷锚点 = 阶段切分、最后一个 = 收敛期起点）。作者在节奏档案里改了这两条规则后，
+ * 锚点按分段线性映射挪到新位置：[0, 原切分] → [0, 新切分]，[原切分, 原收敛] → [新切分, 新收敛]，
+ * [原收敛, 1] → [新收敛, 1]。中点因此落在新的两者正中，与 volumeStageLayout 的四段分界一致。
+ * 只有作者覆写才挪；没有覆写、或没有传档案时原样返回。
+ */
+export function alignVolumeAnchorRatio(ratio: number, method: Pick<WritingMethod, "pacingOverrides">, profile?: Partial<Pick<PacingProfile, "values">>): number {
+  const stageValue = profile?.values?.stageCheckpointRatio;
+  const convergeValue = profile?.values?.convergenceRatio;
+  if (stageValue?.origin !== "author" && convergeValue?.origin !== "author") return ratio;
+  const native = orderedSplit(
+    method.pacingOverrides?.stageCheckpointRatio?.value ?? PACING_RULES.stageCheckpointRatio.defaultValue,
+    method.pacingOverrides?.convergenceRatio?.value ?? PACING_RULES.convergenceRatio.defaultValue,
+  );
+  const target = orderedSplit(
+    stageValue?.origin === "author" ? stageValue.value : native.stage,
+    convergeValue?.origin === "author" ? convergeValue.value : native.convergence,
+  );
+  const lerp = (x: number, x0: number, x1: number, y0: number, y1: number) => (x1 === x0 ? y0 : y0 + ((x - x0) / (x1 - x0)) * (y1 - y0));
+  if (ratio <= native.stage) return lerp(ratio, 0, native.stage, 0, target.stage);
+  if (ratio <= native.convergence) return lerp(ratio, native.stage, native.convergence, target.stage, target.convergence);
+  return lerp(ratio, native.convergence, 1, target.convergence, 1);
 }
 
 /** 进度比例落在四段里的第几段（1–4）；落在分界上算前一段（分界章就是该段的支点章）。 */
