@@ -262,3 +262,21 @@ export {
   type DetectedBasemapImage,
   type SavedBasemapAsset,
 } from "./basemap-assets.js";
+
+export {
+  auditStagesAgainstOutline,
+  confirmStageCandidate,
+  mergeCandidateIntoStage,
+  validateAllStageCards,
+  validateStageCard,
+  type ConfirmStageCandidateOptions,
+  type MergeStageCandidatePatch,
+  type OutlineVolumeRangeRef,
+  type StageOutlineAuditCode,
+  type StageOutlineAuditItem,
+  type StageOutlineAuditReport,
+  type StageValidationIssue,
+  type StageValidationIssueCode,
+  type StageValidationResult,
+} from "./stage-cards.js";
+

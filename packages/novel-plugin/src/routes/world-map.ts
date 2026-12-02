@@ -6,7 +6,10 @@
  * - POST   /api/books/:bookId/world-map/sync-jingwei   从本书经纬同步新地点/势力
  * - GET    /api/books/:bookId/world-map/history        历史快照列表
  * - POST   /api/books/:bookId/world-map/restore        一键恢复到历史快照
- * - POST   /api/books/:bookId/world-map/query          统一空间查询（kind: route/context/continuity/brief）
+ * - POST   /api/books/:bookId/world-map/query                  统一空间查询（kind: route/context/continuity/brief）
+ * - POST   /api/books/:bookId/world-map/stage-candidates       拆书式换地图候选（规则初筛 + 卷纲推导 + 否决过滤）
+ * - POST   /api/books/:bookId/world-map/stage-candidates/reject 标记候选「不是换图」，写入作者否决记忆
+ * - GET    /api/books/:bookId/world-map/stages/audit           只读比对当前舞台卡与经纬卷纲章节范围
  */
 
 import { Hono } from "hono";
@@ -15,6 +18,11 @@ import { getStorageDatabase, isSafeBookId, type StorageDatabase } from "@vivy102
 import { createBookRepository } from "../engine/jingwei/repositories/book-repo.js";
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import {
+  recordAuthorRejection,
+  stageShiftCandidateRejectionKey,
+} from "../engine/narrative-memory/author-rejections.js";
+import {
+  auditStagesAgainstOutline,
   buildSpatialBriefForChapter,
   collectJingweiSyncCandidates,
   deleteMapNode,
@@ -44,6 +52,8 @@ import {
   type MapScaleTier,
   type TravelMode,
 } from "../engine/world-map/index.js";
+import { detectBookStageCandidates } from "../handlers/map-stage-candidates.js";
+import { loadCurrentVolumeContext } from "../handlers/outline-volume.js";
 import type { RouterContext } from "./context.js";
 
 export interface CreateWorldMapRouterOptions {
@@ -569,6 +579,96 @@ export function createWorldMapRouter(
       what: "kind 必须是 route / context / continuity / brief 之一。",
       why: "统一查询入口按 kind 分发到不同的确定性算法。",
       next: "检查 kind 拼写后重试。",
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 剧情舞台卡：换地图候选（初筛 + 卷纲推导）、否决记忆写入、卷纲一致性体检
+  // -------------------------------------------------------------------------
+  app.post("/api/books/:bookId/world-map/stage-candidates", async (c) => {
+    const bookId = c.req.param("bookId");
+    assertBookId(bookId);
+    const body = await c.req.json().catch(() => null);
+    const fromChapter = isRecord(body) && typeof body.fromChapter === "number" && Number.isInteger(body.fromChapter) && body.fromChapter > 0
+      ? body.fromChapter
+      : undefined;
+    const toChapter = isRecord(body) && typeof body.toChapter === "number" && Number.isInteger(body.toChapter) && body.toChapter > 0
+      ? body.toChapter
+      : undefined;
+    const protagonistName = isRecord(body) && typeof body.protagonistName === "string" && body.protagonistName.trim()
+      ? body.protagonistName.trim()
+      : undefined;
+    const windowSize = isRecord(body) && typeof body.windowSize === "number" && Number.isInteger(body.windowSize) && body.windowSize >= 1
+      ? body.windowSize
+      : undefined;
+
+    const storage = await resolveStorage();
+    const detected = await detectBookStageCandidates({
+      bookId,
+      bookRoot: resolveBookRoot(bookId),
+      storage,
+      ...(fromChapter !== undefined ? { fromChapter } : {}),
+      ...(toChapter !== undefined ? { toChapter } : {}),
+      ...(protagonistName ? { protagonistName } : {}),
+      ...(windowSize !== undefined ? { windowSize } : {}),
+    });
+    return c.json({
+      ok: true,
+      candidates: detected.candidates,
+      outlineCandidates: detected.outlineCandidates,
+      rejectedCount: detected.rejectedCount,
+    });
+  });
+
+  app.post("/api/books/:bookId/world-map/stage-candidates/reject", async (c) => {
+    const bookId = c.req.param("bookId");
+    assertBookId(bookId);
+    const body = await c.req.json().catch(() => null);
+    const text = isRecord(body) && typeof body.text === "string" ? body.text.trim() : "";
+    const rawKey = isRecord(body) && typeof body.key === "string" ? body.key.trim() : "";
+    if (!text && !rawKey) {
+      throw new WorldMapError("否决换图候选需要提供 text（或 key）。", "WORLD_MAP_INVALID_INPUT", {
+        what: "请求体缺少候选说明 text 与键 key。",
+        why: "否决记忆需要稳定的规范化键，后续才能自动过滤掉同一条候选。",
+        next: "提交 { text: \"候选名称\", key?: \"candidate.rejectionKey\", chapterNumber?: 201 }。",
+      });
+    }
+    const chapterNumberRaw = isRecord(body) ? body.chapterNumber : undefined;
+    if (chapterNumberRaw !== undefined && (typeof chapterNumberRaw !== "number" || !Number.isInteger(chapterNumberRaw) || chapterNumberRaw < 1)) {
+      throw new WorldMapError("chapterNumber 必须是正整数。", "WORLD_MAP_INVALID_INPUT");
+    }
+    const chapterNumber = typeof chapterNumberRaw === "number" ? chapterNumberRaw : undefined;
+    const key = rawKey || stageShiftCandidateRejectionKey(text, chapterNumber ? { chapter: chapterNumber } : undefined);
+    const storage = await resolveStorage();
+    const rejection = recordAuthorRejection(storage, {
+      bookId,
+      kind: "stage-shift-candidate",
+      key,
+      text: text || rawKey,
+      ...(chapterNumber !== undefined ? { chapterNumber } : {}),
+    });
+    return c.json({ ok: true, rejection });
+  });
+
+  app.get("/api/books/:bookId/world-map/stages/audit", async (c) => {
+    const bookId = c.req.param("bookId");
+    assertBookId(bookId);
+    const loaded = await loadWorldMap(resolveBookRoot(bookId));
+    const includeCandidates = c.req.query("includeCandidates") === "1";
+    let volumes: ReturnType<typeof loadCurrentVolumeContext>["volumes"] = [];
+    try {
+      const storage = await resolveStorage();
+      volumes = loadCurrentVolumeContext(storage, bookId).volumes;
+    } catch {
+      volumes = [];
+    }
+    const report = auditStagesAgainstOutline(loaded.map, volumes, { includeCandidates });
+    return c.json({
+      ok: true,
+      auditedStageCount: report.auditedStageCount,
+      auditedVolumeCount: report.auditedVolumeCount,
+      items: report.items,
+      audit: report,
     });
   });
 

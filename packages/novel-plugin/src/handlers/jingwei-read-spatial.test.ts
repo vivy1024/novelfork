@@ -248,6 +248,79 @@ describe("jingwei.read scope=spatial", () => {
     expect(result.summary).toContain("体检通过");
   });
 
+  it("tree：返回分层地图树结构（含叠层、落位计数、托盘地点与关联舞台卡）", async () => {
+    const bookRoot = await bookRootWithMap((map) => {
+      const rootId = map.rootMapId;
+      map.locations[0] = { ...map.locations[0]!, placement: { mapId: rootId, pos: { u: 0.3, v: 0.4 } } };
+      map.locations[1] = { ...map.locations[1]!, placement: undefined };
+      map.maps.push(
+        {
+          id: "map-qingyun-surface",
+          name: "青云城（地表）",
+          parentMapId: rootId,
+          representsLocationId: "A",
+          scaleTier: "city",
+          kind: "sketch-2d",
+          stack: { order: 0, layerKind: "surface", label: "地表" },
+          frame: { kind: "2d", aspect: 1.5, northUp: true },
+          versions: [],
+          createdAt: 1,
+        },
+        {
+          id: "map-qingyun-mine",
+          name: "青云城地下灵脉",
+          parentMapId: rootId,
+          representsLocationId: "A",
+          scaleTier: "city",
+          kind: "sketch-2d",
+          stack: { order: -1, layerKind: "underground", label: "地下灵脉", sealed: true },
+          frame: { kind: "2d", aspect: 1.5, northUp: true },
+          versions: [],
+          createdAt: 2,
+        },
+      );
+      map.stages.push({
+        id: "stage-1",
+        name: "青云初起",
+        status: "confirmed",
+        source: "author",
+        mapIds: ["map-qingyun-surface"],
+        role: "hub",
+        chapterRange: { from: 1, to: 80 },
+        factions: [],
+        resources: ["下品灵石矿"],
+        rivals: [],
+        coreEvents: [],
+        evidenceChapters: [1],
+      });
+    });
+
+    const result = await handleJingweiRead({
+      bookId: "book-1",
+      scope: "spatial",
+      bookRoot,
+      spatialAction: "tree",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok || !("data" in result)) throw new Error("expected data");
+    const tree = (result.data as { tree?: {
+      rootMapId: string;
+      mapCount: number;
+      totalTrayLocations: number;
+      roots: Array<{ mapId: string; children: Array<{ mapId: string; stack?: { label: string } | null; stackSiblingCount: number; stages: Array<{ name: string }> }> }>;
+    } }).tree!;
+    expect(tree.mapCount).toBe(3);
+    expect(tree.totalTrayLocations).toBeGreaterThanOrEqual(1);
+    expect(tree.roots).toHaveLength(1);
+    expect(tree.roots[0]!.children).toHaveLength(2);
+    const surfaceChild = tree.roots[0]!.children.find((c) => c.mapId === "map-qingyun-surface")!;
+    expect(surfaceChild.stack?.label).toBe("地表");
+    expect(surfaceChild.stackSiblingCount).toBe(2);
+    expect(surfaceChild.stages.map((s) => s.name)).toEqual(["青云初起"]);
+    expect(result.summary).toContain("分层地图树");
+    expect(result.summary).toContain("地下灵脉");
+  });
+
   it("brief 默认行为不受 spatial 扩展影响（invalid-scope 提示更新）", async () => {
     const result = await handleJingweiRead({
       bookId: "book-1",

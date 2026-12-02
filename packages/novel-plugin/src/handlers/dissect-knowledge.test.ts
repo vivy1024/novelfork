@@ -94,6 +94,7 @@ describe("buildDissectLlmUserPrompt", () => {
     expect(prompt).toContain("第1章");
     expect(prompt).toContain("characterCards");
     expect(prompt).toContain("openHooks");
+    expect(prompt).toContain("stageShifts");
   });
 });
 
@@ -155,5 +156,45 @@ describe("mergeLlmKnowledgePack", () => {
     expect(card.frequency).toBeLessThanOrEqual(1);
     expect(card.confidence).toBeGreaterThanOrEqual(0);
     expect(card.firstAppearance).toBeGreaterThanOrEqual(1);
+  });
+
+  it("extracts and merges stageShifts with evidence quotes", () => {
+    const base = extractKnowledgePack([
+      { number: 1, title: "第一章", content: "薛行之在樊川四高练气，日复一日。" },
+      { number: 2, title: "第二章", content: "薛行之离开樊川，先后抵达西京城、南山灵城、北方港口与公海母舰，正式突破筑基。" },
+    ]);
+    expect(Array.isArray(base.stageShifts)).toBe(true);
+    expect(base.stageShifts.length).toBeGreaterThan(0);
+
+    const merged = mergeLlmKnowledgePack(base, JSON.stringify({
+      stageShifts: [
+        {
+          fromChapter: 91,
+          toChapter: 200,
+          fromStage: "寒门助修 · 樊川",
+          toStage: "废案重译 · 西京",
+          newLocations: ["西京市", "西京工业大学"],
+          newFactions: ["废案审查司"],
+          protagonistStage: "练气四层 → 筑基",
+          evidence: [{ chapter: 91, quote: "他踏进西京火车站，终南北麓已被抛在身后。" }],
+          confidence: 0.88,
+        },
+      ],
+    }));
+    expect(merged.stageShifts).toHaveLength(1);
+    expect(merged.stageShifts[0]).toMatchObject({
+      fromChapter: 91,
+      toChapter: 200,
+      fromStage: "寒门助修 · 樊川",
+      toStage: "废案重译 · 西京",
+      newLocations: ["西京市", "西京工业大学"],
+      newFactions: ["废案审查司"],
+      protagonistStage: "练气四层 → 筑基",
+      confidence: 0.88,
+    });
+    expect(merged.stageShifts[0]?.evidence[0]).toEqual({
+      chapter: 91,
+      quote: "他踏进西京火车站，终南北麓已被抛在身后。",
+    });
   });
 });

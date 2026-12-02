@@ -2,10 +2,11 @@
  * 作者否决记忆：作者对 AI 建议说过「不要」的，下次不再提。
  *
  * 作者原话（2026-12-01）：伏笔、主线转折这类故事决策由作者定，AI 只给建议并询问；作者否决过的建议，AI 下次不该再提。
- * 覆盖三种建议：
+ * 覆盖四类建议：
  * - foreshadow-suggestion：章后结算返回的伏笔埋设 / 回收建议，键 = 规范化的伏笔名；
  * - story-decision：章后结算的故事走向确认（死亡 / 身份揭晓 / 主线转折 / 阵营反转），键 = 规范化的「主体|种类」；
- * - writing-suggestion：叙述者给的写作建议，键 = 规范化的建议标题。
+ * - writing-suggestion：叙述者给的写作建议，键 = 规范化的建议标题；
+ * - stage-shift-candidate：世界地图换地图候选（拆书初筛或卷纲推导），键 = 规范化的「舞台名|起始章」或「来源|舞台名」。
  *
  * 存储：narrative_author_rejection（迁移 0045，同步建表见 ensureAuthorRejectionSchema）。
  * 只记作者裁决，不存检测结果；同一键重复记录幂等。
@@ -14,7 +15,12 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import { normalizeText } from "../jingwei/entry-identity.js";
 
-export const AUTHOR_REJECTION_KINDS = ["foreshadow-suggestion", "story-decision", "writing-suggestion"] as const;
+export const AUTHOR_REJECTION_KINDS = [
+  "foreshadow-suggestion",
+  "story-decision",
+  "writing-suggestion",
+  "stage-shift-candidate",
+] as const;
 export type AuthorRejectionKind = (typeof AUTHOR_REJECTION_KINDS)[number];
 
 export interface AuthorRejection {
@@ -51,6 +57,24 @@ export function normalizeRejectionKey(raw: string): string {
 /** 故事走向确认的键：同一主体同一种决策（例如「林远|death」）。 */
 export function storyDecisionRejectionKey(subject: string, kind: string): string {
   return `${normalizeRejectionKey(subject)}|${kind}`;
+}
+
+/**
+ * 换地图候选的规范化否决键：同一舞台名（及可选来源或起始章）归并为一个稳定键，
+ * 避免措辞标点微调导致作者点过「不是换图」后又重复冒出来。
+ */
+export function stageShiftCandidateRejectionKey(
+  stageLabel: string,
+  options?: { readonly source?: "dissect" | "outline"; readonly chapter?: number },
+): string {
+  const base = normalizeRejectionKey(stageLabel);
+  if (!base) return "";
+  const parts = [base];
+  if (options?.source) parts.push(options.source);
+  if (typeof options?.chapter === "number" && Number.isInteger(options.chapter) && options.chapter > 0) {
+    parts.push(`ch${options.chapter}`);
+  }
+  return parts.length === 1 ? base : parts.join("|");
 }
 
 const ensured = new WeakSet<StorageDatabase>();

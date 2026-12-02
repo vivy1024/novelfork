@@ -18,8 +18,13 @@ import {
   extractKnowledgePack,
   mergeLlmKnowledgePack,
   type DissectKnowledgePack,
+  type DissectStageShift,
   type DissectWorldCategory,
 } from "./dissect-knowledge.js";
+import {
+  detectBookStageCandidates,
+  type StageShiftCandidate,
+} from "./map-stage-candidates.js";
 import {
   dissectPurposeProfile,
   filterKnowledgeForPurpose,
@@ -94,6 +99,12 @@ export interface BookDissectResult {
   readonly draft: DissectDraft;
   /** 结构化续写知识包 */
   readonly knowledge?: DissectKnowledgePack;
+  /** 当 targets 包含 "stages" 时返回换地图/舞台候选（含正文规则与卷纲推导，已过否决过滤）。 */
+  readonly stageCandidates?: {
+    readonly candidates: readonly StageShiftCandidate[];
+    readonly outlineCandidates: readonly StageShiftCandidate[];
+    readonly rejectedCount: number;
+  };
   readonly preflight?: Awaited<ReturnType<typeof handleWritePreflight>>;
   readonly settlementSummary?: string;
   readonly writtenFiles: readonly string[];
@@ -338,7 +349,89 @@ export async function handleBookDissect(input: BookDissectInput): Promise<BookDi
   const purposeProfile = dissectPurposeProfile(purpose);
   const storage = input.storage ?? getStorageDatabase();
   const want = targetsOf(input, purpose);
+  const stagesOnly = want.size === 1 && want.has("stages");
   const chapters = await listChapterRange(bookId, input.bookRoot, range.from, range.to, storage);
+
+  // targets=["stages"] 专项模式（返工计划 §7）：只跑舞台/换地图候选分析，不写人物/大纲/伏笔等其他经纬草稿。
+  if (stagesOnly) {
+    const detected = await detectBookStageCandidates({
+      bookId,
+      bookRoot: input.bookRoot,
+      storage,
+      fromChapter: range.from,
+      toChapter: range.to,
+    });
+    const combinedShifts: DissectStageShift[] = [
+      ...detected.candidates,
+      ...detected.outlineCandidates,
+    ].map((cand) => ({
+      fromChapter: cand.chapterRange.from,
+      ...(cand.chapterRange.to !== undefined ? { toChapter: cand.chapterRange.to } : {}),
+      ...(cand.fromStage ? { fromStage: cand.fromStage } : {}),
+      toStage: cand.toStage,
+      newLocations: cand.newLocations,
+      newFactions: cand.newFactions,
+      ...(cand.protagonistStage ? { protagonistStage: cand.protagonistStage } : {}),
+      evidence: cand.evidence,
+      confidence: cand.confidence,
+    }));
+
+    let stageKnowledge: DissectKnowledgePack = {
+      characters: [],
+      locations: [],
+      hooks: [],
+      chapterSummaries: [],
+      suggestedFocus: null,
+      notes: [
+        "targets=stages 专项模式：仅分析换地图/舞台切换候选，不写入人物、大纲、伏笔等其他经纬草稿。",
+      ],
+      characterCards: [],
+      worldElements: [],
+      detailedSummaries: [],
+      openHooks: [],
+      relationshipGraph: [],
+      styleHints: { tone: "", customVocabulary: [], formattingRules: [] },
+      stageShifts: combinedShifts,
+    };
+
+    if (input.generateText && chapters.length > 0) {
+      const enriched = await maybeLlmEnrichPack(
+        stageKnowledge,
+        chapters,
+        range,
+        input.generateText,
+        "当前为 stages 专项拆书：只需复核并输出 stageShifts（换地图/跨舞台切换节点，每条附原文证据，拿不准不合并），其他数组留空。",
+      );
+      stageKnowledge = {
+        ...stageKnowledge,
+        stageShifts: enriched.stageShifts,
+        notes: enriched.notes,
+      };
+    }
+
+    return {
+      ok: true,
+      bookId,
+      fromChapter: range.from,
+      toChapter: range.to,
+      applied: false,
+      settled: false,
+      purpose,
+      purposeLabel: purposeProfile.label,
+      draft: toFlatDraft(stageKnowledge),
+      knowledge: stageKnowledge,
+      stageCandidates: detected,
+      writtenFiles: [],
+      ...(input.apply ? { staging: [], rejectedCandidates: [] } : {}),
+      summary: [
+        `舞台换图专项分析（第 ${range.from}-${range.to} 章，有效正文 ${chapters.length} 章）`,
+        `正文候选 ${detected.candidates.length} 条 / 卷纲推导 ${detected.outlineCandidates.length} 条`,
+        detected.rejectedCount > 0 ? `已跳过 ${detected.rejectedCount} 条作者否决记录` : "",
+        "未写入人物/大纲/伏笔等其他经纬草稿",
+      ].filter(Boolean).join("；"),
+    };
+  }
+
   if (chapters.length === 0) {
     return {
       ok: false,
@@ -355,11 +448,21 @@ export async function handleBookDissect(input: BookDissectInput): Promise<BookDi
   }
 
   let knowledge = extractKnowledgePack(chapters);
-  if (want.has("all") || want.has("characters") || want.has("hooks") || want.has("world") || want.has("summaries")) {
+  if (want.has("all") || want.has("characters") || want.has("hooks") || want.has("world") || want.has("summaries") || want.has("stages")) {
     knowledge = await maybeLlmEnrichPack(knowledge, chapters, range, input.generateText, purposeProfile.promptHint);
   }
   knowledge = filterKnowledgeForPurpose(knowledge, purpose);
   const draft = toFlatDraft(knowledge);
+
+  const stageCandidates = want.has("stages")
+    ? await detectBookStageCandidates({
+        bookId,
+        bookRoot: input.bookRoot,
+        storage,
+        fromChapter: range.from,
+        toChapter: range.to,
+      })
+    : undefined;
 
   let settled = false;
   let settlementSummary: string | undefined;
@@ -575,6 +678,7 @@ export async function handleBookDissect(input: BookDissectInput): Promise<BookDi
     purposeLabel: purposeProfile.label,
     draft,
     knowledge,
+    ...(stageCandidates ? { stageCandidates } : {}),
     preflight,
     settlementSummary,
     writtenFiles,

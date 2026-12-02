@@ -29,7 +29,7 @@ import {
 const MAX_BODY_CHARS = 7000;
 const MAX_DESCRIPTION_CHARS = 300;
 const MIN_BUILTIN_COUNT = 15;
-const MAX_BUILTIN_COUNT = 22;
+const MAX_BUILTIN_COUNT = 23;
 
 /** 入口与承担它的技能：入口集合是产品决定，改动需同步更新这里。 */
 const EXPECTED_ENTRY_SLUGS: Readonly<Record<(typeof WRITING_SKILL_ENTRIES)[number], string>> = {

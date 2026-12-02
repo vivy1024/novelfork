@@ -15,10 +15,16 @@ import {
 import { loadWorldMap } from "../engine/world-map/store.js";
 import { resolveWorldProjection } from "../engine/world-map/world-projection.js";
 import {
+  getChildMaps,
   getLocationsOnMap,
   getMapNodeById,
+  getStackSiblingMaps,
+  getTrayLocations,
+  MAP_KIND_LABELS,
+  SCALE_TIER_LABELS,
   TRAVEL_MODE_LABELS,
   TERRAIN_LABELS,
+  type MapNode,
   type TravelMode,
   type WorldMapDocument,
 } from "../engine/world-map/types.js";
@@ -55,9 +61,11 @@ export interface JingweiReadInput {
   /** 可信宿主注入的书籍目录；scope=spatial 时据此读取世界地图。 */
   bookRoot?: string;
   /** scope=spatial：动作（默认 overview）。 */
-  spatialAction?: "overview" | "path" | "location" | "audit" | "read_scope";
-  /** scope=spatial action=read_scope：层级 ID（"root" 或父地点 ID）。 */
+  spatialAction?: "overview" | "tree" | "path" | "location" | "audit" | "read_scope";
+  /** scope=spatial action=read_scope：地图 ID、"root" 或父地点 ID。 */
   scopeLocationId?: string;
+  /** scope=spatial action=read_scope：目标地图 ID（优先于 scopeLocationId）。 */
+  mapId?: string;
   /** scope=spatial action=path：起点地点名或 ID。 */
   fromLocation?: string;
   /** scope=spatial action=path：终点地点名或 ID。 */
@@ -66,8 +74,8 @@ export interface JingweiReadInput {
   location?: string;
   /** scope=spatial action=audit：可选限定角色名。 */
   characterName?: string;
-  /** scope=spatial action=path：出行方式（horse/carriage→骑行档，ship→舟车水路档）。 */
-  travelMode?: "walk" | "horse" | "carriage" | "ship" | "flight" | "portal";
+  /** scope=spatial action=path：出行方式（horse/carriage→骑行档，boat→舟车水路档，ship→飞船/舰船档）。 */
+  travelMode?: "walk" | "horse" | "carriage" | "boat" | "ship" | "flight" | "portal";
 }
 
 export type JingweiReadEntryResponse =
@@ -133,16 +141,63 @@ export type JingweiReadResult =
   | JingweiReadHistoryResponse
   | JingweiReadSpatialResponse;
 
+export interface SpatialMapTreeNodeSummary {
+  readonly mapId: string;
+  readonly name: string;
+  readonly scaleTier: string;
+  readonly scaleTierLabel: string;
+  readonly kind: string;
+  readonly kindLabel: string;
+  readonly parentMapId: string | null;
+  readonly representsLocationId: string | null;
+  readonly representsLocationName: string | null;
+  readonly breadcrumb: readonly string[];
+  readonly stack: {
+    readonly order: number;
+    readonly layerKind: string;
+    readonly label: string;
+    readonly sealed?: boolean;
+  } | null;
+  readonly stackSiblingCount: number;
+  readonly placedLocationCount: number;
+  readonly trayLocationCount: number;
+  readonly versionCount: number;
+  readonly activeVersionId: string | null;
+  readonly stages: ReadonlyArray<{
+    readonly stageId: string;
+    readonly name: string;
+    readonly status: "candidate" | "confirmed";
+    readonly role: "main" | "hub" | "petal";
+    readonly chapterRange: { readonly from: number; readonly to?: number };
+  }>;
+  readonly children: readonly SpatialMapTreeNodeSummary[];
+}
+
 export type JingweiReadSpatialResponse =
   | {
       ok: true;
       summary: string;
       data: {
-        action: "overview" | "path" | "location" | "audit" | "read_scope";
+        action: "overview" | "tree" | "path" | "location" | "audit" | "read_scope";
         empty?: boolean;
         untrusted?: boolean;
         revision?: string | null;
         scope?: Record<string, unknown>;
+        tree?: {
+          rootMapId: string;
+          mapCount: number;
+          archivedMapCount: number;
+          totalTrayLocations: number;
+          trayLocations: Array<{
+            locationId: string;
+            name: string;
+            kind: string;
+            parentLocationId: string | null;
+            breadcrumb: readonly string[];
+          }>;
+          nodes: readonly SpatialMapTreeNodeSummary[];
+          roots: readonly SpatialMapTreeNodeSummary[];
+        };
         overview?: {
           regionCount: number;
           locationCount: number;
@@ -174,12 +229,13 @@ export type JingweiReadSpatialResponse =
             kind: string;
             parentMapId: string | null;
             representsLocationId: string | null;
+            breadcrumb: readonly string[];
             placedCount: number;
           }>;
         };
         path?: {
-          from: { locationId: string; name: string };
-          to: { locationId: string; name: string };
+          from: { locationId: string; name: string; mapId: string | null; breadcrumb: readonly string[] };
+          to: { locationId: string; name: string; mapId: string | null; breadcrumb: readonly string[] };
           mode: string;
           modeLabel: string;
           reachable: boolean;
@@ -187,7 +243,7 @@ export type JingweiReadSpatialResponse =
           /** 可达时为总耗时（小时）；不可达为 null（绝不输出 Infinity）。 */
           totalHours: number | null;
           formattedDuration: string;
-          routePath: Array<{ locationId: string; name: string }>;
+          routePath: Array<{ locationId: string; name: string; mapId: string | null; breadcrumb: readonly string[] }>;
           legs: Array<{
             edgeId: string;
             from: string;
@@ -212,6 +268,10 @@ export type JingweiReadSpatialResponse =
             toChapter: number;
             fromLocationName: string;
             toLocationName: string;
+            fromMapId: string | null;
+            toMapId: string | null;
+            fromBreadcrumb: readonly string[];
+            toBreadcrumb: readonly string[];
             detail: string;
           }>;
         };
@@ -219,13 +279,15 @@ export type JingweiReadSpatialResponse =
     }
   | { ok: false; summary: string; error: string };
 
-/** travelMode 工具参数 → 地图引擎出行档：horse/carriage 归骑行，ship 归舟车水路。 */
-function resolveTravelMode(mode: string | undefined): TravelMode {
+/** travelMode 工具参数 → 地图引擎出行档：horse/carriage 归骑行，boat 归舟车水路，ship 归舰船/飞船（无 ship 航速时回落 boat）。 */
+function resolveTravelMode(mode: string | undefined, map?: WorldMapDocument): TravelMode {
   switch (mode) {
     case "flight": return "flight";
     case "horse":
     case "carriage": return "ride";
-    case "ship": return "boat";
+    case "boat": return "boat";
+    case "ship":
+      return typeof map?.scale.travelSpeeds.ship === "number" ? "ship" : "boat";
     case "portal": return "flight"; // 传送阵语义在路线 terrain 上；出行档按最快的飞行兜底
     default: return "walk";
   }
@@ -235,10 +297,87 @@ const TOOL_TRAVEL_MODE_LABELS: Readonly<Record<string, string>> = {
   walk: "步行",
   horse: "骑马",
   carriage: "乘车",
-  ship: "舟船",
+  boat: "舟车水路",
+  ship: "舰船/飞船",
   flight: "御剑飞行",
   portal: "传送阵",
 };
+
+/** 构造一张地图节点的面包屑（从根图到自身；防环）。 */
+function buildMapNodeBreadcrumb(map: WorldMapDocument, mapId: string): string[] {
+  const byId = new Map(map.maps.map((m) => [m.id, m]));
+  const chain: string[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined = mapId;
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    const node = byId.get(cursor);
+    if (!node) break;
+    chain.push(node.stack ? `${node.name}（${node.stack.label}）` : node.name);
+    cursor = node.parentMapId;
+  }
+  return chain.reverse();
+}
+
+/** 计算归属某张图（代表地点 = loc.parentLocationId）但在待放置托盘里的地点数。 */
+function countTrayLocationsForMap(map: WorldMapDocument, node: MapNode): number {
+  const repId = node.representsLocationId ?? undefined;
+  return map.locations.filter((loc) =>
+    !loc.placement
+    && (loc.parentLocationId ?? undefined) === repId
+    && (repId !== undefined || node.id === map.rootMapId)).length;
+}
+
+function buildSpatialMapTreeSummary(map: WorldMapDocument, node: MapNode, visited = new Set<string>()): SpatialMapTreeNodeSummary {
+  visited.add(node.id);
+  const representsLoc = node.representsLocationId
+    ? map.locations.find((loc) => loc.id === node.representsLocationId)
+    : undefined;
+  const siblings = getStackSiblingMaps(map, node.id);
+  const stages = map.stages
+    .filter((stage) => stage.mapIds.includes(node.id))
+    .map((stage) => ({
+      stageId: stage.id,
+      name: stage.name,
+      status: stage.status,
+      role: stage.role,
+      chapterRange: {
+        from: stage.chapterRange.from,
+        ...(stage.chapterRange.to !== undefined ? { to: stage.chapterRange.to } : {}),
+      },
+    }));
+  const children = getChildMaps(map, node.id)
+    .filter((child) => !visited.has(child.id))
+    .map((child) => buildSpatialMapTreeSummary(map, child, visited));
+
+  return {
+    mapId: node.id,
+    name: node.name,
+    scaleTier: node.scaleTier,
+    scaleTierLabel: SCALE_TIER_LABELS[node.scaleTier] ?? node.scaleTier,
+    kind: node.kind,
+    kindLabel: MAP_KIND_LABELS[node.kind] ?? node.kind,
+    parentMapId: node.parentMapId ?? null,
+    representsLocationId: node.representsLocationId ?? null,
+    representsLocationName: representsLoc?.name ?? null,
+    breadcrumb: buildMapNodeBreadcrumb(map, node.id),
+    stack: node.stack
+      ? {
+          order: node.stack.order,
+          layerKind: node.stack.layerKind,
+          label: node.stack.label,
+          ...(node.stack.sealed !== undefined ? { sealed: node.stack.sealed } : {}),
+        }
+      : null,
+    stackSiblingCount: siblings.length,
+    placedLocationCount: getLocationsOnMap(map, node.id).length,
+    trayLocationCount: countTrayLocationsForMap(map, node),
+    versionCount: node.versions.length,
+    activeVersionId: node.activeVersionId ?? null,
+    stages,
+    children,
+  };
+}
 
 /**
  * 按 ID 或中文地名解析地点：精确（id/名称）优先，其次唯一包含匹配。
@@ -286,7 +425,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
       "world-map-corrupted",
     );
   }
-  if (loaded.revision === null || loaded.map.locations.length === 0) {
+  if (loaded.revision === null || (action !== "tree" && loaded.map.locations.length === 0)) {
     return {
       ok: true,
       summary: "本书还没有世界地图（或地图上没有任何地点）。先在写作台「世界地图」画布创建地点与路线，或从经纬 locations 分类同步入图后再用 spatial 查询；写前校验与章后自愈会自动使用它。",
@@ -337,6 +476,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
               kind: node.kind,
               parentMapId: node.parentMapId ?? null,
               representsLocationId: node.representsLocationId ?? null,
+              breadcrumb: buildMapNodeBreadcrumb(map, node.id),
               placedCount: getLocationsOnMap(map, node.id).length,
             })),
             voyageCount: map.voyages.length,
@@ -359,6 +499,53 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
               characterName: issue.characterName,
               detail: issue.detail,
             })),
+          },
+        },
+      };
+    }
+
+    case "tree": {
+      const mapIds = new Set(map.maps.map((n) => n.id));
+      const rootNodes = map.maps.filter((n) => !n.parentMapId || !mapIds.has(n.parentMapId));
+      // 保证 rootMapId 排第一，便于叙述者一眼抓住顶层入口
+      rootNodes.sort((a, b) => (a.id === map.rootMapId ? -1 : b.id === map.rootMapId ? 1 : a.name.localeCompare(b.name, "zh-Hans-CN")));
+      const visited = new Set<string>();
+      const roots = rootNodes.map((root) => buildSpatialMapTreeSummary(map, root, visited));
+      // 若有孤立环，补进根列表，绝不静默丢失节点
+      for (const node of map.maps) {
+        if (!visited.has(node.id)) {
+          roots.push(buildSpatialMapTreeSummary(map, node, visited));
+        }
+      }
+      const flatNodes = map.maps.map((node) => buildSpatialMapTreeSummary(map, node, new Set<string>()));
+      const trayLocations = map.locations
+        .filter((loc) => !loc.placement)
+        .map((loc) => ({
+          locationId: loc.id,
+          name: loc.name,
+          kind: loc.kind,
+          parentLocationId: loc.parentLocationId ?? null,
+          breadcrumb: buildLocationBreadcrumb(map, loc.id),
+        }));
+      const lines = flatNodes.map((n) => {
+        const stackTag = n.stack ? `［叠层：${n.stack.label}］` : "";
+        const stageTag = n.stages.length > 0 ? `，舞台：${n.stages.map((s) => s.name).join("、")}` : "";
+        return `${n.breadcrumb.join(" › ")}${stackTag}（${n.scaleTierLabel}/${n.kindLabel}，已落位 ${n.placedLocationCount}，托盘 ${n.trayLocationCount}${stageTag}）`;
+      });
+      return {
+        ok: true,
+        summary: `分层地图树：共 ${map.maps.length} 张图（已归档 ${map.archivedMaps.length} 张），待放置托盘 ${trayLocations.length} 个地点。\n${lines.slice(0, 20).join("\n")}`,
+        data: {
+          action,
+          revision: loaded.revision,
+          tree: {
+            rootMapId: map.rootMapId,
+            mapCount: map.maps.length,
+            archivedMapCount: map.archivedMaps.length,
+            totalTrayLocations: trayLocations.length,
+            trayLocations,
+            nodes: flatNodes,
+            roots,
           },
         },
       };
@@ -397,21 +584,41 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
       const summary = result.reachable
         ? `「${result.path[0]?.name ?? fromRef}」→「${result.path.at(-1)?.name ?? toRef}」（${modeLabel}）：途经 ${result.path.length} 地，总距离约 ${Math.round(result.totalDistance)} ${map.scale.unit === "km" ? "公里" : map.scale.unit}，耗时约 ${result.formattedDuration}。`
         : `「${fromRef}」→「${toRef}」当前无可通行路线：${result.blockedNotes.join(" ") || "两地之间没有连通路线。"}`;
+      const fromId = (from as { locationId: string }).locationId;
+      const toId = (to as { locationId: string }).locationId;
+      const locById = new Map(map.locations.map((loc) => [loc.id, loc]));
+      const fromNode = locById.get(fromId);
+      const toNode = locById.get(toId);
       return {
         ok: true,
         summary,
         data: {
           action,
           path: {
-            from: { locationId: (from as { locationId: string }).locationId, name: (from as { name: string }).name },
-            to: { locationId: (to as { locationId: string }).locationId, name: (to as { name: string }).name },
+            from: {
+              locationId: fromId,
+              name: (from as { name: string }).name,
+              mapId: fromNode?.placement?.mapId ?? null,
+              breadcrumb: buildLocationBreadcrumb(map, fromId),
+            },
+            to: {
+              locationId: toId,
+              name: (to as { name: string }).name,
+              mapId: toNode?.placement?.mapId ?? null,
+              breadcrumb: buildLocationBreadcrumb(map, toId),
+            },
             mode: input.travelMode ?? "walk",
             modeLabel,
             reachable: result.reachable,
             totalDistance: result.totalDistance,
             totalHours: result.totalHours,
             formattedDuration: result.formattedDuration,
-            routePath: result.path.map((stop) => ({ locationId: stop.locationId, name: stop.name })),
+            routePath: result.path.map((stop) => ({
+              locationId: stop.locationId,
+              name: stop.name,
+              mapId: locById.get(stop.locationId)?.placement?.mapId ?? null,
+              breadcrumb: buildLocationBreadcrumb(map, stop.locationId),
+            })),
             legs: result.legs.map((leg) => ({
               edgeId: leg.edgeId,
               from: leg.from,
@@ -544,6 +751,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
             characterFactions: new Map(Object.entries(projectionResult.continuityContext.characterFactions)),
           } : {}),
         });
+      const auditLocById = new Map(map.locations.map((loc) => [loc.id, loc]));
       return {
         ok: true,
         summary: report.issues.length === 0
@@ -563,6 +771,10 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
               toChapter: issue.toChapter,
               fromLocationName: issue.fromLocationName,
               toLocationName: issue.toLocationName,
+              fromMapId: issue.fromLocationId ? (auditLocById.get(issue.fromLocationId)?.placement?.mapId ?? null) : null,
+              toMapId: issue.toLocationId ? (auditLocById.get(issue.toLocationId)?.placement?.mapId ?? null) : null,
+              fromBreadcrumb: issue.fromLocationId ? buildLocationBreadcrumb(map, issue.fromLocationId) : [],
+              toBreadcrumb: issue.toLocationId ? buildLocationBreadcrumb(map, issue.toLocationId) : [],
               detail: issue.detail,
             })),
           },
@@ -571,7 +783,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
     }
 
     default:
-      return spatialFailure(`未知的 spatialAction：${String(action)}。支持 overview | path | location | audit。`, "invalid-spatial-action");
+      return spatialFailure(`未知的 spatialAction：${String(action)}。支持 overview | tree | path | location | audit | read_scope。`, "invalid-spatial-action");
   }
 }
 

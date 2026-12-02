@@ -15,10 +15,16 @@ import {
   type UpsertVoyageInput,
   type WrapRootMapInput,
 } from "../engine/world-map/map-write-ops.js";
+import { validateStageCard } from "../engine/world-map/stage-cards.js";
 import { loadWorldMap, saveWorldMap, withWorldMapWrite, WorldMapError } from "../engine/world-map/store.js";
 import {
+  type MapKind,
   type MapLocationRecognition,
+  type MapScaleTier,
+  type MapStack,
   type MapVersion,
+  type Pos,
+  type StageCard,
   type WorldMapDocument,
 } from "../engine/world-map/types.js";
 import { handleJingweiWrite } from "./jingwei-write-handler.js";
@@ -121,8 +127,18 @@ export interface WorldMapWriteInput {
   readonly wrap?: WrapRootMapInput;
   readonly place?: PlaceLocationInput;
   readonly voyage?: UpsertVoyageInput;
-  readonly stage?: UpsertStageInput;
+  readonly stage?: UpsertStageInput & {
+    readonly role?: StageCard["role"];
+    readonly hubStageId?: string;
+  };
   readonly rebuild?: RebuildLayerInput;
+  /** v2 顶层快捷字段：可与嵌套对象任选其一，便于工具调用少包一层。 */
+  readonly mapId?: string;
+  readonly scaleTier?: MapScaleTier;
+  readonly mapKind?: MapKind;
+  readonly pos?: Pos;
+  readonly stack?: MapStack;
+  readonly aspectMode?: "fit" | "crop";
   readonly scopeLocationId?: string;
   readonly includeLocationIds?: readonly string[];
   readonly style?: string;
@@ -148,10 +164,13 @@ export type WorldMapWriteResponse =
         readonly revision: string | null;
         readonly applied: readonly string[];
         readonly rejected: readonly MapWriteRejection[];
+        readonly touchedLocationIds?: readonly string[];
+        readonly touchedMapIds?: readonly string[];
         readonly createdJingweiEntryId?: string;
         readonly cartographyPlan?: {
           readonly planToken: string;
           readonly expiresAt: number;
+          readonly mapId: string;
           readonly scopeLocationId: string;
           readonly scopeName: string;
           readonly includeLocationIds: readonly string[];
@@ -160,6 +179,7 @@ export type WorldMapWriteResponse =
           readonly style: string;
         };
         readonly mapVersion?: MapVersion;
+        readonly mapId?: string;
       };
     }
   | {
@@ -192,21 +212,46 @@ function buildOp(input: WorldMapWriteInput): { op?: MapWriteOp; error?: string }
         return { error: "mapAction=set_parent 时必须提供 child（子地点名称或 ID）。" };
       }
       return { op: { kind: "set_parent", child: input.child.trim(), parent: input.parent ?? null } };
-    case "create_map":
-      if (!input.map || typeof input.map.name !== "string" || !input.map.name.trim()) {
+    case "create_map": {
+      const mergedMap: CreateMapInput | undefined = input.map
+        ? {
+            ...input.map,
+            ...(input.map.scaleTier ? {} : input.scaleTier ? { scaleTier: input.scaleTier } : {}),
+            ...(input.map.kind ? {} : input.mapKind ? { kind: input.mapKind } : {}),
+            ...(input.map.stack ? {} : input.stack ? { stack: input.stack } : {}),
+          }
+        : undefined;
+      if (!mergedMap || typeof mergedMap.name !== "string" || !mergedMap.name.trim() || !mergedMap.scaleTier || !mergedMap.kind) {
         return { error: "mapAction=create_map 时必须提供 map.name、map.scaleTier 与 map.kind。" };
       }
-      return { op: { kind: "create_map", map: input.map } };
-    case "wrap_root_map":
-      if (!input.wrap || typeof input.wrap.name !== "string" || !input.wrap.name.trim()) {
+      return { op: { kind: "create_map", map: mergedMap } };
+    }
+    case "wrap_root_map": {
+      const mergedWrap: WrapRootMapInput | undefined = input.wrap
+        ? {
+            ...input.wrap,
+            ...(input.wrap.scaleTier ? {} : input.scaleTier ? { scaleTier: input.scaleTier } : {}),
+            ...(input.wrap.kind ? {} : input.mapKind ? { kind: input.mapKind } : {}),
+          }
+        : undefined;
+      if (!mergedWrap || typeof mergedWrap.name !== "string" || !mergedWrap.name.trim() || !mergedWrap.scaleTier || !mergedWrap.kind) {
         return { error: "mapAction=wrap_root_map 时必须提供 wrap.name、wrap.scaleTier 与 wrap.kind。" };
       }
-      return { op: { kind: "wrap_root_map", wrap: input.wrap } };
-    case "place_location":
-      if (!input.place || typeof input.place.location !== "string" || !input.place.location.trim()) {
+      return { op: { kind: "wrap_root_map", wrap: mergedWrap } };
+    }
+    case "place_location": {
+      const mergedPlace: PlaceLocationInput | undefined = input.place
+        ? {
+            ...input.place,
+            ...(input.place.mapId ? {} : input.mapId ? { mapId: input.mapId } : {}),
+            ...(input.place.pos ? {} : input.pos ? { pos: input.pos } : {}),
+          }
+        : undefined;
+      if (!mergedPlace || typeof mergedPlace.location !== "string" || !mergedPlace.location.trim()) {
         return { error: "mapAction=place_location 时必须提供 place.location（地点名称或 ID）。" };
       }
-      return { op: { kind: "place_location", place: input.place } };
+      return { op: { kind: "place_location", place: mergedPlace } };
+    }
     case "upsert_voyage":
       if (!input.voyage || !input.voyage.fromLocationId || !input.voyage.toLocationId) {
         return { error: "mapAction=upsert_voyage 时必须提供 voyage.fromLocationId、voyage.toLocationId 与 voyage.departChapter。" };
@@ -217,11 +262,21 @@ function buildOp(input: WorldMapWriteInput): { op?: MapWriteOp; error?: string }
         return { error: "mapAction=upsert_stage 时必须提供 stage.name 与 stage.chapterRange。" };
       }
       return { op: { kind: "upsert_stage", stage: input.stage } };
-    case "rebuild_layer":
-      if (!input.rebuild || !input.rebuild.mapId || !input.rebuild.kind) {
-        return { error: "mapAction=rebuild_layer 时必须提供 rebuild.mapId 与 rebuild.kind。" };
+    case "rebuild_layer": {
+      const mapId = input.rebuild?.mapId ?? input.mapId;
+      const kind = input.rebuild?.kind ?? input.mapKind;
+      if (!mapId || !kind) {
+        return { error: "mapAction=rebuild_layer 时必须提供 rebuild.mapId（或 mapId）与 rebuild.kind（或 mapKind）。" };
       }
-      return { op: { kind: "rebuild_layer", rebuild: input.rebuild } };
+      const mergedRebuild: RebuildLayerInput = {
+        ...input.rebuild,
+        mapId,
+        kind,
+        ...(input.rebuild?.scaleTier ? {} : input.scaleTier ? { scaleTier: input.scaleTier } : {}),
+        ...(input.rebuild?.aspectMode ? {} : input.aspectMode ? { aspectMode: input.aspectMode } : {}),
+      };
+      return { op: { kind: "rebuild_layer", rebuild: mergedRebuild } };
+    }
     default:
       return { error: `未知的 mapAction：${String(input.mapAction)}。支持 upsert_location | upsert_route | set_parent | create_map | wrap_root_map | place_location | upsert_voyage | upsert_stage | rebuild_layer | propose_cartography_plan | save_map_version。` };
   }
@@ -229,37 +284,47 @@ function buildOp(input: WorldMapWriteInput): { op?: MapWriteOp; error?: string }
 
 function resolveScopeLocations(
   map: WorldMapDocument,
-  scopeLocationId: string,
-): { readonly ok: true; readonly scopeName: string; readonly children: readonly WorldMapDocument["locations"][number][]; readonly targetMapId: string }
+  scopeKey: string,
+): { readonly ok: true; readonly scopeName: string; readonly children: readonly WorldMapDocument["locations"][number][]; readonly targetMapId: string; readonly isMapIdScope: boolean }
   | { readonly ok: false; readonly error: string } {
   // v2：scope 既接受地图 id（优先），也兼容 v1 的地点 id / "root" 写法。
-  if (scopeLocationId !== "root" && map.maps.some((node) => node.id === scopeLocationId)) {
-    const node = map.maps.find((item) => item.id === scopeLocationId)!;
+  if (scopeKey !== "root" && map.maps.some((node) => node.id === scopeKey)) {
+    const node = map.maps.find((item) => item.id === scopeKey)!;
+    const placed = map.locations.filter((loc) => loc.placement?.mapId === node.id);
+    // 也允许把归属该图代表地点、但暂在托盘里的直接下级纳入制图白名单
+    const trayUnderParent = node.representsLocationId
+      ? map.locations.filter((loc) => loc.parentLocationId === node.representsLocationId && !loc.placement)
+      : map.locations.filter((loc) => !loc.parentLocationId && !loc.placement);
+    const seen = new Set(placed.map((loc) => loc.id));
+    const combined = [...placed, ...trayUnderParent.filter((loc) => !seen.has(loc.id))];
     return {
       ok: true,
       scopeName: node.name,
       targetMapId: node.id,
-      children: map.locations.filter((loc) => loc.placement?.mapId === node.id),
+      children: combined,
+      isMapIdScope: true,
     };
   }
-  if (scopeLocationId === "root") {
+  if (scopeKey === "root") {
     return {
       ok: true,
       scopeName: "世界顶层",
       targetMapId: map.rootMapId,
       children: map.locations.filter((loc) => !loc.parentLocationId),
+      isMapIdScope: false,
     };
   }
-  const parent = map.locations.find((loc) => loc.id === scopeLocationId);
+  const parent = map.locations.find((loc) => loc.id === scopeKey);
   if (!parent) {
-    return { ok: false, error: `找不到父地点「${scopeLocationId}」，无法作为制图层级。` };
+    return { ok: false, error: `找不到地图或父地点「${scopeKey}」，无法作为制图层级。` };
   }
   const childMap = map.maps.find((node) => node.representsLocationId === parent.id);
   return {
     ok: true,
     scopeName: parent.name,
     targetMapId: childMap?.id ?? map.rootMapId,
-    children: map.locations.filter((loc) => loc.parentLocationId === scopeLocationId),
+    children: map.locations.filter((loc) => loc.parentLocationId === scopeKey),
+    isMapIdScope: false,
   };
 }
 
@@ -268,7 +333,7 @@ async function handleProposeCartographyPlan(
   deps: WorldMapWriteDeps,
 ): Promise<WorldMapWriteResponse> {
   const loaded = await loadWorldMap(deps.bookRoot);
-  const scopeKey = input.scopeLocationId?.trim() || "root";
+  const scopeKey = input.mapId?.trim() || input.scopeLocationId?.trim() || "root";
   const resolved = resolveScopeLocations(loaded.map, scopeKey);
   if (!resolved.ok) {
     return { ok: false, renderer: "generic", error: "invalid-map-scope", summary: resolved.error };
@@ -314,7 +379,7 @@ async function handleProposeCartographyPlan(
   return {
     ok: true,
     renderer: "generic",
-    summary: `已为「${resolved.scopeName}」签发 15 分钟一次性制图令牌（包含 ${expectedNames.length} 个授权地名）。请调用 media.manage(action="generate", planToken="${plan.token}") 在作者确认后生成底图；生成后不可声称已视觉核验地名，须交作者人工逐字确认。`,
+    summary: `已为「${resolved.scopeName}」（图 ${resolved.targetMapId}）签发 15 分钟一次性制图令牌（含 ${expectedNames.length} 个授权地名）。请直接调用 media.manage(action="generate", planToken="${plan.token}") 生成底图，再调 save_map_version 落为版本；生成后严禁声称已视觉核验地名，地名核验清单会随版本留给作者随时查阅。`,
     data: {
       revision: loaded.revision,
       applied: [`签发制图方案令牌 ${plan.token}`],
@@ -322,6 +387,7 @@ async function handleProposeCartographyPlan(
       cartographyPlan: {
         planToken: plan.token,
         expiresAt: plan.expiresAt,
+        mapId: resolved.targetMapId,
         scopeLocationId: scopeKey,
         scopeName: resolved.scopeName,
         includeLocationIds: plan.includeLocationIds,
@@ -368,7 +434,7 @@ async function handleSaveMapVersion(
       };
     }
 
-    const scopeKey = input.scopeLocationId?.trim() || "root";
+    const scopeKey = input.mapId?.trim() || input.scopeLocationId?.trim() || "root";
     const resolved = resolveScopeLocations(loaded.map, scopeKey);
     if (!resolved.ok) {
       return { ok: false as const, renderer: "generic" as const, error: "invalid-map-scope", summary: resolved.error };
@@ -387,12 +453,18 @@ async function handleSaveMapVersion(
 
     const now = Date.now();
     const versionId = `mv_${now.toString(36)}_${randomBytes(3).toString("hex")}`;
-    // v2：图版本写入目标 MapNode（权威）；layers 字典仅作 v1 前端过渡镜像（scope 键）。
-    const existingLayer = loaded.map.layers?.[scopeKey] ?? { versions: [] };
+    const targetNode = loaded.map.maps.find((node) => node.id === resolved.targetMapId);
+    // v2：图版本写入目标 MapNode（权威）；layers 字典仅作 v1 兼容镜像（仅当键为 "root" 或现存 locationId 时写入，防止 schema 拒收 mapId 键）。
+    const legacyLayerKey = !resolved.isMapIdScope
+      ? scopeKey
+      : (targetNode?.representsLocationId
+        ?? (targetNode?.id === loaded.map.rootMapId ? "root" : undefined));
+    const existingLayer = legacyLayerKey ? (loaded.map.layers?.[legacyLayerKey] ?? { versions: [] }) : undefined;
+    const existingVersionCount = Math.max(targetNode?.versions.length ?? 0, existingLayer?.versions.length ?? 0);
     const nextVersion: MapVersion = {
       versionId,
       assetId: asset.assetId,
-      label: input.label?.trim() || `${resolved.scopeName} v${existingLayer.versions.length + 1}`,
+      label: input.label?.trim() || `${resolved.scopeName} v${existingVersionCount + 1}`,
       prompt: asset.prompt,
       ...(asset.style ? { style: asset.style } : {}),
       providerId: asset.providerId,
@@ -404,16 +476,17 @@ async function handleSaveMapVersion(
     };
 
     const activate = input.activate !== false;
-    const targetNode = loaded.map.maps.find((node) => node.id === resolved.targetMapId);
     let nextMap: WorldMapDocument = {
       ...loaded.map,
-      layers: {
-        ...(loaded.map.layers ?? {}),
-        [scopeKey]: {
-          activeVersionId: activate ? versionId : (existingLayer.activeVersionId ?? versionId),
-          versions: [nextVersion, ...existingLayer.versions].slice(0, 60),
+      ...(legacyLayerKey && existingLayer ? {
+        layers: {
+          ...(loaded.map.layers ?? {}),
+          [legacyLayerKey]: {
+            activeVersionId: activate ? versionId : (existingLayer.activeVersionId ?? versionId),
+            versions: [nextVersion, ...existingLayer.versions].slice(0, 60),
+          },
         },
-      },
+      } : {}),
     };
 
     if (targetNode) {
@@ -440,12 +513,13 @@ async function handleSaveMapVersion(
     return {
       ok: true as const,
       renderer: "generic" as const,
-      summary: `已为「${resolved.scopeName}」保存底图版本「${nextVersion.label}」（${mediaAssetContentUrl(input.bookId, asset.assetId)}），并生成 ${recognitions.length} 条待人工核验地名项（状态均为 uncertain，请作者在「地图版本」抽屉逐字确认）。`,
+      summary: `已为「${resolved.scopeName}」（图 ${resolved.targetMapId}）保存并直接生效底图版本「${nextVersion.label}」（${mediaAssetContentUrl(input.bookId, asset.assetId)}），同时写入历史快照（作者可随时在地图版本或历史快照中撤销）；随版本生成 ${recognitions.length} 条不阻塞地名核验清单（状态均为 uncertain，请勿声称已视觉核验）。`,
       data: {
         revision: saved.revision,
         applied: [`保存底图版本 ${nextVersion.versionId}`],
         rejected: [],
         mapVersion: nextVersion,
+        mapId: resolved.targetMapId,
       },
     };
   });
@@ -522,7 +596,44 @@ export async function handleWorldMapWrite(
       let finalMap = appliedResult.map;
       let createdJingweiEntryId: string | undefined;
 
-      // 可选同步创建经纬 locations 条目（严格遵循机器产物 layer=dynamic + status=needs-review）
+      // upsert_stage：应用莲花图 role/hubStageId 字段，并经 validateStageCard 校验（防环/防悬空引用）。
+      if (built.op!.kind === "upsert_stage" && input.stage) {
+        const targetStage = input.stage.id
+          ? finalMap.stages.find((s) => s.id === input.stage!.id)
+          : finalMap.stages.at(-1);
+        if (targetStage) {
+          const patchedStage: StageCard = {
+            ...targetStage,
+            ...(input.stage.role ? { role: input.stage.role } : {}),
+            ...(input.stage.hubStageId !== undefined
+              ? (input.stage.hubStageId.trim() ? { hubStageId: input.stage.hubStageId.trim() } : { hubStageId: undefined })
+              : {}),
+          };
+          if (patchedStage.hubStageId === undefined) delete patchedStage.hubStageId;
+          const validation = validateStageCard(finalMap, patchedStage);
+          if (!validation.valid) {
+            const first = validation.issues[0]!;
+            return {
+              ok: false as const,
+              renderer: "generic" as const,
+              error: first.code,
+              summary: `舞台卡校验未通过：${first.message}`,
+              data: {
+                revision: loaded.revision,
+                applied: [],
+                rejected: [],
+                explanation: first.explanation,
+              },
+            };
+          }
+          finalMap = {
+            ...finalMap,
+            stages: finalMap.stages.map((s) => (s.id === targetStage.id ? patchedStage : s)),
+          };
+        }
+      }
+
+      // 可选同步创建经纬 locations 条目（直接生效 layer=dynamic + status=confirmed，可回滚）
       if (
         built.op!.kind === "upsert_location"
         && built.op!.location.createJingweiEntry
@@ -565,16 +676,18 @@ export async function handleWorldMapWrite(
       });
 
       const jwSuffix = createdJingweiEntryId
-        ? `；并已创建待审经纬地点条目（${createdJingweiEntryId}）`
+        ? `；并已创建经纬地点条目（${createdJingweiEntryId}）`
         : "";
       return {
         ok: true as const,
         renderer: "generic" as const,
-        summary: `${appliedResult.applied.join("；")}${jwSuffix}。`,
+        summary: `${appliedResult.applied.join("；")}${jwSuffix}（已直接生效并落盘快照，可随时撤销）。`,
         data: {
           revision: saved.revision,
           applied: appliedResult.applied,
           rejected: appliedResult.rejected,
+          touchedLocationIds: appliedResult.touchedLocationIds,
+          touchedMapIds: appliedResult.touchedMapIds,
           ...(createdJingweiEntryId ? { createdJingweiEntryId } : {}),
         },
       };

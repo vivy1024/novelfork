@@ -1,7 +1,7 @@
 import type { DissectionStagingKind } from "../engine/jingwei/dissection-staging.js";
 import type { DissectKnowledgePack } from "./dissect-knowledge.js";
 
-export type DissectTarget = "characters" | "world" | "hooks" | "summaries" | "style" | "all";
+export type DissectTarget = "characters" | "world" | "hooks" | "summaries" | "style" | "stages" | "all";
 
 export type DissectPurpose = "continue" | "fanfic" | "adapt" | "drama";
 

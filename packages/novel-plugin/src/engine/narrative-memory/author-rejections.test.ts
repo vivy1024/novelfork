@@ -12,10 +12,13 @@ import { createStorageDatabase, runStorageMigrations, type StorageDatabase } fro
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  AUTHOR_REJECTION_KINDS,
+  isAuthorRejectionKind,
   isRejected,
   listRejections,
   recordAuthorRejection,
   removeAuthorRejection,
+  stageShiftCandidateRejectionKey,
 } from "./author-rejections.js";
 
 const tempDirs: string[] = [];
@@ -131,3 +134,37 @@ describe("listRejections", () => {
     }
   });
 });
+
+describe("stage-shift-candidate（换地图候选否决）", () => {
+  it("支持 stage-shift-candidate 种类并保持原有三种 kind 兼容", async () => {
+    expect(AUTHOR_REJECTION_KINDS).toEqual([
+      "foreshadow-suggestion",
+      "story-decision",
+      "writing-suggestion",
+      "stage-shift-candidate",
+    ]);
+    expect(isAuthorRejectionKind("stage-shift-candidate")).toBe(true);
+    expect(stageShiftCandidateRejectionKey("逆相拆骨 · 太阳系（卷纲）", { source: "outline", chapter: 321 }))
+      .toBe("逆相拆骨太阳系|outline|ch321");
+    expect(stageShiftCandidateRejectionKey("北方港口")).toBe("北方港口");
+
+    const storage = await createStorage();
+    try {
+      const key = stageShiftCandidateRejectionKey("北方港口", { source: "outline", chapter: 201 });
+      const recorded = recordAuthorRejection(storage, {
+        bookId: "book-1",
+        kind: "stage-shift-candidate",
+        key,
+        text: "第 201 章：同参血账 · 北方港口",
+        chapterNumber: 201,
+      });
+      expect(recorded.kind).toBe("stage-shift-candidate");
+      expect(recorded.key).toBe(key);
+      expect(isRejected(storage, "book-1", "stage-shift-candidate", key)).toBe(true);
+      expect(listRejections(storage, "book-1", "stage-shift-candidate")).toHaveLength(1);
+    } finally {
+      storage.close();
+    }
+  });
+});
+

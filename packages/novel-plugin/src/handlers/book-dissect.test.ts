@@ -284,6 +284,45 @@ describe("handleBookDissect", () => {
     expect(rows.length).toBeGreaterThan(0);
     expect(rows.every((row) => row.status === "needs-review" && row.participates_in_ai === 0)).toBe(true);
   });
+
+  it("targets=[\"stages\"] 只跑舞台/换图候选分析，即使 apply=true 也不写人物/大纲/伏笔等其他经纬草稿", async () => {
+    const bookRoot = await createBook([
+      { number: 1, content: "韩立冷声道：「青牛镇的事日后自有分晓。」他留在青牛镇修行胎息。" },
+      { number: 2, content: "韩立离开青牛镇，抵达西京城、北方港口、公海码头与医疗母舰，一举突破练气。" },
+    ]);
+    ensureDissectionStagingSchema(activeStorage!);
+
+    const result = await handleBookDissect({
+      bookId: "book-1",
+      bookRoot,
+      targets: ["stages"],
+      apply: true,
+      storage: activeStorage,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.applied).toBe(false);
+    expect(result.writtenFiles).toEqual([]);
+    expect(result.draft.characters).toEqual([]);
+    expect(result.draft.locations).toEqual([]);
+    expect(result.draft.hooks).toEqual([]);
+    expect(result.knowledge?.characterCards).toEqual([]);
+    expect(result.knowledge?.worldElements).toEqual([]);
+    expect(result.knowledge?.openHooks).toEqual([]);
+    expect(result.stageCandidates).toBeDefined();
+    expect(result.stageCandidates!.candidates.length).toBeGreaterThan(0);
+    expect(result.knowledge?.stageShifts.length).toBeGreaterThan(0);
+
+    // 严禁往 dissection_staging 或 story_jingwei_entry 写其他草稿
+    const stagedRows = activeStorage!.sqlite.prepare(
+      `SELECT id FROM dissection_staging WHERE book_id = ?`,
+    ).all("book-1") as Array<{ id: string }>;
+    expect(stagedRows).toEqual([]);
+    const jingweiRows = activeStorage!.sqlite.prepare(
+      `SELECT id FROM story_jingwei_entry WHERE book_id = ?`,
+    ).all("book-1") as Array<{ id: string }>;
+    expect(jingweiRows).toEqual([]);
+  });
 });
 
 describe("handleBatchedBookDissect", () => {

@@ -5,6 +5,8 @@
  * 所有产物都是 dynamic/draft 级；不自动写 canon。
  */
 
+import { screenStageShiftCandidates } from "./map-stage-candidates.js";
+
 export interface DissectCharacterCard {
   readonly name: string;
   readonly aliases: readonly string[];
@@ -59,6 +61,24 @@ export interface DissectStyleHints {
   readonly formattingRules: readonly string[];
 }
 
+export interface DissectStageShiftEvidence {
+  readonly chapter: number;
+  readonly quote: string;
+}
+
+/** 拆书换地图候选段（返工计划 §7）：记录跨舞台/换地图节点及原文证据。 */
+export interface DissectStageShift {
+  readonly fromChapter: number;
+  readonly toChapter?: number;
+  readonly fromStage?: string;
+  readonly toStage: string;
+  readonly newLocations: readonly string[];
+  readonly newFactions: readonly string[];
+  readonly protagonistStage?: string;
+  readonly evidence: readonly DissectStageShiftEvidence[];
+  readonly confidence: number;
+}
+
 /** 结构化续写知识包（兼容旧扁平字段）。 */
 export interface DissectKnowledgePack {
   readonly characters: readonly string[];
@@ -74,6 +94,8 @@ export interface DissectKnowledgePack {
   readonly openHooks: readonly DissectOpenHook[];
   readonly relationshipGraph: readonly DissectRelationEdge[];
   readonly styleHints: DissectStyleHints;
+  /** 换地图/剧情舞台切换候选（规则初筛 + LLM 复核）。 */
+  readonly stageShifts: readonly DissectStageShift[];
 }
 
 export interface DissectSourceChapter {
@@ -392,6 +414,27 @@ export function extractKnowledgePack(chapters: readonly DissectSourceChapter[]):
     characterCards.length === 0 ? "未稳定识别角色名，建议开启 LLM 增补或手动补角色卡。" : "",
   ].filter(Boolean);
 
+  const protagonistName = characterCards.find((card) => card.role === "protagonist")?.name;
+  const screenedStages = screenStageShiftCandidates({
+    chapters: chapters.map((chapter) => ({
+      number: chapter.number,
+      title: chapter.title,
+      content: chapter.content,
+    })),
+    ...(protagonistName ? { protagonistName } : {}),
+  });
+  const stageShifts: DissectStageShift[] = screenedStages.candidates.map((cand) => ({
+    fromChapter: cand.chapterRange.from,
+    ...(cand.chapterRange.to !== undefined ? { toChapter: cand.chapterRange.to } : {}),
+    ...(cand.fromStage ? { fromStage: cand.fromStage } : {}),
+    toStage: cand.toStage,
+    newLocations: cand.newLocations,
+    newFactions: cand.newFactions,
+    ...(cand.protagonistStage ? { protagonistStage: cand.protagonistStage } : {}),
+    evidence: cand.evidence,
+    confidence: cand.confidence,
+  }));
+
   return {
     characters: characterCards.map((card) => card.name),
     locations: [...locationChapters.keys()].slice(0, 20),
@@ -405,6 +448,7 @@ export function extractKnowledgePack(chapters: readonly DissectSourceChapter[]):
     openHooks: openHooks.slice(0, 20),
     relationshipGraph,
     styleHints,
+    stageShifts,
   };
 }
 
@@ -415,7 +459,8 @@ export const DISSECT_LLM_SYSTEM_PROMPT = `你是小说内容解构专家。以�
 2. worldElements 必须分类明确并给出规则/设定描述，不写空话。
 3. detailedSummaries 必须事件级（发生什么、结果如何、对后续影响），禁止套话。
 4. openHooks 必须给 speculation（续写如何推进/兑现）。
-5. 只输出纯 JSON，不要 Markdown 代码围栏、不要解释。`;
+5. stageShifts 仅在正文有明确换地图/跨舞台切换时填写，每条必须附原文摘录作为 evidence，拿不准不合并。
+6. 只输出纯 JSON，不要 Markdown 代码围栏、不要解释。`;
 
 export function buildDissectLlmUserPrompt(input: {
   readonly heuristic: DissectKnowledgePack;
@@ -436,6 +481,7 @@ export function buildDissectLlmUserPrompt(input: {
     worldElements: input.heuristic.worldElements.slice(0, 12),
     openHooks: input.heuristic.openHooks.slice(0, 8),
     styleHints: input.heuristic.styleHints,
+    stageShifts: input.heuristic.stageShifts.slice(0, 8),
   };
   return [
     "【规则抽取初稿（仅参考，可修正）】",
@@ -468,6 +514,19 @@ export function buildDissectLlmUserPrompt(input: {
       ],
       relationshipGraph: [{ source: "A", target: "B", description: "关系" }],
       styleHints: { tone: "基调", customVocabulary: ["词"], formattingRules: ["特征"] },
+      stageShifts: [
+        {
+          fromChapter: 91,
+          toChapter: 200,
+          fromStage: "原舞台",
+          toStage: "新舞台",
+          newLocations: ["新地点"],
+          newFactions: ["新势力"],
+          protagonistStage: "主角境界阶段",
+          evidence: [{ chapter: 91, quote: "原文摘录" }],
+          confidence: 0.8,
+        },
+      ],
       suggestedFocus: "下一章一句写作目标",
     }),
   ].join("\n");
@@ -638,9 +697,50 @@ export function mergeLlmKnowledgePack(
     ),
   };
 
+  const stageShifts: DissectStageShift[] = asArray(parsed.stageShifts)
+    .map((item): DissectStageShift | null => {
+      const record = item as Record<string, unknown>;
+      const toStage = trimText(record.toStage);
+      const fromChapter = Math.trunc(Number(record.fromChapter));
+      if (!toStage || !Number.isFinite(fromChapter) || fromChapter < 1) return null;
+      const toChapterRaw = Number(record.toChapter);
+      const toChapter = Number.isFinite(toChapterRaw) && Math.trunc(toChapterRaw) >= fromChapter
+        ? Math.trunc(toChapterRaw)
+        : undefined;
+      const fromStage = trimText(record.fromStage);
+      const protagonistStage = trimText(record.protagonistStage);
+      const evidence = asArray(record.evidence)
+        .map((ev): DissectStageShiftEvidence | null => {
+          const evRec = ev as Record<string, unknown>;
+          const quote = trimText(evRec.quote);
+          const chapter = Math.trunc(Number(evRec.chapter));
+          if (!quote) return null;
+          return {
+            chapter: Number.isFinite(chapter) && chapter >= 1 ? chapter : fromChapter,
+            quote: quote.slice(0, 200),
+          };
+        })
+        .filter((ev): ev is DissectStageShiftEvidence => ev !== null)
+        .slice(0, 8);
+      return {
+        fromChapter,
+        ...(toChapter !== undefined ? { toChapter } : {}),
+        ...(fromStage ? { fromStage } : {}),
+        toStage,
+        newLocations: uniqueStrings(asArray(record.newLocations).map((v) => trimText(v)).filter(Boolean), 20),
+        newFactions: uniqueStrings(asArray(record.newFactions).map((v) => trimText(v)).filter(Boolean), 20),
+        ...(protagonistStage ? { protagonistStage } : {}),
+        evidence,
+        confidence: clamp01(record.confidence, 0.65),
+      } satisfies DissectStageShift;
+    })
+    .filter((shift): shift is DissectStageShift => shift !== null)
+    .slice(0, 30);
+
   const mergedSummaries = detailedSummaries.length > 0 ? detailedSummaries : base.detailedSummaries;
   const mergedCards = characterCards.length > 0 ? characterCards : base.characterCards;
   const mergedHooks = openHooks.length > 0 ? openHooks : base.openHooks;
+  const mergedStageShifts = stageShifts.length > 0 ? stageShifts : base.stageShifts;
   const suggestedFocus = trimText(parsed.suggestedFocus);
 
   return {
@@ -662,5 +762,6 @@ export function mergeLlmKnowledgePack(
     openHooks: mergedHooks,
     relationshipGraph: relationshipGraph.length > 0 ? relationshipGraph : base.relationshipGraph,
     styleHints,
+    stageShifts: mergedStageShifts,
   };
 }

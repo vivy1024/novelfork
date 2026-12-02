@@ -2,7 +2,7 @@
  * 世界地图 HTTP 路由测试：读写、乐观锁 409、经纬同步、历史快照与恢复、统一空间查询。
  */
 
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -409,5 +409,156 @@ describe("世界地图路由：统一空间查询", () => {
       body: "<svg onload='alert(1)'></svg>",
     });
     expect(svgRes.status).toBe(400);
+  });
+});
+
+describe("世界地图路由：舞台卡换图候选、否决记忆与卷纲体检", () => {
+  async function seedOutlineVolumes() {
+    const now = new Date("2026-12-01T00:00:00.000Z");
+    await createStoryJingweiSectionRepository(storage).create({
+      id: "sec-outline",
+      bookId: "book-1",
+      key: "outline",
+      name: "大纲",
+      description: "",
+      icon: null,
+      order: 2,
+      enabled: true,
+      showInSidebar: true,
+      participatesInAi: true,
+      defaultVisibility: "global",
+      fieldsJson: [],
+      builtinKind: "outline",
+      sourceTemplate: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await createStoryJingweiEntryRepository(storage).create({
+      id: "entry-outline-vol",
+      bookId: "book-1",
+      sectionId: "sec-outline",
+      title: "卷纲",
+      contentMd: "",
+      category: "outline",
+      fields: {
+        volumes: [
+          {
+            id: "vol-1",
+            title: "第一卷 寒门助修",
+            chapterRange: { from: 1, to: 90 },
+            goal: "主角在樊川区起步突破练气。",
+            status: "active",
+          },
+          {
+            id: "vol-2",
+            title: "第二卷 同参血账",
+            chapterRange: { from: 91, to: 200 },
+            goal: "远赴北方港口与公海医疗母舰揭露走私链。",
+            status: "planned",
+          },
+          {
+            id: "vol-3",
+            title: "第三卷 逆相拆骨",
+            chapterRange: { from: 201, to: 350 },
+            goal: "进入太阳系，穿越月球与火星争夺深空航线。",
+            status: "planned",
+          },
+        ],
+      },
+      customFields: {},
+      tags: [],
+      aliases: [],
+      relatedChapterNumbers: [],
+      relatedEntryIds: [],
+      visibilityRule: { type: "global" },
+      participatesInAi: true,
+      tokenBudget: null,
+      layer: "dynamic",
+      status: "confirmed",
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  it("POST stage-candidates 返回正文初筛 + 卷纲推导；POST reject 写入否决后不再重复产出", async () => {
+    await seedOutlineVolumes();
+    await mkdir(join(bookRoot, "chapters"), { recursive: true });
+    await writeFile(join(bookRoot, "chapters", "0001-ch.md"), "薛行之在樊川四高练气，日复一日。", "utf8");
+    await writeFile(
+      join(bookRoot, "chapters", "0002-ch.md"),
+      "薛行之离开樊川，抵达西京城、北方港口、公海码头与医疗母舰，一举突破筑基。",
+      "utf8",
+    );
+    await writeFile(
+      join(bookRoot, "chapters", "index.json"),
+      JSON.stringify([
+        { number: 1, title: "第1章", fileName: "0001-ch.md", wordCount: 20, status: "accepted" },
+        { number: 2, title: "第2章", fileName: "0002-ch.md", wordCount: 40, status: "accepted" },
+      ]),
+      "utf8",
+    );
+
+    const server = app();
+    const res1 = await server.request("/api/books/book-1/world-map/stage-candidates", json({}));
+    expect(res1.status).toBe(200);
+    const body1 = await res1.json();
+    expect(body1.ok).toBe(true);
+    expect(body1.rejectedCount).toBe(0);
+    expect(body1.candidates.length).toBeGreaterThan(0);
+    const solar = body1.outlineCandidates.find((c: { toStage: string }) => c.toStage === "太阳系");
+    expect(solar).toBeDefined();
+    expect(solar.suggestedMap).toMatchObject({ scaleTier: "star-system", kind: "star-map-3d" });
+
+    // 否决太阳系候选
+    const rejRes = await server.request(
+      "/api/books/book-1/world-map/stage-candidates/reject",
+      json({ key: solar.rejectionKey, text: solar.name, chapterNumber: solar.chapterRange.from }),
+    );
+    expect(rejRes.status).toBe(200);
+    const rejBody = await rejRes.json();
+    expect(rejBody.ok).toBe(true);
+    expect(rejBody.rejection.kind).toBe("stage-shift-candidate");
+
+    // 缺 text/key 报 400
+    const badRej = await server.request("/api/books/book-1/world-map/stage-candidates/reject", json({}));
+    expect(badRej.status).toBe(400);
+
+    // 再次拉取候选：太阳系不再出现且 rejectedCount >= 1
+    const res2 = await server.request("/api/books/book-1/world-map/stage-candidates", json({}));
+    const body2 = await res2.json();
+    expect(body2.outlineCandidates.some((c: { toStage: string }) => c.toStage === "太阳系")).toBe(false);
+    expect(body2.rejectedCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it("GET stages/audit 只读比对当前舞台卡与经纬卷纲并返回缺口/漂移提示", async () => {
+    await seedOutlineVolumes();
+    const server = app();
+    const map = makeMap();
+    // 只覆盖第一卷前 60 章（61-90 漂移），第二、三卷完全未覆盖
+    map.stages.push({
+      id: "stage-1",
+      name: "寒门助修",
+      status: "confirmed",
+      source: "author",
+      mapIds: [map.rootMapId],
+      role: "main",
+      chapterRange: { from: 1, to: 60 },
+      factions: [],
+      resources: [],
+      rivals: [],
+      coreEvents: [],
+      evidenceChapters: [1],
+    });
+    await server.request("/api/books/book-1/world-map", json({ map }, "PUT"));
+
+    const auditRes = await server.request("/api/books/book-1/world-map/stages/audit");
+    expect(auditRes.status).toBe(200);
+    const auditBody = await auditRes.json();
+    expect(auditBody.ok).toBe(true);
+    expect(auditBody.auditedStageCount).toBe(1);
+    expect(auditBody.auditedVolumeCount).toBe(3);
+    const codes = auditBody.items.map((item: { code: string }) => item.code);
+    expect(codes).toContain("stage-range-drift");
+    expect(codes).toContain("volume-uncovered");
   });
 });
