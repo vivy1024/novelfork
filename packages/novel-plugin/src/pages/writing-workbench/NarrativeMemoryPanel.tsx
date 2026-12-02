@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
+  Ban,
   Brain,
   ChevronDown,
   ChevronRight,
@@ -133,6 +134,33 @@ interface CurrentLedgerResponse {
   counts?: { byCategory?: Record<string, number> };
 }
 
+export type RejectedSuggestionKind =
+  | "foreshadow-suggestion"
+  | "story-decision"
+  | "writing-suggestion";
+
+export interface RejectedSuggestionItem {
+  readonly id: string;
+  readonly bookId: string;
+  readonly kind: RejectedSuggestionKind;
+  readonly key: string;
+  readonly text: string;
+  readonly chapterNumber?: number;
+  readonly createdAt: string;
+}
+
+interface RejectedSuggestionsResponse {
+  readonly bookId?: string;
+  readonly total?: number;
+  readonly items?: readonly RejectedSuggestionItem[];
+}
+
+interface DeleteRejectedSuggestionResponse {
+  readonly ok?: boolean;
+  readonly id?: string;
+  readonly summary?: string;
+}
+
 interface NarrativeMemoryPanelProps {
   bookId: string;
   memoryNodes?: WorkbenchResourceNode[];
@@ -204,6 +232,13 @@ interface NarrativeMemoryPanelShellProps {
   onLoadMoreApprovals?: () => void;
   searchHasMore?: boolean;
   onLoadMoreSearch?: () => void;
+  /** 已否决的 AI 建议（由容器加载后传入，或由测试直接注入）。 */
+  rejectedSuggestions?: readonly RejectedSuggestionItem[];
+  rejectedSuggestionsLoading?: boolean;
+  rejectedSuggestionsNotice?: string | null;
+  rejectedSuggestionsUnavailable?: boolean;
+  onReloadRejectedSuggestions?: () => void;
+  onRevokeRejectedSuggestion?: (item: RejectedSuggestionItem) => Promise<{ ok?: boolean; summary?: string } | void>;
 }
 
 /** 待确认队列置信度筛选分段。无 confidence 的事件不属于任何具体段，只在「全部」显示。 */
@@ -301,6 +336,42 @@ const EVENT_CATEGORY_BY_TYPE: Record<string, string> = {
   world_fact_introduced: "world_fact",
   conflict_changed: "conflict",
 };
+
+const ENTRY_KIND_LABELS: Record<MemoryEntry["kind"], string> = {
+  fact: "事实",
+  event: "事件",
+  log: "记录",
+  vector: "联想",
+};
+
+function entryKindLabel(kind: MemoryEntry["kind"]): string {
+  return ENTRY_KIND_LABELS[kind] ?? kind;
+}
+
+const DIAGNOSTICS_PURPOSE_LABELS: Record<string, string> = {
+  write_chapter: "写章资料准备",
+  write: "写章资料准备",
+  blueprint: "写作蓝图规划",
+  audit: "章节质检",
+  revise: "正文修订",
+  settle: "章后记账",
+};
+
+function formatDiagnosticsPurpose(purpose: string): string {
+  return DIAGNOSTICS_PURPOSE_LABELS[purpose] ?? purpose;
+}
+
+const CHANNEL_STATUS_LABELS: Record<string, string> = {
+  ok: "正常",
+  skipped: "已关闭",
+  error: "出错",
+  degraded: "已精简",
+  empty: "无内容",
+};
+
+function formatChannelStatus(status: string): string {
+  return CHANNEL_STATUS_LABELS[status] ?? status;
+}
 
 function entryCategory(entry: MemoryEntry): string | undefined {
   return entry.category ?? (entry.eventType ? EVENT_CATEGORY_BY_TYPE[entry.eventType] : undefined);
@@ -656,7 +727,7 @@ function EditableFactRow({
       <div className="rounded border border-primary/40 bg-primary/5 p-2 space-y-1.5">
         <div className="flex items-center justify-between">
           <span className="text-2xs font-medium">{fact.predicate}</span>
-          <span className="text-2xs text-muted-foreground">{fact.category}</span>
+          <span className="text-2xs text-muted-foreground">{fact.category ? (CATEGORY_LABELS[fact.category] ?? fact.category) : ""}</span>
         </div>
         <input
           value={draft}
@@ -739,7 +810,7 @@ function SearchResults({
         <button key={`${entry.kind}:${entry.id}`} type="button" onClick={() => onOpen?.(entry)} className="nf-surface-sub nf-card-transition block w-full p-2 text-left hover:bg-muted/80">
           <div className="flex items-center justify-between gap-2">
             <span className="font-medium">{entryTitle(entry)}</span>
-            <span className="text-2xs text-muted-foreground">{entry.kind}</span>
+            <span className="text-2xs text-muted-foreground">{entryKindLabel(entry.kind)}</span>
           </div>
           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 truncate text-2xs text-muted-foreground tabular-nums">
             <OpenSourceChapterButton chapterNumber={entry.sourceChapter ?? entry.chapterNumber} onOpenChapter={onOpenChapter} nested />
@@ -782,16 +853,16 @@ function DiagnosticsAdvanced({ diagnostics }: { diagnostics: DiagnosticsSummary 
       </button>
       {!open ? (
         <p className="text-xs text-muted-foreground tabular-nums">
-          最近资料准备 {diagnostics.purpose} · 第 {formatNumber(diagnostics.chapterNumber)} 章 · {formatMs(diagnostics.totalMs)} · 约 {formatNumber(diagnostics.totalEstimatedTokens)} 字
-          {(diagnostics.warnings?.length ?? 0) > 0 ? ` · ${diagnostics.warnings!.length} 条警告` : ""}
+          最近资料准备 · {formatDiagnosticsPurpose(diagnostics.purpose)} · 第 {formatNumber(diagnostics.chapterNumber)} 章 · {formatMs(diagnostics.totalMs)} · 约 {formatNumber(diagnostics.totalEstimatedTokens)} 字
+          {(diagnostics.warnings?.length ?? 0) > 0 ? ` · ${diagnostics.warnings!.length} 条提醒` : ""}
         </p>
       ) : (
         <div className="space-y-2">
           <div className="grid grid-cols-2 gap-2 text-2xs tabular-nums">
-            <span>目的：{diagnostics.purpose}</span>
+            <span>用途：{formatDiagnosticsPurpose(diagnostics.purpose)}</span>
             <span>章节：{formatNumber(diagnostics.chapterNumber)}</span>
             <span>耗时：{formatMs(diagnostics.totalMs)}</span>
-            <span>容量：约 {formatNumber(diagnostics.totalEstimatedTokens)} 字</span>
+            <span>篇幅：约 {formatNumber(diagnostics.totalEstimatedTokens)} 字</span>
           </div>
           {(diagnostics.warnings?.length ?? 0) > 0 && (
             <div className="space-y-1 text-warning">
@@ -808,7 +879,7 @@ function DiagnosticsAdvanced({ diagnostics }: { diagnostics: DiagnosticsSummary 
               <div key={channel.channel} className="nf-surface-sub p-2">
                 <div className="flex items-center justify-between text-2xs">
                   <span className="font-medium">{channelLabels[channel.channel] ?? channel.channel}</span>
-                  <span className="text-muted-foreground">{channel.status}</span>
+                  <span className="text-muted-foreground">{formatChannelStatus(channel.status)}</span>
                 </div>
                 <div className="mt-1 grid grid-cols-3 gap-1 text-2xs text-muted-foreground tabular-nums">
                   <span>{formatMs(channel.latencyMs)}</span>
@@ -866,12 +937,12 @@ function PendingEventCard({
     return (
       <div className="rounded border border-primary/40 bg-primary/5 p-2 space-y-1.5">
         <div className="flex justify-between gap-2">
-          <span className="font-medium">{event.eventType ?? "event"}</span>
+          <span className="font-medium">{pendingEventSemanticLabel(event)}</span>
           <button type="button" onClick={() => setEditing(false)} className="text-xs text-muted-foreground hover:text-foreground">取消编辑</button>
         </div>
-        <EditField label="主体" value={draft.subject ?? ""} onChange={(value) => setDraft((prev) => ({ ...prev, subject: value }))} />
-        <EditField label="谓词" value={draft.predicate ?? ""} onChange={(value) => setDraft((prev) => ({ ...prev, predicate: value }))} />
-        <EditField label="客体/值" value={draft.object ?? ""} onChange={(value) => setDraft((prev) => ({ ...prev, object: value }))} />
+        <EditField label="人物/对象" value={draft.subject ?? ""} onChange={(value) => setDraft((prev) => ({ ...prev, subject: value }))} />
+        <EditField label="变化/关系" value={draft.predicate ?? ""} onChange={(value) => setDraft((prev) => ({ ...prev, predicate: value }))} />
+        <EditField label="结果/值" value={draft.object ?? ""} onChange={(value) => setDraft((prev) => ({ ...prev, object: value }))} />
         <div className="flex justify-end gap-1.5 pt-1">
           <button
             type="button"
@@ -971,11 +1042,11 @@ function PendingEventCard({
 function EditField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
   return (
     <label className="flex items-center gap-2">
-      <span className="w-10 shrink-0 text-2xs text-muted-foreground">{label}</span>
+      <span className="w-14 shrink-0 text-2xs text-muted-foreground">{label}</span>
       <input
         value={value}
         onChange={(event) => onChange(event.currentTarget.value)}
-        className="h-6 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs outline-none"
+        className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs outline-none"
       />
     </label>
   );
@@ -1007,7 +1078,7 @@ function RelationshipMatrix({ facts }: { facts: EntityFact[] }) {
       <table className="w-full border-collapse text-2xs">
         <thead>
           <tr>
-            <th className="sticky left-0 bg-card p-1.5 text-left font-medium text-muted-foreground">主体 \ 客体</th>
+            <th className="sticky left-0 bg-card p-1.5 text-left font-medium text-muted-foreground">人物 \ 关联对象</th>
             {rows.objects.map((object) => (
               <th key={object} className="max-w-24 truncate bg-card p-1.5 text-left font-medium text-muted-foreground">{object}</th>
             ))}
@@ -1854,12 +1925,12 @@ interface MaintenanceAction {
 }
 
 const MAINTENANCE_ACTIONS: readonly MaintenanceAction[] = [
-  { key: "state-slots", label: "重算状态槽", path: "state-slots/recompute", hint: "同一属性挂着多个当前值时，保留最新、关闭旧值" },
-  { key: "causal-links", label: "回填因果链", path: "backfill-causal-links", hint: "为历史伏笔事件补上前驱，因果画布才有连线" },
-  { key: "passages", label: "重建章节检索索引", path: "chapter-passages/reindex", hint: "正文搜索索引落后或缺失时补齐" },
-  { key: "ledger", label: "对账结算台账", path: "settlement-ledger/reconcile", hint: "清掉已删章节的残留台账，并把事件被删光的章标为需重结算" },
-  { key: "entity-ids", label: "回填实体身份", path: "backfill-entity-ids", hint: "把旧事件的参与者挂到经纬条目上" },
-  { key: "entity-embeddings", label: "回填实体向量", path: "backfill-entity-embeddings", hint: "为实体补向量，语义召回才用得上" },
+  { key: "state-slots", label: "整理重复状态", path: "state-slots/recompute", hint: "同一项设定同时挂着多个当前状态时，只留最新一条、关闭旧值" },
+  { key: "causal-links", label: "补全伏笔因果线", path: "backfill-causal-links", hint: "为历史伏笔补上前因关联，脉络图才会连成线" },
+  { key: "passages", label: "重建正文搜索索引", path: "chapter-passages/reindex", hint: "正文搜不到新改动或漏章节时点这里重扫" },
+  { key: "ledger", label: "核对章后记账记录", path: "settlement-ledger/reconcile", hint: "清掉已删章节的残留记录，并把记录被清空的章标为需要重新记账" },
+  { key: "entity-ids", label: "关联旧记录到角色卡", path: "backfill-entity-ids", hint: "把早期事件里的出场人物挂回对应的角色设定条目" },
+  { key: "entity-embeddings", label: "补全相关联想索引", path: "backfill-entity-embeddings", hint: "为人物与设定补齐语义联想索引，写章时更准确带出相关资料" },
 ];
 
 interface StaleFactView {
@@ -1942,9 +2013,9 @@ function MemoryMaintenanceCard({ bookId, currentChapter }: { bookId: string; cur
         >
           {open ? <ChevronDown className="size-3.5 text-muted-foreground" /> : <ChevronRight className="size-3.5 text-muted-foreground" />}
           <Wrench className="size-3 text-muted-foreground" />
-          记忆诊断与修复工具箱
+          记忆维护与修复
         </button>
-        <span className="text-2xs text-muted-foreground">只读诊断 + 可重复执行的修复</span>
+        <span className="text-2xs text-muted-foreground">检查过期状态 + 一键整理修复</span>
       </div>
       {open ? (
         <>
@@ -2021,6 +2092,282 @@ function MemoryMaintenanceCard({ bookId, currentChapter }: { bookId: string; cur
   );
 }
 
+// ---------------------------------------------------------------------------
+// 已否决的 AI 建议（查看与一键撤销）
+//
+// 作者在对话或结算提醒里对 AI 说过「不要」的建议会记入否决记忆，
+// 后续不再反复打扰；如果后来改变主意，在这里可随时撤回。
+// ---------------------------------------------------------------------------
+
+type RejectedSuggestionFilter = "all" | RejectedSuggestionKind;
+
+const REJECTED_SUGGESTION_FILTERS: readonly {
+  readonly value: RejectedSuggestionFilter;
+  readonly label: string;
+}[] = [
+  { value: "all", label: "全部" },
+  { value: "foreshadow-suggestion", label: "伏笔建议" },
+  { value: "story-decision", label: "故事走向" },
+  { value: "writing-suggestion", label: "写作建议" },
+] as const;
+
+const REJECTED_SUGGESTION_KIND_LABELS: Readonly<Record<RejectedSuggestionKind, string>> = {
+  "foreshadow-suggestion": "伏笔建议",
+  "story-decision": "故事走向",
+  "writing-suggestion": "写作建议",
+};
+
+function rejectedSuggestionKindLabel(kind: RejectedSuggestionKind | string): string {
+  return (REJECTED_SUGGESTION_KIND_LABELS as Record<string, string>)[kind] ?? "其他建议";
+}
+
+function RejectedSuggestionsSection({
+  items,
+  loading = false,
+  unavailable = false,
+  loadNotice = null,
+  onReload,
+  onRevoke,
+  onOpenChapter,
+}: {
+  items: readonly RejectedSuggestionItem[];
+  loading?: boolean;
+  unavailable?: boolean;
+  loadNotice?: string | null;
+  onReload?: () => void;
+  onRevoke?: (item: RejectedSuggestionItem) => Promise<{ ok?: boolean; summary?: string } | void>;
+  onOpenChapter?: (chapterNumber: number) => void;
+}) {
+  const [kindFilter, setKindFilter] = useState<RejectedSuggestionFilter>("all");
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<MemoryNotice | null>(null);
+
+  const counts = useMemo(() => {
+    const map = new Map<RejectedSuggestionFilter, number>();
+    map.set("all", items.length);
+    map.set("foreshadow-suggestion", 0);
+    map.set("story-decision", 0);
+    map.set("writing-suggestion", 0);
+    for (const item of items) {
+      map.set(item.kind, (map.get(item.kind) ?? 0) + 1);
+    }
+    return map;
+  }, [items]);
+
+  const filteredItems = useMemo(
+    () => (kindFilter === "all" ? items : items.filter((item) => item.kind === kindFilter)),
+    [items, kindFilter],
+  );
+
+  const confirmRevoke = async (item: RejectedSuggestionItem) => {
+    if (!onRevoke || revokingId) return;
+    setRevokingId(item.id);
+    setNotice(null);
+    try {
+      const result = await onRevoke(item);
+      setConfirmingId(null);
+      setNotice({
+        tone: "ok",
+        text: result?.summary ?? "已撤销这条否决，AI 后续可以再次向你提出类似建议。",
+      });
+    } catch (cause) {
+      setNotice({
+        tone: "error",
+        text: cause instanceof Error ? cause.message : "撤销否决失败，请稍后重试。",
+      });
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  return (
+    <section
+      className="nf-surface-card space-y-2.5 p-3"
+      data-testid="narrative-memory-rejected-suggestions"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Ban className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h3 className="text-xs font-semibold text-foreground tabular-nums">
+            已否决的 AI 建议 ({items.length})
+          </h3>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <span className="text-2xs text-muted-foreground">说过「不要」的建议不会反复打扰</span>
+          {onReload ? (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={onReload}
+              className="inline-flex min-h-8 items-center gap-1 rounded px-2 text-2xs text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-muted hover:text-foreground disabled:opacity-50"
+              aria-label="刷新已否决的 AI 建议"
+            >
+              {loading ? <Loader2 className="size-3 animate-spin motion-reduce:animate-none" /> : <RefreshCw className="size-3" />}
+              <span>{loading ? "读取中…" : "刷新"}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* 分类筛选胶囊：热区 ≥ 32px，支持左右方向键切换 */}
+      <div
+        className="flex flex-wrap items-center gap-1"
+        role="tablist"
+        aria-label="已否决建议分类筛选"
+      >
+        {REJECTED_SUGGESTION_FILTERS.map((filter, index) => {
+          const count = counts.get(filter.value) ?? 0;
+          const active = kindFilter === filter.value;
+          const dimmed = filter.value !== "all" && count === 0;
+          return (
+            <button
+              key={filter.value}
+              type="button"
+              role="tab"
+              tabIndex={active ? 0 : -1}
+              aria-selected={active}
+              data-testid={`memory-rejected-filter-${filter.value}`}
+              onClick={() => setKindFilter(filter.value)}
+              onKeyDown={(event) => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                event.preventDefault();
+                const nextIndex = (index + (event.key === "ArrowRight" ? 1 : REJECTED_SUGGESTION_FILTERS.length - 1)) % REJECTED_SUGGESTION_FILTERS.length;
+                const nextFilter = REJECTED_SUGGESTION_FILTERS[nextIndex]!;
+                setKindFilter(nextFilter.value);
+                const list = event.currentTarget.closest("[role='tablist']");
+                const tabs = list ? Array.from(list.querySelectorAll<HTMLElement>("[role='tab']")) : [];
+                tabs[nextIndex]?.focus();
+              }}
+              className={`nf-tab-pill nf-card-transition inline-flex min-h-8 items-center gap-1 px-2.5 py-1 text-2xs motion-reduce:transition-none ${
+                active
+                  ? "bg-primary/14 font-medium text-primary shadow-2xs"
+                  : dimmed
+                    ? "bg-transparent text-muted-foreground/50 hover:text-muted-foreground"
+                    : "nf-surface-sub text-muted-foreground hover:bg-muted hover:text-foreground"
+              }`}
+            >
+              <span>{filter.label}</span>
+              <span className="tabular-nums opacity-85">{count}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {unavailable ? (
+        <div
+          className="nf-surface-sub p-2.5 text-2xs text-muted-foreground"
+          role="status"
+          data-testid="memory-rejected-unavailable"
+        >
+          {loadNotice ?? "当前服务暂未开启「已否决建议」记录查询，不影响其他章后事实功能。"}
+        </div>
+      ) : loading && items.length === 0 ? (
+        <p className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+          <Loader2 className="size-3 animate-spin motion-reduce:animate-none" />
+          <span>正在读取已否决的建议…</span>
+        </p>
+      ) : items.length === 0 ? (
+        <p className="nf-surface-sub p-2.5 text-2xs leading-relaxed text-muted-foreground" data-testid="memory-rejected-empty">
+          你对 AI 说过「不要」的建议会记在这里，之后不会反复打扰你；反悔了可随时撤回。
+        </p>
+      ) : filteredItems.length === 0 ? (
+        <p className="text-2xs text-muted-foreground" data-testid="memory-rejected-filter-empty">
+          当前分类下暂无已否决的建议。
+        </p>
+      ) : (
+        <ul className="space-y-1.5" data-testid="memory-rejected-list">
+          {filteredItems.map((item) => {
+            const isConfirming = confirmingId === item.id;
+            const isRevoking = revokingId === item.id;
+            return (
+              <li
+                key={item.id}
+                data-testid={`memory-rejected-item-${item.id}`}
+                className="nf-surface-sub space-y-1.5 p-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant="secondary" className="h-5 px-1.5 text-2xs font-normal">
+                        {rejectedSuggestionKindLabel(item.kind)}
+                      </Badge>
+                      {typeof item.chapterNumber === "number" && item.chapterNumber > 0 ? (
+                        <OpenSourceChapterButton chapterNumber={item.chapterNumber} onOpenChapter={onOpenChapter} />
+                      ) : null}
+                      <span className="text-2xs text-muted-foreground tabular-nums">
+                        {formatApprovalTime(item.createdAt)}
+                      </span>
+                    </div>
+                    <p className="break-words text-xs leading-relaxed text-foreground">
+                      {item.text || item.key}
+                    </p>
+                  </div>
+
+                  {onRevoke && !isConfirming ? (
+                    <button
+                      type="button"
+                      disabled={revokingId !== null}
+                      data-testid={`memory-rejected-revoke-${item.id}`}
+                      onClick={() => {
+                        setNotice(null);
+                        setConfirmingId(item.id);
+                      }}
+                      className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-md border border-border bg-background/80 px-2.5 text-2xs font-medium text-foreground transition-colors motion-reduce:transition-none hover:bg-muted disabled:opacity-50"
+                    >
+                      <Undo2 className="size-3" aria-hidden="true" />
+                      <span>撤销否决</span>
+                    </button>
+                  ) : null}
+                </div>
+
+                {onRevoke && isConfirming ? (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/35 bg-warning/8 px-2.5 py-1.5"
+                    data-testid={`memory-rejected-confirm-${item.id}`}
+                  >
+                    <span className="text-2xs text-foreground/90">
+                      撤回后，AI 下次遇到相似剧情可再次提出这条建议。
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isRevoking}
+                        data-testid={`memory-rejected-confirm-cancel-${item.id}`}
+                        onClick={() => setConfirmingId(null)}
+                        className="inline-flex min-h-8 items-center rounded-md border border-border bg-background px-2.5 text-2xs text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-muted hover:text-foreground disabled:opacity-50"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRevoking}
+                        data-testid={`memory-rejected-confirm-submit-${item.id}`}
+                        onClick={() => void confirmRevoke(item)}
+                        className="inline-flex min-h-8 items-center gap-1 rounded-md bg-primary px-2.5 text-2xs font-medium text-primary-foreground transition-colors motion-reduce:transition-none hover:bg-primary/90 disabled:opacity-50"
+                      >
+                        {isRevoking ? <Loader2 className="size-3 animate-spin motion-reduce:animate-none" /> : null}
+                        <span>{isRevoking ? "撤销中…" : "确认撤销"}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {loadNotice && !unavailable ? (
+        <p role="alert" className="text-2xs text-destructive">
+          {loadNotice}
+        </p>
+      ) : null}
+      <MemoryNoticeLine notice={notice} />
+    </section>
+  );
+}
+
 export function NarrativeMemoryPanel({ bookId, memoryNodes, selectedNodeId, currentChapter, onOpen, onAction, onOpenEntityDetail, onOpenDevelopmentTimeline, onOpenChapter }: NarrativeMemoryPanelProps) {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSummary | null>(null);
   const [events, setEvents] = useState<PendingEvent[]>([]);
@@ -2048,16 +2395,60 @@ export function NarrativeMemoryPanel({ bookId, memoryNodes, selectedNodeId, curr
   const [approvalsLoadingMore, setApprovalsLoadingMore] = useState(false);
   const [searchOffset, setSearchOffset] = useState(0);
   const [searchHasMore, setSearchHasMore] = useState(false);
+  const [rejectedSuggestions, setRejectedSuggestions] = useState<readonly RejectedSuggestionItem[]>([]);
+  const [rejectedSuggestionsLoading, setRejectedSuggestionsLoading] = useState(false);
+  const [rejectedSuggestionsUnavailable, setRejectedSuggestionsUnavailable] = useState(false);
+  const [rejectedSuggestionsNotice, setRejectedSuggestionsNotice] = useState<string | null>(null);
   // load 与 search 各用各的 generation 计数器。共用一个计数器时，搜索提交会自增
   // generation，使仍在途的 load 守卫失效（结果丢弃），finally 里的条件清锁也会跟着
   // 失效 —— setLoading(false) 被跳过，面板永久卡在「加载中」。拆开之后两条链路互不
   // 干扰，各自只取消「自己上一代」的请求。
   const loadGenerationRef = useRef(0);
   const searchGenerationRef = useRef(0);
+  const rejectionsGenerationRef = useRef(0);
   useEffect(() => () => {
     loadGenerationRef.current += 1;
     searchGenerationRef.current += 1;
+    rejectionsGenerationRef.current += 1;
   }, []);
+
+  const loadRejections = useCallback(async () => {
+    const generation = ++rejectionsGenerationRef.current;
+    setRejectedSuggestionsLoading(true);
+    setRejectedSuggestionsNotice(null);
+    try {
+      const payload = await fetchJson<RejectedSuggestionsResponse>(
+        `/api/books/${encodeURIComponent(bookId)}/narrative-memory/rejections`,
+      );
+      if (generation !== rejectionsGenerationRef.current) return;
+      setRejectedSuggestionsUnavailable(false);
+      setRejectedSuggestions(Array.isArray(payload?.items) ? payload.items : []);
+    } catch (cause) {
+      if (generation !== rejectionsGenerationRef.current) return;
+      if (cause instanceof ApiRequestError && (cause.status === 404 || cause.status === 501)) {
+        setRejectedSuggestionsUnavailable(true);
+        setRejectedSuggestions([]);
+        setRejectedSuggestionsNotice("当前服务暂未开启「已否决建议」查询接口，不影响其他章后事实功能。");
+      } else {
+        setRejectedSuggestionsUnavailable(false);
+        setRejectedSuggestionsNotice(cause instanceof Error ? cause.message : "读取已否决的 AI 建议失败。");
+      }
+    } finally {
+      setRejectedSuggestionsLoading(false);
+    }
+  }, [bookId]);
+
+  const revokeRejectedSuggestion = useCallback(async (item: RejectedSuggestionItem) => {
+    const payload = await fetchJson<DeleteRejectedSuggestionResponse>(
+      `/api/books/${encodeURIComponent(bookId)}/narrative-memory/rejections/${encodeURIComponent(item.id)}`,
+      { method: "DELETE" },
+    );
+    if (payload && payload.ok === false) {
+      throw new Error(payload.summary ?? "撤销否决失败，请稍后重试。");
+    }
+    setRejectedSuggestions((previous) => previous.filter((row) => row.id !== item.id));
+    return payload;
+  }, [bookId]);
 
   const load = useCallback(async () => {
     const generation = ++loadGenerationRef.current;
@@ -2134,6 +2525,10 @@ export function NarrativeMemoryPanel({ bookId, memoryNodes, selectedNodeId, curr
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    void loadRejections();
+  }, [loadRejections]);
 
   /** 结算历史追加式分页：offset 递增，追加而非替换。 */
   const loadMoreHistory = useCallback(async () => {
@@ -2344,7 +2739,10 @@ export function NarrativeMemoryPanel({ bookId, memoryNodes, selectedNodeId, curr
       onBulkApprove={bulkApprove}
       onBulkDelete={bulkDelete}
       onRestoreTrashed={restoreTrashed}
-      onRefresh={() => void load()}
+      onRefresh={() => {
+        void load();
+        void loadRejections();
+      }}
       onSearchEntryOpen={openSearchEntry}
       onOpenEntityDetail={onOpenEntityDetail}
       onOpenDevelopmentTimeline={onOpenDevelopmentTimeline}
@@ -2359,6 +2757,12 @@ export function NarrativeMemoryPanel({ bookId, memoryNodes, selectedNodeId, curr
       onLoadMoreApprovals={() => void loadMoreApprovals()}
       searchHasMore={searchHasMore}
       onLoadMoreSearch={() => void loadMoreSearch()}
+      rejectedSuggestions={rejectedSuggestions}
+      rejectedSuggestionsLoading={rejectedSuggestionsLoading}
+      rejectedSuggestionsUnavailable={rejectedSuggestionsUnavailable}
+      rejectedSuggestionsNotice={rejectedSuggestionsNotice}
+      onReloadRejectedSuggestions={() => void loadRejections()}
+      onRevokeRejectedSuggestion={revokeRejectedSuggestion}
     />
   );
 }
@@ -2407,6 +2811,12 @@ export function NarrativeMemoryPanelShell({
   onLoadMoreApprovals,
   searchHasMore = false,
   onLoadMoreSearch,
+  rejectedSuggestions = [],
+  rejectedSuggestionsLoading = false,
+  rejectedSuggestionsUnavailable = false,
+  rejectedSuggestionsNotice = null,
+  onReloadRejectedSuggestions,
+  onRevokeRejectedSuggestion,
 }: NarrativeMemoryPanelShellProps) {
   const [queryInput, setQueryInput] = useState(searchQuery);
   const [pendingOpen, setPendingOpen] = useState(false);
@@ -2625,7 +3035,7 @@ export function NarrativeMemoryPanelShell({
           </span>
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold tracking-tight text-foreground">章后事实与故事状态</div>
-            <p className="mt-0.5 truncate text-2xs text-muted-foreground">查看当前故事状态与章后记账（结算历史）；不改「设定与地图」里的设定。</p>
+            <p className="mt-0.5 truncate text-2xs text-muted-foreground">查看当前故事状态与章后记账（结算历史）；不改「立书 · 设定与地图」里的设定。</p>
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -3029,6 +3439,16 @@ export function NarrativeMemoryPanelShell({
               <p className="text-xs text-muted-foreground tabular-nums">另有 {otherPending.length} 条非高风险待确认，已折叠。</p>
             )}
           </section>
+
+          <RejectedSuggestionsSection
+            items={rejectedSuggestions}
+            loading={rejectedSuggestionsLoading}
+            unavailable={rejectedSuggestionsUnavailable}
+            loadNotice={rejectedSuggestionsNotice}
+            onReload={onReloadRejectedSuggestions}
+            onRevoke={onRevokeRejectedSuggestion}
+            onOpenChapter={onOpenChapter}
+          />
 
           <ArcSummaryCard bookId={bookId} onOpenChapter={onOpenChapter} />
 

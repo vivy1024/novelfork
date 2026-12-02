@@ -313,18 +313,42 @@ describe("IdeWorkbench 宿主打开请求", () => {
     saveHarness.tabs = null;
   });
 
-  it("统一侧栏顶栏：书名、分区标签与写正文三态切换，不再渲染内层活动栏", async () => {
+  it("统一侧栏顶栏：书名、分区标签与写章三态切换（支持左右方向键），不再渲染内层活动栏", async () => {
     stubHostWidth(1440);
     renderWorkbench();
 
     const workbench = await screen.findByTestId("ide-workbench");
     expect(workbench.getAttribute("data-studio-unified")).toBe("true");
     expect(workbench.getAttribute("data-studio-zone")).toBe("write");
-    expect(screen.getByTestId("studio-book-topbar").textContent).toContain("写正文");
+    expect(screen.getByTestId("studio-book-topbar").textContent).toContain("写章");
     expect(workbench.querySelector("[data-nf-surface='rail']")).toBeNull();
     expect(screen.queryByRole("button", { name: "写作设置" })).toBeNull();
-    expect(screen.getByTestId("write-mode-tab-draft").getAttribute("aria-selected")).toBe("true");
-    // 写正文分区的侧栏是章节目录
+
+    const switcher = screen.getByTestId("write-zone-mode-switcher");
+    expect(switcher.getAttribute("role")).toBe("tablist");
+    const draftTab = screen.getByTestId("write-mode-tab-draft");
+    const prepTab = screen.getByTestId("write-mode-tab-prep");
+    const qualityTab = screen.getByTestId("write-mode-tab-quality");
+    expect(draftTab.getAttribute("role")).toBe("tab");
+    expect(draftTab.getAttribute("aria-selected")).toBe("true");
+    expect(draftTab.className).toContain("min-h-8");
+
+    // 左右方向键切换焦点并激活对应页签
+    draftTab.focus();
+    fireEvent.keyDown(draftTab, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(prepTab);
+    expect(prepTab.getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(prepTab, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(qualityTab);
+    expect(qualityTab.getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(qualityTab, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(prepTab);
+    expect(prepTab.getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(prepTab, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(draftTab);
+    expect(draftTab.getAttribute("aria-selected")).toBe("true");
+
+    // 写章分区的侧栏是章节目录
     await waitFor(() => expect(workbench.getAttribute("data-sidebar-visible")).toBe("true"));
   });
 
@@ -336,8 +360,8 @@ describe("IdeWorkbench 宿主打开请求", () => {
     await waitFor(() => expect(workbench.getAttribute("data-sidebar-visible")).toBe("true"));
     act(() => { saveHarness.keybindings!.switchView("storyline"); });
     const empty = await screen.findByTestId("view-empty-state");
-    // 旧「故事推进」侧栏已下线，兜底空态指向大纲与脉络中央画布而非被删除的左侧窄侧栏。
-    expect(empty.textContent).toContain("大纲与脉络");
+    // 旧「故事推进」侧栏已下线，兜底空态指向谋篇 · 大纲与脉络中央画布而非被删除的左侧窄侧栏。
+    expect(empty.textContent).toContain("谋篇 · 大纲与脉络");
     expect(screen.queryByRole("button", { name: "展开左侧栏" })).toBeNull();
 
     act(() => { saveHarness.keybindings!.toggleSidebar(); });

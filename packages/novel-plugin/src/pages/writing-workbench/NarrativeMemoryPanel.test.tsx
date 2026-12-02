@@ -57,7 +57,7 @@ function deferred<T = unknown>() {
   return { promise, resolve, reject };
 }
 
-/** load() 的六路并发取数：全部给最小空 payload；非 load 路由返回 null 由调用方处置。 */
+/** load() 的并发取数：全部给最小空 payload；非 load 路由返回 null 由调用方处置。 */
 function emptyLoadPayload(path: string): unknown | null {
   if (path.includes("/search?")) return null;
   if (path.includes("/diagnostics/latest")) return {};
@@ -66,6 +66,7 @@ function emptyLoadPayload(path: string): unknown | null {
   if (path.includes("/list?kind=event")) return { entries: [] };
   if (path.includes("/current")) return { items: [] };
   if (path.includes("/facts/by-entity")) return { groups: [] };
+  if (path.includes("/rejections")) return { bookId: "book-1", total: 0, items: [] };
   return null;
 }
 
@@ -1143,5 +1144,138 @@ describe("NarrativeMemoryPanel（容器）generation 竞态", () => {
     const skeleton = screen.getByTestId("narrative-memory-skeleton");
     expect(skeleton.textContent).toContain("加载故事状态...");
     expect(skeleton.querySelectorAll(".nf-skeleton-pulse").length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe("NarrativeMemoryPanel 已否决的 AI 建议", () => {
+  it("空态展示作者大白话引导文案，且不显示技术黑话", () => {
+    render(
+      <NarrativeMemoryPanelShell
+        bookId="book-1"
+        diagnostics={null}
+        empty={false}
+        error={null}
+        events={[]}
+        rejectedSuggestions={[]}
+        onRefresh={() => undefined}
+      />,
+    );
+
+    const section = screen.getByTestId("narrative-memory-rejected-suggestions");
+    expect(section.textContent).toContain("已否决的 AI 建议 (0)");
+    expect(within(section).getByTestId("memory-rejected-empty").textContent).toContain(
+      "你对 AI 说过「不要」的建议会记在这里，之后不会反复打扰你；反悔了可随时撤回。",
+    );
+  });
+
+  it("支持按全部 / 伏笔建议 / 故事走向 / 写作建议筛选，并通过页内确认调 DELETE 撤回", async () => {
+    const calls: Array<{ path: string; method?: string }> = [];
+    const items = [
+      {
+        id: "rej-1",
+        bookId: "book-1",
+        kind: "foreshadow-suggestion" as const,
+        key: "hook:bronze-key",
+        text: "让主角在第 12 章捡到青铜钥匙作为伏笔",
+        chapterNumber: 12,
+        createdAt: "2026-08-01T08:00:00.000Z",
+      },
+      {
+        id: "rej-2",
+        bookId: "book-1",
+        kind: "story-decision" as const,
+        key: "decision:master-death",
+        text: "让师父在塔下牺牲推动主角黑化",
+        chapterNumber: 15,
+        createdAt: "2026-08-02T09:30:00.000Z",
+      },
+      {
+        id: "rej-3",
+        bookId: "book-1",
+        kind: "writing-suggestion" as const,
+        key: "writing:slow-opening",
+        text: "开头多加三百字环境铺陈",
+        createdAt: "2026-08-03T10:15:00.000Z",
+      },
+    ];
+
+    apiMock.fetchJsonImpl = async (path, init) => {
+      calls.push({ path, ...(init?.method ? { method: init.method } : {}) });
+      if (path === "/api/books/book-1/narrative-memory/rejections" && !init?.method) {
+        return { bookId: "book-1", total: items.length, items };
+      }
+      if (path === "/api/books/book-1/narrative-memory/rejections/rej-1" && init?.method === "DELETE") {
+        return { ok: true, id: "rej-1", summary: "已撤回对「青铜钥匙」伏笔建议的否决。" };
+      }
+      const fallback = emptyLoadPayload(path);
+      if (fallback !== null) return fallback;
+      throw new Error(`unexpected fetchJson: ${path}`);
+    };
+
+    const onOpenChapter = vi.fn();
+    render(<NarrativeMemoryPanel bookId="book-1" onOpenChapter={onOpenChapter} />);
+
+    const section = await screen.findByTestId("narrative-memory-rejected-suggestions");
+    await within(section).findByTestId("memory-rejected-item-rej-1");
+
+    // 分类计数与标签准确
+    expect(within(section).getByTestId("memory-rejected-filter-all").textContent).toContain("3");
+    expect(within(section).getByTestId("memory-rejected-filter-foreshadow-suggestion").textContent).toContain("1");
+    expect(within(section).getByTestId("memory-rejected-filter-story-decision").textContent).toContain("1");
+    expect(within(section).getByTestId("memory-rejected-filter-writing-suggestion").textContent).toContain("1");
+    expect(within(section).getByTestId("memory-rejected-item-rej-1").textContent).toContain("伏笔建议");
+    expect(within(section).getByTestId("memory-rejected-item-rej-2").textContent).toContain("故事走向");
+    expect(within(section).getByTestId("memory-rejected-item-rej-3").textContent).toContain("写作建议");
+
+    // 筛选「故事走向」
+    fireEvent.click(within(section).getByTestId("memory-rejected-filter-story-decision"));
+    expect(within(section).queryByTestId("memory-rejected-item-rej-1")).toBeNull();
+    expect(within(section).getByTestId("memory-rejected-item-rej-2")).toBeTruthy();
+
+    // 切回「全部」并点击来源章节
+    fireEvent.click(within(section).getByTestId("memory-rejected-filter-all"));
+    fireEvent.click(within(within(section).getByTestId("memory-rejected-item-rej-1")).getByTitle("打开来源第 12 章"));
+    expect(onOpenChapter).toHaveBeenCalledWith(12);
+
+    // 撤销否决：必须先展开就地确认，不直接发 DELETE，也不用 window.confirm
+    const revokeBtn = within(section).getByTestId("memory-rejected-revoke-rej-1");
+    expect(revokeBtn.className).toContain("min-h-8");
+    fireEvent.click(revokeBtn);
+    expect(within(section).getByTestId("memory-rejected-confirm-rej-1")).toBeTruthy();
+    expect(calls.some((call) => call.method === "DELETE")).toBe(false);
+
+    // 取消确认不删记录
+    fireEvent.click(within(section).getByTestId("memory-rejected-confirm-cancel-rej-1"));
+    expect(within(section).queryByTestId("memory-rejected-confirm-rej-1")).toBeNull();
+    expect(within(section).getByTestId("memory-rejected-item-rej-1")).toBeTruthy();
+
+    // 再次点击并确认撤销 → 发 DELETE 并立即从列表移除，给出轻反馈
+    fireEvent.click(within(section).getByTestId("memory-rejected-revoke-rej-1"));
+    fireEvent.click(within(section).getByTestId("memory-rejected-confirm-submit-rej-1"));
+    await within(section).findByText("已撤回对「青铜钥匙」伏笔建议的否决。");
+    expect(calls).toContainEqual({
+      path: "/api/books/book-1/narrative-memory/rejections/rej-1",
+      method: "DELETE",
+    });
+    expect(within(section).queryByTestId("memory-rejected-item-rej-1")).toBeNull();
+    expect(within(section).getByTestId("memory-rejected-filter-all").textContent).toContain("2");
+  });
+
+  it("rejections 接口返回 404 时优雅降级为友好提示，不崩溃也不影响主面板", async () => {
+    const { ApiRequestError } = await import("@/hooks/use-api");
+    apiMock.fetchJsonImpl = async (path) => {
+      if (path.includes("/rejections")) {
+        throw new ApiRequestError("Not Found", { status: 404 });
+      }
+      const fallback = emptyLoadPayload(path);
+      if (fallback !== null) return fallback;
+      throw new Error(`unexpected fetchJson: ${path}`);
+    };
+
+    render(<NarrativeMemoryPanel bookId="book-1" />);
+    await screen.findByText("章后事实与故事状态");
+    const unavailable = await screen.findByTestId("memory-rejected-unavailable");
+    expect(unavailable.textContent).toContain("暂未开启");
+    expect(unavailable.textContent).toContain("不影响其他章后事实功能");
   });
 });

@@ -41,12 +41,48 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
     expect(screen.getByTestId("book-zone-write").getAttribute("aria-current")).toBe("page");
     expect(screen.getByText("画布挂载点")).toBeTruthy();
 
+    // 创作五步顺序：立书 → 谋篇 → 写章 → 流水线 → 养料，独立辅助区放本书设置
+    const stepsContainer = screen.getByTestId("book-creation-steps");
+    const stepTestIds = within(stepsContainer)
+      .getAllByRole("button")
+      .map((button) => button.getAttribute("data-testid"));
+    expect(stepTestIds).toEqual([
+      "book-zone-lore",
+      "book-zone-outline",
+      "book-zone-write",
+      "book-zone-workflow",
+      "book-zone-dissect",
+    ]);
+    expect(stepsContainer.textContent).toContain("01");
+    expect(stepsContainer.textContent).toContain("立书");
+    expect(stepsContainer.textContent).toContain("设定与地图");
+    expect(stepsContainer.textContent).toContain("02");
+    expect(stepsContainer.textContent).toContain("谋篇");
+    expect(stepsContainer.textContent).toContain("03");
+    expect(stepsContainer.textContent).toContain("写章");
+    expect(stepsContainer.textContent).toContain("04");
+    expect(stepsContainer.textContent).toContain("流水线");
+    expect(stepsContainer.textContent).toContain("05");
+    expect(stepsContainer.textContent).toContain("养料");
+
+    const auxContainer = screen.getByTestId("book-zone-auxiliary");
+    expect(within(auxContainer).getByTestId("book-zone-settings").textContent).toBe("本书设置");
+
     // Navigating the 6 book zones routes through ?zone=...
+    fireEvent.click(screen.getByTestId("book-zone-lore"));
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "lore" });
+
     fireEvent.click(screen.getByTestId("book-zone-workflow"));
     expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "workflow" });
 
     fireEvent.click(screen.getByTestId("book-zone-outline"));
     expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "outline" });
+
+    fireEvent.click(screen.getByTestId("book-zone-dissect"));
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "dissect" });
+
+    fireEvent.click(screen.getByTestId("book-zone-settings"));
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "settings" });
   });
 
   it("supports manual collapse to rail and labels every collapsed rail entry with visible text", () => {
@@ -74,7 +110,12 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
       expect(visibleText(button)).toBe(button.getAttribute("aria-label"));
     }
     expect(within(sidebar).getByRole("button", { name: "第一本书" }).getAttribute("aria-current")).toBe("page");
-    expect(within(sidebar).getByRole("button", { name: "写正文" }).getAttribute("aria-current")).toBe("page");
+    expect(within(sidebar).getByRole("button", { name: "写章" }).getAttribute("aria-current")).toBe("page");
+    expect(within(sidebar).getByRole("button", { name: "立书" })).toBeTruthy();
+    expect(within(sidebar).getByRole("button", { name: "谋篇" })).toBeTruthy();
+    expect(within(sidebar).getByRole("button", { name: "流水线" })).toBeTruthy();
+    expect(within(sidebar).getByRole("button", { name: "养料" })).toBeTruthy();
+    expect(within(sidebar).getByRole("button", { name: "本书设置" })).toBeTruthy();
 
     fireEvent.click(within(sidebar).getByRole("button", { name: "作品书架" }));
     expect(onNavigate).toHaveBeenCalledWith({ kind: "books" });

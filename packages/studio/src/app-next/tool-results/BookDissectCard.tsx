@@ -246,7 +246,7 @@ function BookDissectCardView({
           ) : (
             <p>
               已存为待确认草稿 <Badge variant="outline">待确认</Badge>。
-              在设定与地图里确认后才成为正式设定。
+              在「立书 · 设定与地图」里确认后才成为正式设定。
             </p>
           )
         ) : (

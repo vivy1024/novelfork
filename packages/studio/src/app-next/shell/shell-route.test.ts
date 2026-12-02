@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { getShellNavItems, isShellNavItemActive, parseShellRoute, toShellPath } from "./shell-route";
+import { BOOK_WORKBENCH_ZONES, getShellNavItems, isShellNavItemActive, parseShellRoute, toShellPath } from "./shell-route";
 
 describe("Agent Shell route parsing", () => {
   it("parses supported /next routes with params", () => {
@@ -23,6 +23,13 @@ describe("Agent Shell route parsing", () => {
     expect(parseShellRoute("/next/books/book%2Fpart")).toEqual({ kind: "book", bookId: "book/part" });
     expect(parseShellRoute("/next/books/book-1?panel=settings")).toEqual({ kind: "book", bookId: "book-1", panel: "settings" });
     expect(toShellPath({ kind: "book", bookId: "book-1", panel: "settings" })).toBe("/next/books/book-1?panel=settings");
+    expect(BOOK_WORKBENCH_ZONES).toEqual(["lore", "outline", "write", "workflow", "dissect", "settings"]);
+    expect(parseShellRoute("/next/books/book-1?zone=lore")).toEqual({ kind: "book", bookId: "book-1", zone: "lore" });
+    expect(toShellPath({ kind: "book", bookId: "book-1", zone: "lore" })).toBe("/next/books/book-1?zone=lore");
+    expect(parseShellRoute("/next/books/book-1?zone=outline")).toEqual({ kind: "book", bookId: "book-1", zone: "outline" });
+    expect(toShellPath({ kind: "book", bookId: "book-1", zone: "outline" })).toBe("/next/books/book-1?zone=outline");
+    expect(parseShellRoute("/next/books/book-1?zone=dissect")).toEqual({ kind: "book", bookId: "book-1", zone: "dissect" });
+    expect(toShellPath({ kind: "book", bookId: "book-1", zone: "dissect" })).toBe("/next/books/book-1?zone=dissect");
     expect(parseShellRoute("/next/books/book-1?zone=workflow")).toEqual({ kind: "book", bookId: "book-1", zone: "workflow" });
     expect(toShellPath({ kind: "book", bookId: "book-1", zone: "workflow" })).toBe("/next/books/book-1?zone=workflow");
     expect(parseShellRoute("/next/books/book-1?zone=settings")).toEqual({ kind: "book", bookId: "book-1", zone: "settings" });

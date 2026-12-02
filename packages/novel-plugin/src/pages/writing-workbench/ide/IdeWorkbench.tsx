@@ -156,14 +156,14 @@ function copyDestinationFor(sourcePath: string, targetDir: string): string {
 // ── Types ──────────────────────────────────────────────
 
 export type SidebarView = ViewId;
-export type StudioWorkbenchZone = "write" | "outline" | "workflow" | "lore" | "dissect" | "settings";
+export type StudioWorkbenchZone = "lore" | "outline" | "write" | "workflow" | "dissect" | "settings";
 
 const STUDIO_ZONE_TITLES: Readonly<Record<StudioWorkbenchZone, string>> = {
-  write: "写正文",
-  outline: "大纲与脉络",
-  workflow: "工作流",
-  lore: "设定与地图",
-  dissect: "拆书与文风",
+  lore: "立书 · 设定与地图",
+  outline: "谋篇 · 大纲与脉络",
+  write: "写章",
+  workflow: "流水线",
+  dissect: "养料 · 拆书与文风",
   settings: "本书设置",
 };
 
@@ -233,13 +233,13 @@ export interface IdeWorkbenchProps {
 // ── ViewContainer 定义（VS Code 风格：每个 Sidebar 视图的元数据） ──
 
 const SIDEBAR_VIEWS: { id: SidebarView; icon: LucideIcon; label: string; title: string }[] = [
-  // resources 是唯一仍可见的内层面板：写正文分区的章节目录（含原始文件），章节/文件/工具标签都落在这里。
+  // resources 是唯一仍可见的内层面板：写章分区的章节目录（含原始文件），章节/文件/工具标签都落在这里。
   { id: "resources", icon: FolderTree, label: "资源", title: "章节目录" },
   // 以下三项是历史视图名：内层窄侧栏面板已下线，label/title 改为对应的真实外层创作分区，
   // 仅用于空态兜底文案与覆盖层标题（这些视图实际由分区全屏工作区承载）。
-  { id: "characters-lore", icon: BookOpen, label: "设定与地图", title: "角色册、人物表与设定条目" },
-  { id: "storyline", icon: Route, label: "大纲与脉络", title: "章节、语境与故事演进" },
-  { id: "skills-style", icon: Feather, label: "拆书与文风", title: "写作技能与文风" },
+  { id: "characters-lore", icon: BookOpen, label: "立书 · 设定与地图", title: "角色册、人物表与设定条目" },
+  { id: "storyline", icon: Route, label: "谋篇 · 大纲与脉络", title: "章节、语境与故事演进" },
+  { id: "skills-style", icon: Feather, label: "养料 · 拆书与文风", title: "写作技能与文风" },
 ];
 
 function filePathOf(node: WorkbenchResourceNode): string {
@@ -2211,9 +2211,9 @@ export function IdeWorkbench({
             </span>
             {effectiveStudioZone === "write" ? (
               <div
-                className="ml-1 inline-flex items-stretch rounded-md border border-border bg-muted/40 p-0.5 text-2xs"
+                className="ml-1 inline-flex items-stretch rounded-md bg-muted/60 p-0.5 text-2xs"
                 role="tablist"
-                aria-label="写正文工作台模式"
+                aria-label="写章工作台模式"
                 data-testid="write-zone-mode-switcher"
               >
                 {(
@@ -2222,31 +2222,35 @@ export function IdeWorkbench({
                     { id: "prep", label: "写前筹备" },
                     { id: "quality", label: "全书质检" },
                   ] as const
-                ).map((mode) => (
-                  <button
-                    key={mode.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={writeCenterMode === mode.id}
-                    data-testid={`write-mode-tab-${mode.id}`}
-                    onClick={() => setWriteCenterMode(mode.id)}
-                    onKeyDown={handleTabArrowKeys}
-                    className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium ${
-                      writeCenterMode === mode.id
-                        ? "bg-card text-foreground shadow-2xs"
-                        : "text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    {mode.label}
-                  </button>
-                ))}
+                ).map((mode) => {
+                  const selected = writeCenterMode === mode.id;
+                  return (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      role="tab"
+                      tabIndex={selected ? 0 : -1}
+                      aria-selected={selected}
+                      data-testid={`write-mode-tab-${mode.id}`}
+                      onClick={() => setWriteCenterMode(mode.id)}
+                      onKeyDown={handleTabArrowKeys}
+                      className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium motion-reduce:transition-none ${
+                        selected
+                          ? "bg-card text-foreground shadow-2xs"
+                          : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  );
+                })}
               </div>
             ) : null}
             {effectiveStudioZone === "lore" && bookId ? (
               <div
-                className="ml-1 inline-flex items-stretch rounded-md border border-border bg-muted/40 p-0.5 text-2xs"
+                className="ml-1 inline-flex items-stretch rounded-md bg-muted/60 p-0.5 text-2xs"
                 role="tablist"
-                aria-label="设定与地图视角切换"
+                aria-label="立书视角切换"
                 data-testid="lore-zone-view-switcher"
               >
                 {(
@@ -2265,6 +2269,7 @@ export function IdeWorkbench({
                       key={item.id}
                       type="button"
                       role="tab"
+                      tabIndex={active ? 0 : -1}
                       aria-selected={active}
                       data-testid={`lore-zone-tab-${item.id}`}
                       onClick={() => {
@@ -2274,7 +2279,7 @@ export function IdeWorkbench({
                         }
                       }}
                       onKeyDown={handleTabArrowKeys}
-                      className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium ${
+                      className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium motion-reduce:transition-none ${
                         active ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                       }`}
                     >
@@ -2286,20 +2291,21 @@ export function IdeWorkbench({
             ) : null}
             {effectiveStudioZone === "dissect" ? (
               <div
-                className="ml-1 inline-flex items-stretch rounded-md border border-border bg-muted/40 p-0.5 text-2xs"
+                className="ml-1 inline-flex items-stretch rounded-md bg-muted/60 p-0.5 text-2xs"
                 role="tablist"
-                aria-label="拆书与文风切换"
+                aria-label="养料切换"
               >
                 <button
                   type="button"
                   role="tab"
+                  tabIndex={dissectSubMode === "dissect" ? 0 : -1}
                   aria-selected={dissectSubMode === "dissect"}
                   onClick={() => {
                     setDissectSubMode("dissect");
                     setDissectOpen(true);
                   }}
                   onKeyDown={handleTabArrowKeys}
-                  className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium ${
+                  className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium motion-reduce:transition-none ${
                     dissectSubMode === "dissect" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
@@ -2308,13 +2314,14 @@ export function IdeWorkbench({
                 <button
                   type="button"
                   role="tab"
+                  tabIndex={dissectSubMode === "style" ? 0 : -1}
                   aria-selected={dissectSubMode === "style"}
                   onClick={() => {
                     setDissectSubMode("style");
                     setDissectOpen(false);
                   }}
                   onKeyDown={handleTabArrowKeys}
-                  className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium ${
+                  className={`nf-card-transition inline-flex min-h-8 items-center rounded px-2.5 py-1 font-medium motion-reduce:transition-none ${
                     dissectSubMode === "style" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
@@ -2331,7 +2338,7 @@ export function IdeWorkbench({
                 setPaletteMode("files");
                 setPaletteOpen(true);
               }}
-              className="flex h-7 items-center gap-1 rounded-md border border-border/80 bg-background px-2 text-2xs text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+              className="flex min-h-8 items-center gap-1 rounded-md border border-border/80 bg-background px-2.5 text-2xs text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-muted/60 hover:text-foreground"
               title="搜索文件与设定 (Ctrl+P)"
               aria-label="全局搜索"
             >
@@ -2345,7 +2352,7 @@ export function IdeWorkbench({
                   type="button"
                   onClick={toggleFocusMode}
                   aria-pressed={focusMode.active}
-                  className={`flex h-7 items-center gap-1 rounded-md border px-2 text-2xs transition-colors ${
+                  className={`flex min-h-8 items-center gap-1 rounded-md border px-2.5 text-2xs transition-colors motion-reduce:transition-none ${
                     focusMode.active
                       ? "border-primary bg-primary/10 font-medium text-primary"
                       : "border-border/80 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground"
@@ -2359,7 +2366,7 @@ export function IdeWorkbench({
                   type="button"
                   onClick={handleChatToggle}
                   aria-pressed={chatVisible}
-                  className={`flex h-7 items-center gap-1 rounded-md border px-2 text-2xs transition-colors ${
+                  className={`flex min-h-8 items-center gap-1 rounded-md border px-2.5 text-2xs transition-colors motion-reduce:transition-none ${
                     chatVisible
                       ? "border-primary/40 bg-primary/10 font-medium text-primary"
                       : "border-border/80 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground"
@@ -2374,10 +2381,10 @@ export function IdeWorkbench({
               <button
                 type="button"
                 onClick={() => onZoneChange?.("write")}
-                className="flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-2xs font-medium text-primary-foreground hover:bg-primary/90"
+                className="flex min-h-8 items-center gap-1 rounded-md bg-primary px-2.5 text-2xs font-medium text-primary-foreground transition-colors motion-reduce:transition-none hover:bg-primary/90"
               >
                 <PenLine className="size-3.5" />
-                <span>写正文</span>
+                <span>去写章</span>
               </button>
             )}
           </div>
@@ -2669,9 +2676,15 @@ export function IdeWorkbench({
               {splitNode && (
                 <Allotment.Pane minSize={200}>
                   <div className="flex h-full flex-col overflow-hidden border-l border-border">
-                    <div className="flex h-[35px] shrink-0 items-center justify-between border-b border-border bg-secondary/40 px-3">
+                    <div className="flex min-h-9 shrink-0 items-center justify-between border-b border-border bg-secondary/40 px-3">
                       <span className="text-xs text-foreground truncate">{splitNode.title}</span>
-                      <button type="button" onClick={() => setSplitNodeId(null)} className="flex size-8 items-center justify-center rounded hover:bg-muted" aria-label="关闭分屏" title="关闭分屏">
+                      <button
+                        type="button"
+                        onClick={() => setSplitNodeId(null)}
+                        className="flex size-8 min-h-8 min-w-8 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-muted hover:text-foreground"
+                        aria-label="关闭分屏"
+                        title="关闭分屏"
+                      >
                         <X className="size-3.5" />
                       </button>
                     </div>
@@ -2941,13 +2954,13 @@ function formatRelativeTime(dateStr: string): string {
 // ── 空白态 Tips ──────────────────────────────────────────
 
 const EMPTY_TIPS: { text: string }[] = [
-  { text: "第一次使用？在「学习中心」看看教程" },
-  { text: "先把核心设定录进设定与地图，叙述者写得会更准" },
+  { text: "第一次使用？在「使用指南」看看教程" },
+  { text: "先把核心设定录进「立书 · 设定与地图」，叙述者写得会更准" },
   { text: "试试说「帮我写下一章」，叙述者会按大纲和设定起草" },
   { text: "写好的章节可以在章节编辑器里继续修" },
   { text: "写作卡壳？说「给我三个推进方向」" },
   { text: "直接粘贴大纲，让叙述者拆成章节" },
-  { text: "时间线、关系变化和伏笔推进在「大纲与脉络」里看" },
+  { text: "时间线、关系变化和伏笔推进在「谋篇 · 大纲与脉络」里看" },
   { text: "说「检查一致性」，让叙述者查前后矛盾" },
   { text: "一本书可以开多个对话，写作和讨论分开更清楚" },
   { text: "对话太长变慢时，新建一个对话" },
@@ -2974,13 +2987,13 @@ const VIEW_EMPTY_COPY: Record<SidebarView, { steps: readonly string[] }> = {
   // 旧内层侧栏已下线：角色设定、故事推进、技能文风各自的分区直接渲染全屏工作区，
   // 以下空态实际上不可达，保留仅为兜底文案（不再指向已删除的左侧窄侧栏）。
   "characters-lore": {
-    steps: ["在「设定与地图 › 角色与设定」点开角色卡或设定条目编辑", "「草案」里是拆书抽出、等你确认的条目"],
+    steps: ["在「立书 · 设定与地图 › 角色与设定」点开角色卡或设定条目编辑", "「草案」里是拆书抽出、等你确认的条目"],
   },
   storyline: {
-    steps: ["「大纲与脉络」中央的画布汇总下一章建议与伏笔账本", "页签里可切换大纲总览、伏笔中心、编年史时间线与章后事实"],
+    steps: ["「谋篇 · 大纲与脉络」中央的画布汇总下一章建议与伏笔账本", "页签里可切换大纲总览、伏笔中心、编年史时间线与章后事实"],
   },
   "skills-style": {
-    steps: ["在「拆书与文风 › 文风提炼」里管理文风预设、文风金库与写作技能"],
+    steps: ["在「养料 · 拆书与文风 › 文风提炼」里管理文风预设、文风金库与写作技能"],
   },
 };
 

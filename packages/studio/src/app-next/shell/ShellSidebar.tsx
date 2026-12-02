@@ -78,19 +78,72 @@ const PLATFORM_SHORT_LABELS: Readonly<Record<string, string>> = {
   other: "通用网文",
 };
 
-const BOOK_ZONE_ITEMS: readonly {
+interface BookZoneItem {
   readonly id: BookWorkbenchZone;
+  readonly step?: string;
   readonly label: string;
   readonly shortLabel: string;
+  readonly subtitle: string;
+  readonly description: string;
   readonly icon: LucideIcon;
-}[] = [
-  { id: "write", label: "写正文", shortLabel: "写正文", icon: PenLine },
-  { id: "outline", label: "大纲与脉络", shortLabel: "大纲脉络", icon: Route },
-  { id: "workflow", label: "工作流", shortLabel: "工作流", icon: Workflow },
-  { id: "lore", label: "设定与地图", shortLabel: "设定地图", icon: BookOpen },
-  { id: "dissect", label: "拆书与文风", shortLabel: "拆书文风", icon: Feather },
-  { id: "settings", label: "本书设置", shortLabel: "本书设置", icon: Settings },
+}
+
+const BOOK_CREATION_STEP_ITEMS: readonly BookZoneItem[] = [
+  {
+    id: "lore",
+    step: "01",
+    label: "立书",
+    shortLabel: "立书",
+    subtitle: "设定与地图",
+    description: "设定、人物关系与世界地图",
+    icon: BookOpen,
+  },
+  {
+    id: "outline",
+    step: "02",
+    label: "谋篇",
+    shortLabel: "谋篇",
+    subtitle: "大纲与脉络",
+    description: "总纲、卷纲、章节脉络与章后事实",
+    icon: Route,
+  },
+  {
+    id: "write",
+    step: "03",
+    label: "写章",
+    shortLabel: "写章",
+    subtitle: "筹备与正文",
+    description: "写章筹备、正文信纸与质检",
+    icon: PenLine,
+  },
+  {
+    id: "workflow",
+    step: "04",
+    label: "流水线",
+    shortLabel: "流水线",
+    subtitle: "自动写作",
+    description: "多步自动写作与批量处理",
+    icon: Workflow,
+  },
+  {
+    id: "dissect",
+    step: "05",
+    label: "养料",
+    shortLabel: "养料",
+    subtitle: "拆书与文风",
+    description: "拆书库、知识书、文风与写作技能",
+    icon: Feather,
+  },
 ];
+
+const BOOK_SETTINGS_ZONE_ITEM: BookZoneItem = {
+  id: "settings",
+  label: "本书设置",
+  shortLabel: "本书设置",
+  subtitle: "规格与模型",
+  description: "本书规格、节奏与协作设置",
+  icon: Settings,
+};
 
 function railIcon(Icon: LucideIcon) {
   return <Icon aria-hidden="true" className="size-5" strokeWidth={1.65} />;
@@ -116,33 +169,51 @@ function resolveEffectiveBookZone(route: ShellRoute): BookWorkbenchZone {
 function ShellRailItem({
   icon,
   label,
+  tooltip,
+  stepBadge,
   active = false,
   onClick,
   truncate = false,
   indicator,
+  testId,
   className,
 }: {
   readonly icon: ReactNode;
   readonly label: string;
+  readonly tooltip?: string;
+  readonly stepBadge?: string;
   readonly active?: boolean;
   readonly onClick?: () => void;
   readonly truncate?: boolean;
   readonly indicator?: ReactNode;
+  readonly testId?: string;
   readonly className?: string;
 }) {
   const item = (
     <button
       type="button"
+      data-testid={testId}
       aria-label={label}
       aria-current={active ? "page" : undefined}
       onClick={onClick}
       className={cn(
-        "relative flex h-14 w-14 shrink-0 flex-col items-center justify-center gap-1 rounded-md transition-colors focus-visible:outline-offset-0",
+        "relative flex h-14 w-14 shrink-0 flex-col items-center justify-center gap-1 rounded-md transition-colors motion-reduce:transition-none focus-visible:outline-offset-0",
         active ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
         className,
       )}
     >
       {active && <span aria-hidden="true" className="absolute bottom-2 left-0 top-2 w-[2px] rounded-r bg-primary" />}
+      {stepBadge && (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "absolute right-1 top-1 rounded px-1 text-2xs font-semibold leading-tight tabular-nums",
+            active ? "bg-primary/15 text-primary" : "bg-muted/80 text-muted-foreground/80",
+          )}
+        >
+          {stepBadge}
+        </span>
+      )}
       {icon}
       <span
         className={cn(
@@ -156,11 +227,11 @@ function ShellRailItem({
       {indicator}
     </button>
   );
-  if (!truncate) return item;
+  if (!truncate && !tooltip) return item;
   return (
     <Tooltip>
       <TooltipTrigger asChild>{item}</TooltipTrigger>
-      <TooltipContent side="right">{label}</TooltipContent>
+      <TooltipContent side="right">{tooltip ?? label}</TooltipContent>
     </Tooltip>
   );
 }
@@ -522,58 +593,163 @@ export function ShellSidebar({
             )}
           </section>
 
-          {/* 2. 当前作品 6 大平铺创作分区（消灭第二列 IDE ActivityBar） */}
+          {/* 2. 当前作品：创作五步（立书 → 谋篇 → 写章 → 流水线 → 养料）+ 独立辅助项「本书设置」 */}
           {focusedBook ? (
             <>
               <div className="border-t border-border/80" />
               <section
-                className={cn("flex flex-col", isCollapsed ? "items-center gap-0.5" : "gap-0.5")}
+                className={cn("flex flex-col", isCollapsed ? "items-center gap-0.5" : "gap-1")}
                 aria-label="当前作品创作分区"
                 data-testid="book-workbench-zones"
               >
                 {!isCollapsed && (
-                  <div className="truncate px-1 pb-0.5 text-2xs font-bold text-muted-foreground">
-                    《{focusedBook.title}》
+                  <div className="flex items-center justify-between gap-1 px-1 pb-0.5">
+                    <span className="truncate text-2xs font-bold text-muted-foreground">
+                      《{focusedBook.title}》
+                    </span>
+                    <span className="shrink-0 text-2xs text-muted-foreground/75">创作五步</span>
                   </div>
                 )}
-                {BOOK_ZONE_ITEMS.map((zoneItem) => {
-                  const Icon = zoneItem.icon;
-                  const active =
+                <div className={cn("flex flex-col", isCollapsed ? "items-center gap-0.5" : "gap-0.5")} data-testid="book-creation-steps">
+                  {BOOK_CREATION_STEP_ITEMS.map((zoneItem) => {
+                    const Icon = zoneItem.icon;
+                    const active =
+                      route.kind === "book"
+                      && route.bookId === focusedBook.id
+                      && activeBookZone === zoneItem.id;
+
+                    if (isCollapsed) {
+                      return (
+                        <ShellRailItem
+                          key={zoneItem.id}
+                          testId={`book-zone-${zoneItem.id}`}
+                          icon={railIcon(Icon)}
+                          label={zoneItem.shortLabel}
+                          stepBadge={zoneItem.step}
+                          tooltip={`${zoneItem.step} ${zoneItem.label} · ${zoneItem.description}`}
+                          active={active}
+                          onClick={() => navigateBookZone(focusedBook.id, zoneItem.id)}
+                        />
+                      );
+                    }
+
+                    return (
+                      <Tooltip key={zoneItem.id}>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            data-testid={`book-zone-${zoneItem.id}`}
+                            aria-current={active ? "page" : undefined}
+                            onClick={() => navigateBookZone(focusedBook.id, zoneItem.id)}
+                            className={cn(
+                              "group relative flex min-h-10 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-offset-0",
+                              active
+                                ? "bg-card text-foreground shadow-2xs"
+                                : "text-foreground/85 hover:bg-card/65 hover:text-foreground",
+                            )}
+                          >
+                            {active && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-r bg-primary"
+                              />
+                            )}
+                            <span
+                              aria-hidden="true"
+                              className={cn(
+                                "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-2xs font-semibold tabular-nums transition-colors motion-reduce:transition-none",
+                                active
+                                  ? "bg-primary/14 text-primary"
+                                  : "bg-muted/85 text-muted-foreground group-hover:bg-muted group-hover:text-foreground/80",
+                              )}
+                            >
+                              {zoneItem.step}
+                            </span>
+                            <div className="min-w-0 flex-1 leading-tight">
+                              <div className={cn("truncate text-xs", active ? "font-semibold text-primary" : "font-medium text-foreground")}>
+                                {zoneItem.label}
+                              </div>
+                              <div className="mt-0.5 truncate text-2xs text-muted-foreground">
+                                {zoneItem.subtitle}
+                              </div>
+                            </div>
+                            <Icon
+                              aria-hidden="true"
+                              className={cn(
+                                "size-3.5 shrink-0 transition-colors motion-reduce:transition-none",
+                                active ? "text-primary" : "text-muted-foreground/75 group-hover:text-foreground/70",
+                              )}
+                              strokeWidth={1.75}
+                            />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent side="right">
+                          {zoneItem.step} {zoneItem.label}：{zoneItem.description}
+                        </TooltipContent>
+                      </Tooltip>
+                    );
+                  })}
+                </div>
+
+                {/* 底部分隔条下方独立放置辅助项：本书设置（不编步骤号） */}
+                {(() => {
+                  const SettingsIcon = BOOK_SETTINGS_ZONE_ITEM.icon;
+                  const settingsActive =
                     route.kind === "book"
                     && route.bookId === focusedBook.id
-                    && activeBookZone === zoneItem.id;
+                    && activeBookZone === BOOK_SETTINGS_ZONE_ITEM.id;
 
                   if (isCollapsed) {
                     return (
-                      <ShellRailItem
-                        key={zoneItem.id}
-                        icon={railIcon(Icon)}
-                        label={zoneItem.shortLabel}
-                        active={active}
-                        onClick={() => navigateBookZone(focusedBook.id, zoneItem.id)}
-                      />
+                      <>
+                        <div className="my-1 w-8 border-t border-border/70" role="separator" />
+                        <ShellRailItem
+                          testId="book-zone-settings"
+                          icon={railIcon(SettingsIcon)}
+                          label={BOOK_SETTINGS_ZONE_ITEM.shortLabel}
+                          tooltip={`${BOOK_SETTINGS_ZONE_ITEM.label} · ${BOOK_SETTINGS_ZONE_ITEM.description}`}
+                          active={settingsActive}
+                          onClick={() => navigateBookZone(focusedBook.id, BOOK_SETTINGS_ZONE_ITEM.id)}
+                        />
+                      </>
                     );
                   }
 
                   return (
-                    <button
-                      key={zoneItem.id}
-                      type="button"
-                      data-testid={`book-zone-${zoneItem.id}`}
-                      aria-current={active ? "page" : undefined}
-                      onClick={() => navigateBookZone(focusedBook.id, zoneItem.id)}
-                      className={cn(
-                        "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
-                        active
-                          ? "border-primary bg-card font-semibold text-primary shadow-2xs"
-                          : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
-                      )}
-                    >
-                      <Icon className={cn("size-3.5 shrink-0", active ? "text-primary" : "text-muted-foreground")} strokeWidth={1.75} />
-                      <span className="truncate">{zoneItem.label}</span>
-                    </button>
+                    <div className="mt-0.5 border-t border-border/60 pt-1" data-testid="book-zone-auxiliary">
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            data-testid="book-zone-settings"
+                            aria-current={settingsActive ? "page" : undefined}
+                            onClick={() => navigateBookZone(focusedBook.id, BOOK_SETTINGS_ZONE_ITEM.id)}
+                            className={cn(
+                              "relative flex min-h-9 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-offset-0",
+                              settingsActive
+                                ? "bg-card font-semibold text-primary shadow-2xs"
+                                : "text-muted-foreground hover:bg-card/60 hover:text-foreground",
+                            )}
+                          >
+                            {settingsActive && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-r bg-primary"
+                              />
+                            )}
+                            <SettingsIcon
+                              aria-hidden="true"
+                              className={cn("size-3.5 shrink-0", settingsActive ? "text-primary" : "text-muted-foreground")}
+                              strokeWidth={1.75}
+                            />
+                            <span className="truncate">{BOOK_SETTINGS_ZONE_ITEM.label}</span>
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent side="right">{BOOK_SETTINGS_ZONE_ITEM.description}</TooltipContent>
+                      </Tooltip>
+                    </div>
                   );
-                })}
+                })()}
               </section>
             </>
           ) : null}

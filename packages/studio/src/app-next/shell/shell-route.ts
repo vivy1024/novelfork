@@ -3,10 +3,10 @@ import { isRuntimePageSection, type RuntimePageSection } from "../runtime/runtim
 export const STUDIO_NEXT_BASE_PATH = "/next";
 
 export const BOOK_WORKBENCH_ZONES = [
-  "write",
-  "outline",
-  "workflow",
   "lore",
+  "outline",
+  "write",
+  "workflow",
   "dissect",
   "settings",
 ] as const;

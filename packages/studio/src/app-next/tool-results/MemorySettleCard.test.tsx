@@ -60,6 +60,7 @@ describe("memory.settle 结算结果卡：单章", () => {
     expect(screen.getByText("直接生效 5 条")).toBeTruthy();
     expect(screen.getByText("抽取事件 6 条")).toBeTruthy();
     expect(screen.getByText("暂未生效 1 条")).toBeTruthy();
+    expect(screen.getByText(/可在「谋篇 › 章后事实」的待确认队列里核对/u)).toBeTruthy();
     // 伏笔建议：逐条列名字与新埋 / 回收，而不是只给条数
     const foreshadows = screen.getByTestId("settlement-decisions-foreshadows");
     expect(foreshadows.textContent).toContain("青铜钥匙");
