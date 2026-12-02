@@ -4,7 +4,7 @@ summary: 故事是一个人想要某样东西，并为它付出代价。欲望�
 tags: [写作课, 主角, 欲望, 人物]
 routes:
   - /next/learn?doc=book-character-voice | 练：角色声线
-  - /next/learn?doc=book-new-book | 练：建书十一问
+  - /next/learn?doc=book-new-book | 练：四层立书向导
   - /next/learn?doc=craft-conflict-suspense | 下一课：冲突与悬念
 ---
 
@@ -44,7 +44,7 @@ routes:
 
 ## 在 NovelFork 里练
 
-建书十一问里的「主角是什么样的人」，和叙述者建书后追问的「结局大方向、主角靠什么变强」，就是在定欲望，认真回答。
+四层立书向导里的「主角是什么样的人？最想要什么？」，和叙述者建书后追问的「结局大方向、主角靠什么变强」，就是在定欲望，认真回答。
 
 把「绝不会做的事」写进主角的角色卡。给主角做角色声线时，「认知滤镜」和「绝不会说的句式」也是在写他的性格。
 

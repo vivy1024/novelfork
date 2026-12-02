@@ -3,7 +3,7 @@ title: 第 1 课：开篇与黄金三章
 summary: 读者给新书的耐心很短。开篇要让读者关心一个人，并马上看到他的处境要变了；前三章要立住主角、他的难处和这本书最好看的地方。
 tags: [写作课, 开篇, 黄金三章, 钩子]
 routes:
-  - /next/learn?doc=book-new-book | 练：建书十一问
+  - /next/learn?doc=book-new-book | 练：四层立书向导
   - /next/learn?doc=book-write-next-chapter | 练：写下一章
   - /next/learn?doc=craft-protagonist-desire | 下一课：主角与欲望
 ---
@@ -46,7 +46,7 @@ routes:
 
 ## 在 NovelFork 里练
 
-用「建书十一问」先把核心前提和金手指定下来，这是前三章的地基。
+用「四层立书向导」先把核心前提和金手指定下来，这是前三章的地基。
 
 写每一章前，在创作罗盘的「本章目标」写这一章要立住什么，在「必须避开」写「不提前揭底」「不大段讲设定」。
 

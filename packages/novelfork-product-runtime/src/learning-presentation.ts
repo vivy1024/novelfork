@@ -26,30 +26,30 @@ const overview: RuntimeLearningDocumentOverride = {
 	tags: ["入门", "概览", "写作流程"],
 	title: t("一页理解 NovelFork", "NovelFork in one page"),
 	summary: t(
-		"NovelFork 是写网文的工作台：建一本书，和叙述者一起写章，你确认后才落盘，每章写完结算进记忆，写到几百章也不乱。",
-		"NovelFork is a workbench for writing web novels: create a book, write chapters together with a narrator, save only what you confirm, and settle each chapter into memory so long books stay consistent.",
+		"NovelFork 是写网文的工作台：按「立书 → 谋篇 → 写章 → 流水线 → 养料」五步创作，和叙述者一起写章，每章写完自动结算进叙事记忆，写到几百章也不乱。",
+		"NovelFork is a workbench for writing web novels: follow the five creation steps (Lore → Outline → Write → Workflow → Style), write chapters with a narrator, and settle each chapter into narrative memory so long books stay consistent.",
 	),
 	sections: [
 		{
 			title: t("一本书怎么写下去", "How a book moves forward"),
 			body: t(
-				"建书：起书名、答建书问题，NovelFork 帮你把人物、世界、大纲放进「作品基础」（经纬）。\n\n写章：在写作台定好本章目标，交给右侧的叙述者写。叙述者是你的 AI 写作搭档，能读这本书的正文、设定和记忆。\n\n确认后落盘：AI 写出的正文和抽出的设定先给你看，你确认了才算数。\n\n章后结算：每章写完，把这一章发生的事记进叙事记忆，下一章 AI 才知道前情。",
-				"Create a book: name it and answer the setup questions; characters, world and outline go into the book's foundation.\n\nWrite a chapter: set the chapter goal in the writing desk and hand it to the narrator on the right. The narrator is your AI writing partner and can read this book's text, settings and memory.\n\nSave after you confirm: drafted text and extracted settings are shown to you first and only count once you confirm them.\n\nSettle the chapter: after each chapter, what happened is recorded in narrative memory so the next chapter knows the story so far.",
+				"立书：新建作品后走「四层立书向导」（默认雪花写作法），把题材、一句话前提、主角和故事骨架放进「立书」（设定与地图）。\n\n写章：在「写章 › 写前筹备」定好本章目标，交给右侧的叙述者写。叙述者是你的 AI 写作搭档，能读这本书的正文、设定和记忆。\n\n机器抽取直接生效、故事走向由你拍板：章后结算抽出的事实直接生效，记错了随时可改或撤销；只有置信度低的条目先留在待确认队列里等你过目，伏笔与关键剧情走向由叙述者当面问你。\n\n章后结算：每章写完，把这一章发生的事记进叙事记忆，下一章 AI 才知道前情与角色知情边界。",
+				"Set up: after creating a book, walk through the four-layer setup guide (Snowflake method by default) to put genre, premise, protagonist and story skeleton into Lore & Map.\n\nWrite a chapter: set the chapter goal in Write › Prep and hand it to the narrator on the right. The narrator is your AI writing partner and reads this book's text, settings and memory.\n\nFacts apply directly, story decisions stay yours: settled facts take effect immediately and can be edited or reverted anytime; only low-confidence items wait in the pending queue, while foreshadowing and major story turns are asked directly by the narrator.\n\nSettle the chapter: after each chapter, what happened is recorded in narrative memory so the next chapter knows the story so far and what each character knows.",
 			),
 		},
 	],
 	workflow: [
 		t(
-			"先在设置里配好 AI 供应商和默认模型，没配模型也能写字，但叙述者和结算需要模型。",
-			"Configure an AI provider and default model in settings first; you can type without one, but the narrator and settlement need a model.",
+			"先在「全局设置」里配好 AI 供应商和默认模型，没配模型也能写字，但叙述者和结算需要模型。",
+			"Configure an AI provider and default model in Global Settings first; you can type without one, but the narrator and settlement need a model.",
 		),
 		t(
-			"新建一本书，按引导补齐作品基础。",
-			"Create a book and fill in its foundation following the guide.",
+			"新建一本书，按「四层立书向导」搭起设定骨架。",
+			"Create a book and build its initial skeleton with the four-layer setup guide.",
 		),
 		t(
-			"在写作侧栏按「写 → 改 → 收尾」写每一章，收尾时确认本章提出的变化。",
-			"Write each chapter through Write → Revise → Wrap up in the writing sidebar, confirming the chapter's proposed changes at wrap-up.",
+			"在「写章 › 写前筹备」定好本章目标交给叙述者写，改稿后在「谋篇 › 章后事实」核对或重新结算。",
+			"Set the chapter goal in Write › Prep for the narrator to draft, then review or re-settle in Outline › Chapter Facts after revising.",
 		),
 	],
 	bestPractices: [
@@ -64,8 +64,8 @@ const overview: RuntimeLearningDocumentOverride = {
 	],
 	pitfalls: [
 		t(
-			"AI 写完不等于定稿：读一遍正文，再确认设定和记忆的变化。",
-			"A finished AI draft is not the final text: read it, then confirm the setting and memory changes.",
+			"AI 写完不等于定稿：读一遍正文，记错的事实去「谋篇 › 章后事实」改或撤销。",
+			"A finished AI draft is not the final text: read it, and edit or revert any wrong facts in Outline › Chapter Facts.",
 		),
 	],
 	agentHints: [],
@@ -220,8 +220,8 @@ const skills: RuntimeLearningDocumentOverride = {
 		{
 			title: t("本书技能与全局技能", "Book skills and global skills"),
 			body: t(
-				"写作技能按书启用，在「技能文风 › 写作技能」里打开；全局技能对所有书生效，适合你自己的通用写法。",
-				"Writing skills are enabled per book under Skills & style › Writing skills; global skills apply to every book and suit your general habits.",
+				"写作技能按书启用，在「本书设置 › 写作技能」里打开；全局技能对所有书生效，适合你自己的通用写法。",
+				"Writing skills are enabled per book under Book Settings › Writing skills; global skills apply to every book and suit your general habits.",
 			),
 		},
 		{

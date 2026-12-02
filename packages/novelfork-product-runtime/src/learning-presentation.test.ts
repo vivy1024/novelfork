@@ -33,7 +33,7 @@ describe("NovelFork learning presentation", () => {
 		const zh = getLearningDoc("overview", "zh-CN", contributions, presentation);
 		expect(zh?.title).toBe("一页理解 NovelFork");
 		expect(zh?.summary).not.toContain("编程");
-		for (const word of ["建一本书", "叙述者", "确认", "结算"]) expect(zh?.summary).toContain(word);
+		for (const word of ["立书", "写章", "叙述者", "结算"]) expect(zh?.summary).toContain(word);
 		expect(getLearningDoc("overview", "en", contributions, presentation)?.title).toBe("NovelFork in one page");
 	});
 
