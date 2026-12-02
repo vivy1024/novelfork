@@ -1,24 +1,29 @@
 /**
- * 51mazi 风格悬浮地图绘图工具栏 + 矢量图章弹层 + 颜色/粗细设置条。
+ * 2D 平面图工具栏（返工计划 §4.1：按工具模块化 + 完整快捷键表 + 命令栈撤销重做）。
  *
- * 与 51mazi MapDesign.vue 的操作逻辑保持一致，并针对 React Flow 世界画布深度融合：
- * - 浏览/地标模式（select / hand）：正常拖拽地图、拖动地标节点、连线、双击钻取子图；
- * - 绘图模式（pen / highlighter / shape / stamp / text / eraser）：在世界坐标系上直接手绘、
- *   拖放矢量图章、标注大洲/山海名，并支持完整撤销（Ctrl+Z）/ 重做（Ctrl+Y / Ctrl+Shift+Z）。
+ * 工具清单与快捷键：
+ * - 选择 V / 平移 H / 地点 L / 路线 R / 区域 Z
+ * - 笔 P / 橡皮 E / 形状 S / 图章 T / 文字 X / 测距 M
+ * - 撤销 Ctrl+Z / 重做 Ctrl+Shift+Z 或 Ctrl+Y
  */
 
 import { memo, useState } from "react";
 import {
   Eraser,
-  Highlighter,
+  Hand,
+  MapPinPlus,
   MousePointer2,
   PenTool,
+  Pentagon,
   Redo2,
+  Route,
+  Ruler,
   Shapes,
   Stamp,
   Trash2,
   Type,
   Undo2,
+  type LucideIcon,
 } from "lucide-react";
 
 import {
@@ -28,7 +33,49 @@ import {
 } from "./map-drawing-kit";
 import type { MapShapeType, MapStampKind } from "./world-map-client-types";
 
-export type MapCanvasTool = "select" | "pen" | "highlighter" | "shape" | "stamp" | "text" | "eraser";
+export type MapCanvasTool =
+  | "select"
+  | "pan"
+  | "location"
+  | "route"
+  | "zone"
+  | "pen"
+  | "eraser"
+  | "shape"
+  | "stamp"
+  | "text"
+  | "measure";
+
+export interface MapToolDefinition {
+  readonly id: MapCanvasTool;
+  readonly label: string;
+  readonly shortcut: string;
+  readonly group: "navigate" | "structure" | "draw" | "measure";
+  readonly icon: LucideIcon;
+  readonly hint: string;
+}
+
+export const MAP_TOOL_DEFINITIONS: readonly MapToolDefinition[] = [
+  { id: "select", label: "选择", shortcut: "V", group: "navigate", icon: MousePointer2, hint: "选择、拖动地点与双击钻入子图" },
+  { id: "pan", label: "平移", shortcut: "H", group: "navigate", icon: Hand, hint: "拖动画布视野" },
+  { id: "location", label: "地点", shortcut: "L", group: "structure", icon: MapPinPlus, hint: "点击画布在当前位置新建地点" },
+  { id: "route", label: "路线", shortcut: "R", group: "structure", icon: Route, hint: "依次点击两个地点连接路线" },
+  { id: "zone", label: "区域", shortcut: "Z", group: "structure", icon: Pentagon, hint: "依次点击顶点绘制势力多边形，双击闭合" },
+  { id: "pen", label: "画笔", shortcut: "P", group: "draw", icon: PenTool, hint: "自由压感手绘笔触" },
+  { id: "eraser", label: "橡皮", shortcut: "E", group: "draw", icon: Eraser, hint: "点击或涂抹擦除手绘标注" },
+  { id: "shape", label: "形状", shortcut: "S", group: "draw", icon: Shapes, hint: "手绘直线、行军箭头、方框、圈域" },
+  { id: "stamp", label: "图章", shortcut: "T", group: "draw", icon: Stamp, hint: "选择舆图矢量图章并点击画布落印" },
+  { id: "text", label: "文字", shortcut: "X", group: "draw", icon: Type, hint: "点击画布放置舆图文字标注" },
+  { id: "measure", label: "测距", shortcut: "M", group: "measure", icon: Ruler, hint: "点击两个地点或两点测量路线耗时 / 直线估算" },
+];
+
+export const MAP_TOOL_SHORTCUT_MAP: Readonly<Record<string, MapCanvasTool>> = Object.fromEntries(
+  MAP_TOOL_DEFINITIONS.map((tool) => [tool.shortcut.toLowerCase(), tool.id]),
+) as Record<string, MapCanvasTool>;
+
+export function resolveToolByShortcutKey(key: string): MapCanvasTool | undefined {
+  return MAP_TOOL_SHORTCUT_MAP[key.toLowerCase()];
+}
 
 export interface MapDrawingToolbarProps {
   readonly activeTool: MapCanvasTool;
@@ -47,13 +94,16 @@ export interface MapDrawingToolbarProps {
   readonly onTextStyleChange: (style: "serif" | "sans" | "banner") => void;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
+  readonly undoLabel?: string;
+  readonly redoLabel?: string;
   readonly onUndo: () => void;
   readonly onRedo: () => void;
   readonly annotationCount: number;
   readonly onClearAnnotations: () => void;
 }
 
-const COLOR_SWATCHES = [
+/** 手绘颜料盘色板（属物理绘图标注颜料，与书房 UI 令牌独立）。 */
+const INK_SWATCHES = [
   "#2c2218",
   "#8b3a2b",
   "#b45309",
@@ -68,7 +118,7 @@ const COLOR_SWATCHES = [
 
 function StampPreviewIcon({ meta, color }: { readonly meta: MapStampMeta; readonly color: string }) {
   return (
-    <svg width={24} height={24} viewBox="0 0 24 24" fill="none" className="shrink-0">
+    <svg width={22} height={22} viewBox="0 0 24 24" fill="none" className="shrink-0">
       {meta.fills?.map((d, idx) => (
         <path key={`f-${idx}`} d={d} fill={color} fillOpacity={0.25} />
       ))}
@@ -103,6 +153,8 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
   onTextStyleChange,
   canUndo,
   canRedo,
+  undoLabel,
+  redoLabel,
   onUndo,
   onRedo,
   annotationCount,
@@ -122,48 +174,55 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
     }
   };
 
-  const toolBtn = (tool: MapCanvasTool, title: string, icon: React.ReactNode) => (
-    <button
-      type="button"
-      onClick={() => selectTool(tool)}
-      title={title}
-      aria-label={title}
-      data-testid={`map-tool-${tool}`}
-      className={`flex size-8 items-center justify-center rounded-md transition-colors ${
-        activeTool === tool
-          ? "bg-primary text-primary-foreground shadow-xs"
-          : "text-foreground/80 hover:bg-muted"
-      }`}
-    >
-      {icon}
-    </button>
-  );
+  const renderGroup = (group: MapToolDefinition["group"]) =>
+    MAP_TOOL_DEFINITIONS.filter((item) => item.group === group).map((item) => {
+      const Icon = item.icon;
+      const isActive = activeTool === item.id;
+      const title = `${item.label} (${item.shortcut}) — ${item.hint}`;
+      return (
+        <button
+          key={item.id}
+          type="button"
+          onClick={() => selectTool(item.id)}
+          title={title}
+          aria-label={`${item.label} (${item.shortcut})`}
+          aria-pressed={isActive}
+          data-testid={`map-tool-${item.id}`}
+          className={`flex size-8 items-center justify-center rounded-md transition-colors ${
+            isActive
+              ? "bg-primary text-primary-foreground shadow-xs"
+              : "text-foreground/80 hover:bg-muted"
+          }`}
+        >
+          <Icon className="size-4" />
+        </button>
+      );
+    });
 
-  const isDrawingMode = activeTool !== "select";
+  const showStyleBar = activeTool === "pen" || activeTool === "shape" || activeTool === "stamp" || activeTool === "text";
 
   return (
     <div
       className="pointer-events-auto relative flex flex-col items-center gap-1.5"
       data-testid="map-drawing-toolbar"
     >
-      {/* 主悬浮工具条（对齐 51mazi 居中悬浮胶囊） */}
-      <div className="flex items-center gap-1 rounded-xl border border-border/70 bg-background/94 px-2 py-1 shadow-md backdrop-blur-md">
-        {toolBtn("select", "浏览 / 地标选择 (V)", <MousePointer2 className="size-4" />)}
-        <span className="mx-0.5 h-5 w-px bg-border/70" />
-        {toolBtn("pen", "压感画笔 (P)", <PenTool className="size-4" />)}
-        {toolBtn("highlighter", "疆域荧光涂色笔 (M)", <Highlighter className="size-4" />)}
-        {toolBtn("shape", "手绘几何图形 / 行军箭头 (G)", <Shapes className="size-4" />)}
-        {toolBtn("stamp", "舆图矢量图章库 (S)", <Stamp className="size-4" />)}
-        {toolBtn("text", "舆图文字标注 (T)", <Type className="size-4" />)}
-        {toolBtn("eraser", "橡皮擦：点击或涂抹擦除绘制元素 (E)", <Eraser className="size-4" />)}
+      <div className="flex flex-wrap items-center gap-0.5 rounded-xl border border-border bg-card/95 px-1.5 py-1 shadow-sm backdrop-blur-md">
+        {renderGroup("navigate")}
+        <span className="mx-0.5 h-5 w-px bg-border" />
+        {renderGroup("structure")}
+        <span className="mx-0.5 h-5 w-px bg-border" />
+        {renderGroup("draw")}
+        <span className="mx-0.5 h-5 w-px bg-border" />
+        {renderGroup("measure")}
 
-        <span className="mx-0.5 h-5 w-px bg-border/70" />
+        <span className="mx-0.5 h-5 w-px bg-border" />
         <button
           type="button"
           onClick={onUndo}
           disabled={!canUndo}
-          title="撤销 (Ctrl+Z)"
+          title={undoLabel ? `撤销：${undoLabel} (Ctrl+Z)` : "撤销 (Ctrl+Z)"}
           aria-label="撤销"
+          data-testid="map-tool-undo"
           className="flex size-8 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-muted disabled:opacity-35"
         >
           <Undo2 className="size-4" />
@@ -172,8 +231,9 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
           type="button"
           onClick={onRedo}
           disabled={!canRedo}
-          title="重做 (Ctrl+Y)"
+          title={redoLabel ? `重做：${redoLabel} (Ctrl+Shift+Z)` : "重做 (Ctrl+Shift+Z)"}
           aria-label="重做"
+          data-testid="map-tool-redo"
           className="flex size-8 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-muted disabled:opacity-35"
         >
           <Redo2 className="size-4" />
@@ -181,7 +241,7 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
 
         {annotationCount > 0 ? (
           <>
-            <span className="mx-0.5 h-5 w-px bg-border/70" />
+            <span className="mx-0.5 h-5 w-px bg-border" />
             {confirmClear ? (
               <div className="flex items-center gap-1 px-1 text-2xs">
                 <button
@@ -206,7 +266,7 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
               <button
                 type="button"
                 onClick={() => setConfirmClear(true)}
-                title={`清空全部 ${annotationCount} 处手绘标注（不影响地标与路线）`}
+                title={`清空当前图的 ${annotationCount} 处手绘标注（不影响地点与路线）`}
                 aria-label="清空手绘标注"
                 className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
               >
@@ -217,12 +277,10 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
         ) : null}
       </div>
 
-      {/* 参数条：仅在启用绘图/图章/文字时显示，零视觉干扰 */}
-      {isDrawingMode && activeTool !== "eraser" ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-background/94 px-2.5 py-1.5 text-2xs shadow-sm backdrop-blur-md">
-          {/* 预设色板 */}
+      {showStyleBar ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card/95 px-2.5 py-1.5 text-2xs shadow-xs backdrop-blur-md">
           <div className="flex items-center gap-1">
-            {COLOR_SWATCHES.map((swatch) => (
+            {INK_SWATCHES.map((swatch) => (
               <button
                 key={swatch}
                 type="button"
@@ -230,15 +288,15 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
                 className={`size-4 rounded-full border transition-transform ${
                   color.toLowerCase() === swatch.toLowerCase()
                     ? "scale-125 border-primary ring-2 ring-primary/35"
-                    : "border-border/80 hover:scale-110"
+                    : "border-border hover:scale-110"
                 }`}
                 style={{ backgroundColor: swatch }}
-                title={`颜色 ${swatch}`}
+                aria-label={`标注颜色 ${swatch}`}
               />
             ))}
           </div>
 
-          {(activeTool === "pen" || activeTool === "highlighter" || activeTool === "shape") ? (
+          {(activeTool === "pen" || activeTool === "shape") ? (
             <label className="flex items-center gap-1.5 text-muted-foreground">
               <span>粗细</span>
               <input
@@ -250,7 +308,7 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
                 onChange={(e) => onStrokeSizeChange(Number(e.target.value))}
                 className="w-20 accent-primary"
               />
-              <span className="w-5 text-right tabular-nums text-foreground">{strokeSize}</span>
+              <span className="w-5 text-right text-foreground tabular-nums">{strokeSize}</span>
             </label>
           ) : null}
 
@@ -266,7 +324,7 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
                 onChange={(e) => onStampScaleChange(Number(e.target.value))}
                 className="w-20 accent-primary"
               />
-              <span className="w-7 text-right tabular-nums text-foreground">{stampScale.toFixed(1)}×</span>
+              <span className="w-7 text-right text-foreground tabular-nums">{stampScale.toFixed(1)}×</span>
               <button
                 type="button"
                 onClick={() => setPopover((prev) => (prev === "stamp" ? null : "stamp"))}
@@ -304,10 +362,9 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
         </div>
       ) : null}
 
-      {/* 图形子选择器弹层（对齐 51mazi ShapeToolPanel） */}
       {popover === "shape" ? (
         <div
-          className="flex items-center gap-1 rounded-xl border border-border/70 bg-background/96 p-1.5 shadow-lg backdrop-blur-md"
+          className="flex items-center gap-1 rounded-lg border border-border bg-card/98 p-1.5 shadow-md backdrop-blur-md"
           data-testid="map-shape-popover"
         >
           {(["line", "arrow", "rect", "ellipse"] as const).map((st) => (
@@ -330,10 +387,9 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
         </div>
       ) : null}
 
-      {/* 矢量图章弹层（对齐 51mazi ResourceToolPanel，14 套舆图图章） */}
       {popover === "stamp" ? (
         <div
-          className="w-[380px] rounded-xl border border-border/70 bg-background/96 p-3 shadow-xl backdrop-blur-md"
+          className="w-[360px] rounded-xl border border-border bg-card/98 p-3 shadow-lg backdrop-blur-md"
           data-testid="map-stamp-popover"
         >
           <div className="mb-2 flex items-center justify-between text-xs font-medium text-foreground">
@@ -353,6 +409,12 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
                 <button
                   key={meta.kind}
                   type="button"
+                  draggable
+                  onDragStart={(event) => {
+                    event.dataTransfer.setData("application/x-novelfork-map-stamp", meta.kind);
+                    event.dataTransfer.effectAllowed = "copy";
+                    onStampKindChange(meta.kind);
+                  }}
                   onClick={() => {
                     onStampKindChange(meta.kind);
                     setPopover(null);
@@ -360,7 +422,7 @@ export const MapDrawingToolbar = memo(function MapDrawingToolbar({
                   className={`flex flex-col items-center gap-1 rounded-lg border px-1.5 py-2 text-center transition-colors ${
                     selected
                       ? "border-primary bg-primary/10 text-primary"
-                      : "border-transparent hover:border-border/70 hover:bg-muted/60"
+                      : "border-transparent hover:border-border hover:bg-muted/60"
                   }`}
                 >
                   <StampPreviewIcon meta={meta} color={selected ? color : meta.defaultColor} />

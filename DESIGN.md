@@ -786,6 +786,22 @@ NovelFork 是网文作者的长期工作台：一天在里面坐几个小时，�
 
 easing：进入 `ease-out`，退出 `ease-in`，位移 `ease-in-out`；尊重 `prefers-reduced-motion`。
 
+### 世界地图动效令牌（`--motion-map-*`）
+
+分层世界地图专用物理动效令牌（对照分层返工计划 §5），所有过渡均在 `@media (prefers-reduced-motion: reduce)` 下退化为即时或短淡入：
+
+| 令牌 | 默认值 | 减少动效时 | 用途 |
+|---|---|---|---|
+| `--motion-map-drill-zoom` | `600ms` | `0ms` | 2D 父图 → 子图 van Wijk 平滑缩放（返回 ×0.8） |
+| `--motion-map-drill-fade` | `180ms` | `160ms` | 钻入 / 返回时的交叉淡入淡出 |
+| `--motion-map-stack` | `180ms` | `0ms` | 同地点叠层切换（地表 / 地下 / 秘境） |
+| `--motion-map-place` | `220ms` | `0ms` | 托盘落位临界阻尼弹簧（0.9 → 1 + 淡入） |
+| `--motion-map-spotlight` | `140ms` | `0ms` | 悬停聚光降噪与子图框高亮 |
+| `--motion-map-fog` | `260ms` | `0ms` | 主角视角战争迷雾揭开 |
+| `--motion-map-lod` | `120ms` | `0ms` | 地名缩放分级（LOD）显隐 |
+| `--motion-map-route-flow` | `1600ms` | `none` | 选中路线 / 回放轨迹流动循环 |
+| `--motion-map-ease-out` | `cubic-bezier(0.22, 1, 0.36, 1)` | `linear` | 地图入场与层切换标准减速曲线 |
+
 ## Agent Prompt Guide
 
 给 NovelFork Studio 生成或修改界面时：

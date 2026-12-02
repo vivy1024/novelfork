@@ -5,6 +5,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import type { ReactNode } from "react";
 
 const mockFetchJson = vi.fn();
+const mockFitView = vi.fn();
+const mockZoomIn = vi.fn();
+const mockZoomOut = vi.fn();
+const mockSetViewport = vi.fn();
 
 vi.mock("@/hooks/use-api", () => ({
   fetchJson: (...args: unknown[]) => mockFetchJson(...args),
@@ -27,6 +31,11 @@ vi.mock("@xyflow/react", () => ({
   ViewportPortal: ({ children }: { children: ReactNode }) => <div data-testid="mock-viewport-portal">{children}</div>,
   useReactFlow: () => ({
     screenToFlowPosition: (pt: { x: number; y: number }) => pt,
+    fitView: (...args: unknown[]) => mockFitView(...args),
+    zoomIn: (...args: unknown[]) => mockZoomIn(...args),
+    zoomOut: (...args: unknown[]) => mockZoomOut(...args),
+    getViewport: () => ({ x: 0, y: 0, zoom: 1 }),
+    setViewport: (...args: unknown[]) => mockSetViewport(...args),
   }),
   ReactFlow: ({
     nodes = [],
@@ -48,6 +57,7 @@ vi.mock("@xyflow/react", () => ({
           type="button"
           data-testid={`rf-node-${node.id}`}
           data-node-type={node.type}
+          data-has-child-map={String(Boolean(node.data.childMapId))}
           data-dimmed={String(Boolean(node.data.dimmed))}
           onClick={() => onNodeClick?.({}, node)}
           onDoubleClick={() => onNodeDoubleClick?.({}, node)}
@@ -66,175 +76,310 @@ vi.mock("@xyflow/react", () => ({
       {children}
     </div>
   ),
-  Background: () => null,
-  BackgroundVariant: { Dots: "dots" },
-  Controls: () => null,
   applyNodeChanges: (_changes: unknown, nodes: unknown) => nodes,
   Handle: () => null,
   Position: { Top: "top", Bottom: "bottom", Left: "left", Right: "right" },
   BaseEdge: () => null,
   EdgeLabelRenderer: ({ children }: { children: ReactNode }) => <>{children}</>,
   getBezierPath: () => ["M0,0 L10,10", 5, 5],
+  getStraightPath: () => ["M0,0 L10,10", 5, 5],
 }));
 
 import { WorldMapStudio } from "./WorldMapStudio";
-import { createClientEmptyWorldMap, type WorldMapDocument } from "./world-map-client-types";
+import { buildMapTree } from "./WorldMapTree";
+import { buildViewportTransitionOptions, resolveMapMotion } from "./map-motion";
+import {
+  createAddLocationCommand,
+  createCommandHistoryState,
+  createMoveLocationCommand,
+  MAX_MAP_COMMAND_HISTORY,
+  pushCommandToHistory,
+  redoCommandInHistory,
+  undoCommandInHistory,
+} from "./useMapCommandHistory";
+import {
+  computeScaleBar,
+  createClientEmptyWorldMap,
+  type WorldAtlasDocument,
+} from "./world-map-client-types";
 
-const SAMPLE_MAP: WorldMapDocument = {
-  schemaVersion: 1,
-  scale: {
-    unit: "km",
-    pixelsPerUnit: 1,
-    travelSpeeds: { walk: 4, ride: 15, flight: 120, boat: 8 },
-  },
-  // 显式给出新建默认底图（free 空白画布）：与 createClientDefaultBasemap() 同步，
-  // 新文档不再默认真实地球（阶段 0 返工）
-  basemap: {
-    mode: "free",
-    style: "modern",
-    fantasySeed: 42109,
-    fantasyPreset: "nine-provinces",
-    seaLevel: 0.46,
-    showFactionTerritories: true,
-    worldWidth: 2000,
-    worldHeight: 1000,
-  },
-  regions: [],
-  locations: [
-    { id: "loc-a", name: "青云宗", kind: "sect", x: 100, y: 100, factionId: "fac-1", jingweiEntryId: "ent-loc-a" },
-    { id: "loc-b", name: "黑风城", kind: "city", x: 360, y: 120, factionId: "fac-2" },
-    { id: "loc-c", name: "寒霜谷", kind: "dungeon", x: 600, y: 200 },
-  ],
-  edges: [
-    { id: "edge-1", fromLocationId: "loc-a", toLocationId: "loc-b", bidirectional: true, distance: 120, terrain: "road" },
-    { id: "edge-2", fromLocationId: "loc-b", toLocationId: "loc-c", bidirectional: true, distance: 80, terrain: "portal" },
-  ],
-  factions: [
-    {
-      id: "fac-1",
-      name: "正道联盟",
-      color: "#2563eb",
-      capitalLocationId: "loc-a",
-      controlledLocationIds: ["loc-a"],
-      relations: [{ targetFactionId: "fac-2", stance: "war", note: "百年血仇" }],
+/** 构造贴合《这个世界修仙讲科学》结构的分层 v2 地图测试样例：关中 → 樊川 → 中转站（地表/矿井叠层）+ 待放置托盘。 */
+function buildSampleAtlas(): WorldAtlasDocument {
+  return {
+    schemaVersion: 2,
+    rootMapId: "map-guanzhong",
+    scale: {
+      unit: "km",
+      pixelsPerUnit: 1,
+      travelSpeeds: { walk: 4, ride: 15, flight: 120, boat: 8 },
     },
-    {
-      id: "fac-2",
-      name: "魔宗",
-      color: "#dc2626",
-      capitalLocationId: "loc-b",
-      controlledLocationIds: ["loc-b"],
-      relations: [],
-    },
-  ],
-  characterPins: [
-    { id: "pin-1", characterName: "林凡", locationId: "loc-a", chapterNumber: 5, source: "derived" },
-  ],
-};
+    maps: [
+      {
+        id: "map-guanzhong",
+        name: "关中",
+        scaleTier: "region",
+        kind: "picture-2d",
+        frame: { kind: "2d", aspect: 2, extentKm: { w: 120, h: 60 }, northUp: true },
+        versions: [],
+      },
+      {
+        id: "map-fanchuan",
+        name: "樊川区",
+        parentMapId: "map-guanzhong",
+        representsLocationId: "loc-fanchuan",
+        scaleTier: "city",
+        kind: "sketch-2d",
+        frame: { kind: "2d", aspect: 1.6, extentKm: { w: 16, h: 10 }, northUp: true },
+        versions: [],
+      },
+      {
+        id: "map-hub-surface",
+        name: "麻坪中转站（地表）",
+        parentMapId: "map-fanchuan",
+        representsLocationId: "loc-hub",
+        scaleTier: "site",
+        kind: "sketch-2d",
+        stack: { order: 0, layerKind: "surface", label: "地表" },
+        frame: { kind: "2d", aspect: 1.5, northUp: true },
+        versions: [],
+      },
+      {
+        id: "map-hub-mine",
+        name: "终南三号矿深井",
+        parentMapId: "map-fanchuan",
+        representsLocationId: "loc-hub",
+        scaleTier: "site",
+        kind: "sketch-2d",
+        stack: { order: -1, layerKind: "underground", label: "矿井" },
+        frame: { kind: "2d", aspect: 1.5, northUp: true },
+        versions: [],
+      },
+    ],
+    archivedMaps: [
+      {
+        id: "map-old-archived",
+        name: "旧版樊川草图",
+        parentMapId: "map-guanzhong",
+        scaleTier: "city",
+        kind: "sketch-2d",
+        frame: { kind: "2d", aspect: 2, northUp: true },
+        versions: [],
+        archiveMeta: { reason: "rebuild", archivedAt: 1_700_000_000_000 },
+      },
+    ],
+    regions: [],
+    locations: [
+      {
+        id: "loc-fanchuan",
+        name: "樊川区",
+        kind: "city",
+        placement: { mapId: "map-guanzhong", pos: { u: 0.45, v: 0.6 } },
+        factionId: "fac-1",
+        jingweiEntryId: "ent-fanchuan",
+        attributes: { 勒: 1.2 },
+      },
+      {
+        id: "loc-xijing",
+        name: "西京市",
+        kind: "capital",
+        placement: { mapId: "map-guanzhong", pos: { u: 0.3, v: 0.35 } },
+        factionId: "fac-1",
+        attributes: { 勒: 2.8 },
+      },
+      {
+        id: "loc-hub",
+        name: "麻坪货运中转站",
+        kind: "landmark",
+        parentLocationId: "loc-fanchuan",
+        placement: { mapId: "map-fanchuan", pos: { u: 0.52, v: 0.48 } },
+      },
+      {
+        id: "loc-mine-shaft",
+        name: "深井三号巷道",
+        kind: "dungeon",
+        parentLocationId: "loc-hub",
+        placement: { mapId: "map-hub-mine", pos: { u: 0.4, v: 0.7 } },
+      },
+      // 未落位托盘地点（模拟 v1 earth 迁移）
+      {
+        id: "loc-tray-1",
+        name: "杜陵镇",
+        kind: "city",
+      },
+      {
+        id: "loc-tray-2",
+        name: "樊川四高",
+        kind: "sect",
+      },
+    ],
+    edges: [
+      {
+        id: "edge-gz-1",
+        fromLocationId: "loc-fanchuan",
+        toLocationId: "loc-xijing",
+        bidirectional: true,
+        distance: 28,
+        terrain: "road",
+        label: "樊川专线",
+      },
+    ],
+    factions: [
+      {
+        id: "fac-1",
+        name: "西京灵科署",
+        color: "#2563eb",
+        capitalLocationId: "loc-xijing",
+        controlledLocationIds: ["loc-xijing", "loc-fanchuan"],
+      },
+    ],
+    zones: [],
+    characterPins: [
+      { id: "pin-1", characterName: "薛行之", locationId: "loc-fanchuan", chapterNumber: 1, source: "author" },
+    ],
+    voyages: [],
+    stages: [
+      {
+        id: "stage-1",
+        name: "寒门助修 · 樊川",
+        status: "confirmed",
+        source: "author",
+        mapIds: ["map-fanchuan"],
+        role: "main",
+        chapterRange: { from: 1, to: 90 },
+        protagonistStage: "胎息 → 练气三层",
+        factions: [],
+        resources: [],
+        rivals: [],
+        coreEvents: [],
+        evidenceChapters: [],
+      },
+    ],
+    annotations: {},
+  };
+}
 
-function setupDefaultApi(mapOverride?: WorldMapDocument) {
-  const baseMap = mapOverride ?? SAMPLE_MAP;
+function setupMockApi(atlasOverride?: WorldAtlasDocument) {
+  const baseDoc = atlasOverride ?? buildSampleAtlas();
   mockFetchJson.mockReset();
+  mockFitView.mockReset();
+  mockZoomIn.mockReset();
+  mockZoomOut.mockReset();
+  mockSetViewport.mockReset();
+
   mockFetchJson.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
     const method = init?.method ?? "GET";
-    if (method === "GET" && url.includes("/world-map?syncJingwei=1")) {
+    if (method === "GET" && url.includes("/world-map?")) {
       return {
         ok: true,
-        map: baseMap,
-        revision: "rev-001",
+        map: baseDoc,
+        revision: "rev-v2-001",
         syncCandidates: {
-          locations: [{ id: "ent-new", title: "灵石矿脉", category: "locations" }],
+          locations: [{ id: "ent-sync-1", title: "南山灵城", category: "locations" }],
           factions: [],
+        },
+        projection: {
+          map: baseDoc,
+          maxChapter: 5,
+          characterPositions: [
+            {
+              characterName: "薛行之",
+              locationId: "loc-fanchuan",
+              locationName: "樊川区",
+              chapterNumber: 1,
+              source: "author",
+              mapId: "map-guanzhong",
+              pos: { u: 0.45, v: 0.6 },
+            },
+          ],
+          characterTracks: {},
+          factionRelations: [],
+          timelineTicks: [],
+          continuity: { issues: [], checkedCharacters: ["薛行之"], checkedPairs: 0 },
+          continuityContext: { chapterStoryDays: {}, simultaneousChapterPairs: [], characterFactions: {} },
+          disclosure: {
+            reader: {
+              "loc-fanchuan": { state: "revealed", source: "derived", revealedChapter: 1, retired: false },
+              "loc-xijing": { state: "hidden", source: "override", revealedChapter: 10, retired: false },
+            },
+          },
+          byMapId: {},
+          activeVoyages: [],
+          sourcesUsed: { jingwei: true, narrativeState: false, narrativeRelations: false, storyTime: false },
         },
       };
     }
     if (method === "PUT" && url.endsWith("/world-map")) {
-      const parsed = JSON.parse(init?.body ?? "{}") as { map: WorldMapDocument };
-      return { ok: true, map: parsed.map, revision: "rev-002" };
+      const parsed = JSON.parse(init?.body ?? "{}") as { map: WorldAtlasDocument };
+      return { ok: true, map: parsed.map, revision: "rev-v2-002" };
     }
-    if (method === "POST" && url.endsWith("/world-map/sync-jingwei")) {
+    if (method === "POST" && url.endsWith("/world-map/rebuild")) {
+      const req = JSON.parse(init?.body ?? "{}") as { mapId: string; kind: WorldAtlasDocument["maps"][number]["kind"] };
+      const rebuiltId = "map-rebuilt-01";
+      const nextMaps = baseDoc.maps.map((m) => (m.id === req.mapId ? { ...m, id: rebuiltId, kind: req.kind } : m));
       return {
         ok: true,
-        map: {
-          ...baseMap,
-          locations: [
-            ...baseMap.locations,
-            { id: "loc-new", name: "灵石矿脉", kind: "custom", x: 180, y: 260, jingweiEntryId: "ent-new" },
-          ],
-        },
-        revision: "rev-003",
-        addedLocations: [{ id: "loc-new", name: "灵石矿脉", kind: "custom", x: 180, y: 260 }],
-        addedFactions: [],
-        changed: true,
+        map: { ...baseDoc, rootMapId: req.mapId === baseDoc.rootMapId ? rebuiltId : baseDoc.rootMapId, maps: nextMaps },
+        revision: "rev-rebuilt",
+        newMapId: rebuiltId,
+        migratedPlacements: 2,
+        trayPlacements: 0,
       };
     }
-    if (method === "POST" && url.endsWith("/world-map/query")) {
-      const req = JSON.parse(init?.body ?? "{}") as { kind: string };
-      if (req.kind === "route") {
-        return {
-          ok: true,
-          kind: "route",
-          result: {
-            reachable: true,
-            totalDistance: 200,
-            totalHours: 30.1,
-            formattedDuration: "1 天 6 小时",
-            path: [
-              { locationId: "loc-a", name: "青云宗" },
-              { locationId: "loc-b", name: "黑风城" },
-              { locationId: "loc-c", name: "寒霜谷" },
-            ],
-            legs: [
-              { edgeId: "edge-1", from: "loc-a", to: "loc-b", terrain: "road", distance: 120, hours: 30 },
-              { edgeId: "edge-2", from: "loc-b", to: "loc-c", terrain: "portal", distance: 80, hours: 0.1 },
-            ],
-            blockedNotes: [],
-          },
-        };
-      }
-      if (req.kind === "continuity") {
-        return {
-          ok: true,
-          kind: "continuity",
-          result: {
-            checkedCharacters: ["林凡"],
-            checkedPairs: 1,
-            issues: [
-              {
-                kind: "impossible-travel-speed",
-                characterName: "林凡",
-                fromChapter: 5,
-                toChapter: 6,
-                fromLocationId: "loc-a",
-                fromLocationName: "青云宗",
-                toLocationId: "loc-c",
-                toLocationName: "寒霜谷",
-                detail: "林凡在 2 小时内跨过需 30 小时的路程。",
-              },
-            ],
-          },
-        };
-      }
+    if (method === "POST" && url.endsWith("/world-map/restore-archived")) {
+      return { ok: true, map: baseDoc, revision: "rev-restored-archived" };
     }
-    if (method === "GET" && url.endsWith("/world-map/history")) {
-      return {
-        ok: true,
-        history: [
+    if (method === "POST" && url.endsWith("/world-map/wrap-root")) {
+      const req = JSON.parse(init?.body ?? "{}") as { name: string; scaleTier: WorldAtlasDocument["maps"][number]["scaleTier"]; kind: WorldAtlasDocument["maps"][number]["kind"] };
+      const newRootId = "map-wrapped-root";
+      const wrappedDoc: WorldAtlasDocument = {
+        ...baseDoc,
+        rootMapId: newRootId,
+        maps: [
           {
-            id: "2026-11-27T08-00-00-000Z_abc12345",
-            savedAt: "2026-11-27T08:00:00.000Z",
-            revision: "abc12345",
-            locationCount: 2,
-            edgeCount: 1,
-            factionCount: 2,
+            id: newRootId,
+            name: req.name,
+            scaleTier: req.scaleTier,
+            kind: req.kind,
+            frame: { kind: "2d", aspect: 2, northUp: true },
+            versions: [],
           },
+          ...baseDoc.maps.map((m) => (m.id === baseDoc.rootMapId ? { ...m, parentMapId: newRootId } : m)),
         ],
       };
+      return { ok: true, map: wrappedDoc, revision: "rev-wrapped", newRootMapId };
     }
-    if (method === "POST" && url.endsWith("/world-map/restore")) {
-      return { ok: true, map: SAMPLE_MAP, revision: "rev-restored" };
+    if (method === "POST" && url.endsWith("/world-map/delete-map")) {
+      const req = JSON.parse(init?.body ?? "{}") as { mapId: string };
+      return {
+        ok: true,
+        map: { ...baseDoc, maps: baseDoc.maps.filter((m) => m.id !== req.mapId) },
+        revision: "rev-deleted",
+        reparentedChildMapIds: [],
+        trayLocationIds: [],
+      };
     }
-    return {};
+    if (method === "GET" && url.endsWith("/world-map/history")) {
+      return { ok: true, history: [] };
+    }
+    if (method === "POST" && url.endsWith("/world-map/query")) {
+      return {
+        ok: true,
+        kind: "route",
+        result: {
+          reachable: true,
+          totalDistance: 28,
+          totalHours: 7,
+          formattedDuration: "7 小时",
+          path: [
+            { locationId: "loc-fanchuan", name: "樊川区" },
+            { locationId: "loc-xijing", name: "西京市" },
+          ],
+          legs: [{ edgeId: "edge-gz-1", from: "loc-fanchuan", to: "loc-xijing", terrain: "road", distance: 28, hours: 7 }],
+          blockedNotes: [],
+        },
+      };
+    }
+    return { ok: true };
   });
 }
 
@@ -242,234 +387,336 @@ afterEach(() => {
   cleanup();
 });
 
-describe("WorldMapStudio", () => {
-  it("载入地图后支持地理地图与阵营星云切换，并在选中势力时触发聚光降噪", async () => {
-    setupDefaultApi();
+describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
+  it("渲染目录树、面包屑与 2D 画布，支持子图双击钻入、叠层标签切换与面包屑返回", async () => {
+    setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
 
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
-    expect(screen.getByText(/3 地点 · 2 路线 · 2 势力/)).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId("world-atlas-shell")).toBeTruthy());
+    expect(screen.getByTestId("world-map-tree")).toBeTruthy();
+    expect(screen.getByTestId("map-tree-item-map-guanzhong")).toBeTruthy();
+    expect(screen.getByTestId("map-tree-item-map-fanchuan")).toBeTruthy();
+    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-has-child-map")).toBe("true");
+    // 比例尺、指北针、自动图例与数值专题着色开关均可见
+    expect(screen.getByTestId("map-scale-bar")).toBeTruthy();
+    expect(screen.getByTestId("map-compass")).toBeTruthy();
+    expect(screen.getByTestId("map-auto-legend")).toBeTruthy();
+    expect(screen.getByTestId("thematic-attr-勒")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("tab", { name: /阵营星云/ }));
-    expect(screen.getByTestId("rf-node-fac-1")).toBeTruthy();
-    expect(screen.getByTestId("rf-node-fac-2")).toBeTruthy();
+    // 双击「樊川区」节点钻入子图
+    fireEvent.doubleClick(screen.getByTestId("rf-node-loc-fanchuan"));
+    expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-fanchuan");
+    expect(screen.getByTestId("world-map-breadcrumbs").textContent).toContain("关中");
+    expect(screen.getByTestId("world-map-breadcrumbs").textContent).toContain("樊川区");
+    expect(screen.getByTestId("sketch-2d-grid")).toBeTruthy();
 
-    fireEvent.click(screen.getByTestId("rf-node-fac-1"));
-    expect(screen.getByTestId("inspector-faction")).toBeTruthy();
-    expect(screen.getByTestId("rf-edge-fac-1->fac-2").getAttribute("data-dimmed")).toBe("false");
+    // 再双击「麻坪货运中转站」钻入其地表层，应展示「矿井｜地表」叠层标签栏
+    fireEvent.doubleClick(screen.getByTestId("rf-node-loc-hub"));
+    expect(screen.getByTestId("world-map-stack-tabs")).toBeTruthy();
+    expect(screen.getByTestId("stack-tab-map-hub-mine").textContent).toContain("矿井");
+    expect(screen.getByTestId("stack-tab-map-hub-surface").textContent).toContain("地表");
+
+    // 切换到「矿井」叠层
+    fireEvent.click(screen.getByTestId("stack-tab-map-hub-mine"));
+    expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-hub-mine");
+    expect(screen.getByTestId("rf-node-loc-mine-shaft")).toBeTruthy();
+
+    // 点击面包屑祖先「关中」直接返回顶层
+    fireEvent.click(screen.getByTestId("breadcrumb-item-map-guanzhong"));
+    expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-guanzhong");
   });
 
-  it("支持新增地点并按后端 { map, expectedRevision } 契约保存", async () => {
-    setupDefaultApi();
+  it("彻底下线旧四模式切换、画风切换、智能排图与在线瓦片入口", async () => {
+    setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("world-atlas-shell")).toBeTruthy());
 
-    fireEvent.change(screen.getByLabelText("新地点名称"), { target: { value: "万宝楼" } });
-    fireEvent.click(screen.getByRole("button", { name: /添加/ }));
-    expect(screen.getByText(/4 地点/)).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: /保存地图/ }));
-    await waitFor(() => expect(screen.getByTestId("world-map-notice")).toBeTruthy());
-
-    const putCall = mockFetchJson.mock.calls.find((call) => call[1]?.method === "PUT");
-    expect(putCall?.[0]).toBe("/api/books/book-1/world-map");
-    const sent = JSON.parse(putCall?.[1].body) as { map: WorldMapDocument; expectedRevision: string };
-    expect(sent.expectedRevision).toBe("rev-001");
-    expect(sent.map.locations.some((loc) => loc.name === "万宝楼")).toBe(true);
-  });
-
-  it("支持从经纬一键同步新地点（POST /sync-jingwei）", async () => {
-    setupDefaultApi();
-    render(<WorldMapStudio bookId="book-1" />);
-    await waitFor(() => expect(screen.getByRole("button", { name: /从经纬同步（1）/ })).toBeTruthy());
-
-    fireEvent.click(screen.getByRole("button", { name: /从经纬同步（1）/ }));
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-new")).toBeTruthy());
-  });
-
-  it("两地寻路测距调用 POST /query(kind=route) 并高亮最短路径与耗时", async () => {
-    setupDefaultApi();
-    render(<WorldMapStudio bookId="book-1" />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
-
-    fireEvent.change(screen.getByLabelText("起点"), { target: { value: "loc-a" } });
-    fireEvent.change(screen.getByLabelText("终点"), { target: { value: "loc-c" } });
-    fireEvent.click(screen.getByRole("button", { name: /测算路线/ }));
-
-    await waitFor(() => expect(screen.getByTestId("route-query-result")).toBeTruthy());
-    expect(screen.getByTestId("route-total-distance").textContent).toContain("200 公里");
-    expect(screen.getByTestId("route-total-duration").textContent).toContain("1 天 6 小时");
-    expect(screen.getByTestId("rf-edge-edge-1").getAttribute("data-highlighted")).toBe("true");
-    expect(screen.getByTestId("rf-edge-edge-2").getAttribute("data-highlighted")).toBe("true");
-  });
-
-  it("空间一致性体检展示瞬移时间矛盾告警", async () => {
-    setupDefaultApi();
-    render(<WorldMapStudio bookId="book-1" />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
-
-    fireEvent.click(screen.getByRole("button", { name: /开始体检/ }));
-    await waitFor(() => expect(screen.getByTestId("continuity-result")).toBeTruthy());
-    expect(screen.getByTestId("continuity-issue").textContent).toContain("瞬移时间矛盾");
-    expect(screen.getByTestId("continuity-issue").textContent).toContain("第 5→6 章");
-  });
-
-  it("支持历史快照抽屉内联确认恢复，点击地点可回调 onOpenEntry", async () => {
-    setupDefaultApi();
-    const onOpenEntry = vi.fn();
-    render(<WorldMapStudio bookId="book-1" onOpenEntry={onOpenEntry} />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
-
-    fireEvent.click(screen.getByTestId("rf-node-loc-a"));
-    fireEvent.click(screen.getByRole("button", { name: "打开设定详情" }));
-    expect(onOpenEntry).toHaveBeenCalledWith("ent-loc-a", "青云宗");
-
-    fireEvent.click(screen.getByRole("button", { name: /历史版本/ }));
-    await waitFor(() => expect(screen.getByTestId("map-history-row-2026-11-27T08-00-00-000Z_abc12345")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "恢复此版" }));
-    fireEvent.click(screen.getByRole("button", { name: /确认恢复/ }));
-    await waitFor(() => expect(screen.getByTestId("world-map-notice")).toBeTruthy());
-  });
-
-  it("存在未保存修改时，点击从经纬同步会先弹出页内确认，确认后才执行覆盖", async () => {
-    setupDefaultApi();
-    render(<WorldMapStudio bookId="book-1" />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
-
-    fireEvent.change(screen.getByLabelText("新地点名称"), { target: { value: "未保存据点" } });
-    fireEvent.click(screen.getByRole("button", { name: /添加/ }));
-    expect(screen.getByTestId("world-map-dirty-query-hint")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: /从经纬同步/ }));
-    expect(screen.getByTestId("world-map-sync-confirm")).toBeTruthy();
-    expect(mockFetchJson.mock.calls.some((call) => String(call[0]).includes("/sync-jingwei"))).toBe(false);
-
-    fireEvent.click(screen.getByRole("button", { name: "放弃未保存并同步" }));
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-new")).toBeTruthy());
-  });
-
-  it("阶段 0 返工：底图模式/画风切换、一键排图与在线瓦片配置全部隐藏，新建默认底图为 free", async () => {
-    setupDefaultApi();
-    render(<WorldMapStudio bookId="book-1" />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
-
-    // 顶栏的底图模式下拉框、快捷切换画风下拉框与一键排图按钮不渲染
     expect(screen.queryByTestId("basemap-mode-switcher")).toBeNull();
     expect(screen.queryByTestId("world-map-smart-layout")).toBeNull();
     expect(screen.queryByLabelText("底图模式")).toBeNull();
     expect(screen.queryByLabelText("快捷切换画风")).toBeNull();
     expect(screen.queryByLabelText("舆图画风")).toBeNull();
-
-    // 侧栏不引导搜地球城市，也没有在线瓦片配置控件
-    expect(screen.queryByLabelText("搜索地球城市落点")).toBeNull();
     expect(screen.queryByLabelText("启用在线瓦片")).toBeNull();
-    expect(screen.queryByLabelText("瓦片 URL 模板")).toBeNull();
-
-    // 新建默认底图是 free 空白画布而不是真实地球：
-    // free 模式下底图层本就按设计不渲染地球画布（空白画布），因此直接断言不存在地球渲染产物
-    expect(createClientEmptyWorldMap().basemap?.mode).toBe("free");
-    expect(screen.queryByTestId("earth-atlas-canvas")).toBeNull();
+    expect(screen.queryByText(/真实地球|架空大陆|自定义底图|自由拓扑/)).toBeNull();
+    expect(screen.queryByText(/现代舆图|古卷羊皮|水墨山河/)).toBeNull();
+    expect(screen.queryByText(/智能排图/)).toBeNull();
   });
 
-  it("已有 mode=earth 旧文档仍能加载渲染：地球画布与节点正常、子图钻取与时间轴滑块可用", async () => {
-    // 阶段 0 后新建默认改为 free；本用例显式构造 earth 底图验证旧文档兼容（渲染层保留至阶段 7）
-    const earthMap: WorldMapDocument = {
-      ...SAMPLE_MAP,
-      basemap: { ...SAMPLE_MAP.basemap!, mode: "earth" },
+  it("目录树对孤儿地图自动提根展示，绝不静默丢弃", () => {
+    const doc = buildSampleAtlas();
+    const withOrphan: WorldAtlasDocument = {
+      ...doc,
+      maps: [
+        ...doc.maps,
+        {
+          id: "map-orphan",
+          name: "失联秘境",
+          parentMapId: "map-missing-parent",
+          scaleTier: "site",
+          kind: "sketch-2d",
+          frame: { kind: "2d", aspect: 1.5, northUp: true },
+          versions: [],
+        },
+      ],
     };
-    setupDefaultApi(earthMap);
+    const built = buildMapTree(withOrphan);
+    const orphanRoot = built.roots.find((r) => r.map.id === "map-orphan");
+    expect(orphanRoot).toBeTruthy();
+    expect(orphanRoot?.isOrphanPromoted).toBe(true);
+  });
+
+  it("待放置托盘展示未落位地点并支持无障碍点击放到画布中心及撤销", async () => {
+    setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("placement-tray")).toBeTruthy());
 
-    // 地球底图渲染层就绪且不报错
-    expect(screen.getByTestId("world-map-basemap-layer").getAttribute("data-basemap-mode")).toBe("earth");
-    expect(screen.getByTestId("earth-atlas-canvas")).toBeTruthy();
+    expect(screen.getByTestId("tray-location-loc-tray-1")).toBeTruthy();
+    expect(screen.getByTestId("tray-location-loc-tray-2")).toBeTruthy();
 
-    // earth 文档下同样不再出现切模式入口与地球城市快搜
-    expect(screen.queryByTestId("basemap-mode-switcher")).toBeNull();
-    expect(screen.queryByLabelText("搜索地球城市落点")).toBeNull();
-    expect(screen.queryByLabelText("启用在线瓦片")).toBeNull();
+    // 点击「放中心」将「杜陵镇」落位到当前关中图
+    fireEvent.click(screen.getByTestId("tray-place-center-loc-tray-1"));
+    expect(screen.queryByTestId("tray-location-loc-tray-1")).toBeNull();
+    expect(screen.getByTestId("rf-node-loc-tray-1")).toBeTruthy();
 
-    // 存在角色锚点时自动出现时间轴滑块
-    expect(screen.getByTestId("world-map-timeline-bar")).toBeTruthy();
-
-    // 双击地点进入子图并显示面包屑
-    fireEvent.doubleClick(screen.getByTestId("rf-node-loc-a"));
-    expect(screen.getByTestId("world-map-breadcrumbs").textContent).toContain("青云宗");
-    fireEvent.click(screen.getByRole("button", { name: "世界总图" }));
-    expect(screen.queryByTestId("world-map-breadcrumbs")).toBeNull();
+    // 点击撤销按钮可一步撤回至托盘
+    fireEvent.click(screen.getByTestId("map-tool-undo"));
+    expect(screen.getByTestId("tray-location-loc-tray-1")).toBeTruthy();
+    expect(screen.queryByTestId("rf-node-loc-tray-1")).toBeNull();
   });
 
-  it("主角开荒视角隐藏未披露节点并渲染迷雾层，检查器支持确认待审地点 (Slice 1C)", async () => {
-    const mapPayload = {
-      ok: true,
-      revision: "rev-fog",
-      map: {
-        schemaVersion: 1,
-        scale: { unit: "km", pixelsPerUnit: 2, travelSpeeds: { walk: 5, ride: 25, vehicle: 60, fly: 180 } },
-        regions: [],
-        locations: [
-          { id: "loc-a", name: "青云城", kind: "city", x: 300, y: 200, provenance: { source: "ai", status: "needs-review" } },
-          { id: "loc-b", name: "玄冥殿", kind: "sect", x: 500, y: 300, disclosure: { revealedFromChapter: 10 } },
-        ],
-        edges: [
-          { id: "edge-ab", fromLocationId: "loc-a", toLocationId: "loc-b", bidirectional: true, distance: 100, terrain: "road" },
-        ],
-        factions: [],
-        characterPins: [],
-      },
-      projection: {
-        map: {
-          schemaVersion: 1,
-          scale: { unit: "km", pixelsPerUnit: 2, travelSpeeds: { walk: 5, ride: 25, vehicle: 60, fly: 180 } },
-          regions: [],
-          locations: [
-            { id: "loc-a", name: "青云城", kind: "city", x: 300, y: 200 },
-            { id: "loc-b", name: "玄冥殿", kind: "sect", x: 500, y: 300 },
-          ],
-          edges: [],
-          factions: [],
-          characterPins: [],
-        },
-        maxChapter: 5,
-        characterPositions: [],
-        characterTracks: {},
-        factionRelations: [],
-        timelineTicks: [],
-        continuity: { issues: [], checkedCharacters: [], checkedPairs: 0 },
-        continuityContext: { chapterStoryDays: {}, simultaneousChapterPairs: [], characterFactions: {} },
-        disclosure: {
-          reader: {
-            "loc-a": { state: "revealed", source: "derived", revealedChapter: 1, retired: false },
-            "loc-b": { state: "hidden", source: "override", revealedChapter: 10, retired: false },
-          },
-        },
-        sourcesUsed: { jingwei: false, narrativeState: false, narrativeRelations: false, storyTime: false },
-      },
-      syncCandidates: { locations: [], factions: [] },
-    };
+  it("建图向导按尺度动态过滤图种，3D/地形图种标注即将提供且禁选提交", async () => {
+    setupMockApi();
+    render(<WorldMapStudio bookId="book-1" />);
+    await waitFor(() => expect(screen.getByTestId("map-tree-create-btn")).toBeTruthy());
 
-    mockFetchJson.mockImplementation(async (url: string) => {
-      if (url.includes("/projection")) return { ok: true, projection: mapPayload.projection };
-      return mapPayload;
-    });
+    fireEvent.click(screen.getByTestId("map-tree-create-btn"));
+    await waitFor(() => expect(screen.getByTestId("map-create-wizard")).toBeTruthy());
 
-    render(<WorldMapStudio bookId="book-fog" />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy());
-    // 作者视角下两个地点都显示，且无迷雾层
-    expect(screen.getByTestId("rf-node-loc-b")).toBeTruthy();
-    expect(screen.queryByTestId("world-map-fog-layer")).toBeNull();
+    // 切到「星球」尺度：只列 planet-3d，标即将提供且禁用
+    fireEvent.click(screen.getByTestId("wizard-scale-planet"));
+    const planetKindBtn = screen.getByTestId("wizard-kind-planet-3d") as HTMLButtonElement;
+    expect(planetKindBtn.disabled).toBe(true);
+    expect(planetKindBtn.textContent).toContain("即将提供");
+    expect((screen.getByTestId("wizard-submit-btn") as HTMLButtonElement).disabled).toBe(true);
 
-    // 切到主角开荒视角：玄冥殿被隐藏，关联路线隐藏，迷雾层挂载
-    fireEvent.click(screen.getByRole("button", { name: "主角开荒视角" }));
-    await waitFor(() => expect(screen.queryByTestId("rf-node-loc-b")).toBeNull());
-    expect(screen.getByTestId("rf-node-loc-a")).toBeTruthy();
+    // 切到「恒星系」尺度：只列 star-map-3d，标即将提供且禁用
+    fireEvent.click(screen.getByTestId("wizard-scale-star-system"));
+    const starKindBtn = screen.getByTestId("wizard-kind-star-map-3d") as HTMLButtonElement;
+    expect(starKindBtn.disabled).toBe(true);
+    expect(starKindBtn.textContent).toContain("即将提供");
+
+    // 切到「城镇」尺度：列出 sketch-2d 与 picture-2d，且允许创建提交
+    fireEvent.click(screen.getByTestId("wizard-scale-city"));
+    expect((screen.getByTestId("wizard-kind-sketch-2d") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByTestId("wizard-kind-picture-2d") as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.change(screen.getByLabelText("地图名称"), { target: { value: "杜陵镇平面图" } });
+    fireEvent.click(screen.getByTestId("wizard-submit-btn"));
+
+    await waitFor(() => expect(screen.queryByTestId("map-create-wizard")).toBeNull());
+    expect(screen.getByTestId("world-map-breadcrumbs").textContent).toContain("杜陵镇平面图");
+  });
+
+  it("支持舞台卡新增与地图设置里的重建抽屉（迁移预览 + 撤销归档）与就地删除确认", async () => {
+    setupMockApi();
+    render(<WorldMapStudio bookId="book-1" />);
+    await waitFor(() => expect(screen.getByTestId("world-atlas-shell")).toBeTruthy());
+
+    // 切换到「舞台」Tab 并新增一条舞台卡
+    fireEvent.click(screen.getByTestId("inspector-tab-stage"));
+    expect(screen.getByTestId("stage-inspector-tab")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("新舞台名称"), { target: { value: "废案重译 · 西京" } });
+    fireEvent.click(screen.getByTestId("stage-create-btn"));
+    expect(screen.getByText("废案重译 · 西京")).toBeTruthy();
+
+    // 先切到非根子图「樊川区」，检查设置里的重建抽屉与就地删除
+    fireEvent.click(screen.getByTestId("map-tree-item-map-fanchuan"));
+    fireEvent.click(screen.getByTestId("inspector-tab-settings"));
+    fireEvent.click(screen.getByTestId("inspector-rebuild-layer-btn"));
+    await waitFor(() => expect(screen.getByTestId("rebuild-layer-drawer")).toBeTruthy());
+    expect(screen.getByTestId("rebuild-migration-preview").textContent).toContain("将自动迁移");
+    expect(screen.getByTestId("archived-map-map-old-archived")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("restore-archived-map-old-archived"));
+    await waitFor(() => expect(screen.queryByTestId("rebuild-layer-drawer")).toBeNull());
+
+    // 就地删除确认（不弹 window.confirm）
+    fireEvent.click(screen.getByTestId("inspector-delete-map-btn"));
+    expect(screen.getByTestId("delete-map-inline-confirm")).toBeTruthy();
+  });
+
+  it("主角视角切换启用战争迷雾并隐藏未披露地点", async () => {
+    setupMockApi();
+    render(<WorldMapStudio bookId="book-1" />);
+    await waitFor(() => expect(screen.getByTestId("rf-node-loc-xijing")).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId("perspective-pov-btn"));
     expect(screen.getByTestId("world-map-fog-layer")).toBeTruthy();
+    expect(screen.queryByTestId("rf-node-loc-xijing")).toBeNull();
+    expect(screen.getByTestId("rf-node-loc-fanchuan")).toBeTruthy();
+  });
 
-    // 选中待审地点并点「确认此地点」
-    fireEvent.click(screen.getByTestId("rf-node-loc-a"));
-    const confirmBtn = await screen.findByTestId("confirm-map-location");
-    fireEvent.click(confirmBtn);
-    await waitFor(() => expect(screen.queryByTestId("confirm-map-location")).toBeNull());
+  it("支持键盘 Enter 钻入、Backspace 返回、快捷键切工具（输入框聚焦时忽略）及顶层补上层 wrap-root", async () => {
+    setupMockApi();
+    render(<WorldMapStudio bookId="book-1" />);
+    await waitFor(() => expect(screen.getByTestId("rf-node-loc-fanchuan")).toBeTruthy());
+
+    // 选中「樊川区」后按 Enter 钻入子图
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-fanchuan");
+
+    // 按 M 切到测距工具，再按 Esc 回到选择工具，再按 Backspace 返回上一层「关中」
+    fireEvent.keyDown(window, { key: "m" });
+    expect(screen.getByTestId("map-tool-measure").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("map-tool-select").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.keyDown(window, { key: "Backspace" });
+    expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-guanzhong");
+
+    // 输入框获得焦点时，按 M 不应切换工具
+    const input = screen.getByLabelText("新地点名称");
+    fireEvent.keyDown(input, { key: "m" });
+    expect(screen.getByTestId("map-tool-select").getAttribute("aria-pressed")).toBe("true");
+
+    // 左侧目录树点「在顶层上方补一层」调 POST /wrap-root
+    fireEvent.click(screen.getByTestId("map-tree-wrap-root-btn"));
+    await waitFor(() => expect(screen.getByTestId("map-create-wizard")).toBeTruthy());
+    fireEvent.change(screen.getByLabelText("地图名称"), { target: { value: "九州大陆" } });
+    fireEvent.click(screen.getByTestId("wizard-submit-btn"));
+    await waitFor(() => {
+      const wrapCall = mockFetchJson.mock.calls.find((call) => String(call[0]).endsWith("/world-map/wrap-root"));
+      expect(wrapCall).toBeTruthy();
+    });
+  });
+
+  it("选中尚未实现的 3D/地形图节点时渲染友好占位并保留托盘，且 prefers-reduced-motion 下不生成缩放时长", async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      const base = buildSampleAtlas();
+      const withPlanet: WorldAtlasDocument = {
+        ...base,
+        maps: [
+          ...base.maps,
+          {
+            id: "map-planet",
+            name: "地球（立体预览）",
+            parentMapId: "map-guanzhong",
+            scaleTier: "planet",
+            kind: "planet-3d",
+            frame: { kind: "planet", radiusKm: 6371, textureKind: "bundled-earth" },
+            versions: [],
+          },
+        ],
+      };
+      setupMockApi(withPlanet);
+      render(<WorldMapStudio bookId="book-1" />);
+      await waitFor(() => expect(screen.getByTestId("plane-2d-view")).toBeTruthy());
+
+      expect(screen.getByTestId("plane-2d-view").getAttribute("data-reduced-motion")).toBe("true");
+      expect(mockFitView).toHaveBeenCalledWith(expect.objectContaining({ duration: 0 }));
+
+      // 切到 planet-3d 节点：展示友好占位 + 托盘可见，不崩溃
+      fireEvent.click(screen.getByTestId("map-tree-item-map-planet"));
+      expect(screen.getByTestId("upcoming-map-kind-placeholder")).toBeTruthy();
+      expect(screen.getByTestId("placement-tray")).toBeTruthy();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
+});
+
+describe("useMapCommandHistory 命令栈单元测试", () => {
+  it("支持连续撤销与重做，并在超出上限 100 时丢弃最旧命令", () => {
+    let doc = createClientEmptyWorldMap();
+    let history = createCommandHistoryState(MAX_MAP_COMMAND_HISTORY);
+
+    // 推入 105 条新增地点命令
+    for (let i = 1; i <= 105; i += 1) {
+      const cmd = createAddLocationCommand({
+        id: `loc-${i}`,
+        name: `地点-${i}`,
+        kind: "city",
+        placement: { mapId: "map-root", pos: { u: 0.5, v: 0.5 } },
+      });
+      doc = cmd.redo(doc);
+      history = pushCommandToHistory(history, cmd);
+    }
+
+    expect(doc.locations.length).toBe(105);
+    expect(history.past.length).toBe(MAX_MAP_COMMAND_HISTORY);
+    expect(history.future.length).toBe(0);
+
+    // 撤销 2 步再重做 1 步
+    const u1 = undoCommandInHistory(history, doc);
+    history = u1.state;
+    doc = u1.doc;
+    expect(doc.locations.length).toBe(104);
+
+    const u2 = undoCommandInHistory(history, doc);
+    history = u2.state;
+    doc = u2.doc;
+    expect(doc.locations.length).toBe(103);
+
+    const r1 = redoCommandInHistory(history, doc);
+    history = r1.state;
+    doc = r1.doc;
+    expect(doc.locations.length).toBe(104);
+
+    // 移动命令撤销/重做坐标精准还原
+    const moveCmd = createMoveLocationCommand({
+      locationId: "loc-1",
+      locationName: "地点-1",
+      mapId: "map-root",
+      fromPos: { u: 0.5, v: 0.5 },
+      toPos: { u: 0.8, v: 0.2 },
+    });
+    doc = moveCmd.redo(doc);
+    history = pushCommandToHistory(history, moveCmd);
+    expect(doc.locations.find((l) => l.id === "loc-1")?.placement?.pos).toEqual({ u: 0.8, v: 0.2 });
+    expect(history.future.length).toBe(0);
+
+    const undoneMove = undoCommandInHistory(history, doc);
+    expect(undoneMove.doc.locations.find((l) => l.id === "loc-1")?.placement?.pos).toEqual({ u: 0.5, v: 0.5 });
+  });
+});
+
+describe("map-motion 与比例尺纯函数测试", () => {
+  it("在 prefers-reduced-motion: reduce 下不生成缩放过渡时长，并关闭路线流动与落位弹簧", () => {
+    const normal = resolveMapMotion(false);
+    expect(normal.drillZoomMs).toBe(600);
+    expect(normal.drillFadeMs).toBe(180);
+    expect(normal.stackSwitchMs).toBe(180);
+    expect(normal.placeSpringMs).toBe(220);
+    expect(normal.spotlightMs).toBe(140);
+    expect(normal.routeFlowEnabled).toBe(true);
+    expect(buildViewportTransitionOptions(normal, "drill")).toEqual({ duration: 600, interpolate: "smooth" });
+
+    const reduced = resolveMapMotion(true);
+    expect(reduced.drillZoomMs).toBe(0);
+    expect(reduced.drillFadeMs).toBe(160);
+    expect(reduced.backZoomMs).toBe(0);
+    expect(reduced.stackSwitchMs).toBe(0);
+    expect(reduced.placeSpringMs).toBe(0);
+    expect(reduced.spotlightMs).toBe(0);
+    expect(reduced.routeFlowEnabled).toBe(false);
+    expect(buildViewportTransitionOptions(reduced, "drill")).toEqual({ duration: 0 });
+    expect(buildViewportTransitionOptions(reduced, "back")).toEqual({ duration: 0 });
+  });
+
+  it("Azgaar 取整分段比例尺按 10 的幂取整并分为 5 段", () => {
+    const bar = computeScaleBar({ extentWidthKm: 120, canvasWidthPx: 1600, zoom: 1 });
+    expect(bar.segments).toBe(5);
+    expect([5, 10, 20]).toContain(bar.totalKm);
+    expect(bar.totalPx).toBeGreaterThanOrEqual(50);
   });
 });

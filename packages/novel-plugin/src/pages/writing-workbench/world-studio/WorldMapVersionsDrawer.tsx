@@ -154,7 +154,12 @@ export function WorldMapVersionsDrawer({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex w-full flex-col gap-4 overflow-y-auto sm:max-w-lg" data-testid="world-map-versions-drawer">
+      <SheetContent
+        side="right"
+        className="flex w-full flex-col gap-4 overflow-y-auto sm:max-w-lg"
+        data-testid="world-map-versions-drawer"
+        onInteractOutside={(e) => e.preventDefault()}
+      >
         <SheetHeader>
           <SheetTitle className="flex items-center gap-2 text-base">
             <Layers className="size-4 text-primary" />
