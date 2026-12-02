@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  BookMarked,
   BookOpen,
   CheckCircle2,
   ChevronDown,
@@ -19,7 +20,9 @@ import {
   Compass,
   FilePlus2,
   Flame,
+  HelpCircle,
   Layers,
+  Lightbulb,
   PenLine,
   RefreshCw,
   Sparkles,
@@ -34,11 +37,14 @@ import { fetchJson } from "@/hooks/use-api";
 import { cn } from "@/lib/utils";
 import type { BeatBudgetItem } from "../../handlers/beat-budget";
 import { toWireToolName } from "../../engine/workflows/run-brief";
+import { BUILTIN_WRITING_METHODS } from "../../engine/writing-methods/builtin/index";
 import { BeatBudgetEditor } from "./BeatBudgetEditor";
 import { CreativeCompassPanel } from "./CreativeCompassPanel";
 import { InlineWorkflowRunBar } from "./InlineWorkflowRunBar";
 import { PrepInjectionPreviewCard } from "./PrepInjectionPreviewCard";
+import { StuckBreakerDrawer, type StuckBreakerMove } from "./StuckBreakerDrawer";
 import { useNarrativeStructure } from "./useNarrativeStructure";
+import { usePacingProfile } from "./usePacingProfile";
 import { buildWriteRequestMessage } from "./write-request";
 import {
   buildWriteViewModel,
@@ -88,6 +94,61 @@ interface StyleSampleLite {
   readonly text: string;
 }
 
+interface KnowledgeBookGuidanceItem {
+  readonly bookTitle: string;
+  readonly sourcePath: string;
+  readonly excerpt: string;
+}
+
+interface KnowledgeBookGuidance {
+  readonly totalBooks: number;
+  readonly items: readonly KnowledgeBookGuidanceItem[];
+  readonly formattedText: string;
+  readonly charCount: number;
+}
+
+const FALLBACK_CHAPTER_QUESTIONS: readonly string[] = [
+  "主角这一章想要拿到什么？",
+  "谁或什么在拦着他？",
+  "结尾局势会变成什么样？",
+];
+
+function extractKnowledgeBookGuidance(raw: unknown): KnowledgeBookGuidance | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const data = (
+    obj.data && typeof obj.data === "object" && !Array.isArray(obj.data)
+      ? obj.data
+      : obj
+  ) as Record<string, unknown>;
+
+  const candidate = data.knowledgeBookGuidance;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const record = candidate as Record<string, unknown>;
+  const rawItems = Array.isArray(record.items) ? record.items : [];
+  const items: KnowledgeBookGuidanceItem[] = [];
+  for (const entry of rawItems) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    const bookTitle = typeof item.bookTitle === "string" ? item.bookTitle.trim() : "";
+    const sourcePath = typeof item.sourcePath === "string" ? item.sourcePath.trim() : "";
+    const excerpt = typeof item.excerpt === "string" ? item.excerpt.trim() : "";
+    if (!bookTitle && !excerpt) continue;
+    items.push({
+      bookTitle: bookTitle || "未命名拆书笔记",
+      sourcePath,
+      excerpt,
+    });
+  }
+  if (items.length === 0) return null;
+  const totalBooks = typeof record.totalBooks === "number" && record.totalBooks > 0
+    ? record.totalBooks
+    : items.length;
+  const formattedText = typeof record.formattedText === "string" ? record.formattedText : "";
+  const charCount = typeof record.charCount === "number" ? record.charCount : formattedText.length;
+  return { totalBooks, items, formattedText, charCount };
+}
+
 const CHECK_ICON: Record<ReadyCheckItem["state"], { glyph: string; cls: string }> = {
   ok: { glyph: "✓", cls: "text-success" },
   warn: { glyph: "!", cls: "text-warning" },
@@ -119,11 +180,16 @@ export function ChapterPrepWorkspace({
   onOpenDissectZone,
 }: ChapterPrepWorkspaceProps) {
   const { state: structureState, reload: reloadStructure } = useNarrativeStructure(bookId);
+  const { profile: pacingProfile } = usePacingProfile(bookId);
   const [preflightRaw, setPreflightRaw] = useState<unknown>(null);
   const [preflightLoading, setPreflightLoading] = useState(false);
   const [preflightError, setPreflightError] = useState<string | null>(null);
 
   const [directive, setDirective] = useState("");
+  const [chapterQuestionAnswers, setChapterQuestionAnswers] = useState<readonly string[]>(["", "", ""]);
+  const [threeQuestionsOpen, setThreeQuestionsOpen] = useState(true);
+  const [stuckBreakerOpen, setStuckBreakerOpen] = useState(false);
+  const [knowledgeBooksOpen, setKnowledgeBooksOpen] = useState(true);
   const [acceptFocusDefault, setAcceptFocusDefault] = useState(false);
   const [beatBudget, setBeatBudget] = useState<readonly BeatBudgetItem[]>([]);
   const [fleshNotes, setFleshNotes] = useState("");
@@ -141,6 +207,20 @@ export function ChapterPrepWorkspace({
   const [beatsOpen, setBeatsOpen] = useState(false);
   const [preflightOpen, setPreflightOpen] = useState(false);
   const [compassOpen, setCompassOpen] = useState(false);
+
+  const activeWritingMethod = useMemo(
+    () => BUILTIN_WRITING_METHODS.find((method) => method.id === pacingProfile.writingMethodId) ?? null,
+    [pacingProfile.writingMethodId],
+  );
+  const chapterQuestions = useMemo<readonly string[]>(() => {
+    const qs = activeWritingMethod?.chapterQuestions ?? [];
+    return qs.length >= 3 ? qs.slice(0, 3) : FALLBACK_CHAPTER_QUESTIONS;
+  }, [activeWritingMethod]);
+
+  const knowledgeBookGuidance = useMemo(
+    () => extractKnowledgeBookGuidance(preflightRaw),
+    [preflightRaw],
+  );
 
   // 当切到新的待写大纲章节时，把细纲摘要预填进指令框（如果作者还没写过其它内容）
   useEffect(() => {
@@ -311,12 +391,53 @@ export function ChapterPrepWorkspace({
       .map((line) => line.replace(/^\s*\d+[.)、]\s*/u, "").trim())
       .filter(Boolean);
 
+  const updateChapterQuestionAnswer = (index: number, value: string) => {
+    setChapterQuestionAnswers((prev) => prev.map((item, i) => (i === index ? value : item)));
+  };
+
+  const filledThreeQuestionCount = useMemo(
+    () => chapterQuestionAnswers.filter((item) => item.trim().length > 0).length,
+    [chapterQuestionAnswers],
+  );
+
+  const handleApplyStuckBreaker = (snippet: string, move: StuckBreakerMove) => {
+    setDirective((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed) return snippet;
+      return `${trimmed}\n\n${snippet}`;
+    });
+    setStuckBreakerOpen(false);
+    setActionFeedback(`已把「${move.title}」填进本章写作思路，可继续润色后再派给叙述者。`);
+  };
+
+  const handleSendStuckBreakerToNarrator = async (message: string, move: StuckBreakerMove) => {
+    if (!onSendToNarrator) {
+      setActionFeedback("当前尚未连接右侧叙述者会话，请先打开或新建叙述者对话。");
+      return;
+    }
+    await onSendToNarrator(message);
+    setStuckBreakerOpen(false);
+    setActionFeedback(`已请右侧叙述者按「${move.title}」为第 ${effectiveChapterNumber} 章出 3 个剧情走法。`);
+  };
+
   const composeEnrichedDirective = (): string => {
     const parts: string[] = [];
     const base = directive.trim() || targetChapter?.summary || model.resolvedDirective || "";
     if (base) parts.push(base);
+
+    const answeredQuestions = chapterQuestions
+      .map((question, idx) => ({ question, answer: (chapterQuestionAnswers[idx] ?? "").trim() }))
+      .filter((entry) => entry.answer.length > 0);
+    if (answeredQuestions.length > 0) {
+      parts.push(
+        `【本章三问】\n${answeredQuestions
+          .map((entry, idx) => `${idx + 1}. ${entry.question}\n答：${entry.answer}`)
+          .join("\n")}`,
+      );
+    }
+
     if (fleshNotes.trim()) {
-      parts.push(`【信息增量与细节锚点】\n${fleshNotes.trim()}`);
+      parts.push(`【细节与信息增量】\n${fleshNotes.trim()}`);
     }
     const chosenCards = mechanisms.filter((m) => selectedMechanisms.has(m.id));
     if (chosenCards.length > 0) {
@@ -468,11 +589,11 @@ export function ChapterPrepWorkspace({
     <div className="h-full min-h-0 overflow-y-auto bg-background px-4 py-4 sm:px-6 sm:py-5" data-testid="chapter-prep-workspace">
       <div className="mx-auto max-w-[820px] space-y-4">
         {/* 顶部章头摘要条：单行清晰、按钮绝不挤压折行 */}
-        <header className="rounded-xl border border-border/80 bg-card px-4 py-3.5 shadow-2xs space-y-2.5">
+        <header className="rounded-xl bg-card px-4 py-3.5 ring-1 ring-border/70 shadow-2xs space-y-2.5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0 flex-1 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="outline" className="shrink-0 gap-1 border-primary/40 bg-primary/8 text-primary">
+                <Badge variant="outline" className="shrink-0 gap-1 border-primary/40 bg-primary/8 tabular-nums text-primary">
                   <Sparkles className="size-3" />
                   AI 写章筹备 · 第 {effectiveChapterNumber} 章
                 </Badge>
@@ -484,7 +605,7 @@ export function ChapterPrepWorkspace({
               <h2 className="nf-display truncate text-base font-bold text-foreground">
                 {targetChapter?.title || `第 ${effectiveChapterNumber} 章（待写）`}
               </h2>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs tabular-nums text-muted-foreground">
                 {outlinePosition?.vol
                   ? `所属卷：${outlinePosition.vol.title}（已写 ${outlinePosition.draftedCountInVol}/${outlinePosition.span} 章）`
                   : "尚未绑定卷纲"}
@@ -506,8 +627,8 @@ export function ChapterPrepWorkspace({
                 disabled={preflightLoading}
                 className="h-8 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs"
               >
-                <RefreshCw className={cn("size-3.5", preflightLoading && "animate-spin")} />
-                <span>刷新筹备态</span>
+                <RefreshCw className={cn("size-3.5 motion-reduce:animate-none", preflightLoading && "animate-spin")} />
+                <span>刷新筹备状态</span>
               </Button>
               {onOpenWorkflow ? (
                 <Button
@@ -566,28 +687,39 @@ export function ChapterPrepWorkspace({
 
 
         {/* ════════════════════════════════════════════════════════════════
-            步骤 1 · 确认本章目标与大纲承接
-           ════════════════════════════════════════════════════════════════ */}
-        <section className="rounded-xl border border-border bg-card p-4 space-y-3" data-testid="prep-step-1-goal">
+           步骤 1 · 确认本章目标与大纲承接
+          ════════════════════════════════════════════════════════════════ */}
+        <section className="rounded-xl bg-card p-4 ring-1 ring-border/70 space-y-3" data-testid="prep-step-1-goal">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-2xs font-bold text-primary-foreground">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-2xs font-bold tabular-nums text-primary-foreground">
                 1
               </span>
               <h3 className="text-sm font-semibold text-foreground">明确本章目标</h3>
               <span className="text-2xs text-muted-foreground">写清这一章最核心的推进事件或转折</span>
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setStuckBreakerOpen(true)}
+                className="min-h-8 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs"
+                data-testid="prep-stuck-breaker-btn"
+              >
+                <Lightbulb className="size-3.5 text-primary" />
+                <span>卡文破局</span>
+              </Button>
               <button
                 type="button"
                 onClick={() => setOutlineExpanded((prev) => !prev)}
-                className="inline-flex items-center gap-1 whitespace-nowrap text-2xs text-muted-foreground hover:text-foreground"
+                className="inline-flex min-h-8 items-center gap-1 whitespace-nowrap rounded-md px-2 text-2xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground motion-reduce:transition-none"
                 data-testid="prep-outline-toggle"
               >
                 <Layers className="size-3 text-primary" />
                 <span>{outlineExpanded ? "收起大纲承接" : "查看大纲与伏笔"}</span>
                 {outlinePosition?.urgentHooks && outlinePosition.urgentHooks.length > 0 ? (
-                  <Badge variant="outline" className="h-4 border-warning/40 bg-warning/10 px-1 text-2xs text-warning">
+                  <Badge variant="outline" className="h-4 border-warning/40 bg-warning/10 px-1 text-2xs tabular-nums text-warning">
                     {outlinePosition.urgentHooks.length} 伏笔待收
                   </Badge>
                 ) : null}
@@ -596,7 +728,7 @@ export function ChapterPrepWorkspace({
                 <button
                   type="button"
                   onClick={onOpenOutlineZone}
-                  className="whitespace-nowrap text-2xs text-primary hover:underline"
+                  className="inline-flex min-h-8 items-center whitespace-nowrap rounded-md px-2 text-2xs text-primary transition-colors hover:bg-primary/10 motion-reduce:transition-none"
                 >
                   去大纲画布 →
                 </button>
@@ -691,6 +823,64 @@ export function ChapterPrepWorkspace({
             </div>
           ) : null}
 
+          {/* 写前先想三件事（本章三问）：默认展开、紧凑轻量，填了自动并入写章指令，没填零打扰 */}
+          <div className="rounded-xl bg-muted/35 px-3.5 py-2.5 space-y-2.5" data-testid="prep-three-questions-card">
+            <button
+              type="button"
+              onClick={() => setThreeQuestionsOpen((prev) => !prev)}
+              className="flex min-h-8 w-full items-center justify-between gap-2 text-left"
+              data-testid="prep-three-questions-toggle"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                {threeQuestionsOpen ? (
+                  <ChevronDown className="size-3.5 text-muted-foreground" />
+                ) : (
+                  <ChevronRight className="size-3.5 text-muted-foreground" />
+                )}
+                <HelpCircle className="size-3.5 text-primary" />
+                <span className="text-xs font-semibold text-foreground">写前先想三件事</span>
+                {activeWritingMethod ? (
+                  <Badge variant="outline" className="h-5 border-border/70 bg-card px-1.5 text-2xs font-normal text-muted-foreground">
+                    {activeWritingMethod.name}
+                  </Badge>
+                ) : null}
+                {filledThreeQuestionCount > 0 ? (
+                  <Badge className="h-5 px-1.5 text-2xs tabular-nums">已答 {filledThreeQuestionCount}/3</Badge>
+                ) : (
+                  <span className="text-2xs text-muted-foreground">可选，填一句会自动带给叙述者</span>
+                )}
+              </div>
+              <span className="shrink-0 text-2xs text-muted-foreground">
+                {threeQuestionsOpen ? "收起" : "展开"}
+              </span>
+            </button>
+
+            {threeQuestionsOpen ? (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {chapterQuestions.map((question, idx) => (
+                  <div key={idx} className="space-y-1 rounded-lg bg-card/85 p-2.5">
+                    <label
+                      htmlFor={`prep-three-q-${idx}`}
+                      className="block text-2xs font-medium leading-snug text-foreground"
+                    >
+                      <span className="mr-1 tabular-nums text-primary">{idx + 1}.</span>
+                      {question}
+                    </label>
+                    <input
+                      id={`prep-three-q-${idx}`}
+                      type="text"
+                      value={chapterQuestionAnswers[idx] ?? ""}
+                      onChange={(e) => updateChapterQuestionAnswer(idx, e.target.value)}
+                      placeholder="随手记一句，可留空…"
+                      className="min-h-8 w-full rounded-md border border-border/80 bg-background px-2.5 py-1 text-xs text-foreground outline-none transition-colors focus:border-primary motion-reduce:transition-none"
+                      data-testid={`prep-three-q-input-${idx}`}
+                    />
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
           <div className="space-y-1.5">
             <label htmlFor="prep-directive" className="block text-xs font-medium text-foreground">
               第 {effectiveChapterNumber} 章写作目标与指令
@@ -705,7 +895,7 @@ export function ChapterPrepWorkspace({
               data-testid="prep-directive-input"
             />
             {model.needsUserConfirm && !directive.trim() ? (
-              <label className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+              <label className="flex min-h-8 items-center gap-1.5 text-2xs text-muted-foreground">
                 <input
                   type="checkbox"
                   checked={acceptFocusDefault}
@@ -719,17 +909,17 @@ export function ChapterPrepWorkspace({
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label htmlFor="prep-flesh-notes" className="text-xs font-medium text-foreground">
-                本章信息增量 / 道具细节 / 对话包袱（防注水锚点，可选）
+                本章关键细节 / 道具 / 对话包袱（防注水锚点，可选）
               </label>
               <Button
                 type="button"
-                size="xs"
+                size="sm"
                 variant="ghost"
                 onClick={handleMemeAdaptation}
-                className="h-6 shrink-0 gap-1 whitespace-nowrap px-2 text-2xs text-primary hover:bg-primary/10"
+                className="min-h-8 shrink-0 gap-1 whitespace-nowrap px-2.5 text-2xs text-primary hover:bg-primary/10"
                 data-testid="prep-meme-adapt-btn"
               >
-                <Flame className="size-3" />
+                <Flame className="size-3.5" />
                 <span>热梗二创转译</span>
               </Button>
             </div>
@@ -745,25 +935,25 @@ export function ChapterPrepWorkspace({
         </section>
 
         {/* ════════════════════════════════════════════════════════════════
-            步骤 2 · 血肉供料与节奏微调（单列清晰分组，杜绝双栏挤压）
-           ════════════════════════════════════════════════════════════════ */}
-        <section className="rounded-xl border border-border bg-card p-4 space-y-3" data-testid="prep-supplies-section">
+           步骤 2 · 写前资料、血肉供料与节奏微调（单列清晰分组，杜绝双栏挤压）
+          ════════════════════════════════════════════════════════════════ */}
+        <section className="rounded-xl bg-card p-4 ring-1 ring-border/70 space-y-3" data-testid="prep-supplies-section">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => setSuppliesOpen((prev) => !prev)}
-              className="flex items-center gap-2 text-left"
+              className="flex min-h-8 items-center gap-2 text-left"
               data-testid="prep-supplies-toggle"
             >
-              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/15 text-2xs font-bold text-primary">
+              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/15 text-2xs font-bold tabular-nums text-primary">
                 2
               </span>
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground">
                 <Wand2 className="size-3.5 text-primary" />
-                血肉供料与节拍（可选）
+                血肉供料与参考资料（可选）
               </span>
               {selectedSupplyCount > 0 ? (
-                <Badge className="h-5 px-1.5 text-2xs">已选 {selectedSupplyCount} 项</Badge>
+                <Badge className="h-5 px-1.5 text-2xs tabular-nums">已选 {selectedSupplyCount} 项</Badge>
               ) : (
                 <span className="text-2xs text-muted-foreground">点选机制卡/文风范文或微调节拍</span>
               )}
@@ -777,7 +967,7 @@ export function ChapterPrepWorkspace({
               <button
                 type="button"
                 onClick={onOpenDissectZone}
-                className="whitespace-nowrap text-2xs text-muted-foreground hover:text-primary hover:underline"
+                className="inline-flex min-h-8 items-center whitespace-nowrap rounded-md px-2 text-2xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-primary motion-reduce:transition-none"
               >
                 去拆书/文风库 →
               </button>
@@ -786,9 +976,67 @@ export function ChapterPrepWorkspace({
 
           {suppliesOpen ? (
             <div className="space-y-3 pt-1">
+              {/* 已带入的拆书知识书要点：有内容才显示，无内容零噪音 */}
+              {knowledgeBookGuidance ? (
+                <div
+                  className="rounded-lg bg-muted/40 px-3.5 py-2.5 space-y-2"
+                  data-testid="prep-knowledge-books-card"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setKnowledgeBooksOpen((prev) => !prev)}
+                    className="flex min-h-8 w-full items-center justify-between gap-2 text-left"
+                    data-testid="prep-knowledge-books-toggle"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
+                      {knowledgeBooksOpen ? (
+                        <ChevronDown className="size-3.5 text-muted-foreground" />
+                      ) : (
+                        <ChevronRight className="size-3.5 text-muted-foreground" />
+                      )}
+                      <BookMarked className="size-3.5 text-primary" />
+                      <span>
+                        已带入的拆书知识书（
+                        <span className="tabular-nums">{knowledgeBookGuidance.totalBooks}</span> 本）
+                      </span>
+                      <Badge variant="outline" className="h-5 border-primary/35 bg-primary/10 px-1.5 text-2xs font-normal text-primary">
+                        已自动参与写章参考
+                      </Badge>
+                    </div>
+                    <span className="shrink-0 text-2xs tabular-nums text-muted-foreground">
+                      {knowledgeBookGuidance.charCount > 0 ? `约 ${knowledgeBookGuidance.charCount.toLocaleString()} 字要点` : ""}
+                    </span>
+                  </button>
+
+                  {knowledgeBooksOpen ? (
+                    <ul className="space-y-1.5 border-t border-border/60 pt-2">
+                      {knowledgeBookGuidance.items.map((item, idx) => (
+                        <li
+                          key={`${item.sourcePath || item.bookTitle}-${idx}`}
+                          className="rounded-md bg-card px-3 py-2 text-2xs"
+                          data-testid={`prep-knowledge-book-item-${idx}`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-foreground">《{item.bookTitle}》</span>
+                            {item.sourcePath ? (
+                              <span className="truncate text-2xs text-muted-foreground">{item.sourcePath}</span>
+                            ) : null}
+                          </div>
+                          {item.excerpt ? (
+                            <p className="mt-1 line-clamp-3 leading-relaxed text-muted-foreground">
+                              {item.excerpt}
+                            </p>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              ) : null}
+
               {/* 机制卡与文风范文改为紧凑两列（仅在足够宽时并排）且固定单卡片信息密度 */}
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                <div className="space-y-2 rounded-lg border border-border/70 bg-background/50 p-3">
+                <div className="space-y-2 rounded-lg bg-muted/30 p-3">
                   <div className="flex items-center justify-between text-xs font-medium text-foreground">
                     <span>可迁移机制卡 ({mechanisms.length})</span>
                     <span className="text-2xs tabular-nums text-muted-foreground">已选 {selectedMechanisms.size}</span>
@@ -833,11 +1081,11 @@ export function ChapterPrepWorkspace({
                                     {!card.needsTermSanitization ? (
                                       <Button
                                         type="button"
-                                        size="xs"
+                                        size="sm"
                                         variant="outline"
                                         disabled={confirmingCardId !== null}
                                         onClick={() => void handleConfirmMechanismCard(card.id, card.name)}
-                                        className="h-5 whitespace-nowrap border-success/40 px-1.5 text-2xs text-success hover:bg-success/10"
+                                        className="min-h-8 whitespace-nowrap border-success/40 px-2 text-2xs text-success hover:bg-success/10"
                                         data-testid={`prep-confirm-mech-${card.id}`}
                                       >
                                         {confirming ? "确认中" : "一键确认"}
@@ -866,7 +1114,7 @@ export function ChapterPrepWorkspace({
                   )}
                 </div>
 
-                <div className="space-y-2 rounded-lg border border-border/70 bg-background/50 p-3">
+                <div className="space-y-2 rounded-lg bg-muted/30 p-3">
                   <div className="flex items-center justify-between text-xs font-medium text-foreground">
                     <span>已确认文风范文 ({styleSamples.length})</span>
                     <span className="text-2xs tabular-nums text-muted-foreground">已选 {selectedSamples.size}</span>
@@ -885,7 +1133,7 @@ export function ChapterPrepWorkspace({
                             type="button"
                             onClick={() => toggleSample(smp.id)}
                             className={cn(
-                              "w-full rounded-md border px-2.5 py-2 text-left text-2xs transition-colors",
+                              "min-h-8 w-full rounded-md border px-2.5 py-2 text-left text-2xs transition-colors motion-reduce:transition-none",
                               checked
                                 ? "border-primary bg-primary/10 text-foreground"
                                 : "border-border/60 bg-card hover:border-border",
@@ -907,11 +1155,11 @@ export function ChapterPrepWorkspace({
               </div>
 
               {/* 情节点字数预算：默认折叠，避免未拆节点时塞满主界面 */}
-              <div className="rounded-lg border border-border/70 bg-background/40 px-3 py-2.5" data-testid="prep-beats-section">
+              <div className="rounded-lg bg-muted/30 px-3 py-2" data-testid="prep-beats-section">
                 <button
                   type="button"
                   onClick={() => setBeatsOpen((prev) => !prev)}
-                  className="flex w-full items-center justify-between gap-2 text-left"
+                  className="flex min-h-8 w-full items-center justify-between gap-2 text-left"
                   data-testid="prep-beats-toggle"
                 >
                   <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
@@ -996,15 +1244,15 @@ export function ChapterPrepWorkspace({
         </section>
 
         {/* ════════════════════════════════════════════════════════════════
-            底部诊断与参考区（低频/进阶信息，避免抢占首屏视觉焦点）
-           ════════════════════════════════════════════════════════════════ */}
+           底部诊断与参考区（低频/进阶信息，避免抢占首屏视觉焦点）
+          ════════════════════════════════════════════════════════════════ */}
         <div className="space-y-3 pt-1">
           {/* 写前预检清单：无阻塞/告警时默认收起，有阻塞时自动可见 */}
-          <section className="rounded-xl border border-border bg-card px-4 py-3 space-y-2" data-testid="prep-preflight-section">
+          <section className="rounded-xl bg-card px-4 py-3 ring-1 ring-border/70 space-y-2" data-testid="prep-preflight-section">
             <button
               type="button"
               onClick={() => setPreflightOpen((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-2 text-left"
+              className="flex min-h-8 w-full items-center justify-between gap-2 text-left"
               data-testid="prep-preflight-toggle"
             >
               <div className="flex items-center gap-1.5">
@@ -1016,7 +1264,7 @@ export function ChapterPrepWorkspace({
                 <BookOpen className="size-3.5 text-primary" />
                 <h3 className="text-xs font-semibold text-foreground">写前检查状态</h3>
                 {blockingOrWarnChecks.length > 0 ? (
-                  <Badge variant="outline" className="h-4 border-warning/40 bg-warning/10 px-1.5 text-2xs text-warning">
+                  <Badge variant="outline" className="h-4 border-warning/40 bg-warning/10 px-1.5 text-2xs tabular-nums text-warning">
                     {blockingOrWarnChecks.length} 项提醒
                   </Badge>
                 ) : null}
@@ -1032,7 +1280,7 @@ export function ChapterPrepWorkspace({
                     return (
                       <li
                         key={`${check.code}-${idx}`}
-                        className="flex items-start gap-2 rounded-md border border-border/60 bg-background/60 px-2.5 py-1.5 text-2xs"
+                        className="flex items-start gap-2 rounded-md bg-muted/35 px-2.5 py-2 text-2xs"
                       >
                         <span className={cn("mt-0.5 font-bold", icon.cls)}>{icon.glyph}</span>
                         <div className="min-w-0 flex-1">
@@ -1046,11 +1294,11 @@ export function ChapterPrepWorkspace({
                         {check.fixAction ? (
                           <Button
                             type="button"
-                            size="xs"
+                            size="sm"
                             variant="outline"
                             disabled={fixBusy !== null}
                             onClick={() => void handleFixAction(check.fixAction!)}
-                            className="h-6 shrink-0 whitespace-nowrap px-2 text-2xs"
+                            className="min-h-8 shrink-0 whitespace-nowrap px-2.5 text-2xs"
                           >
                             {fixBusy === check.fixAction ? "处理中" : "一键修"}
                           </Button>
@@ -1067,15 +1315,15 @@ export function ChapterPrepWorkspace({
             ) : null}
           </section>
 
-          {/* 本章 AI 注入透视卡片（Injection X-Ray） */}
+          {/* 本章送给 AI 的资料概览 */}
           <PrepInjectionPreviewCard preflightRaw={preflightRaw} loading={preflightLoading} />
 
           {/* 创作罗盘（近 1–3 章焦点，按需折叠，避免与本章指令框抢主次） */}
-          <section className="rounded-xl border border-border bg-card px-4 py-3 space-y-2" data-testid="prep-compass-section">
+          <section className="rounded-xl bg-card px-4 py-3 ring-1 ring-border/70 space-y-2" data-testid="prep-compass-section">
             <button
               type="button"
               onClick={() => setCompassOpen((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-2 text-left"
+              className="flex min-h-8 w-full items-center justify-between gap-2 text-left"
               data-testid="prep-compass-toggle"
             >
               <div className="flex items-center gap-1.5">
@@ -1099,6 +1347,16 @@ export function ChapterPrepWorkspace({
           </section>
         </div>
       </div>
+
+      {/* 卡文破局抽屉（7 招网文破局招式） */}
+      <StuckBreakerDrawer
+        open={stuckBreakerOpen}
+        onClose={() => setStuckBreakerOpen(false)}
+        chapterNumber={effectiveChapterNumber}
+        chapterGoal={directive.trim() || targetChapter?.summary || model.resolvedDirective || undefined}
+        onApplyToDirective={handleApplyStuckBreaker}
+        onSendToNarrator={onSendToNarrator ? handleSendStuckBreakerToNarrator : undefined}
+      />
     </div>
   );
   }

@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 const fetchJsonMock = vi.hoisted(() => vi.fn());
 const mutatePendingEventMock = vi.hoisted(() => vi.fn());
 const reloadStructureMock = vi.hoisted(() => vi.fn());
+const pacingWritingMethodIdMock = vi.hoisted(() => ({ value: "snowflake" }));
 
 vi.mock("@/hooks/use-api", () => ({
   fetchJson: fetchJsonMock,
@@ -26,6 +27,20 @@ vi.mock("./useNarrativeStructure", () => ({
   }),
 }));
 
+vi.mock("./usePacingProfile", () => ({
+  usePacingProfile: () => ({
+    profile: {
+      bookId: "book-1",
+      chapterWordCount: 3000,
+      targetChapters: 100,
+      writingMethodId: pacingWritingMethodIdMock.value,
+      values: {},
+    },
+    status: "ready",
+    reload: vi.fn(),
+  }),
+}));
+
 vi.mock("./narrative-pending-events", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./narrative-pending-events")>()),
   mutatePendingEvent: mutatePendingEventMock,
@@ -33,11 +48,22 @@ vi.mock("./narrative-pending-events", async (importOriginal) => ({
 
 import { ChapterPrepWorkspace } from "./ChapterPrepWorkspace";
 
-describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点菜派单", () => {
+let knowledgeBookGuidanceFixture:
+  | {
+      readonly totalBooks: number;
+      readonly items: readonly { readonly bookTitle: string; readonly sourcePath: string; readonly excerpt: string }[];
+      readonly formattedText: string;
+      readonly charCount: number;
+    }
+  | undefined;
+
+describe("ChapterPrepWorkspace — 本章三问、卡文破局、知识书要点与结构化派单", () => {
   beforeEach(() => {
     fetchJsonMock.mockReset();
     mutatePendingEventMock.mockReset();
     reloadStructureMock.mockReset();
+    pacingWritingMethodIdMock.value = "snowflake";
+    knowledgeBookGuidanceFixture = undefined;
 
     fetchJsonMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url.includes("/write/preflight") && init?.method === "POST") {
@@ -62,6 +88,7 @@ describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点
           warnings: [],
           warningItems: [],
           cockpit: null,
+          ...(knowledgeBookGuidanceFixture ? { knowledgeBookGuidance: knowledgeBookGuidanceFixture } : {}),
           recallSummary: {
             estimatedTokens: 6420,
             maxTokens: 24000,
@@ -168,12 +195,10 @@ describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点
       />,
     );
 
-    // 1. 待审已下线：筹备台不请求 pending-review，也不渲染提醒条
     await screen.findByTestId("prep-confirm-mech-mech-pending");
     expect(screen.queryByTestId("prep-pending-review-banner")).toBeNull();
     expect(fetchJsonMock.mock.calls.some(([url]) => String(url).includes("/pending-review"))).toBe(false);
 
-    // 2. 机制卡 needs-review 标签与一键确认（调用 PATCH /api/books/:bookId/mechanism-cards/:cardId）
     const confirmMechBtn = await screen.findByTestId("prep-confirm-mech-mech-pending");
     fireEvent.click(confirmMechBtn);
     await waitFor(() => {
@@ -183,7 +208,6 @@ describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点
       );
     });
 
-    // 3. 点选机制卡 + 范文 + 填写信息增量锚点 → 派单消息包含结构化参数
     fireEvent.click(screen.getByText("冷门折旧套利"));
     fireEvent.click(screen.getByText("算盘珠子噼啪一响，堂下鸦雀无声。"));
     fireEvent.change(screen.getByLabelText(/防注水锚点/u), {
@@ -197,5 +221,119 @@ describe("ChapterPrepWorkspace — 注入透视、待确认放行与结构化点
     expect(sentMsg).toContain(`"src-1:smp-1"`);
     expect(sentMsg).toContain("灵田折旧率上限 12%");
     expect(sentMsg).toContain("microBeats");
+    // 未填本章三问时不应拼接多余段落
+    expect(sentMsg).not.toContain("【本章三问】");
+  });
+
+  it("展示「写前先想三件事」（本章三问），填写后干净拼接到发给叙述者的指令末尾", async () => {
+    const onSendToNarrator = vi.fn();
+    pacingWritingMethodIdMock.value = "webnovel-qidian";
+    render(
+      <ChapterPrepWorkspace
+        bookId="book-1"
+        targetChapter={{ chapterNumber: 2, title: "当堂核账", summary: "林舟当堂核验灵田折旧账目" }}
+        onSendToNarrator={onSendToNarrator}
+      />,
+    );
+
+    const card = screen.getByTestId("prep-three-questions-card");
+    expect(card.textContent).toContain("写前先想三件事");
+    expect(card.textContent).toContain("这一章主角想要什么，谁在拦他？");
+
+    fireEvent.change(screen.getByTestId("prep-three-q-input-0"), {
+      target: { value: "拿到仓库钥匙，管事百般阻拦" },
+    });
+    fireEvent.change(screen.getByTestId("prep-three-q-input-2"), {
+      target: { value: "暗格里的旧账册竟写着师父的名字" },
+    });
+
+    fireEvent.click(screen.getByTestId("prep-run-blueprint"));
+    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
+    const sentMsg = String(onSendToNarrator.mock.calls[0]?.[0] ?? "");
+    // 核心指令仍在前面，不被覆盖
+    expect(sentMsg).toContain("林舟当堂核验灵田折旧账目");
+    expect(sentMsg).toContain("【本章三问】");
+    expect(sentMsg).toContain("拿到仓库钥匙，管事百般阻拦");
+    expect(sentMsg).toContain("暗格里的旧账册竟写着师父的名字");
+  });
+
+  it("点击「卡文破局」打开抽屉，支持回填本章思路与直接发给叙述者出 3 个走法", async () => {
+    const onSendToNarrator = vi.fn();
+    render(
+      <ChapterPrepWorkspace
+        bookId="book-1"
+        targetChapter={{ chapterNumber: 2, title: "当堂核账", summary: "林舟当堂核验灵田折旧账目" }}
+        onSendToNarrator={onSendToNarrator}
+      />,
+    );
+
+    // 1. 打开抽屉并回填一招到本章指令
+    fireEvent.click(screen.getByTestId("prep-stuck-breaker-btn"));
+    expect(screen.getByTestId("stuck-breaker-drawer")).toBeTruthy();
+
+    fireEvent.change(screen.getByTestId("stuck-note-input-old-hook-backfire"), {
+      target: { value: "对账戏有点平，想把第一章伪造账页的隐患引爆" },
+    });
+    fireEvent.click(screen.getByTestId("stuck-apply-old-hook-backfire"));
+
+    const directiveInput = screen.getByTestId("prep-directive-input") as HTMLTextAreaElement;
+    expect(directiveInput.value).toContain("林舟当堂核验灵田折旧账目");
+    expect(directiveInput.value).toContain("旧伏笔反噬");
+    expect(directiveInput.value).toContain("把第一章伪造账页的隐患引爆");
+
+    // 2. 再次打开抽屉并直接发给叙述者出 3 个走法
+    fireEvent.click(screen.getByTestId("prep-stuck-breaker-btn"));
+    fireEvent.click(screen.getByTestId("stuck-send-countdown-deadline"));
+    await waitFor(() => expect(onSendToNarrator).toHaveBeenCalledTimes(1));
+    const prompt = String(onSendToNarrator.mock.calls[0]?.[0] ?? "");
+    expect(prompt).toContain("限时倒计时");
+    expect(prompt).toContain("3 个");
+  });
+
+  it("当预检返回 knowledgeBookGuidance 时展示已带入的拆书知识书摘要卡，缺省时不显示噪音", async () => {
+    const { rerender } = render(
+      <ChapterPrepWorkspace
+        bookId="book-1"
+        targetChapter={{ chapterNumber: 2, title: "当堂核账", summary: "林舟当堂核验灵田折旧账目" }}
+      />,
+    );
+
+    await screen.findByTestId("prep-injection-xray-card");
+    expect(screen.queryByTestId("prep-knowledge-books-card")).toBeNull();
+
+    // 切到带知识书要点的预检响应
+    knowledgeBookGuidanceFixture = {
+      totalBooks: 2,
+      items: [
+        {
+          bookTitle: "诡秘之主拆书",
+          sourcePath: "拆文库/诡秘之主/核心技法.md",
+          excerpt: "信息差要分层释放：先给异常物证，再通过配角惊呼抬高分量。",
+        },
+        {
+          bookTitle: "凡人修仙传节奏册",
+          sourcePath: "拆文库/凡人/章末钩子.md",
+          excerpt: "算账类爽点讲究先示弱后掀底牌，收尾留新隐患。",
+        },
+      ],
+      formattedText: "……",
+      charCount: 480,
+    };
+
+    rerender(
+      <ChapterPrepWorkspace
+        bookId="book-2"
+        targetChapter={{ chapterNumber: 2, title: "当堂核账", summary: "林舟当堂核验灵田折旧账目" }}
+      />,
+    );
+
+    // 触发刷新读取新的 preflight
+    fireEvent.click(screen.getByRole("button", { name: /刷新筹备状态/u }));
+    const kbCard = await screen.findByTestId("prep-knowledge-books-card");
+    expect(kbCard.textContent).toContain("已带入的拆书知识书");
+    expect(kbCard.textContent).toContain("2 本");
+    expect(kbCard.textContent).toContain("《诡秘之主拆书》");
+    expect(kbCard.textContent).toContain("信息差要分层释放");
+    expect(kbCard.textContent).toContain("《凡人修仙传节奏册》");
   });
 });
