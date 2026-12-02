@@ -1,11 +1,15 @@
 /**
- * 世界地图持久化层（阶段 3A）。
+ * 世界地图持久化层（v2，分层地图树）。
  *
  * - 权威文件：`<bookRoot>/story/world-map.json`，writeFileAtomic 原子写；
- * - 覆盖前把旧文件滚动快照进 `story/.history/world-map/`，保留最近 10 份，
- *   支持 listWorldMapHistory / restoreWorldMapFromHistory（延续阶段 1 安全撤回网）；
+ * - 读时内存迁移：磁盘上是 v1（schemaVersion=1）时无损迁移成 v2 挂载，原文件绝不动；
+ *   首次覆盖保存前把 v1 原文完整备份到 `story/.history/world-map/v1-before-migration-<timestamp>.json`，
+ *   该备份永不参与滚动删除；
+ * - 覆盖前旧版本滚动快照进 `story/.history/world-map/`（保留最近 10 份，v1 迁移备份除外）；
  * - 整份文档一个 sha256 revision，路由层用它做 expectedRevision 乐观并发；
- * - 同进程内按书串行化写入（withWorldMapWrite），避免快照/写盘交错。
+ * - 同进程内按书串行化写入（withWorldMapWrite）；
+ * - v1 时代的 normalizeGeoDerivedPositions / gridPosition 已删除：
+ *   v2 里坐标只在所属那张图内有意义，引擎绝不把任何坐标硬塞进画布（§3.4 审阅补充）。
  */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -13,12 +17,23 @@ import { mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { writeFileAtomic } from "../writing-resource/atomic-write.js";
-import { geoToCanvas, geoToFrame } from "./earth-data.js";
+import { migrateV1ToV2, WorldMapV1DocumentSchema } from "./legacy-v1.js";
+import { assertKindAllowed, familyOfKind, migratePositions } from "./map-kinds.js";
 import {
-  createDefaultWorldMapBasemap,
-  createDefaultWorldMapScale,
   createEmptyWorldMap,
+  getChildMaps,
+  getLocationsOnMap,
+  getMapNodeById,
   WorldMapDocumentSchema,
+  type AnchorExtent,
+  type LocationPlacement,
+  type MapFrame,
+  type MapKind,
+  type MapNode,
+  type MapScaleTier,
+  type Pos,
+  type Pos2D,
+  type WorldAtlasDocument,
   type WorldMapDocument,
 } from "./types.js";
 
@@ -26,6 +41,8 @@ export const WORLD_MAP_RELATIVE_PATH = join("story", "world-map.json");
 const WORLD_MAP_HISTORY_DIR = join("story", ".history", "world-map");
 const MAX_WORLD_MAP_HISTORY = 10;
 const WORLD_MAP_HISTORY_ID_PATTERN = /^[a-zA-Z0-9._-]+$/u;
+/** v1 → v2 迁移备份文件名前缀：滚动清理永不删除它（§3.10 附录 B）。 */
+export const V1_MIGRATION_BACKUP_PREFIX = "v1-before-migration-";
 
 export type WorldMapErrorCode =
   | "WORLD_MAP_INVALID_INPUT"
@@ -52,7 +69,7 @@ export class WorldMapError extends Error {
 
 export interface LoadedWorldMap {
   readonly map: WorldMapDocument;
-  /** sha256 内容指纹；文件不存在时为 null。 */
+  /** sha256 内容指纹（磁盘原文的哈希；v1 文件未迁移时也是 v1 原文的哈希）。文件不存在时为 null。 */
   readonly revision: string | null;
 }
 
@@ -80,48 +97,41 @@ export async function withWorldMapWrite<T>(bookRoot: string, task: () => Promise
   }
 }
 
-/**
- * 坐标单一权威源归一化（Slice 1D，确定性且幂等）：
- * - 顶层 earth 模式下带 geo 的地点，x/y 由 geoToCanvas 派生；
- * - 带 geoBounds 子图下带 geo 的地点，x/y 由 geoToFrame 派生；
- * - 其余模式（fantasy / free / custom-image）保持原 x/y 不变。
- */
-function normalizeGeoDerivedPositions(doc: WorldMapDocument): WorldMapDocument {
-  const basemap = doc.basemap ?? createDefaultWorldMapBasemap();
-  const locById = new Map(doc.locations.map((loc) => [loc.id, loc]));
-  let changed = false;
-  const locations = doc.locations.map((loc) => {
-    if (!loc.geo) return loc;
-    if (!loc.parentLocationId) {
-      if (basemap.mode !== "earth") return loc;
-      const pt = geoToCanvas(loc.geo, basemap.worldWidth, basemap.worldHeight);
-      const rx = Math.round(pt.x * 1000) / 1000;
-      const ry = Math.round(pt.y * 1000) / 1000;
-      if (loc.x === rx && loc.y === ry) return loc;
-      changed = true;
-      return { ...loc, x: rx, y: ry };
-    }
-    const parent = locById.get(loc.parentLocationId);
-    if (!parent?.submap?.geoBounds) return loc;
-    const pt = geoToFrame(loc.geo, parent.submap.geoBounds, {
-      width: parent.submap.frameWidth,
-      height: parent.submap.frameHeight,
-    });
-    const rx = Math.round(pt.x * 1000) / 1000;
-    const ry = Math.round(pt.y * 1000) / 1000;
-    if (loc.x === rx && loc.y === ry) return loc;
-    changed = true;
-    return { ...loc, x: rx, y: ry };
-  });
-  return changed ? { ...doc, locations } : doc;
+// ---------------------------------------------------------------------------
+// 解析与 v1 内存迁移
+// ---------------------------------------------------------------------------
+
+function schemaVersionOf(parsed: unknown): number | undefined {
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const version = (parsed as Record<string, unknown>).schemaVersion;
+    return typeof version === "number" ? version : undefined;
+  }
+  return undefined;
+}
+
+/** 解析未知 JSON 为 v2 文档：schemaVersion=1 走无损内存迁移，2 直接校验。 */
+export function parseWorldMapDocument(parsed: unknown): WorldMapDocument {
+  const version = schemaVersionOf(parsed);
+  if (version === 1) {
+    const v1 = WorldMapV1DocumentSchema.parse(parsed);
+    return migrateV1ToV2(v1).atlas;
+  }
+  return WorldMapDocumentSchema.parse(parsed);
 }
 
 function normalizeWorldMap(rawText: string): WorldMapDocument {
-  const parsed = JSON.parse(rawText) as unknown;
-  return normalizeGeoDerivedPositions(WorldMapDocumentSchema.parse(parsed));
+  return parseWorldMapDocument(JSON.parse(rawText) as unknown);
 }
 
-/** 读取世界地图；文件不存在时返回带默认比例尺的空地图（不视为错误）。 */
+function isV1RawText(rawText: string): boolean {
+  try {
+    return schemaVersionOf(JSON.parse(rawText) as unknown) === 1;
+  } catch {
+    return false;
+  }
+}
+
+/** 读取世界地图；文件不存在时返回带默认根图的空图册（不视为错误）。v1 文件在内存中无损迁移为 v2。 */
 export async function loadWorldMap(bookRoot: string): Promise<LoadedWorldMap> {
   const path = join(bookRoot, WORLD_MAP_RELATIVE_PATH);
   let raw: string;
@@ -140,12 +150,20 @@ export async function loadWorldMap(bookRoot: string): Promise<LoadedWorldMap> {
       "世界地图文件损坏，已保留原文件；请修复或从历史快照恢复后重试。",
       "WORLD_MAP_CORRUPTED",
       {
-        what: "story/world-map.json 无法按 schemaVersion=1 解析。",
+        what: "story/world-map.json 无法按 schemaVersion=1/2 解析。",
         why: "损坏的地图会让寻路与连续性检测算出错误结论；为保证可追溯，引擎拒绝静默丢弃原文件。",
         next: "查看 world-map/history 历史快照，用 restore 恢复到最近一次完好版本。",
       },
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// 历史快照（v1 迁移备份永不删除）
+// ---------------------------------------------------------------------------
+
+function isV1MigrationBackup(fileName: string): boolean {
+  return fileName.startsWith(V1_MIGRATION_BACKUP_PREFIX);
 }
 
 async function snapshotExistingWorldMap(bookRoot: string, existingRaw: string): Promise<void> {
@@ -157,12 +175,27 @@ async function snapshotExistingWorldMap(bookRoot: string, existingRaw: string): 
   const suffix = randomUUID().slice(0, 6);
   await writeFileAtomic(join(historyDir, `${stamp}_${shortRev}_${suffix}.json`), existingRaw);
   const files = (await readdir(historyDir).catch(() => []))
-    .filter((name) => name.endsWith(".json"))
+    .filter((name) => name.endsWith(".json") && !isV1MigrationBackup(name))
     .sort()
     .reverse();
   for (const stale of files.slice(MAX_WORLD_MAP_HISTORY)) {
     await unlink(join(historyDir, stale)).catch(() => {});
   }
+}
+
+/**
+ * 首次覆盖 v1 文件前，把 v1 原文完整备份为 `v1-before-migration-<timestamp>.json`。
+ * 已存在任何一份迁移备份就不再重复写（v1 原文只有一个，备份一次即永久留档）。
+ */
+async function backupV1BeforeMigration(bookRoot: string, existingRaw: string): Promise<void> {
+  if (!isV1RawText(existingRaw)) return;
+  const historyDir = join(bookRoot, WORLD_MAP_HISTORY_DIR);
+  await mkdir(historyDir, { recursive: true });
+  const existing = (await readdir(historyDir).catch(() => []))
+    .some((name) => isV1MigrationBackup(name) && name.endsWith(".json"));
+  if (existing) return;
+  const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
+  await writeFileAtomic(join(historyDir, `${V1_MIGRATION_BACKUP_PREFIX}${stamp}.json`), existingRaw);
 }
 
 async function saveWorldMapLocked(
@@ -194,6 +227,10 @@ async function saveWorldMapLocked(
   }
 
   if (previousRaw !== null && previousRaw !== payload) {
+    // v1 → v2 首存备份失败不阻断保存，但绝不静默吞掉。
+    await backupV1BeforeMigration(bookRoot, previousRaw).catch((err: unknown) => {
+      console.warn("[world-map] v1 migration backup write failed:", err);
+    });
     // 快照失败不阻断保存（地图本身是可追溯的权威文件，快照是撤回网），
     // 但绝不静默吞掉：留 warn 便于发现撤回网破洞。
     await snapshotExistingWorldMap(bookRoot, previousRaw).catch((err: unknown) => {
@@ -206,6 +243,7 @@ async function saveWorldMapLocked(
 
 /**
  * 保存世界地图（内部公共入口，供路由与 sync-jingwei 复用）。
+ * - 输入接受 v1 或 v2 文档：v1 入参按无损迁移归一化成 v2 再校验落盘（旧客户端请求可读并归一化）。
  * - expectedRevision：调用方读到的 revision；与当前文件不符时报 WORLD_MAP_REVISION_CONFLICT（路由映射 409）。
  *   注意"无文件"对应 revision null：expectedRevision 传 null/undefined 且文件已存在时同样冲突（文件被他人先建出来了）。
  * - alreadyLocked：仅当调用方已持有 withWorldMapWrite 锁时传 true，避免同书锁重入死锁。
@@ -221,13 +259,13 @@ export async function saveWorldMap(
 ): Promise<LoadedWorldMap> {
   let normalized: WorldMapDocument;
   try {
-    normalized = normalizeGeoDerivedPositions(WorldMapDocumentSchema.parse(input.map));
+    normalized = parseWorldMapDocument(input.map);
   } catch (error) {
     throw new WorldMapError(
       `世界地图数据未通过结构校验：${error instanceof Error ? error.message : String(error)}`,
       "WORLD_MAP_INVALID_INPUT",
       {
-        what: "提交的世界地图不符合 schemaVersion=1 的实体结构。",
+        what: "提交的世界地图不符合 schemaVersion=2 的实体结构（v1 文档会先自动无损迁移）。",
         why: "地图是全书空间设定的唯一权威源，结构不完整会污染下游寻路与写作注入。",
         next: "按错误信息修正字段后重试；schema 定义见 engine/world-map/types.ts。",
       },
@@ -247,12 +285,16 @@ export interface WorldMapHistoryEntry {
   readonly locationCount: number;
   readonly edgeCount: number;
   readonly factionCount: number;
+  /** v1 → v2 迁移前的原文备份（永不删除）。 */
+  readonly isV1MigrationBackup?: boolean;
 }
 
 export async function listWorldMapHistory(bookRoot: string): Promise<WorldMapHistoryEntry[]> {
   const historyDir = join(bookRoot, WORLD_MAP_HISTORY_DIR);
   const files = (await readdir(historyDir).catch(() => []))
     .filter((name) => name.endsWith(".json"))
+    // v1 迁移前的完整原文备份是永久存档，不属于滚动恢复列表（恢复它会再次触发迁移）。
+    .filter((name) => !name.startsWith(V1_MIGRATION_BACKUP_PREFIX))
     .sort()
     .reverse();
   const entries: WorldMapHistoryEntry[] = [];
@@ -260,7 +302,7 @@ export async function listWorldMapHistory(bookRoot: string): Promise<WorldMapHis
     const raw = await readFile(join(historyDir, file), "utf8").catch(() => null);
     if (raw === null) continue;
     const id = file.slice(0, -".json".length);
-    const stampMatch = id.match(/^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)/u);
+    const stampMatch = id.match(/(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)/u);
     const savedAt = stampMatch
       ? stampMatch[1]!.replace(/T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/u, "T$1:$2:$3.$4Z")
       : "";
@@ -279,12 +321,18 @@ export async function listWorldMapHistory(bookRoot: string): Promise<WorldMapHis
     } catch {
       // 计数失败不影响列表
     }
-    entries.push({ id, savedAt, revision: revisionOf(raw), ...counts });
+    entries.push({
+      id,
+      savedAt,
+      revision: revisionOf(raw),
+      ...counts,
+      ...(isV1MigrationBackup(file) ? { isV1MigrationBackup: true } : {}),
+    });
   }
   return entries;
 }
 
-/** 一键从历史快照恢复：恢复本身也走正常保存流程（当前版本先入历史，可再撤回）。 */
+/** 一键从历史快照恢复：恢复本身也走正常保存流程（当前版本先入历史，可再撤回）。v1 快照恢复时自动无损迁移。 */
 export async function restoreWorldMapFromHistory(
   bookRoot: string,
   historyId: string,
@@ -308,7 +356,7 @@ export async function restoreWorldMapFromHistory(
 }
 
 // ---------------------------------------------------------------------------
-// 经纬同步（纯函数，绝不覆盖作者手工摆放）
+// 经纬同步（纯函数，绝不覆盖作者手工摆放；新地点一律进「待放置」托盘，无 placement）
 // ---------------------------------------------------------------------------
 
 /** 经纬条目里与同步相关的最小形状（引擎层不反向依赖 jingwei 模块类型）。 */
@@ -354,52 +402,17 @@ function locationKindFromFields(fields: Record<string, unknown> | undefined): Wo
   return "custom";
 }
 
-/**
- * 默认落位坐标：
- * - 地球模式下把未标注经纬度的中文网文地点错落撒在东亚/中原腹地（约 x: 1440..1700, y: 265..410，而非 x:160,y:160 的北美北极圈）；
- * - 非地球模式铺在画布中腹黄金角错落网格，避免一字横排撞字。
- */
-function gridPosition(index: number, basemap?: WorldMapDocument["basemap"]): { x: number; y: number } {
-  const mode = basemap?.mode ?? "earth";
-  const w = basemap?.worldWidth ?? 2000;
-  const h = basemap?.worldHeight ?? 1000;
-  if (mode === "earth") {
-    const col = index % 3;
-    const row = Math.floor(index / 3);
-    const staggerX = (row % 2) * 58;
-    return {
-      x: Math.round(w * 0.725 + col * 118 + staggerX),
-      y: Math.round(h * 0.275 + row * 62),
-    };
-  }
-  const col = index % 5;
-  const row = Math.floor(index / 5);
-  const staggerX = (row % 2) * 80;
-  return {
-    x: Math.round(w * 0.22 + col * 240 + staggerX),
-    y: Math.round(h * 0.26 + row * 150),
-  };
-}
-
 const FACTION_PALETTE = [
   "#c0392b", "#2980b9", "#27ae60", "#8e44ad", "#d35400",
   "#16a085", "#f39c12", "#7f8c8d", "#2c3e50", "#e84393",
 ];
 
-function inferLocationCoordinates(fields: Record<string, unknown> | undefined): { x: number; y: number } | null {
-  const x = fields?.x;
-  const y = fields?.y;
-  if (typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y)) {
-    return { x, y };
-  }
-  return null;
-}
-
 /**
  * 从经纬条目同步地点与势力进地图草稿（纯函数）：
  * - 只增不改：已存在 jingweiEntryId 对应的节点/势力只补齐空缺的 summary，绝不覆盖作者已摆放的
- *   坐标、kind 与手工连线；也绝不删除作者手工添加的节点；
- * - 经纬字段里显式携带 x/y 坐标时尊重它（视为设定的一部分），否则铺防重叠网格；
+ *   落点、kind 与手工连线；也绝不删除作者手工添加的节点；
+ * - 新地点一律没有 placement（进「待放置」托盘）：v2 起坐标只在所属那张图内有意义，
+ *   同步器不知道该把地点放到哪张图，绝不编造坐标（v1 时代的 gridPosition 硬塞已删除）；
  * - 同名条目（无 jingweiEntryId 但标题精确相同）视为同一实体，避免重复入图。
  */
 export function syncLocationsAndFactionsFromJingwei(
@@ -429,20 +442,15 @@ export function syncLocationsAndFactionsFromJingwei(
   const addedLocations: string[] = [];
   const addedFactions: string[] = [];
 
-  let gridIndex = next.locations.length;
   const usedNames = new Set(next.locations.map((loc) => loc.name));
   for (const entry of pendingLocations) {
     const name = entry.title.trim();
     if (usedNames.has(name)) continue;
     const summary = entry.summaryMd?.trim() || entry.contentMd?.trim().slice(0, 400) || undefined;
-    const coords = inferLocationCoordinates(entry.fields) ?? gridPosition(gridIndex, next.basemap);
-    gridIndex += 1;
     next.locations.push({
       id: `loc-${randomUUID().slice(0, 8)}`,
       name,
       kind: locationKindFromFields(entry.fields),
-      x: coords.x,
-      y: coords.y,
       jingweiEntryId: entry.id,
       ...(summary ? { summary } : {}),
     });
@@ -518,5 +526,435 @@ export function collectJingweiSyncCandidates(
     factions: activeEntries
       .filter((entry) => isFactionCategory(entry.category))
       .filter((entry) => !map.factions.some((f) => f.jingweiEntryId === entry.id || f.name === entry.title.trim())),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 地图树结构操作（纯函数，全部可一步撤销：旧图进 archivedMaps 并携带落点快照）
+// ---------------------------------------------------------------------------
+
+function defaultFrameForKind(kind: MapKind, scaleTier: MapScaleTier): MapFrame {
+  if (familyOfKind(kind) === "planet") {
+    return { kind: "planet", radiusKm: 6371, textureKind: "procedural" };
+  }
+  if (familyOfKind(kind) === "space") {
+    return scaleTier === "galaxy"
+      ? { kind: "space", unit: "ly", extent: 50_000 }
+      : { kind: "space", unit: "AU", extent: 60 };
+  }
+  return { kind: "2d", aspect: 2, northUp: true };
+}
+
+export interface WrapRootMapSpec {
+  readonly id?: string;
+  readonly name: string;
+  readonly scaleTier: MapScaleTier;
+  readonly kind: MapKind;
+  readonly frame?: MapFrame;
+}
+
+/**
+ * 在最顶层上方补一层：给当前根图加一张父图（§3.4 审阅补充，直接生效、写快照、可撤销）。
+ * 原根图的 id、上面的全部落点、坐标与标注一律不变——它只是从「根」变成「新根的直接子图」。
+ */
+export function wrapRootMapAbove(doc: WorldAtlasDocument, newRootSpec: WrapRootMapSpec): WorldAtlasDocument {
+  const isStack = false;
+  assertKindAllowed(newRootSpec.scaleTier, newRootSpec.kind, isStack);
+  const oldRoot = getMapNodeById(doc, doc.rootMapId);
+  if (!oldRoot) {
+    throw new WorldMapError(`根图「${doc.rootMapId}」不存在，文档结构已损坏。`, "WORLD_MAP_CORRUPTED");
+  }
+  const newRootId = newRootSpec.id?.trim() || `map-${randomUUID().slice(0, 8)}`;
+  if (doc.maps.some((m) => m.id === newRootId) || doc.archivedMaps.some((m) => m.id === newRootId)) {
+    throw new WorldMapError(`地图 id「${newRootId}」已存在。`, "WORLD_MAP_INVALID_INPUT", {
+      what: "新父图需要一个唯一的 id。",
+      why: "地图 id 是跨图引用（落点、叠层、重建链）的唯一锚点，重复会让撤销与寻路失去确定性。",
+      next: "换一个 id，或不传 id 让系统自动生成。",
+    });
+  }
+  const newRoot: MapNode = {
+    id: newRootId,
+    name: newRootSpec.name.trim() || "上层地图",
+    scaleTier: newRootSpec.scaleTier,
+    kind: newRootSpec.kind,
+    frame: newRootSpec.frame ?? defaultFrameForKind(newRootSpec.kind, newRootSpec.scaleTier),
+    versions: [],
+    createdAt: Date.now(),
+  };
+  const maps = doc.maps.map((m) => (m.id === doc.rootMapId ? { ...m, parentMapId: newRootId } : m));
+  return {
+    ...doc,
+    rootMapId: newRootId,
+    maps: [newRoot, ...maps],
+  };
+}
+
+export interface DeleteMapNodeResult {
+  readonly doc: WorldAtlasDocument;
+  /** 被提级（改挂到被删图的父图/根图）的子图 id。 */
+  readonly reparentedChildMapIds: readonly string[];
+  /** 因失去落点图而回到托盘的地点 id。 */
+  readonly trayLocationIds: readonly string[];
+}
+
+/**
+ * 删除一张图（不进回收站的只有结构引用：边/势力/角色锚点按 id 引用地点，不受影响）：
+ * - 根图不可删除（书必须永远有且只有一张根图）；
+ * - 它的直接子图提级挂到被删图的父图（被删图无父图时挂到根图）；
+ * - 落在它上面的地点回到托盘（原落点快照存进归档元数据，可一步撤销）；
+ * - 旧图本体进 archivedMaps；标注、势力范围等按 mapId 引用它的数据原样保留（撤销时完整还原）。
+ */
+export function deleteMapNode(doc: WorldAtlasDocument, mapId: string): DeleteMapNodeResult {
+  if (mapId === doc.rootMapId) {
+    throw new WorldMapError("根图不可删除。", "WORLD_MAP_INVALID_INPUT", {
+      what: "你尝试删除的是这本书的根图。",
+      why: "根图是地图树的最顶层，删掉它整棵树就无处挂载；这等价于删除整张世界地图。",
+      next: "想换掉顶层结构请用「在最顶层上方补一层」或重建该层；想清空这本书的地图请直接删除文档。",
+    });
+  }
+  const target = getMapNodeById(doc, mapId);
+  if (!target) {
+    throw new WorldMapError(`找不到地图「${mapId}」。`, "WORLD_MAP_NOT_FOUND");
+  }
+
+  const reparentTarget = target.parentMapId ?? doc.rootMapId;
+  const children = getChildMaps(doc, mapId);
+  const placedLocations = getLocationsOnMap(doc, mapId);
+  const now = Date.now();
+
+  const childReparentSnapshots: Record<string, string | undefined> = {};
+  for (const child of children) {
+    childReparentSnapshots[child.id] = child.parentMapId;
+  }
+  const placementSnapshots: Record<string, LocationPlacement | null> = {};
+  for (const loc of placedLocations) {
+    placementSnapshots[loc.id] = loc.placement ?? null;
+  }
+
+  const archivedNode: MapNode = {
+    ...target,
+    archiveMeta: {
+      reason: "delete",
+      archivedAt: now,
+      placementSnapshots,
+      childReparentSnapshots,
+      originalParentMapId: target.parentMapId,
+    },
+  };
+
+  const maps = doc.maps
+    .filter((m) => m.id !== mapId)
+    .map((m) => (m.parentMapId === mapId ? { ...m, parentMapId: reparentTarget } : m));
+  const locations = doc.locations.map((loc) =>
+    loc.placement?.mapId === mapId ? { ...loc, placement: undefined } : loc,
+  );
+
+  return {
+    doc: {
+      ...doc,
+      maps,
+      locations,
+      archivedMaps: [...doc.archivedMaps, archivedNode],
+    },
+    reparentedChildMapIds: children.map((c) => c.id),
+    trayLocationIds: placedLocations.map((l) => l.id),
+  };
+}
+
+export interface RebuildMapLayerOptions {
+  readonly scaleTier?: MapScaleTier;
+  readonly name?: string;
+  readonly frame?: MapFrame;
+  /** 2D → 2D 画幅比例变化时：fit 等比放入（默认）或 crop 裁切直通。 */
+  readonly aspectMode?: "fit" | "crop";
+  readonly newMapId?: string;
+  /** 落点坐标换算不出来（主要是涉及星图）时进托盘；显式传 false 可强制全部托盘。默认 true。 */
+  readonly migratePlacements?: boolean;
+}
+
+export interface RebuildMapLayerResult {
+  readonly doc: WorldAtlasDocument;
+  readonly newMapId: string;
+  /** 成功换算落到新图的地点数。 */
+  readonly migratedPlacements: number;
+  /** 换算不出来（或强制）回到托盘的地点数。 */
+  readonly trayPlacements: number;
+  /** 成功换算锚点范围的子图数。 */
+  readonly migratedChildAnchors: number;
+  /** 锚点范围无法换算被清空的子图数。 */
+  readonly droppedChildAnchors: number;
+}
+
+function convertAnchorExtent(
+  anchor: AnchorExtent,
+  fromKind: MapKind,
+  toKind: MapKind,
+  aspectMode: "fit" | "crop",
+  fromFrame: MapFrame,
+  toFrame: MapFrame,
+): AnchorExtent | undefined {
+  const fromFamily = familyOfKind(fromKind);
+  const toFamily = familyOfKind(toKind);
+
+  if (anchor.shape === "polygon") {
+    if (fromFamily !== "2d" || toFamily !== "2d") {
+      // 2D 多边形 → 星球：逐点等距圆柱换算成经纬框（包络盒）。
+      if (fromFamily === "2d" && toFamily === "planet") {
+        const converted = migratePositions(fromKind, toKind, anchor.points.map((pt, i) => ({ refId: `p${i}`, pos: pt })), { aspectMode });
+        if (converted.some((r) => !r.migrated || !r.pos || !("lat" in r.pos))) return undefined;
+        const lats = converted.map((r) => (r.pos as { lat: number }).lat);
+        const lons = converted.map((r) => (r.pos as { lon: number }).lon);
+        return {
+          shape: "latlon-box",
+          west: Math.min(...lons),
+          south: Math.min(...lats),
+          east: Math.max(...lons),
+          north: Math.max(...lats),
+        };
+      }
+      return undefined;
+    }
+    const fromAspect = fromFrame.kind === "2d" ? fromFrame.aspect : undefined;
+    const toAspect = toFrame.kind === "2d" ? toFrame.aspect : undefined;
+    const converted = migratePositions(fromKind, toKind, anchor.points.map((pt, i) => ({ refId: `p${i}`, pos: pt })), {
+      aspectMode,
+      ...(fromAspect !== undefined ? { fromAspect } : {}),
+      ...(toAspect !== undefined ? { toAspect } : {}),
+    });
+    if (converted.some((r) => !r.migrated || !r.pos || !("u" in r.pos))) return undefined;
+    return { shape: "polygon", points: converted.map((r) => r.pos as Pos2D) };
+  }
+
+  if (anchor.shape === "latlon-box") {
+    if (fromFamily === "planet" && toFamily === "planet") return anchor;
+    if (fromFamily === "planet" && toFamily === "2d") {
+      // 经纬框 → 2D：换算四角取包络多边形。
+      const corners: Pos[] = [
+        { lat: anchor.north, lon: anchor.west },
+        { lat: anchor.north, lon: anchor.east },
+        { lat: anchor.south, lon: anchor.east },
+        { lat: anchor.south, lon: anchor.west },
+      ];
+      const converted = migratePositions(fromKind, toKind, corners.map((pos, i) => ({ refId: `c${i}`, pos })), { aspectMode });
+      if (converted.some((r) => !r.migrated || !r.pos || !("u" in r.pos))) return undefined;
+      return { shape: "polygon", points: converted.map((r) => r.pos as Pos2D) };
+    }
+    return undefined;
+  }
+
+  // sphere-radius：只有星图 → 星图才有意义，但跨星图重建一律不进（量级/单位可能变）。
+  return undefined;
+}
+
+/**
+ * 重建这一层（§3.5，直接生效、写快照、可撤销，不走 candidate 待审批）：
+ * 换一个图种/尺度重新出这张图。旧图原样进 archivedMaps（含全部落点/锚点/挂载快照），
+ * 新图继承它的嵌套位置（父图、代表地点、叠层、舞台关联）：
+ * - 落点按 migratePositions 换算（2D↔2D 直通/fit，2D↔planet 等距圆柱，涉星图一律托盘）；
+ * - 子图改挂到新图，锚点范围能换算则换算、不能则清空（原值在归档快照里）；
+ * - 版本历史不随图种迁移（那是旧画布的产物），新图从空版本表重新开始；
+ * - 被重建的是根图时，新图直接成为根图。
+ */
+export function rebuildMapLayer(
+  doc: WorldAtlasDocument,
+  mapId: string,
+  nextKind: MapKind,
+  options: RebuildMapLayerOptions = {},
+): RebuildMapLayerResult {
+  const target = getMapNodeById(doc, mapId);
+  if (!target) {
+    throw new WorldMapError(`找不到地图「${mapId}」。`, "WORLD_MAP_NOT_FOUND");
+  }
+  const nextScaleTier = options.scaleTier ?? target.scaleTier;
+  assertKindAllowed(nextScaleTier, nextKind, target.stack !== undefined);
+
+  const newMapId = options.newMapId?.trim() || `map-${randomUUID().slice(0, 8)}`;
+  if (newMapId === mapId || doc.maps.some((m) => m.id === newMapId) || doc.archivedMaps.some((m) => m.id === newMapId)) {
+    throw new WorldMapError(`重建后的新图 id「${newMapId}」与现有地图冲突。`, "WORLD_MAP_INVALID_INPUT", {
+      what: "重建产生的新图需要一个与旧图不同的唯一 id。",
+      why: "旧图要原样进归档回收站支撑一步撤销，同 id 会让「在用图」和「归档图」无法区分。",
+      next: "换一个 id，或不传 newMapId 让系统自动生成。",
+    });
+  }
+
+  const frame = options.frame ?? defaultFrameForKind(nextKind, nextScaleTier);
+  const aspectMode = options.aspectMode ?? "fit";
+  const now = Date.now();
+
+  // 1. 落点迁移
+  const placedLocations = getLocationsOnMap(doc, mapId);
+  const migrationItems = placedLocations.map((loc) => ({ refId: loc.id, pos: loc.placement!.pos }));
+  const shouldMigrate = options.migratePlacements !== false;
+  const migrationResults = shouldMigrate
+    ? migratePositions(target.kind, nextKind, migrationItems, {
+      aspectMode,
+      ...(target.frame.kind === "2d" ? { fromAspect: target.frame.aspect } : {}),
+      ...(frame.kind === "2d" ? { toAspect: frame.aspect } : {}),
+    })
+    : migrationItems.map((item) => ({ refId: item.refId, migrated: false as const }));
+  const migrationByRef = new Map(migrationResults.map((r) => [r.refId, r]));
+
+  const placementSnapshots: Record<string, LocationPlacement | null> = {};
+  let migratedPlacements = 0;
+  let trayPlacements = 0;
+  const locations = doc.locations.map((loc) => {
+    if (loc.placement?.mapId !== mapId) return loc;
+    placementSnapshots[loc.id] = loc.placement;
+    const result = migrationByRef.get(loc.id);
+    if (result?.migrated && result.pos) {
+      migratedPlacements += 1;
+      return { ...loc, placement: { mapId: newMapId, pos: result.pos } };
+    }
+    trayPlacements += 1;
+    return { ...loc, placement: undefined };
+  });
+
+  // 2. 子图改挂 + 锚点范围换算
+  const children = getChildMaps(doc, mapId);
+  const childReparentSnapshots: Record<string, string | undefined> = {};
+  const anchorExtentSnapshots: Record<string, AnchorExtent | null> = {};
+  let migratedChildAnchors = 0;
+  let droppedChildAnchors = 0;
+  const childIds = new Set(children.map((c) => c.id));
+  const maps = doc.maps.map((m) => {
+    if (!childIds.has(m.id)) return m;
+    childReparentSnapshots[m.id] = m.parentMapId;
+    let nextAnchor = m.anchorExtent;
+    if (m.anchorExtent) {
+      anchorExtentSnapshots[m.id] = m.anchorExtent;
+      const converted = convertAnchorExtent(m.anchorExtent, target.kind, nextKind, aspectMode, target.frame, frame);
+      if (converted) {
+        migratedChildAnchors += 1;
+        nextAnchor = converted;
+      } else {
+        droppedChildAnchors += 1;
+        nextAnchor = undefined;
+      }
+    }
+    return { ...m, parentMapId: newMapId, ...(nextAnchor ? { anchorExtent: nextAnchor } : { anchorExtent: undefined }) };
+  });
+
+  // 3. 新图继承嵌套位置；旧图原样归档
+  const newNode: MapNode = {
+    id: newMapId,
+    name: options.name?.trim() || target.name,
+    ...(target.parentMapId !== undefined ? { parentMapId: target.parentMapId } : {}),
+    ...(target.representsLocationId !== undefined ? { representsLocationId: target.representsLocationId } : {}),
+    scaleTier: nextScaleTier,
+    kind: nextKind,
+    ...(target.stack ? { stack: { ...target.stack } } : {}),
+    frame,
+    versions: [],
+    ...(target.stageIds ? { stageIds: [...target.stageIds] } : {}),
+    ...(target.provenance ? { provenance: { ...target.provenance } } : {}),
+    createdAt: now,
+    rebuiltFromMapId: target.id,
+  };
+
+  const archivedNode: MapNode = {
+    ...target,
+    archiveMeta: {
+      reason: "rebuild",
+      archivedAt: now,
+      placementSnapshots,
+      anchorExtentSnapshots,
+      childReparentSnapshots,
+      replacementMapId: newMapId,
+    },
+  };
+
+  const nextDoc: WorldAtlasDocument = {
+    ...doc,
+    rootMapId: doc.rootMapId === mapId ? newMapId : doc.rootMapId,
+    maps: [...maps.filter((m) => m.id !== mapId), newNode],
+    archivedMaps: [...doc.archivedMaps, archivedNode],
+    locations,
+  };
+
+  return {
+    doc: nextDoc,
+    newMapId,
+    migratedPlacements,
+    trayPlacements,
+    migratedChildAnchors,
+    droppedChildAnchors,
+  };
+}
+
+/**
+ * 一步撤销：把归档的图恢复原位（rebuild 撤销 = 移除重建产生的新图并把一切挂回原图；
+ * delete 撤销 = 原图挂回原父图）。只保证「操作后立刻撤销」这一步的确定性——
+ * 撤销后再次重建/删除会产生新的归档条目，互不干扰。
+ */
+export function restoreArchivedMap(doc: WorldAtlasDocument, archivedMapId: string): WorldAtlasDocument {
+  const archived = doc.archivedMaps.find((m) => m.id === archivedMapId);
+  if (!archived?.archiveMeta) {
+    throw new WorldMapError(`找不到已归档的地图「${archivedMapId}」。`, "WORLD_MAP_NOT_FOUND");
+  }
+  const meta = archived.archiveMeta;
+  const restoredNode: MapNode = { ...archived, archiveMeta: undefined };
+
+  if (meta.reason === "rebuild") {
+    const replacementId = meta.replacementMapId;
+    if (!replacementId || !getMapNodeById(doc, replacementId)) {
+      throw new WorldMapError("重建产生的新图已不存在，无法一步撤销（可手动从历史快照恢复）。", "WORLD_MAP_INVALID_INPUT");
+    }
+    // 当前仍落在新图上的地点：按快照回原图（快照外的地点 = 重建后新摆的，随新图移除回托盘）。
+    const snapshotKeys = new Set(Object.keys(meta.placementSnapshots ?? {}));
+    const locations = doc.locations.map((loc) => {
+      if (snapshotKeys.has(loc.id)) {
+        const original = meta.placementSnapshots![loc.id];
+        return original ? { ...loc, placement: original } : { ...loc, placement: undefined };
+      }
+      if (loc.placement?.mapId === replacementId) {
+        return { ...loc, placement: undefined };
+      }
+      return loc;
+    });
+    const maps = doc.maps
+      .filter((m) => m.id !== replacementId)
+      .map((m) => {
+        const originalParent = meta.childReparentSnapshots?.[m.id];
+        let next = m;
+        if (originalParent !== undefined || (m.parentMapId === replacementId && m.id in (meta.childReparentSnapshots ?? {}))) {
+          next = { ...next, parentMapId: originalParent };
+        }
+        if (m.id in (meta.anchorExtentSnapshots ?? {})) {
+          const originalAnchor = meta.anchorExtentSnapshots![m.id];
+          next = { ...next, anchorExtent: originalAnchor ?? undefined };
+        }
+        return next;
+      });
+    return {
+      ...doc,
+      rootMapId: doc.rootMapId === replacementId ? archived.id : doc.rootMapId,
+      maps: [...maps, restoredNode],
+      locations,
+      archivedMaps: doc.archivedMaps.filter((m) => m.id !== archivedMapId),
+    };
+  }
+
+  // delete 撤销：挂回原父图，恢复落点与子图挂载。
+  const locations = doc.locations.map((loc) => {
+    const original = meta.placementSnapshots?.[loc.id];
+    if (original !== undefined) {
+      return original ? { ...loc, placement: original } : { ...loc, placement: undefined };
+    }
+    return loc;
+  });
+  const maps = doc.maps.map((m) => {
+    if (m.id in (meta.childReparentSnapshots ?? {})) {
+      return { ...m, parentMapId: meta.childReparentSnapshots![m.id] };
+    }
+    return m;
+  });
+  const restoredWithParent: MapNode = meta.originalParentMapId !== undefined
+    ? { ...restoredNode, parentMapId: meta.originalParentMapId }
+    : { ...restoredNode, parentMapId: undefined };
+  return {
+    ...doc,
+    maps: [...maps, restoredWithParent],
+    locations,
+    archivedMaps: doc.archivedMaps.filter((m) => m.id !== archivedMapId),
   };
 }

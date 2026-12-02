@@ -40,7 +40,8 @@ import type { SpatialContinuityIssue } from "../world-map/spatial-query.js";
 export type SpatialConsistencyFindingKind =
   | "spatial-unreachable"
   | "spatial-impossible-speed"
-  | "spatial-hostile-entry";
+  | "spatial-hostile-entry"
+  | "spatial-voyage-mismatch";
 
 export type ConsistencyFindingKind =
   | "realm-drift"
@@ -522,6 +523,8 @@ function mapSpatialIssueKind(kind: SpatialContinuityIssue["kind"]): SpatialConsi
       return "spatial-impossible-speed";
     case "hostile-territory-entry":
       return "spatial-hostile-entry";
+    case "spatial-voyage-mismatch":
+      return "spatial-voyage-mismatch";
   }
 }
 

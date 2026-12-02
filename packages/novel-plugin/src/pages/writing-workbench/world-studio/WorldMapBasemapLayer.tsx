@@ -391,7 +391,8 @@ export const WorldMapBasemapLayer = memo(function WorldMapBasemapLayer({
   const width = basemap.worldWidth;
   const height = basemap.worldHeight;
   const earthResolution: EarthAtlasResolution = viewportZoom < 0.75 ? "110m" : "50m";
-  const annotations = map.annotations ?? [];
+  // v2：annotations 是 Record<scopeKey, list>；本层渲染顶层画布，取根图键（桥按期）。
+  const annotations = map.annotations?.[map.rootMapId || "map-root"] ?? [];
 
   const factionSeeds = useMemo<readonly FactionTerritorySeed[]>(() => {
     const colorByFaction = new Map(map.factions.map((fac) => [fac.id, resolveFactionColor(fac)]));
@@ -403,8 +404,8 @@ export const WorldMapBasemapLayer = memo(function WorldMapBasemapLayer({
       seeds.push({
         factionId: loc.factionId,
         color,
-        nx: Math.max(0, Math.min(1, loc.x / width)),
-        ny: Math.max(0, Math.min(1, loc.y / height)),
+        nx: Math.max(0, Math.min(1, (typeof loc.x === "number" ? loc.x : 0) / width)),
+        ny: Math.max(0, Math.min(1, (typeof loc.y === "number" ? loc.y : 0) / height)),
       });
     }
     return seeds;
@@ -417,8 +418,8 @@ export const WorldMapBasemapLayer = memo(function WorldMapBasemapLayer({
       .filter((loc) => !loc.parentLocationId && loc.factionId && colorByFaction.has(loc.factionId))
       .map((loc) => ({
         id: loc.id,
-        x: loc.x,
-        y: loc.y,
+        x: typeof loc.x === "number" ? loc.x : 0,
+        y: typeof loc.y === "number" ? loc.y : 0,
         color: colorByFaction.get(loc.factionId!)!,
       }));
   }, [basemap.mode, basemap.showFactionTerritories, map.factions, map.locations]);

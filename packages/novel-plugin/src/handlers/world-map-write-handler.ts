@@ -4,14 +4,19 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { getMediaAssetRecord, mediaAssetContentUrl } from "../engine/media-assets/index.js";
 import {
   applyMapWriteOps,
+  type CreateMapInput,
   type MapLocationUpsertInput,
   type MapRouteUpsertInput,
   type MapWriteOp,
   type MapWriteRejection,
+  type PlaceLocationInput,
+  type RebuildLayerInput,
+  type UpsertStageInput,
+  type UpsertVoyageInput,
+  type WrapRootMapInput,
 } from "../engine/world-map/map-write-ops.js";
 import { loadWorldMap, saveWorldMap, withWorldMapWrite, WorldMapError } from "../engine/world-map/store.js";
 import {
-  createDefaultWorldMapBasemap,
   type MapLocationRecognition,
   type MapVersion,
   type WorldMapDocument,
@@ -22,6 +27,12 @@ export type WorldMapWriteAction =
   | "upsert_location"
   | "upsert_route"
   | "set_parent"
+  | "create_map"
+  | "wrap_root_map"
+  | "place_location"
+  | "upsert_voyage"
+  | "upsert_stage"
+  | "rebuild_layer"
   | "propose_cartography_plan"
   | "save_map_version";
 
@@ -106,6 +117,12 @@ export interface WorldMapWriteInput {
   readonly route?: MapRouteUpsertInput;
   readonly child?: string;
   readonly parent?: string | null;
+  readonly map?: CreateMapInput;
+  readonly wrap?: WrapRootMapInput;
+  readonly place?: PlaceLocationInput;
+  readonly voyage?: UpsertVoyageInput;
+  readonly stage?: UpsertStageInput;
+  readonly rebuild?: RebuildLayerInput;
   readonly scopeLocationId?: string;
   readonly includeLocationIds?: readonly string[];
   readonly style?: string;
@@ -175,20 +192,61 @@ function buildOp(input: WorldMapWriteInput): { op?: MapWriteOp; error?: string }
         return { error: "mapAction=set_parent 时必须提供 child（子地点名称或 ID）。" };
       }
       return { op: { kind: "set_parent", child: input.child.trim(), parent: input.parent ?? null } };
+    case "create_map":
+      if (!input.map || typeof input.map.name !== "string" || !input.map.name.trim()) {
+        return { error: "mapAction=create_map 时必须提供 map.name、map.scaleTier 与 map.kind。" };
+      }
+      return { op: { kind: "create_map", map: input.map } };
+    case "wrap_root_map":
+      if (!input.wrap || typeof input.wrap.name !== "string" || !input.wrap.name.trim()) {
+        return { error: "mapAction=wrap_root_map 时必须提供 wrap.name、wrap.scaleTier 与 wrap.kind。" };
+      }
+      return { op: { kind: "wrap_root_map", wrap: input.wrap } };
+    case "place_location":
+      if (!input.place || typeof input.place.location !== "string" || !input.place.location.trim()) {
+        return { error: "mapAction=place_location 时必须提供 place.location（地点名称或 ID）。" };
+      }
+      return { op: { kind: "place_location", place: input.place } };
+    case "upsert_voyage":
+      if (!input.voyage || !input.voyage.fromLocationId || !input.voyage.toLocationId) {
+        return { error: "mapAction=upsert_voyage 时必须提供 voyage.fromLocationId、voyage.toLocationId 与 voyage.departChapter。" };
+      }
+      return { op: { kind: "upsert_voyage", voyage: input.voyage } };
+    case "upsert_stage":
+      if (!input.stage || typeof input.stage.name !== "string" || !input.stage.name.trim() || !input.stage.chapterRange) {
+        return { error: "mapAction=upsert_stage 时必须提供 stage.name 与 stage.chapterRange。" };
+      }
+      return { op: { kind: "upsert_stage", stage: input.stage } };
+    case "rebuild_layer":
+      if (!input.rebuild || !input.rebuild.mapId || !input.rebuild.kind) {
+        return { error: "mapAction=rebuild_layer 时必须提供 rebuild.mapId 与 rebuild.kind。" };
+      }
+      return { op: { kind: "rebuild_layer", rebuild: input.rebuild } };
     default:
-      return { error: `未知的 mapAction：${String(input.mapAction)}。支持 upsert_location | upsert_route | set_parent | propose_cartography_plan | save_map_version。` };
+      return { error: `未知的 mapAction：${String(input.mapAction)}。支持 upsert_location | upsert_route | set_parent | create_map | wrap_root_map | place_location | upsert_voyage | upsert_stage | rebuild_layer | propose_cartography_plan | save_map_version。` };
   }
 }
 
 function resolveScopeLocations(
   map: WorldMapDocument,
   scopeLocationId: string,
-): { readonly ok: true; readonly scopeName: string; readonly children: readonly WorldMapDocument["locations"][number][] }
+): { readonly ok: true; readonly scopeName: string; readonly children: readonly WorldMapDocument["locations"][number][]; readonly targetMapId: string }
   | { readonly ok: false; readonly error: string } {
+  // v2：scope 既接受地图 id（优先），也兼容 v1 的地点 id / "root" 写法。
+  if (scopeLocationId !== "root" && map.maps.some((node) => node.id === scopeLocationId)) {
+    const node = map.maps.find((item) => item.id === scopeLocationId)!;
+    return {
+      ok: true,
+      scopeName: node.name,
+      targetMapId: node.id,
+      children: map.locations.filter((loc) => loc.placement?.mapId === node.id),
+    };
+  }
   if (scopeLocationId === "root") {
     return {
       ok: true,
       scopeName: "世界顶层",
+      targetMapId: map.rootMapId,
       children: map.locations.filter((loc) => !loc.parentLocationId),
     };
   }
@@ -196,9 +254,11 @@ function resolveScopeLocations(
   if (!parent) {
     return { ok: false, error: `找不到父地点「${scopeLocationId}」，无法作为制图层级。` };
   }
+  const childMap = map.maps.find((node) => node.representsLocationId === parent.id);
   return {
     ok: true,
     scopeName: parent.name,
+    targetMapId: childMap?.id ?? map.rootMapId,
     children: map.locations.filter((loc) => loc.parentLocationId === scopeLocationId),
   };
 }
@@ -327,6 +387,7 @@ async function handleSaveMapVersion(
 
     const now = Date.now();
     const versionId = `mv_${now.toString(36)}_${randomBytes(3).toString("hex")}`;
+    // v2：图版本写入目标 MapNode（权威）；layers 字典仅作 v1 前端过渡镜像（scope 键）。
     const existingLayer = loaded.map.layers?.[scopeKey] ?? { versions: [] };
     const nextVersion: MapVersion = {
       versionId,
@@ -343,53 +404,30 @@ async function handleSaveMapVersion(
     };
 
     const activate = input.activate !== false;
-    const nextLayers = {
-      ...(loaded.map.layers ?? {}),
-      [scopeKey]: {
-        activeVersionId: activate ? versionId : (existingLayer.activeVersionId ?? versionId),
-        versions: [nextVersion, ...existingLayer.versions].slice(0, 60),
+    const targetNode = loaded.map.maps.find((node) => node.id === resolved.targetMapId);
+    let nextMap: WorldMapDocument = {
+      ...loaded.map,
+      layers: {
+        ...(loaded.map.layers ?? {}),
+        [scopeKey]: {
+          activeVersionId: activate ? versionId : (existingLayer.activeVersionId ?? versionId),
+          versions: [nextVersion, ...existingLayer.versions].slice(0, 60),
+        },
       },
     };
 
-    let nextMap: WorldMapDocument = {
-      ...loaded.map,
-      layers: nextLayers,
-    };
-
-    if (activate) {
-      if (scopeKey === "root") {
-        const currentBm = nextMap.basemap ?? createDefaultWorldMapBasemap();
-        nextMap = {
-          ...nextMap,
-          basemap: {
-            ...currentBm,
-            mode: "custom-image",
-            customImageAssetId: asset.assetId,
-          },
-        };
-      } else {
-        nextMap = {
-          ...nextMap,
-          locations: nextMap.locations.map((loc) => {
-            if (loc.id !== scopeKey) return loc;
-            const currentSub = loc.submap ?? { frameWidth: 1_000, frameHeight: 700 };
-            const currentBm = currentSub.basemap ?? createDefaultWorldMapBasemap();
-            return {
-              ...loc,
-              submap: {
-                ...currentSub,
-                basemap: {
-                  ...currentBm,
-                  mode: "custom-image",
-                  customImageAssetId: asset.assetId,
-                  worldWidth: currentSub.frameWidth,
-                  worldHeight: currentSub.frameHeight,
-                },
-              },
-            };
-          }),
-        };
-      }
+    if (targetNode) {
+      nextMap = {
+        ...nextMap,
+        maps: nextMap.maps.map((node) => {
+          if (node.id !== targetNode.id) return node;
+          return {
+            ...node,
+            activeVersionId: activate ? versionId : (node.activeVersionId ?? versionId),
+            versions: [nextVersion, ...(node.versions ?? [])].slice(0, 60),
+          };
+        }),
+      };
     }
 
     const saved = await saveWorldMap(deps.bookRoot, {

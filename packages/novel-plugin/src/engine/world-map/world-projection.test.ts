@@ -14,12 +14,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createBookRepository } from "../jingwei/repositories/book-repo.js";
 import { createStoryJingweiEntryRepository } from "../jingwei/repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "../jingwei/repositories/section-repo.js";
+import { haversineKm } from "./earth-data.js";
 import {
   buildSpatialBriefForChapter,
   findShortestPath,
   getLocationAncestors,
   getLocationDescendants,
-  haversineDistanceKm,
   isLocationInside,
 } from "./spatial-query.js";
 import { resolveWorldProjection } from "./world-projection.js";
@@ -415,16 +415,14 @@ describe("地点包含树", () => {
   });
 });
 
-describe("haversineDistanceKm", () => {
+describe("haversineKm（geo-utils：星球同图直线估算用的球面距离）", () => {
   it("北京→上海约 1067km；同点为 0", () => {
     const beijing = { lat: 39.9042, lng: 116.4074 };
     const shanghai = { lat: 31.2304, lng: 121.4737 };
-    const distance = haversineDistanceKm(beijing, shanghai);
+    const distance = haversineKm(beijing, shanghai);
     expect(distance).toBeGreaterThan(1000);
     expect(distance).toBeLessThan(1150);
-    expect(haversineDistanceKm(beijing, beijing)).toBe(0);
-    // 保留 1 位小数
-    expect(distance * 10 % 1).toBe(0);
+    expect(haversineKm(beijing, beijing)).toBe(0);
   });
 });
 

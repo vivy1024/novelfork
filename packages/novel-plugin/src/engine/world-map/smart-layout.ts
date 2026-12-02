@@ -1,12 +1,13 @@
 /**
- * 一键智能排图（Phase B）。
+ * 一键智能排图（v1 时代算法的兼容保留版；阶段 7 删除）。
  *
- * 解决作者“面对空白地图不知从何下手”的冷启动痛点：
- * - 地球模式（或 ≥35% 地点命中内置地球城市库）：自动绑定真实经纬度 geo，按 Equirectangular
- *   精准落位，并用 Haversine 球面大圆距离自动生成邻近干线；
- * - 架空大陆模式：解析地点名/简介中的方位关键词（北境/南疆/东海/西漠/中州等），在程序化大陆的
- *   真实陆地高度上做黄金角防重叠排布，再用最小生成树（MST）补初版官道/海路/山路。
- * - 严守非破坏性原则：绝不删除已有地点，也不覆盖作者已手工拉好的路线。
+ * 该模块整体绑死在 v1 底图模式上（地球城市库 + 架空黄金角）。
+ * v2 下的桥接语义（仅为不让旧路由/旧前端在阶段 1 崩溃）：
+ * - 只重排落在根图（2D）上的地点与托盘地点；落在子图/星球/星图上的地点一律原样不动；
+ * - 排布结果写回 v2 落点（placement = 根图 + u/v），并同步 deprecated x/y 供旧前端过渡渲染；
+ * - 地球模式的 geo 命中写入 legacyGeo 与 deprecated geo（v2 坐标权威仍是 placement）。
+ *
+ * 新代码不要依赖本模块；分层地图的落位走「托盘 + 作者拖放 / 叙述者 place_location」。
  */
 
 import { findEarthCityByName, geoToCanvas, haversineKm } from "./earth-data.js";
@@ -16,8 +17,8 @@ import {
   sampleFantasyElevationAt,
   type FantasyTerrainField,
 } from "./fantasy-terrain.js";
+import { createDefaultWorldMapBasemap, type WorldMapBasemap } from "./legacy-v1.js";
 import {
-  createDefaultWorldMapBasemap,
   type WorldLocationKind,
   type WorldLocationNode,
   type WorldMapDocument,
@@ -80,7 +81,6 @@ function findNearestLandPoint(
 ): { x: number; y: number } {
   const minDist = 85;
   const goldenAngle = 2.399963229728653;
-  // 从目标方位向外螺旋搜索最近且不与已有节点重叠的陆地点
   for (let step = 0; step < 180; step += 1) {
     const radius = step === 0 ? 0 : 0.018 * Math.sqrt(step);
     const angle = step * goldenAngle;
@@ -94,7 +94,6 @@ function findNearestLandPoint(
       return { x, y };
     }
   }
-  // 极端海域兜底：找全图最高点附近的空闲格
   let fallbackX = Math.round(targetNx * worldWidth);
   let fallbackY = Math.round(targetNy * worldHeight);
   let bestH = -1;
@@ -123,20 +122,58 @@ function edgeExists(edges: readonly WorldRouteEdge[], a: string, b: string): boo
   );
 }
 
+/** v2 deprecated basemap 透传 → v1 底图形状（缺字段按新建默认补）。 */
+function readBasemapPassthrough(map: WorldMapDocument): WorldMapBasemap {
+  const raw = map.basemap;
+  const defaults = createDefaultWorldMapBasemap();
+  if (!raw || typeof raw !== "object") return defaults;
+  return {
+    ...defaults,
+    ...(raw as Partial<WorldMapBasemap>),
+    mode: typeof raw.mode === "string" ? raw.mode as WorldMapBasemap["mode"] : defaults.mode,
+    worldWidth: typeof raw.worldWidth === "number" ? raw.worldWidth : defaults.worldWidth,
+    worldHeight: typeof raw.worldHeight === "number" ? raw.worldHeight : defaults.worldHeight,
+  };
+}
+
 /**
- * 一键智能排图：保留现有地点与连线，对缺失经纬地点补入画布并按地球/架空模式重排与补全最小连通干线。
+ * 一键智能排图（v2 桥接版）：保留现有地点与连线，
+ * 对根图/托盘地点按地球/架空模式重排并补全最小连通干线，其余地点一律不动。
  */
 export function generateSmartMapLayout(input: {
   readonly map: WorldMapDocument;
   readonly entries?: readonly SmartLayoutEntryInput[];
   readonly relayoutExisting?: boolean;
 }): SmartLayoutResult {
-  const basemap = input.map.basemap ?? createDefaultWorldMapBasemap();
+  const basemap = readBasemapPassthrough(input.map);
   const worldWidth = basemap.worldWidth;
   const worldHeight = basemap.worldHeight;
+  const rootMapId = input.map.rootMapId;
 
-  // 1. 先合并经纬里尚未入图的地点
-  const existingLocations = [...input.map.locations];
+  // v2 落点 → v1 画布坐标（仅根图落点参与；托盘地点 x/y=0 视为新点）。
+  const toCanvasXY = (loc: WorldLocationNode): { x: number; y: number } => {
+    if (typeof loc.x === "number" && typeof loc.y === "number" && (loc.x !== 0 || loc.y !== 0)) {
+      return { x: loc.x, y: loc.y };
+    }
+    if (loc.placement?.mapId === rootMapId && "u" in loc.placement.pos) {
+      return { x: loc.placement.pos.u * worldWidth, y: loc.placement.pos.v * worldHeight };
+    }
+    return { x: 0, y: 0 };
+  };
+
+  // 参与重排的地点：落在根图或无落点（托盘）且没有 parentLocationId 指向子图语义的地点。
+  // 落在其他图（子图/星球/星图）上的地点原样保留、绝不参与。
+  const participates = (loc: WorldLocationNode): boolean => {
+    if (!loc.placement) return true;
+    return loc.placement.mapId === rootMapId && "u" in loc.placement.pos;
+  };
+
+  // 1. 先合并经纬里尚未入图的地点（v2：新地点无 placement，x/y=0 视为待排新点）
+  const existingLocations: WorldLocationNode[] = input.map.locations.map((loc) => {
+    if (!participates(loc)) return loc;
+    const xy = toCanvasXY(loc);
+    return { ...loc, x: xy.x, y: xy.y };
+  });
   const linkedEntryIds = new Set(existingLocations.map((loc) => loc.jingweiEntryId).filter(Boolean));
   const existingNames = new Set(existingLocations.map((loc) => loc.name.trim()));
   let addedLocations = 0;
@@ -162,7 +199,7 @@ export function generateSmartMapLayout(input: {
   // 2. 判定地球模式 vs 架空大陆模式
   let earthHits = 0;
   for (const loc of existingLocations) {
-    if (loc.geo || findEarthCityByName(loc.name)) earthHits += 1;
+    if (loc.geo || loc.legacyGeo || findEarthCityByName(loc.name)) earthHits += 1;
   }
   const earthRatio = existingLocations.length > 0 ? earthHits / existingLocations.length : 0;
   const useEarth = basemap.mode === "earth" || (basemap.mode !== "custom-image" && earthRatio >= 0.35 && earthHits > 0);
@@ -184,13 +221,19 @@ export function generateSmartMapLayout(input: {
   let matchedEarthCities = 0;
 
   const laidOutLocations: WorldLocationNode[] = existingLocations.map((loc, index) => {
-    const isNew = loc.x === 0 && loc.y === 0;
+    if (!participates(loc) || (loc.placement && loc.placement.mapId !== rootMapId)) {
+      return loc;
+    }
+    const cx0 = typeof loc.x === "number" ? loc.x : 0;
+    const cy0 = typeof loc.y === "number" ? loc.y : 0;
+    const isNew = cx0 === 0 && cy0 === 0;
     const shouldMove = input.relayoutExisting === true || isNew;
+    const geoSource = loc.legacyGeo ?? loc.geo;
     const cityMatch = useEarth ? findEarthCityByName(loc.name) : undefined;
     if (cityMatch) matchedEarthCities += 1;
 
     if (useEarth) {
-      const geo = loc.geo ?? (cityMatch ? { lat: cityMatch.lat, lng: cityMatch.lng } : undefined);
+      const geo = geoSource ?? (cityMatch ? { lat: cityMatch.lat, lng: cityMatch.lng } : undefined);
       if (geo) {
         const pt = geoToCanvas(geo, worldWidth, worldHeight);
         const x = Math.round(pt.x);
@@ -199,16 +242,16 @@ export function generateSmartMapLayout(input: {
         return {
           ...loc,
           geo,
+          legacyGeo: geo,
           kind: isNew && cityMatch ? cityMatch.kind : loc.kind,
-          x: shouldMove ? x : loc.x,
-          y: shouldMove ? y : loc.y,
+          x: shouldMove ? x : cx0,
+          y: shouldMove ? y : cy0,
         };
       }
       if (!shouldMove) {
-        occupied.push({ x: loc.x, y: loc.y });
+        occupied.push({ x: cx0, y: cy0 });
         return loc;
       }
-      // 未命中城市库时按方位错落排布在东亚/中原陆地视野内，保证足够间距不撞字
       const q = inferDirectionQuadrant(`${loc.name} ${loc.summary ?? ""}`);
       const baseCx = 0.77 + (q.cx - 0.5) * 0.14;
       const baseCy = 0.31 + (q.cy - 0.5) * 0.14;
@@ -231,7 +274,7 @@ export function generateSmartMapLayout(input: {
     }
 
     if (!shouldMove) {
-      occupied.push({ x: loc.x, y: loc.y });
+      occupied.push({ x: cx0, y: cy0 });
       return loc;
     }
 
@@ -250,24 +293,30 @@ export function generateSmartMapLayout(input: {
   });
 
   // 3. 对顶层孤立地点补最小生成树（Prim）初版连通干线（绝不覆盖已有边）
-  const topLevel = laidOutLocations.filter((loc) => !loc.parentLocationId);
+  type CanvasNode = WorldLocationNode & { readonly x: number; readonly y: number };
+  const topLevel = laidOutLocations.filter((loc): loc is CanvasNode =>
+    !loc.parentLocationId
+    && participates(loc)
+    && typeof loc.x === "number"
+    && typeof loc.y === "number");
   const nextEdges: WorldRouteEdge[] = [...input.map.edges];
   let addedEdges = 0;
 
   if (topLevel.length >= 2) {
     const connected = new Set<string>([topLevel[0]!.id]);
-    // 把已有边相连的连通分量先纳入判断，只在跨分量缺失时补连
-    const distanceBetween = (a: WorldLocationNode, b: WorldLocationNode): number => {
-      if (useEarth && a.geo && b.geo) {
-        return Math.max(1, Math.round(haversineKm(a.geo, b.geo)));
+    const distanceBetween = (a: CanvasNode, b: CanvasNode): number => {
+      const geoA = a.legacyGeo ?? a.geo;
+      const geoB = b.legacyGeo ?? b.geo;
+      if (useEarth && geoA && geoB) {
+        return Math.max(1, Math.round(haversineKm(geoA, geoB)));
       }
       const px = Math.hypot(b.x - a.x, b.y - a.y);
       return Math.max(1, Math.round(px / Math.max(0.01, input.map.scale.pixelsPerUnit)));
     };
 
     while (connected.size < topLevel.length) {
-      let bestFrom: WorldLocationNode | null = null;
-      let bestTo: WorldLocationNode | null = null;
+      let bestFrom: CanvasNode | null = null;
+      let bestTo: CanvasNode | null = null;
       let bestCost = Number.POSITIVE_INFINITY;
       for (const u of topLevel) {
         if (!connected.has(u.id)) continue;
@@ -304,15 +353,29 @@ export function generateSmartMapLayout(input: {
     }
   }
 
+  // 4. 写回 v2：参与重排的地点 → placement 落根图（u/v 归一），deprecated x/y 同步保留。
+  const clamp01 = (value: number) => Math.max(0, Math.min(1, value));
+  const finalLocations = laidOutLocations.map((loc) => {
+    if (!participates(loc) || (loc.placement && loc.placement.mapId !== rootMapId)) {
+      return loc;
+    }
+    if (typeof loc.x !== "number" || typeof loc.y !== "number") return loc;
+    const u = clamp01(loc.x / worldWidth);
+    const v = clamp01(loc.y / worldHeight);
+    return {
+      ...loc,
+      placement: { mapId: rootMapId, pos: { u, v } },
+    };
+  });
+
   const nextMap: WorldMapDocument = {
     ...input.map,
-    basemap: nextBasemap,
-    locations: laidOutLocations,
+    basemap: { ...nextBasemap } as Record<string, unknown>,
+    locations: finalLocations,
     edges: nextEdges,
   };
 
-  const modeLabel = nextBasemap.mode === "earth" ? "真实地球" : nextBasemap.mode === "fantasy" ? "架空大陆" : "自定义";
-  const summary = `已按「${modeLabel}」完成智能排图：${addedLocations > 0 ? `导入 ${addedLocations} 处经纬地点，` : ""}${matchedEarthCities > 0 ? `自动匹配 ${matchedEarthCities} 座真实城市坐标，` : ""}补建 ${addedEdges} 条主干路线。`;
+  const summary = `已按${useEarth ? "真实地球" : "架空大陆"}模式排图：新增 ${addedLocations} 个地点、${addedEdges} 条主干路线（落在根图；v2 分层结构下的子图地点未改动）。`;
 
   return {
     map: nextMap,

@@ -1,14 +1,28 @@
 /**
- * 确定性空间查询引擎（阶段 3A）。
+ * 确定性空间查询引擎（v2，分层地图树）。
  *
  * 全部函数都是纯确定性计算：同一输入同一输出，不依赖 LLM、不依赖时间、不依赖随机数，
  * 供写前校验、长篇记忆自愈与写作注入直接复现复测。
+ *
+ * v2 坐标与距离规则（返工计划 §3.6）：
+ * - 距离只在三种情况下算：同一张图内、沿登记路线/航线、在公共祖先图上做直线估算；
+ *   从不拿两张图的坐标直接相减；
+ * - 跨层（钻入）沿用 0.05h 层级虚拟边；跨叠层走 passage 通道或 0.1h 虚拟边（sealed 秘境不给）；
+ * - 直线估算（extentKm 欧氏 / 星球大圆 / 星图 AU·ly 换 km）只出 info 级提示，绝不硬拦；
+ * - 跃迁（jump）必须显式耗时；航程耗时优先显式登记，其次 scale.travelSpeeds.ship，
+ *   航速未设则航程检查整体跳过，绝不虚构默认数字。
  */
 
 import {
   FACTION_STANCE_LABELS,
+  getChildMaps,
+  getLocationsOnMap,
+  getMapNodeById,
+  getStackSiblingMaps,
   TERRAIN_LABELS,
   TRAVEL_MODE_LABELS,
+  type MapNode,
+  type Pos,
   type TravelMode,
   type WorldLocationNode,
   type WorldMapDocument,
@@ -64,63 +78,95 @@ export function isLocationInside(map: WorldMapDocument, childId: string, ancesto
   return getLocationAncestors(map, childId).some((node) => node.id === ancestorId);
 }
 
-// ---------------------------------------------------------------------------
-// 地球模式 Haversine 球面大圆测距
-// ---------------------------------------------------------------------------
-
-/** Haversine 球面大圆距离（km，R=6371，保留 1 位小数）。 */
-export function haversineDistanceKm(
-  a: { readonly lat: number; readonly lng: number },
-  b: { readonly lat: number; readonly lng: number },
-): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const dLat = toRad(b.lat - a.lat);
-  const dLng = toRad(b.lng - a.lng);
-  const h = Math.sin(dLat / 2) ** 2
-    + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
-  const km = 6371 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
-  return Math.round(km * 10) / 10;
+/**
+ * 地点的面包屑路径（根 → … → 自身），供写前摘要与注入展示「关中 › 樊川区 › 樊川四高」。
+ * 名称来源是地点包含树（不是地图树）；地图树层级与包含树按 v2 落点一致性约束天然同构。
+ */
+export function buildLocationBreadcrumb(map: WorldMapDocument, locationId: string): readonly string[] {
+  const location = map.locations.find((loc) => loc.id === locationId);
+  if (!location) return [];
+  const ancestors = getLocationAncestors(map, locationId);
+  return [...ancestors.reverse().map((node) => node.name), location.name];
 }
 
 // ---------------------------------------------------------------------------
-// 通用工具
+// 距离量纲换算
 // ---------------------------------------------------------------------------
+
+/** Haversine 球面大圆距离（km，半径可变；星球图按 frame.radiusKm）。 */
+export function greatCircleDistanceKm(
+  a: { readonly lat: number; readonly lon: number },
+  b: { readonly lat: number; readonly lon: number },
+  radiusKm: number,
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lon - a.lon);
+  const h = Math.sin(dLat / 2) ** 2
+    + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  const km = radiusKm * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  return Math.round(km * 10) / 10;
+}
+
+export const KM_PER_AU = 1.496e8;
+export const KM_PER_LY = 9.4607e12;
+const LI_PER_KM = 2;
+const STANDARD_WALK_KMH = 5;
 
 /**
  * 把任意路段距离统一换算成 scale.unit 单位，量纲规则：
  * - unit 省略或与 scale.unit 相同 → 原生单位直通，不做任何换算；
- * - km ↔ li 按 1 km = 2 li 互转；
- * - day_walk 定义为标准步行 8 小时：当 scale.unit 为 km/li 时按 scale.travelSpeeds.walk × 8 折算
- *   （例如 walk=5km/h 时 1 day_walk = 40km = 80li）；
- * - scale.unit 为 day_walk 时，速度表单位是「day_walk/小时」，km/li 距离先按标准步行
- *   5 km/h × 8h = 40 km = 80 li = 1 day_walk 折算，保证任何单位组合下量纲自洽。
+ * - km ↔ li 按 1 km = 2 li 互转；AU = 1.496×10⁸ km；ly = 9.4607×10¹² km；
+ * - day_walk 定义为标准步行 8 小时：scale.unit 为 km/li 时按 scale.travelSpeeds.walk × 8 折算；
+ *   scale.unit 为 day_walk 时按标准步行 5 km/h × 8h = 40 km = 1 day_walk 折算；
+ *   scale.unit 为 AU/ly 时 day_walk 同样按标准 40 km 折算（行星尺度的步行单位进星图本就只是登记兼容）。
  */
-const STANDARD_WALK_KMH = 5;
-const LI_PER_KM = 2;
-
 function normalizeDistance(distance: number, unit: string | undefined, scale: WorldMapDocument["scale"]): number {
   if (unit === undefined || unit === scale.unit) return distance;
-  if (scale.unit === "km") {
-    if (unit === "li") return distance / LI_PER_KM;
-    // day_walk → km：按本书步行速度折算一日行程
-    return distance * scale.travelSpeeds.walk * 8;
+
+  // 源单位 → km
+  let sourceKm: number;
+  if (unit === "km") sourceKm = distance;
+  else if (unit === "li") sourceKm = distance / LI_PER_KM;
+  else if (unit === "AU") sourceKm = distance * KM_PER_AU;
+  else if (unit === "ly") sourceKm = distance * KM_PER_LY;
+  else {
+    // day_walk → km：scale.unit 是 km/li 时按本书步行速度折算，其余按标准步行。
+    const walkKmH = scale.unit === "km"
+      ? scale.travelSpeeds.walk
+      : scale.unit === "li"
+        ? scale.travelSpeeds.walk / LI_PER_KM
+        : STANDARD_WALK_KMH;
+    sourceKm = distance * walkKmH * 8;
   }
-  if (scale.unit === "li") {
-    if (unit === "km") return distance * LI_PER_KM;
-    // day_walk → li：先按本书步行速度折算公里数再转里
-    return distance * scale.travelSpeeds.walk * 8 * LI_PER_KM;
-  }
-  // scale.unit === "day_walk"：km/li 按标准步行基准折算一日行程
-  const dayWalkKm = STANDARD_WALK_KMH * 8;
-  if (unit === "li") return (distance / LI_PER_KM) / dayWalkKm;
-  return distance / dayWalkKm;
+
+  // km → 目标单位
+  if (scale.unit === "km") return sourceKm;
+  if (scale.unit === "li") return sourceKm * LI_PER_KM;
+  if (scale.unit === "AU") return sourceKm / KM_PER_AU;
+  if (scale.unit === "ly") return sourceKm / KM_PER_LY;
+  // scale.unit === "day_walk"：按标准步行基准折算一日行程
+  return sourceKm / (STANDARD_WALK_KMH * 8);
+}
+
+/**
+ * 速度（scale.unit/小时）→ km/小时。直线估算统一在 km 量纲下计算。
+ */
+function speedToKmPerHour(speed: number, scale: WorldMapDocument["scale"]): number {
+  if (scale.unit === "km") return speed;
+  if (scale.unit === "li") return speed / LI_PER_KM;
+  if (scale.unit === "AU") return speed * KM_PER_AU;
+  if (scale.unit === "ly") return speed * KM_PER_LY;
+  // day_walk/小时：1 day_walk 按本书步行速度折算公里数（scale.unit=day_walk 时 walk 的单位也是 day_walk/h，
+  // 这种情况下 walk 速度换算会自乘失真——退回标准步行基准）。
+  return speed * STANDARD_WALK_KMH * 8;
 }
 
 /**
  * 地形对基础速度的系数：官道最快、山路与水路自然减速、空路接近直线。
- * portal 不走这套折算（由 PORTAL_HOURS 直接给定）。
- * blocked 系数为 0：封锁路线默认不可通行；只有显式 allowBlocked 时才按
- * BLOCKED_OVERRIDE_SPEED_FACTOR 的惩罚速度参与寻路。
+ * portal 不走这套折算（由 PORTAL_HOURS 直接给定）；jump 同样不走（必须显式耗时）。
+ * passage（层间通道）与 route-space（星际航线）按登记距离直通（系数 1）。
+ * blocked 系数为 0：封锁路线默认不可通行。
  */
 const TERRAIN_SPEED_FACTORS: Readonly<Record<string, number>> = {
   road: 1.0,
@@ -129,6 +175,8 @@ const TERRAIN_SPEED_FACTORS: Readonly<Record<string, number>> = {
   air: 1.0,
   secret: 0.7,
   blocked: 0,
+  passage: 1.0,
+  "route-space": 1.0,
 };
 
 /** 传送阵的固定耗时（小时）：瞬移代价。显式 travelHoursByMode 可覆盖。 */
@@ -160,11 +208,16 @@ function edgeBlocked(edge: WorldRouteEdge): boolean {
 const HIERARCHY_EDGE_DISTANCE = 0.01;
 const HIERARCHY_EDGE_HOURS = 0.05;
 
+const ALL_MODE_HOURS = (hours: number) => ({
+  walk: hours,
+  ride: hours,
+  flight: hours,
+  boat: hours,
+  ship: hours,
+});
+
 /**
  * 收集地图上全部（父 ↔ 子）层级虚拟边，双向。
- * 只在父子两端都存在时生成；显式边已直连的同端点对照样保留虚拟边——
- * 虚拟边耗时极短，Dijkstra 择优时不会扭曲真实路线的权重语义以外的行为，
- * 且层级出入本就几乎零成本。
  */
 export function collectHierarchyEdges(map: WorldMapDocument): WorldRouteEdge[] {
   const locationIds = new Set(map.locations.map((loc) => loc.id));
@@ -178,7 +231,7 @@ export function collectHierarchyEdges(map: WorldMapDocument): WorldRouteEdge[] {
       toLocationId: loc.id,
       bidirectional: true,
       distance: HIERARCHY_EDGE_DISTANCE,
-      travelHoursByMode: { walk: HIERARCHY_EDGE_HOURS, ride: HIERARCHY_EDGE_HOURS, flight: HIERARCHY_EDGE_HOURS, boat: HIERARCHY_EDGE_HOURS },
+      travelHoursByMode: ALL_MODE_HOURS(HIERARCHY_EDGE_HOURS),
       terrain: "road",
     });
   }
@@ -186,11 +239,65 @@ export function collectHierarchyEdges(map: WorldMapDocument): WorldRouteEdge[] {
 }
 
 /**
+ * 跨叠层固定耗时（小时，§3.6）：两层之间没登记 passage 通道时的虚拟边代价。
+ */
+export const STACK_LAYER_VIRTUAL_HOURS = 0.1;
+/** 单一层内地点数超过该值时不织虚拟边网（防爆：N² 边数会拖垮 Dijkstra 的确定性重排）。 */
+const STACK_VIRTUAL_MESH_LIMIT = 60;
+
+/**
+ * 收集叠层虚拟边（§3.4/§3.6）：
+ * 同一代表地点的相邻两张叠层图（按 stack.order 相邻）之间，若没有登记通道，
+ * 寻路允许以 0.1h 在层间穿行；任一层 `sealed: true`（秘境封锁）则不给这条边，
+ * 进入必须走登记的 passage 通道。虚拟边织在两层各自的落点地点两两之间（双向），
+ * 层内落点数超过 STACK_VIRTUAL_MESH_LIMIT 时整层跳过，防止 O(N²) 边网。
+ */
+export function collectStackLayerVirtualEdges(map: WorldMapDocument): WorldRouteEdge[] {
+  // 叠层组：同 parentMapId 且同 representsLocationId 且都带 stack。
+  const groups = new Map<string, MapNode[]>();
+  for (const mapNode of map.maps) {
+    if (!mapNode.stack) continue;
+    const key = `${mapNode.parentMapId ?? ""}${mapNode.representsLocationId ?? ""}`;
+    const list = groups.get(key) ?? [];
+    list.push(mapNode);
+    groups.set(key, list);
+  }
+
+  const edges: WorldRouteEdge[] = [];
+  for (const siblings of groups.values()) {
+    const sorted = [...siblings].sort((a, b) => (a.stack!.order - b.stack!.order) || a.id.localeCompare(b.id));
+    for (let i = 1; i < sorted.length; i += 1) {
+      const lower = sorted[i - 1]!;
+      const upper = sorted[i]!;
+      if (lower.stack?.sealed || upper.stack?.sealed) continue;
+      const lowerLocations = getLocationsOnMap(map, lower.id);
+      const upperLocations = getLocationsOnMap(map, upper.id);
+      if (lowerLocations.length === 0 || upperLocations.length === 0) continue;
+      if (lowerLocations.length > STACK_VIRTUAL_MESH_LIMIT || upperLocations.length > STACK_VIRTUAL_MESH_LIMIT) continue;
+      for (const a of lowerLocations) {
+        for (const b of upperLocations) {
+          edges.push({
+            id: `__stack__:${lower.id}:${upper.id}:${a.id}:${b.id}`,
+            fromLocationId: a.id,
+            toLocationId: b.id,
+            bidirectional: true,
+            distance: HIERARCHY_EDGE_DISTANCE,
+            travelHoursByMode: ALL_MODE_HOURS(STACK_LAYER_VIRTUAL_HOURS),
+            terrain: "passage",
+          });
+        }
+      }
+    }
+  }
+  return edges;
+}
+
+/**
  * 某出行方式走某条边的耗时（小时）。
  * 优先级：显式 travelHoursByMode[mode] > portal 固定耗时 > distance/scale.travelSpeeds[mode] × 地形系数。
- * scale.unit 为 day_walk 时速度表单位是「day_walk/小时」，同样适用本折算。
- * allowBlocked=true 时封锁边按 BLOCKED_OVERRIDE_SPEED_FACTOR 惩罚速度折算有限耗时
- * （显式耗时仍优先）；默认 false 时封锁边不可通行，返回 +Infinity（仅引擎内部使用，绝不进入 JSON 输出）。
+ * jump（跃迁）没有默认速度：必须显式耗时，未登记时不可通行（文档入口校验已拒绝，这里纵深防御）。
+ * route-space（星际航线）优先显式耗时，其次按距离折算——巡航速度用 ship 档（未设置时不可用）。
+ * allowBlocked=true 时封锁边按 BLOCKED_OVERRIDE_SPEED_FACTOR 惩罚速度折算有限耗时。
  */
 export function travelHoursForEdge(
   map: WorldMapDocument,
@@ -201,14 +308,34 @@ export function travelHoursForEdge(
   const explicit = edge.travelHoursByMode?.[mode];
   if (typeof explicit === "number" && explicit > 0) return explicit;
   if (edge.terrain === "portal") return PORTAL_TRAVEL_HOURS;
+  if (edge.terrain === "jump") return Number.POSITIVE_INFINITY;
   const blocked = edgeBlocked(edge);
   if (blocked && !options.allowBlocked) return Number.POSITIVE_INFINITY;
   const distance = normalizeDistance(edge.distance, edge.distanceUnit, map.scale);
   const terrainFactor = blocked
     ? BLOCKED_OVERRIDE_SPEED_FACTOR
     : TERRAIN_SPEED_FACTORS[edge.terrain] ?? 1;
-  const speed = map.scale.travelSpeeds[mode] * terrainFactor;
-  if (speed <= 0) return Number.POSITIVE_INFINITY;
+
+  // 星际航线：巡航速度走 ship 档（mode 为 ship 或航线未登记分方式耗时时的唯一合理速度）。
+  if (edge.terrain === "route-space") {
+    const shipSpeed = map.scale.travelSpeeds.ship;
+    if (!shipSpeed || shipSpeed <= 0) {
+      // 未设航速：巡航不可折算（不做判断、不虚构数字）；非 ship 出行方式本就开不了飞船。
+      return Number.POSITIVE_INFINITY;
+    }
+    if (mode !== "ship") {
+      // 步行/骑行/御剑不能飞星际航线（除非登记了该方式的显式耗时——上面已优先返回）。
+      return Number.POSITIVE_INFINITY;
+    }
+    return distance / (shipSpeed * terrainFactor);
+  }
+
+  const baseSpeed = map.scale.travelSpeeds[mode];
+  if (typeof baseSpeed !== "number" || !Number.isFinite(baseSpeed) || baseSpeed <= 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const speed = baseSpeed * terrainFactor;
+  if (!Number.isFinite(speed) || speed <= 0) return Number.POSITIVE_INFINITY;
   return distance / speed;
 }
 
@@ -260,10 +387,9 @@ export interface FindShortestPathInput {
 /**
  * Dijkstra 最短路径。确定性细节：
  * - 邻接表按 edge.id 排序展开，距离相同按节点 id 字典序打破平局，保证结果稳定可复现；
- * - blocked 路线默认不可通行；allowBlocked=true 时按惩罚速度参与寻路，途经的封锁边记入 blockedNotes；
- * - 默认模式下不可达时，内部试跑 allowBlocked 寻路：仅当放行后可达，才把该路径实际途经的
- *   封锁边列为原因——绝不罗列全图无关封锁边；
- * - asOfChapter 之外的边不存在；不可达时 totalHours 为 null（不输出 Infinity）。
+ * - 图 = 登记路线（可跨图）+ 包含树层级虚拟边（0.05h）+ 叠层虚拟边（0.1h，sealed 除外）；
+ * - blocked 路线默认不可通行；allowBlocked=true 时按惩罚速度参与寻路；
+ * - 不可达时 totalHours 为 null（不输出 Infinity），归因只列实际阻断通路的封锁边。
  */
 export function findShortestPath(
   map: WorldMapDocument,
@@ -309,11 +435,10 @@ export function findShortestPath(
   }
 
   const adjacency = new Map<string, AdjacentArc[]>();
-  // 显式路线 + 包含树层级虚拟边：没有 parentLocationId 的旧地图 collectHierarchyEdges 返回空，行为零变化。
-  for (const edge of [...map.edges, ...collectHierarchyEdges(map)]) {
+  // 显式路线（可跨图）+ 包含树层级虚拟边 + 叠层虚拟边。
+  for (const edge of [...map.edges, ...collectHierarchyEdges(map), ...collectStackLayerVirtualEdges(map)]) {
     if (!edgeVisibleAt(edge, input.asOfChapter)) continue;
     if (edgeBlocked(edge) && !input.allowBlocked) {
-      // 封锁边默认不参与寻路；是否真的阻断通路要等 Dijkstra 结论后用放行重跑判定，这里不提前下结论。
       continue;
     }
     const hours = travelHoursForEdge(map, edge, mode, { allowBlocked: input.allowBlocked === true });
@@ -331,7 +456,6 @@ export function findShortestPath(
 
   const dist = new Map<string, number>([[input.fromLocationId, 0]]);
   const prev = new Map<string, { nodeId: string; edge: WorldRouteEdge; hours: number }>();
-  // 简易二叉堆替代：(节点, 距离) 按距离排序的小顶数组，规模 2000 节点内足够且完全确定。
   const queue: Array<{ nodeId: string; cost: number }> = [{ nodeId: input.fromLocationId, cost: 0 }];
   const settled = new Set<string>();
 
@@ -355,8 +479,6 @@ export function findShortestPath(
 
   const totalHours = dist.get(input.toLocationId);
   if (totalHours === undefined) {
-    // 不可达归因：默认模式下试跑一次放行封锁的寻路——只有放行后可达，
-    // 才把该路径上实际途经的封锁边列为原因；与全图无关的封锁边绝不罗列。
     const notes: string[] = [];
     if (!input.allowBlocked) {
       const forced = findShortestPath(map, { ...input, allowBlocked: true });
@@ -371,7 +493,6 @@ export function findShortestPath(
     return fail(notes);
   }
 
-  // 回溯
   const legList: ShortestPathLeg[] = [];
   const nodePath: string[] = [];
   let cursor = input.toLocationId;
@@ -409,6 +530,174 @@ export function findShortestPath(
     path: nodePath.map((id) => ({ locationId: id, name: locationById.get(id)?.name ?? id })),
     legs: legList,
     blockedNotes: traversedBlocked,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 直线估算（§3.6：只出 info 级提示，绝不硬拦）
+// ---------------------------------------------------------------------------
+
+/** 某张图上两点的直线距离（km）；图没有可用的实际尺寸时返回 null。 */
+export function straightLineDistanceKmOnMap(mapNode: MapNode, a: Pos, b: Pos): number | null {
+  if (mapNode.frame.kind === "2d") {
+    if (!("u" in a) || !("u" in b)) return null;
+    const extent = mapNode.frame.extentKm;
+    if (!extent) return null;
+    const du = (a.u - b.u) * extent.w;
+    const dv = (a.v - b.v) * extent.h;
+    return Math.round(Math.hypot(du, dv) * 10) / 10;
+  }
+  if (mapNode.frame.kind === "planet") {
+    if (!("lat" in a) || !("lat" in b)) return null;
+    return greatCircleDistanceKm(
+      { lat: a.lat, lon: a.lon },
+      { lat: b.lat, lon: b.lon },
+      mapNode.frame.radiusKm,
+    );
+  }
+  // space：3D 欧氏距离，按图的 unit 换成 km。
+  if (!("x" in a) || !("x" in b)) return null;
+  const inUnit = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const km = mapNode.frame.unit === "AU" ? inUnit * KM_PER_AU : inUnit * KM_PER_LY;
+  return Math.round(km * 10) / 10;
+}
+
+/** 地点在某张图上的有效落点坐标（placement.mapId 匹配且坐标族匹配）。 */
+function posOfLocationOnMap(map: WorldMapDocument, locationId: string, mapId: string): Pos | null {
+  const loc = map.locations.find((candidate) => candidate.id === locationId);
+  if (!loc?.placement || loc.placement.mapId !== mapId) return null;
+  return loc.placement.pos;
+}
+
+/** 沿地点包含树上行，找到第一个直接落在 targetMapId 上的祖先（含自身），返回其坐标。 */
+function derivePosOnAncestorMap(
+  map: WorldMapDocument,
+  locationId: string,
+  targetMapId: string,
+): Pos | null {
+  const byId = new Map(map.locations.map((loc) => [loc.id, loc]));
+  const seen = new Set<string>();
+  let cursor: string | undefined = locationId;
+  while (cursor !== undefined && !seen.has(cursor)) {
+    seen.add(cursor);
+    const pos = posOfLocationOnMap(map, cursor, targetMapId);
+    if (pos) return pos;
+    cursor = byId.get(cursor)?.parentLocationId;
+  }
+  return null;
+}
+
+/** 两张图的最近公共祖先图 id（含两图自身；地图树沿 parentMapId 上行）。 */
+export function findNearestCommonAncestorMap(
+  map: WorldMapDocument,
+  mapIdA: string,
+  mapIdB: string,
+): string | null {
+  const byId = new Map(map.maps.map((node) => [node.id, node]));
+  const ancestorsOfA = new Set<string>();
+  const seen = new Set<string>();
+  let cursor: string | undefined = mapIdA;
+  while (cursor !== undefined && !seen.has(cursor)) {
+    seen.add(cursor);
+    ancestorsOfA.add(cursor);
+    cursor = byId.get(cursor)?.parentMapId;
+  }
+  const seenB = new Set<string>();
+  let cursorB: string | undefined = mapIdB;
+  while (cursorB !== undefined && !seenB.has(cursorB)) {
+    seenB.add(cursorB);
+    if (ancestorsOfA.has(cursorB)) return cursorB;
+    cursorB = byId.get(cursorB)?.parentMapId;
+  }
+  return null;
+}
+
+export interface StraightLineEstimate {
+  /** 直线距离（km）。 */
+  readonly distanceKm: number;
+  /** 按本次出行方式折算的耗时（小时）；ship 航速未设置等情况下为 null。 */
+  readonly hours: number | null;
+  /** 估算发生的图。 */
+  readonly mapId: string;
+  readonly basis: "same-map" | "common-ancestor-map";
+  /** 是否星图尺度（决定耗时按 ship 档折算、且与航程检查联动）。 */
+  readonly isSpace: boolean;
+}
+
+/**
+ * 两地之间的直线估算（§3.6）：
+ * 1. 两地落在同一张图且图有可用尺寸（2D extentKm / 星球半径 / 星图单位）→ 同图估算；
+ * 2. 否则往上找最近公共祖先图，用两者在祖先图上的（沿包含树推导的）落点做估算；
+ * 3. 都不可得 → null（无可估算的空间关系）。
+ *
+ * 耗时折算：星图距离按 ship 档（未设航速 → hours 为 null）；2D/星球按本次出行方式。
+ * 该估算只用于 info 级提示，绝不作为可达性硬判据。
+ */
+export function estimateStraightLineTravel(
+  map: WorldMapDocument,
+  input: {
+    readonly fromLocationId: string;
+    readonly toLocationId: string;
+    readonly mode?: TravelMode;
+  },
+): StraightLineEstimate | null {
+  const mode: TravelMode = input.mode ?? "walk";
+  const fromLoc = map.locations.find((loc) => loc.id === input.fromLocationId);
+  const toLoc = map.locations.find((loc) => loc.id === input.toLocationId);
+  if (!fromLoc || !toLoc) return null;
+  const fromMapId = fromLoc.placement?.mapId;
+  const toMapId = toLoc.placement?.mapId;
+  if (!fromMapId || !toMapId) return null;
+
+  const hoursFor = (mapNode: MapNode, distanceKm: number): number | null => {
+    if (mapNode.frame.kind === "space") {
+      const shipSpeed = map.scale.travelSpeeds.ship;
+      if (!shipSpeed || shipSpeed <= 0) return null;
+      const kmH = speedToKmPerHour(shipSpeed, map.scale);
+      return kmH > 0 ? distanceKm / kmH : null;
+    }
+    const speed = map.scale.travelSpeeds[mode];
+    if (typeof speed !== "number" || !Number.isFinite(speed) || speed <= 0) return null;
+    const kmH = speedToKmPerHour(speed, map.scale);
+    return kmH > 0 ? distanceKm / kmH : null;
+  };
+
+  // 1. 同图估算
+  if (fromMapId === toMapId) {
+    const mapNode = getMapNodeById(map, fromMapId);
+    const posA = posOfLocationOnMap(map, input.fromLocationId, fromMapId);
+    const posB = posOfLocationOnMap(map, input.toLocationId, fromMapId);
+    if (mapNode && posA && posB) {
+      const distanceKm = straightLineDistanceKmOnMap(mapNode, posA, posB);
+      if (distanceKm !== null && distanceKm >= 0) {
+        return {
+          distanceKm,
+          hours: hoursFor(mapNode, distanceKm),
+          mapId: fromMapId,
+          basis: "same-map",
+          isSpace: mapNode.frame.kind === "space",
+        };
+      }
+    }
+    return null;
+  }
+
+  // 2. 最近公共祖先图估算
+  const ancestorMapId = findNearestCommonAncestorMap(map, fromMapId, toMapId);
+  if (!ancestorMapId) return null;
+  const ancestorNode = getMapNodeById(map, ancestorMapId);
+  if (!ancestorNode) return null;
+  const posA = derivePosOnAncestorMap(map, input.fromLocationId, ancestorMapId);
+  const posB = derivePosOnAncestorMap(map, input.toLocationId, ancestorMapId);
+  if (!posA || !posB) return null;
+  const distanceKm = straightLineDistanceKmOnMap(ancestorNode, posA, posB);
+  if (distanceKm === null) return null;
+  return {
+    distanceKm,
+    hours: hoursFor(ancestorNode, distanceKm),
+    mapId: ancestorMapId,
+    basis: "common-ancestor-map",
+    isSpace: ancestorNode.frame.kind === "space",
   };
 }
 
@@ -476,7 +765,6 @@ export function queryRegionAndFactionContext(
     ? map.regions.find((r) => r.id === region.parentRegionId) ?? null
     : null;
 
-  // 控制势力：优先地点显式 factionId，其次势力 controlledLocationIds 收录
   const factionById = new Map(map.factions.map((f) => [f.id, f]));
   let controlling = location.factionId ? factionById.get(location.factionId) ?? null : null;
   if (!controlling) {
@@ -504,7 +792,6 @@ export function queryRegionAndFactionContext(
     blocked: edgeBlocked(edge),
   }));
 
-  // 1 跳/2 跳可达圈（忽略封锁边）
   const oneHopMap = new Map<string, ReachableRingEntry>();
   for (const adj of adjacentLocations) {
     if (adj.blocked || adj.hours === null || !Number.isFinite(adj.hours)) continue;
@@ -577,10 +864,18 @@ export function queryRegionAndFactionContext(
 export type SpatialIssueKind =
   | "unreachable-travel"
   | "impossible-travel-speed"
-  | "hostile-territory-entry";
+  | "hostile-territory-entry"
+  | "spatial-voyage-mismatch";
+
+export type SpatialIssueSeverity = "warning" | "info";
 
 export interface SpatialContinuityIssue {
   readonly kind: SpatialIssueKind;
+  /**
+   * 结论分档（§6.2）：只按登记路线/航程算出的耗时报 warning；
+   * 只能靠直线估算的一律降为 info，detail 里写明「这是直线估算，登记路线后会更准」。
+   */
+  readonly severity: SpatialIssueSeverity;
   readonly characterName: string;
   readonly fromChapter: number;
   readonly toChapter: number;
@@ -599,24 +894,65 @@ export interface SpatialContinuityReport {
   readonly issues: readonly SpatialContinuityIssue[];
   readonly checkedCharacters: readonly string[];
   readonly checkedPairs: number;
+  /**
+   * 报告级提示（非问题）：例如「航速未设置，航程检查已跳过」——
+   * 每次体检最多提示一次，绝不按对刷噪声。
+   */
+  readonly notes: readonly string[];
 }
 
 /** 敌对硬关系：进入 war / rival 势力控制区需要提醒。 */
 const HOSTILE_STANCES: ReadonlySet<string> = new Set(["war", "rival"]);
 
 /**
+ * 两地之间是否构成「跨星体/星际」移动：任一端落在星图（space）上，
+ * 或两地的最近公共祖先图是星图。星球表面之间的移动（两地分属不同 planet 图）
+ * 其公共祖先图通常是星图，同样命中。
+ */
+function isSpaceScaleMovement(map: WorldMapDocument, fromLocationId: string, toLocationId: string): boolean {
+  const fromLoc = map.locations.find((loc) => loc.id === fromLocationId);
+  const toLoc = map.locations.find((loc) => loc.id === toLocationId);
+  const fromMapId = fromLoc?.placement?.mapId;
+  const toMapId = toLoc?.placement?.mapId;
+  if (!fromMapId || !toMapId) return false;
+  const fromMapNode = getMapNodeById(map, fromMapId);
+  const toMapNode = getMapNodeById(map, toMapId);
+  if (fromMapNode?.frame.kind === "space" || toMapNode?.frame.kind === "space") return true;
+  if (fromMapId === toMapId) return false;
+  const ancestorId = findNearestCommonAncestorMap(map, fromMapId, toMapId);
+  if (!ancestorId) return false;
+  return getMapNodeById(map, ancestorId)?.frame.kind === "space";
+}
+
+/**
+ * 登记航线（route-space/jump）覆盖两地时的显式耗时下限（小时）：
+ * 沿登记边寻出的最短耗时；无可达航线或未登记耗时返回 null。
+ */
+function registeredSpaceRouteHours(
+  map: WorldMapDocument,
+  fromLocationId: string,
+  toLocationId: string,
+  asOfChapter: number | undefined,
+): number | null {
+  const path = findShortestPath(map, {
+    fromLocationId,
+    toLocationId,
+    mode: "ship",
+    ...(asOfChapter !== undefined ? { asOfChapter } : {}),
+  });
+  if (!path.reachable || path.totalHours === null) return null;
+  // 只有路径确实经过星际航线/跃迁边才算「航程登记」；纯层级/叠层虚拟边兜底的不算。
+  const usesSpaceLeg = path.legs.some((leg) => leg.terrain === "route-space" || leg.terrain === "jump");
+  return usesSpaceLeg ? path.totalHours : null;
+}
+
+/**
  * 按章号排序检查角色相邻锚点：
- * - 不可达 → unreachable-travel（硬矛盾）
- * - 提供 storyTimeHours 时：最短耗时 > 剧情时间差 × multiplier → impossible-travel-speed（瞬移矛盾）
- * - 进入敌对交战势力控制区 → hostile-territory-entry（软提醒）
- *
- * 可选增强输入（均缺省时行为与旧版完全一致）：
- * - chapterStoryDays：章号 → 故事日（来自 story-time.ts）。锚点未手填 storyTimeHours 而
- *   两章都有故事日时，按 (toDay - fromDay) × 24 折算剧情时间差；同章或同日给 12 小时宽松窗口。
- * - simultaneousChapters：形如 "min:max" 的章对集合，表示两章「与此同时」，时间差为 0 小时
- *   （同刻分身必报瞬移）。
- * - characterFactions：角色名 → 所属势力 factionId。判定敌对领地进入时优先用角色本人归属
- *   与目标地势力比较（角色回家绝不误报），缺省回退出发地势力逻辑。
+ * - 不可达 → unreachable-travel（硬矛盾）；但两地间能直线估算时降级为 info 级估算提示，不硬拦；
+ * - 提供 storyTimeHours / 故事日推导时：最短耗时 > 剧情时间差 × multiplier → impossible-travel-speed；
+ * - 进入敌对交战势力控制区 → hostile-territory-entry（软提醒）；
+ * - 跨星体移动（§6.2 航程专项）：无对应航程或时间差不足 → spatial-voyage-mismatch；
+ *   航速未设且航线无显式耗时则跳过判断，报告级提示一次「航速未设置，航程检查已跳过」。
  */
 export function detectSpatialContinuityIssues(
   map: WorldMapDocument,
@@ -626,7 +962,7 @@ export function detectSpatialContinuityIssues(
     readonly maxReasonableSpeedMultiplier?: number;
     /** 每个角色最多检查的锚点对数（防爆）。 */
     readonly maxPairsPerCharacter?: number;
-    /** 判定时使用的出行方式（默认 walk，因这是最保守的最短耗时上界以外的基础档）。 */
+    /** 判定时使用的出行方式（默认 flight，因这是最保守的最短耗时上界以外的基础档）。 */
     readonly mode?: TravelMode;
     /** 章号 → 故事日（story-time 推算结果）。 */
     readonly chapterStoryDays?: ReadonlyMap<number, number>;
@@ -638,7 +974,7 @@ export function detectSpatialContinuityIssues(
 ): SpatialContinuityReport {
   const multiplier = input.maxReasonableSpeedMultiplier ?? 1.5;
   const maxPairs = input.maxPairsPerCharacter ?? 200;
-  const mode: TravelMode = input.mode ?? "flight"; // 默认按最快出行方式给最短耗时：连飞都赶不及才是真的瞬移
+  const mode: TravelMode = input.mode ?? "flight";
 
   const locationById = new Map(map.locations.map((loc) => [loc.id, loc]));
   const controlFactionOf = (locationId: string) => {
@@ -657,7 +993,15 @@ export function detectSpatialContinuityIssues(
   }
 
   const issues: SpatialContinuityIssue[] = [];
+  const notes: string[] = [];
   let checkedPairs = 0;
+  let shipSpeedSkipNoted = false;
+
+  const noteShipSpeedSkipped = () => {
+    if (shipSpeedSkipNoted) return;
+    shipSpeedSkipNoted = true;
+    notes.push("航速未设置（scale.travelSpeeds.ship），且相关航线未登记显式耗时，航程检查已跳过；设置巡航速度或为航线登记耗时后自动生效。");
+  };
 
   for (const [characterName, pins] of pinsByCharacter) {
     const sorted = [...pins].sort((a, b) => a.chapterNumber - b.chapterNumber || a.id.localeCompare(b.id));
@@ -680,8 +1024,6 @@ export function detectSpatialContinuityIssues(
       const hasBothTimes = typeof prev.storyTimeHours === "number" && typeof next.storyTimeHours === "number";
       let deltaHours = hasBothTimes ? next.storyTimeHours! - prev.storyTimeHours! : undefined;
 
-      // 故事日时间轴推导：锚点未手填 storyTimeHours 时按 story-time 推算的章故事日折算。
-      // 「与此同时」章对时间差为 0（同刻分身必报）；同章/同日给 12 小时宽松窗口。
       if (deltaHours === undefined) {
         const lo = Math.min(prev.chapterNumber, next.chapterNumber);
         const hi = Math.max(prev.chapterNumber, next.chapterNumber);
@@ -698,23 +1040,53 @@ export function detectSpatialContinuityIssues(
       }
 
       if (!path.reachable) {
-        // 再试一次允许封锁：能通则降级为「唯一通路被封锁」说明，仍判不可达但备注更准
-        issues.push({
-          kind: "unreachable-travel",
-          characterName,
-          fromChapter: prev.chapterNumber,
-          toChapter: next.chapterNumber,
+        // 直线估算兜底（§3.6/§6.2）：没有登记路线但图上有实际尺寸时，
+        // 不可达不硬拦——改用估算耗时做 info 级瞬移提示。
+        const estimate = estimateStraightLineTravel(map, {
           fromLocationId: prev.locationId,
-          fromLocationName: fromName,
           toLocationId: next.locationId,
-          toLocationName: toName,
-          detail: `第 ${prev.chapterNumber} 章在「${fromName}」，第 ${next.chapterNumber} 章却在「${toName}」，两地之间没有可通行路线。${path.blockedNotes.join(" ")}`,
+          mode,
         });
+        if (estimate && estimate.hours !== null && deltaHours !== undefined && deltaHours >= 0) {
+          const limit = deltaHours * multiplier;
+          if (estimate.hours > limit) {
+            issues.push({
+              kind: "impossible-travel-speed",
+              severity: "info",
+              characterName,
+              fromChapter: prev.chapterNumber,
+              toChapter: next.chapterNumber,
+              fromLocationId: prev.locationId,
+              fromLocationName: fromName,
+              toLocationId: next.locationId,
+              toLocationName: toName,
+              detail: `「${characterName}」第 ${prev.chapterNumber} 章在「${fromName}」，第 ${next.chapterNumber} 章出现在「${toName}」；剧情时间只过了约 ${formatDuration(Math.max(deltaHours, 0))}，直线估算也要 ${formatDuration(estimate.hours)}。注意：这是直线估算（两地间没有登记路线），登记路线后会更准。`,
+              shortestPathHours: estimate.hours,
+              storyDeltaHours: deltaHours,
+              suggestedMinHours: estimate.hours,
+            });
+          }
+          // 估算时间充足 / 无法折算耗时：不报任何硬矛盾。
+        } else {
+          issues.push({
+            kind: "unreachable-travel",
+            severity: "warning",
+            characterName,
+            fromChapter: prev.chapterNumber,
+            toChapter: next.chapterNumber,
+            fromLocationId: prev.locationId,
+            fromLocationName: fromName,
+            toLocationId: next.locationId,
+            toLocationName: toName,
+            detail: `第 ${prev.chapterNumber} 章在「${fromName}」，第 ${next.chapterNumber} 章却在「${toName}」，两地之间没有可通行路线。${path.blockedNotes.join(" ")}`,
+          });
+        }
       } else if (deltaHours !== undefined && deltaHours >= 0 && path.totalHours !== null) {
         const limit = deltaHours * multiplier;
         if (path.totalHours > limit) {
           issues.push({
             kind: "impossible-travel-speed",
+            severity: "warning",
             characterName,
             fromChapter: prev.chapterNumber,
             toChapter: next.chapterNumber,
@@ -730,17 +1102,86 @@ export function detectSpatialContinuityIssues(
         }
       }
 
+      // ---- 航程专项（§6.2）：跨星体移动必须有航程支撑 -------------------
+      if (isSpaceScaleMovement(map, prev.locationId, next.locationId)) {
+        const voyages = map.voyages.filter((voyage) =>
+          voyage.passengers.includes(characterName)
+          && voyage.departChapter <= next.chapterNumber
+          && (voyage.arriveChapter === undefined || voyage.arriveChapter >= prev.chapterNumber)
+          && (isLocationInside(map, prev.locationId, voyage.fromLocationId) || voyage.fromLocationId === prev.locationId)
+          && (isLocationInside(map, next.locationId, voyage.toLocationId) || voyage.toLocationId === next.locationId),
+        );
+        if (voyages.length === 0) {
+          // 没有对应航程：估算所需耗时（登记航线显式耗时 > ship 直线估算）。
+          const registeredHours = registeredSpaceRouteHours(map, prev.locationId, next.locationId, next.chapterNumber);
+          let requiredHours = registeredHours;
+          let basisText = registeredHours !== null ? "来源：登记航线" : "";
+          if (requiredHours === null) {
+            const estimate = estimateStraightLineTravel(map, {
+              fromLocationId: prev.locationId,
+              toLocationId: next.locationId,
+              mode: "ship",
+            });
+            if (estimate?.isSpace) {
+              requiredHours = estimate.hours;
+              basisText = "来源：星图直线估算";
+            }
+            if (requiredHours === null && estimate && !estimate.isSpace) {
+              requiredHours = estimate.hours;
+              basisText = "来源：直线估算";
+            }
+          }
+          if (requiredHours === null) {
+            noteShipSpeedSkipped();
+          } else if (deltaHours !== undefined && deltaHours >= 0 && requiredHours / multiplier > deltaHours) {
+            // 剧情时间差 < 航程耗时 ÷ multiplier（§6.2 原文口径）。
+            const severity: SpatialIssueSeverity = basisText.includes("估算") ? "info" : "warning";
+            issues.push({
+              kind: "spatial-voyage-mismatch",
+              severity,
+              characterName,
+              fromChapter: prev.chapterNumber,
+              toChapter: next.chapterNumber,
+              fromLocationId: prev.locationId,
+              fromLocationName: fromName,
+              toLocationId: next.locationId,
+              toLocationName: toName,
+              detail: `「${characterName}」第 ${prev.chapterNumber} 章还在「${fromName}」，第 ${next.chapterNumber} 章已在「${toName}」，故事时间只过了约 ${formatDuration(Math.max(deltaHours, 0))}；本书登记的这段航程约 ${formatDuration(requiredHours)}（${basisText}）。要么补一段航程，要么把时间改长。${severity === "info" ? "注意：这是直线估算，登记航线或航程后会更准。" : ""}`,
+              shortestPathHours: requiredHours,
+              storyDeltaHours: deltaHours,
+              suggestedMinHours: requiredHours,
+            });
+          }
+        } else {
+          // 有对应航程：航程登记的耗时是「必须耗时」约束。
+          const voyage = voyages[0]!;
+          const requiredHours = voyage.durationHours;
+          if (requiredHours !== undefined && deltaHours !== undefined && deltaHours >= 0 && requiredHours / multiplier > deltaHours) {
+            issues.push({
+              kind: "spatial-voyage-mismatch",
+              severity: "warning",
+              characterName,
+              fromChapter: prev.chapterNumber,
+              toChapter: next.chapterNumber,
+              fromLocationId: prev.locationId,
+              fromLocationName: fromName,
+              toLocationId: next.locationId,
+              toLocationName: toName,
+              detail: `「${characterName}」乘「${voyage.name ?? voyage.id}」从「${fromName}」到「${toName}」，航程登记耗时 ${formatDuration(requiredHours)}，但第 ${prev.chapterNumber} → ${next.chapterNumber} 章的剧情时间只过了约 ${formatDuration(Math.max(deltaHours, 0))}；要么把航程耗时改短，要么把章节时间拉长。`,
+              shortestPathHours: requiredHours,
+              storyDeltaHours: deltaHours,
+              suggestedMinHours: requiredHours,
+            });
+          }
+        }
+      }
+
       // 敌对控制区进入（仅目标地点；起点敌对不算新问题）。
-      // 角色势力归属已知时优先按角色本人归属判定：回家/同盟/中立进入绝不误报；
-      // 归属未知时回退出发地势力逻辑。注意：出发地势力只是角色上一章所在地点的统治者，
-      // 并不等于角色本人的势力归属；缺乏角色显式势力归属时，不能断言「角色所属势力与对方交战」——
-      // 只能就双边明确的交战事实给出措辞准确的软提醒，且起点无势力归属（荒野/中立地）时不再制造误报噪声。
       {
         const toFaction = controlFactionOf(next.locationId);
         if (toFaction) {
           const characterFactionId = input.characterFactions?.get(characterName);
           if (characterFactionId !== undefined && characterFactionId !== toFaction.id) {
-            // 角色有明确势力归属且与目标地不同：按双边外交关系判定，只有确实交战/敌对才提醒。
             const characterFaction = map.factions.find((faction) => faction.id === characterFactionId);
             if (characterFaction) {
               const hostile = (toFaction.relations ?? []).find((r) => r.targetFactionId === characterFaction.id && HOSTILE_STANCES.has(r.stance))
@@ -748,6 +1189,7 @@ export function detectSpatialContinuityIssues(
               if (hostile) {
                 issues.push({
                   kind: "hostile-territory-entry",
+                  severity: "warning",
                   characterName,
                   fromChapter: prev.chapterNumber,
                   toChapter: next.chapterNumber,
@@ -768,6 +1210,7 @@ export function detectSpatialContinuityIssues(
             if (hostileRelation && fromFaction) {
               issues.push({
                 kind: "hostile-territory-entry",
+                severity: "warning",
                 characterName,
                 fromChapter: prev.chapterNumber,
                 toChapter: next.chapterNumber,
@@ -779,17 +1222,16 @@ export function detectSpatialContinuityIssues(
               });
             }
           }
-          // characterFactionId === toFaction.id：角色回自己势力的地盘，绝不误报。
         }
       }
     }
   }
 
-  // 确定性排序：章号 → 角色 → 类型
   const kindOrder: Record<SpatialIssueKind, number> = {
     "unreachable-travel": 0,
     "impossible-travel-speed": 1,
     "hostile-territory-entry": 2,
+    "spatial-voyage-mismatch": 3,
   };
   issues.sort((a, b) =>
     a.toChapter - b.toChapter
@@ -801,6 +1243,7 @@ export function detectSpatialContinuityIssues(
     issues,
     checkedCharacters: [...pinsByCharacter.keys()].sort(),
     checkedPairs,
+    notes,
   };
 }
 
@@ -837,6 +1280,10 @@ export function buildSpatialBriefForChapter(
       ? `${context.parentRegion.name} › ${context.region?.name ?? ""}`
       : context.region?.name;
     if (regionText) pieces.push(`- 所在区域：${regionText}`);
+    const breadcrumb = buildLocationBreadcrumb(map, locationId);
+    if (breadcrumb.length > 1) {
+      pieces.push(`- 空间层级：${breadcrumb.join(" › ")}`);
+    }
     if (context.controllingFaction) {
       const relations = context.factionRelations
         .filter((r) => r.stance !== "neutral")
@@ -847,7 +1294,6 @@ export function buildSpatialBriefForChapter(
     }
     if (context.location.summary) pieces.push(`- 地点简介：${context.location.summary}`);
 
-    // 邻接耗时（asOfChapter 可见性 + 步行基准）；封锁边 hours 为 null，排序按不可达置于末尾。
     const neighbors: Array<{ name: string; hours: number | null; blocked: boolean; terrain: string }> = [];
     for (const adj of context.adjacentLocations) {
       const edge = map.edges.find((e) =>
@@ -870,9 +1316,6 @@ export function buildSpatialBriefForChapter(
       pieces.push(`- 已封锁方向：${blockedNeighbors.map((n) => n.name).join("、")}`);
     }
 
-    // 当前在场的角色锚点（截至本章）：先从全图锚点中取每名角色 asOfChapter 以内最新的一枚
-    // 作为其当前位置，再判断是否就在本地——角色曾在本地留下旧锚点但后来又出现在别处时，
-    // 他不在场，绝不能用历史锚点误报「在场」。
     if (input.characterNames && input.characterNames.length > 0 && input.asOfChapter !== undefined) {
       const latest = new Map<string, (typeof map.characterPins)[number]>();
       for (const pin of map.characterPins) {
@@ -884,8 +1327,6 @@ export function buildSpatialBriefForChapter(
           latest.set(pin.characterName, pin);
         }
       }
-      // 在场判定走包含树继承：人钉在「炼丹房」（子的），查询「青云宗」（父的）同样在场；
-      // 反向不继承（人在青云宗广场不等于在炼丹房内）。无 parentLocationId 时退化为精确匹配，零变化。
       const names = [...latest.entries()]
         .filter(([, pin]) => isLocationInside(map, pin.locationId, locationId))
         .map(([name]) => name)
@@ -896,7 +1337,6 @@ export function buildSpatialBriefForChapter(
     lines.push(...pieces);
   }
 
-  // 涉及多个地点时补一条两两耗时提示（最多 3 对）
   if (uniqueLocationIds.length > 1) {
     const pairLines: string[] = [];
     for (let i = 0; i < uniqueLocationIds.length && pairLines.length < 3; i += 1) {
@@ -926,3 +1366,6 @@ export function buildSpatialBriefForChapter(
 
 // 供外部格式化耗时（测试与路由复用）
 export { formatDuration as formatTravelDuration };
+
+// 供引擎内部与测试复用的树查询 re-export（types.js 是权威定义处）。
+export { getChildMaps, getLocationsOnMap, getMapNodeById, getStackSiblingMaps };

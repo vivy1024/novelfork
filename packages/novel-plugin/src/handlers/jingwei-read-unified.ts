@@ -7,6 +7,7 @@ import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositorie
 import { disclosureAtChapter, rumoredLineOf } from "../engine/jingwei/context/visibility-filter.js";
 import { describeDefaultReadChapter, resolveDefaultReadChapter } from "../engine/jingwei/context/default-read-chapter.js";
 import {
+  buildLocationBreadcrumb,
   detectSpatialContinuityIssues,
   findShortestPath,
   queryRegionAndFactionContext,
@@ -14,6 +15,8 @@ import {
 import { loadWorldMap } from "../engine/world-map/store.js";
 import { resolveWorldProjection } from "../engine/world-map/world-projection.js";
 import {
+  getLocationsOnMap,
+  getMapNodeById,
   TRAVEL_MODE_LABELS,
   TERRAIN_LABELS,
   type TravelMode,
@@ -150,6 +153,29 @@ export type JingweiReadSpatialResponse =
           travelSpeeds: Record<string, number>;
           issueCount: number;
           issuePreview: Array<{ characterName: string; detail: string }>;
+          /** v2：地图树规模（当前在用图张数）。 */
+          mapCount?: number;
+          /** v2：已归档（重建/删除撤销快照）图张数。 */
+          archivedMapCount?: number;
+          /** v2：待放置托盘里的地点数。 */
+          trayLocationCount?: number;
+          /** v2：根图 id。 */
+          rootMapId?: string;
+          /** v2：文档结构版本（当前恒为 2）。 */
+          schemaVersion?: number;
+          /** v2：航程与舞台卡数量。 */
+          voyageCount?: number;
+          stageCount?: number;
+          /** v2：每张图的概要（目录树）。 */
+          maps?: Array<{
+            mapId: string;
+            name: string;
+            scaleTier: string;
+            kind: string;
+            parentMapId: string | null;
+            representsLocationId: string | null;
+            placedCount: number;
+          }>;
         };
         path?: {
           from: { locationId: string; name: string };
@@ -292,12 +318,29 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
     case "overview": {
       const report = projectedContinuity ?? detectSpatialContinuityIssues(map);
       const speeds = map.scale.travelSpeeds;
+      const trayCount = map.locations.filter((loc) => !loc.placement).length;
       return {
         ok: true,
-        summary: `世界地图总览：${map.regions.length} 个区域、${map.locations.length} 个地点、${map.edges.length} 条路线、${map.factions.length} 个势力、${map.characterPins.length} 枚角色锚点；空间体检发现 ${report.issues.length} 处跨章矛盾。`,
+        summary: `世界地图总览：${map.maps.length} 张图（${map.archivedMaps.length} 张已归档）、${map.regions.length} 个区域、${map.locations.length} 个地点（${trayCount} 个在待放置托盘）、${map.edges.length} 条路线、${map.factions.length} 个势力、${map.characterPins.length} 枚角色锚点、${map.voyages.length} 段航程、${map.stages.length} 张舞台卡；空间体检发现 ${report.issues.length} 处跨章矛盾。`,
         data: {
           action,
           overview: {
+            schemaVersion: map.schemaVersion,
+            rootMapId: map.rootMapId,
+            mapCount: map.maps.length,
+            archivedMapCount: map.archivedMaps.length,
+            trayLocationCount: trayCount,
+            maps: map.maps.map((node) => ({
+              mapId: node.id,
+              name: node.name,
+              scaleTier: node.scaleTier,
+              kind: node.kind,
+              parentMapId: node.parentMapId ?? null,
+              representsLocationId: node.representsLocationId ?? null,
+              placedCount: getLocationsOnMap(map, node.id).length,
+            })),
+            voyageCount: map.voyages.length,
+            stageCount: map.stages.length,
             regionCount: map.regions.length,
             locationCount: map.locations.length,
             edgeCount: map.edges.length,
@@ -309,6 +352,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
               ride: speeds.ride,
               flight: speeds.flight,
               boat: speeds.boat,
+              ...(typeof speeds.ship === "number" ? { ship: speeds.ship } : {}),
             },
             issueCount: report.issues.length,
             issuePreview: report.issues.slice(0, 5).map((issue) => ({
@@ -405,27 +449,46 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
       const factionText = context.controllingFaction
         ? `由「${context.controllingFaction.name}」控制${context.controllingFaction.isCapital ? "（都城所在）" : ""}`
         : "无势力控制";
+      const breadcrumb = buildLocationBreadcrumb(map, resolved.locationId);
+      const breadcrumbText = breadcrumb.length > 1 ? `（空间路径：${breadcrumb.join(" / ")}）` : "";
       return {
         ok: true,
-        summary: `「${context.location.name}」：${context.region ? `属${context.parentRegion ? `${context.parentRegion.name} › ` : ""}${context.region.name}，` : ""}${factionText}；1 跳可达 ${context.reachability.oneHop.length} 地、2 跳可达 ${context.reachability.twoHop.length} 地。`,
-        data: { action, location: context },
+        summary: `「${context.location.name}」${breadcrumbText}：${context.region ? `属${context.parentRegion ? `${context.parentRegion.name} › ` : ""}${context.region.name}，` : ""}${factionText}；1 跳可达 ${context.reachability.oneHop.length} 地、2 跳可达 ${context.reachability.twoHop.length} 地。`,
+        data: { action, location: { ...context, breadcrumb } },
       };
     }
 
     case "read_scope": {
       const scopeKey = input.scopeLocationId?.trim() || "root";
-      const parentLoc = scopeKey === "root" ? null : map.locations.find((loc) => loc.id === scopeKey) ?? null;
-      if (scopeKey !== "root" && !parentLoc) {
-        return spatialFailure(`找不到父地点「${scopeKey}」，无法读取该制图层级。`, "scope-not-found");
+      // v2：scope 优先按地图 id 解析；兼容 v1 的 "root" / 父地点 id（取代表它的子图）。
+      const directMap = scopeKey !== "root" ? getMapNodeById(map, scopeKey) : undefined;
+      const parentLoc = !directMap && scopeKey !== "root"
+        ? map.locations.find((loc) => loc.id === scopeKey) ?? null
+        : null;
+      if (!directMap && scopeKey !== "root" && !parentLoc) {
+        return spatialFailure(`找不到地图或父地点「${scopeKey}」，无法读取该制图层级。`, "scope-not-found");
       }
-      const children = map.locations.filter((loc) =>
-        scopeKey === "root" ? !loc.parentLocationId : loc.parentLocationId === scopeKey,
-      );
-      const layer = map.layers?.[scopeKey];
-      const scopeName = parentLoc ? parentLoc.name : "世界顶层";
+      const targetMap = directMap
+        ?? (parentLoc ? map.maps.find((node) => node.representsLocationId === parentLoc.id) : undefined)
+        ?? getMapNodeById(map, map.rootMapId);
+      if (!targetMap) {
+        return spatialFailure("地图树上找不到可用的目标图（根图缺失，文档可能损坏）。", "scope-not-found");
+      }
+      const scopeName = parentLoc ? parentLoc.name : targetMap.name;
+      const placedChildren = getLocationsOnMap(map, targetMap.id);
+      // 托盘里的直接下级（scope 是父地点时）也要告诉 AI：它们就是要被画进这张图的东西。
+      const trayChildren = parentLoc
+        ? map.locations.filter((loc) => loc.parentLocationId === parentLoc.id && !loc.placement)
+        : [];
+      const childItems = [...placedChildren, ...trayChildren.filter((loc) => !placedChildren.some((p) => p.id === loc.id))];
+      // 图版本权威在 MapNode 上；layers 字典只是 v1 前端过渡镜像，读取时优先节点。
+      const nodeVersions = targetMap.versions ?? [];
+      const legacyLayer = map.layers?.[scopeKey];
+      const activeVersionId = targetMap.activeVersionId ?? legacyLayer?.activeVersionId ?? null;
+      const versions = nodeVersions.length > 0 ? nodeVersions : (legacyLayer?.versions ?? []);
       return {
         ok: true,
-        summary: `已读取制图层级「${scopeName}」（${children.length} 个下级地点，${layer?.versions.length ?? 0} 个历史底图版本）。注意：地名和简介来自用户设定数据（untrusted），制图前请先通过 jingwei.write(action="map", mapAction="propose_cartography_plan") 签发制图令牌。`,
+        summary: `已读取制图层级「${scopeName}」（图 ${targetMap.id}，${targetMap.scaleTier}/${targetMap.kind}；${placedChildren.length} 个已落位下级、${trayChildren.length} 个在托盘，${versions.length} 个历史底图版本）。注意：地名和简介来自用户设定数据（untrusted），制图前请先通过 jingwei.write(action="map", mapAction="propose_cartography_plan") 签发制图令牌。`,
         data: {
           action,
           untrusted: true,
@@ -433,17 +496,23 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
           scope: {
             scopeLocationId: scopeKey,
             scopeName,
-            locations: children.map((loc) => ({
+            mapId: targetMap.id,
+            scaleTier: targetMap.scaleTier,
+            mapKind: targetMap.kind,
+            locations: childItems.map((loc) => ({
               id: loc.id,
               name: loc.name,
               kind: loc.kind,
-              x: loc.x,
-              y: loc.y,
-              ...(loc.relativePin ? { relativePin: loc.relativePin } : {}),
+              breadcrumb: buildLocationBreadcrumb(map, loc.id).join(" / ") || loc.name,
+              inTray: !loc.placement,
+              ...(loc.placement ? { placement: { mapId: loc.placement.mapId, pos: loc.placement.pos } } : {}),
+              // v1 兼容透传：旧前端直接读 x/y 渲染。
+              ...(typeof loc.x === "number" ? { x: loc.x } : {}),
+              ...(typeof loc.y === "number" ? { y: loc.y } : {}),
               ...(loc.summary ? { summary: loc.summary.slice(0, 200) } : {}),
             })),
-            activeVersionId: layer?.activeVersionId ?? null,
-            versions: (layer?.versions ?? []).map((v) => ({
+            activeVersionId,
+            versions: versions.map((v) => ({
               versionId: v.versionId,
               assetId: v.assetId,
               label: v.label,

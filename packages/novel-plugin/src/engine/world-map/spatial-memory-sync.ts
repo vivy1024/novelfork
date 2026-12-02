@@ -15,14 +15,15 @@ import { createHash } from "node:crypto";
 import type { StorageDatabase } from "@vivy1024/novelfork-core";
 
 import {
+  buildLocationBreadcrumb,
   detectSpatialContinuityIssues,
   queryRegionAndFactionContext,
   type SpatialContinuityIssue,
   type SpatialContinuityReport,
 } from "./spatial-query.js";
 import { loadWorldMap, saveWorldMap, WorldMapError } from "./store.js";
-import { resolveWorldProjection } from "./world-projection.js";
-import type { CharacterLocationPin, WorldLocationNode, WorldMapDocument } from "./types.js";
+import { resolveWorldProjection, type ProjectedActiveVoyage } from "./world-projection.js";
+import type { CharacterLocationPin, StageCard, WorldLocationNode, WorldMapDocument } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // 公共类型
@@ -71,6 +72,26 @@ export interface PreflightCharacterLocation {
   /** 1 跳相邻地标名（按步行耗时排序，最多 4 个）。 */
   readonly adjacentLandmarks: readonly string[];
   readonly pinSource: "author" | "derived" | "narrative-memory";
+  /** v2：空间层级面包屑（地点包含树，如「关中 › 樊川区 › 樊川四高」）。 */
+  readonly breadcrumb?: string;
+  /** v2：本章命中且覆盖该地点落点图的 confirmed 舞台卡（§6.1）。 */
+  readonly stage?: {
+    readonly id: string;
+    readonly name: string;
+    readonly chapterRangeLabel: string;
+    readonly powerRangeLabel?: string;
+    readonly upgradePath?: string;
+    readonly resourcesLabel?: string;
+    readonly rivalsLabel?: string;
+  };
+  /** v2：该角色本章正在进行的航程（位置等于飞船）。 */
+  readonly voyage?: {
+    readonly voyageId: string;
+    readonly vesselName?: string;
+    readonly fromLocationName: string;
+    readonly toLocationName: string;
+    readonly progressLabel?: string;
+  };
 }
 
 export interface PreflightSpatialSummary {
@@ -348,7 +369,33 @@ const ISSUE_KIND_LABELS: Readonly<Record<SpatialContinuityIssue["kind"], string>
   "unreachable-travel": "不可达",
   "impossible-travel-speed": "瞬移嫌疑",
   "hostile-territory-entry": "进入敌对势力领地",
+  "spatial-voyage-mismatch": "航程对不上",
 };
+
+/**
+ * 本章命中、且覆盖该地点落点图的 confirmed 舞台卡（§6.1：candidate 不注入写前上下文）。
+ * 匹配规则：chapterRange 覆盖本章，且 mapIds 含该地点落点图（无落点的托盘地点不参与舞台匹配）。
+ */
+function matchStageForLocation(
+  map: WorldMapDocument,
+  locationId: string,
+  chapterNumber: number,
+): StageCard | null {
+  const location = map.locations.find((loc) => loc.id === locationId);
+  const mapId = location?.placement?.mapId;
+  if (!mapId) return null;
+  const candidates = map.stages.filter((stage) =>
+    stage.status === "confirmed"
+    && stage.chapterRange.from <= chapterNumber
+    && (stage.chapterRange.to === undefined || stage.chapterRange.to >= chapterNumber)
+    && stage.mapIds.includes(mapId));
+  if (candidates.length === 0) return null;
+  // 确定性：花芯舞台优先，其次按 id 排序的第一个。
+  return [...candidates].sort((a, b) => {
+    const hubScore = (stage: StageCard) => (stage.role === "hub" ? 0 : stage.role === "main" ? 1 : 2);
+    return hubScore(a) - hubScore(b) || a.id.localeCompare(b.id);
+  })[0]!;
+}
 
 /**
  * 写前校验用的空间摘要：截至本章的空间矛盾 + 各角色当前已记录位置 + 紧凑简报。
@@ -374,6 +421,7 @@ export async function buildPreflightSpatialSummary(
 
   let map = loaded.map;
   let continuityReport: SpatialContinuityReport;
+  let projectionVoyages: readonly ProjectedActiveVoyage[] = [];
   if (input.storage && input.bookId) {
     try {
       const projection = await resolveWorldProjection({
@@ -384,11 +432,30 @@ export async function buildPreflightSpatialSummary(
       });
       map = projection.map;
       continuityReport = projection.continuity;
+      projectionVoyages = projection.activeVoyages;
     } catch {
       continuityReport = detectSpatialContinuityIssues(map);
     }
   } else {
     continuityReport = detectSpatialContinuityIssues(map);
+  }
+  // 无投影时直接从磁盘地图现算进行中的航程（不依赖叙事记忆三源）。
+  if (projectionVoyages.length === 0) {
+    projectionVoyages = map.voyages
+      .filter((voyage) =>
+        voyage.departChapter <= chapterNumber
+        && (voyage.arriveChapter === undefined || voyage.arriveChapter >= chapterNumber))
+      .map((voyage) => ({
+        voyageId: voyage.id,
+        ...(voyage.name ? { name: voyage.name } : {}),
+        ...(voyage.vesselLocationId ? { vesselLocationId: voyage.vesselLocationId } : {}),
+        passengers: voyage.passengers,
+        fromLocationId: voyage.fromLocationId,
+        toLocationId: voyage.toLocationId,
+        departChapter: voyage.departChapter,
+        ...(voyage.arriveChapter !== undefined ? { arriveChapter: voyage.arriveChapter } : {}),
+        ...(voyage.durationHours !== undefined ? { durationHours: voyage.durationHours } : {}),
+      }));
   }
   const report = continuityReport;
   const issues = report.issues.filter((issue) =>
@@ -419,6 +486,14 @@ export async function buildPreflightSpatialSummary(
       .sort((a, b) => (a.hours ?? Number.MAX_SAFE_INTEGER) - (b.hours ?? Number.MAX_SAFE_INTEGER) || a.name.localeCompare(b.name))
       .slice(0, 4)
       .map((adj) => adj.name);
+    // v2：面包屑（地点包含树）；舞台卡（confirmed + 本章 + 覆盖落点图）；航程中（位置等于飞船）。
+    const breadcrumbParts = buildLocationBreadcrumb(map, pin.locationId);
+    const breadcrumb = breadcrumbParts.length > 0 ? breadcrumbParts.join(" › ") : undefined;
+    const stage = matchStageForLocation(map, pin.locationId, chapterNumber);
+    const activeVoyage = projectionVoyages.find((voyage) => voyage.passengers.includes(characterName));
+    const vesselName = activeVoyage?.vesselLocationId
+      ? map.locations.find((loc) => loc.id === activeVoyage.vesselLocationId)?.name
+      : undefined;
     characterLocations.push({
       characterName,
       locationId: pin.locationId,
@@ -428,6 +503,27 @@ export async function buildPreflightSpatialSummary(
       ...(context?.controllingFaction ? { controllingFactionName: context.controllingFaction.name } : {}),
       adjacentLandmarks,
       pinSource: pin.source,
+      ...(breadcrumb ? { breadcrumb } : {}),
+      ...(stage ? {
+        stage: {
+          id: stage.id,
+          name: stage.name,
+          chapterRangeLabel: `第 ${stage.chapterRange.from}${stage.chapterRange.to !== undefined ? `–${stage.chapterRange.to}` : ""} 章`,
+          ...(stage.powerRange ? { powerRangeLabel: `${stage.powerRange.low}–${stage.powerRange.high}${stage.powerRange.topCount ? `（高端战力 ${stage.powerRange.topCount}）` : ""}` } : {}),
+          ...(stage.upgradePath ? { upgradePath: stage.upgradePath } : {}),
+          ...(stage.resources.length > 0 ? { resourcesLabel: stage.resources.slice(0, 3).join("、") } : {}),
+          ...(stage.rivals.length > 0 ? { rivalsLabel: stage.rivals.slice(0, 3).map((r) => r.name).join("、") } : {}),
+        },
+      } : {}),
+      ...(activeVoyage ? {
+        voyage: {
+          voyageId: activeVoyage.voyageId,
+          ...((vesselName ?? activeVoyage.name) !== undefined ? { vesselName: (vesselName ?? activeVoyage.name)! } : {}),
+          fromLocationName: map.locations.find((loc) => loc.id === activeVoyage.fromLocationId)?.name ?? activeVoyage.fromLocationId,
+          toLocationName: map.locations.find((loc) => loc.id === activeVoyage.toLocationId)?.name ?? activeVoyage.toLocationId,
+          ...(activeVoyage.progressLabel ? { progressLabel: activeVoyage.progressLabel } : {}),
+        },
+      } : {}),
     });
   }
 
@@ -444,11 +540,27 @@ export async function buildPreflightSpatialSummary(
   if (characterLocations.length > 0) {
     lines.push("【角色当前位置】");
     for (const entry of characterLocations.slice(0, 10)) {
-      const parts = [`「${entry.characterName}」在「${entry.locationName}」（第${entry.sinceChapter}章起）`];
+      // §6.1：角色在航程中，位置输出改成「在启明号上，地球→火星，第 12/45 天」。
+      if (entry.voyage) {
+        const vessel = entry.voyage.vesselName ? `在${entry.voyage.vesselName}上` : "在航程中";
+        const progress = entry.voyage.progressLabel ? `，${entry.voyage.progressLabel}` : "";
+        lines.push(`- 「${entry.characterName}」${vessel}，${entry.voyage.fromLocationName}→${entry.voyage.toLocationName}${progress}`);
+        continue;
+      }
+      const displayName = entry.breadcrumb ?? entry.locationName;
+      const parts = [`「${entry.characterName}」在「${displayName}」（第${entry.sinceChapter}章起）`];
       const extras: string[] = [];
       if (entry.regionName) extras.push(`属${entry.regionName}`);
       if (entry.controllingFactionName) extras.push(`${entry.controllingFactionName}控制`);
       if (extras.length > 0) parts.push(`——${extras.join("，")}`);
+      // 舞台卡排在附近地标之前（§6.1）：战力范围是硬约束提示，防止写出越级内容。
+      if (entry.stage) {
+        const stageBits = [`舞台：${entry.stage.name}（${entry.stage.chapterRangeLabel}）`];
+        if (entry.stage.powerRangeLabel) stageBits.push(`战力 ${entry.stage.powerRangeLabel}`);
+        if (entry.stage.rivalsLabel) stageBits.push(`对手 ${entry.stage.rivalsLabel}`);
+        if (entry.stage.resourcesLabel) stageBits.push(`资源 ${entry.stage.resourcesLabel}`);
+        parts.push(`；${stageBits.join("，")}`);
+      }
       if (entry.adjacentLandmarks.length > 0) parts.push(`；邻近：${entry.adjacentLandmarks.join("、")}`);
       lines.push(`- ${parts.join("")}`);
     }

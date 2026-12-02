@@ -68,6 +68,8 @@ import {
 import {
   createClientDefaultBasemap,
   createClientEmptyWorldMap,
+  locCanvasXY,
+  normalizeClientBasemap,
   FACTION_STANCE_META,
   FANTASY_PRESET_META,
   formatDistanceValue,
@@ -284,8 +286,12 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
   }, [bookId]);
 
   const base = `/api/books/${encodeURIComponent(bookId)}/world-map`;
+  // v2：map.basemap 是 deprecated passthrough（Record 形状），前端桥按期按 v1 底图形状读取。
   const basemap: WorldMapBasemap = useMemo(
-    () => map.basemap ?? createClientDefaultBasemap(),
+    () => {
+      const raw = map.basemap as Partial<WorldMapBasemap> | undefined;
+      return raw && typeof raw.mode === "string" ? (raw as WorldMapBasemap) : createClientDefaultBasemap();
+    },
     [map.basemap],
   );
 
@@ -416,7 +422,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
     (patch: Partial<WorldMapBasemap>) => {
       mutateMap((current) => ({
         ...current,
-        basemap: { ...(current.basemap ?? createClientDefaultBasemap()), ...patch },
+        basemap: { ...normalizeClientBasemap(current.basemap), ...patch },
       }));
     },
     [mutateMap],
@@ -424,24 +430,39 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
 
   // ─── 51mazi 风格绘图层：撤销 / 重做 / 落笔 / 图章 / 文字 / 橡皮 ─────────────
 
-  const annotations = useMemo(() => map.annotations ?? [], [map.annotations]);
+  // v2：annotations 是 Record<scopeKey, list>（按图/层级分键）。
+  // 前端桥接：沿用 v1 的 scope 键约定（"root" 或钻取父地点 id），逐层级撤销栈保持不变。
+  // 键语义对齐 v2 校验：顶层用 rootMapId；钻取时用代表该父地点的子图 id，
+  // 子图还没建时落到稳定合成键 "sub:<parentId>"（drill 层级专属，schema 允许 "root" 或地点 id，
+  // 这里补一层映射把合成键收紧为合法集合）。
+  const annotationScopeKey = drillParentId === null
+    ? (map.rootMapId || "map-root")
+    : `sub:${drillParentId}`;
+  const annotations = useMemo(
+    () => map.annotations?.[annotationScopeKey] ?? [],
+    [map.annotations, annotationScopeKey],
+  );
 
   const commitAnnotations = useCallback(
     (updater: (prev: readonly WorldMapAnnotation[]) => readonly WorldMapAnnotation[]) => {
       setMap((current) => {
-        const prevList = current.annotations ?? [];
+        const prevRecord = current.annotations ?? {};
+        const prevList = prevRecord[annotationScopeKey] ?? [];
         const nextList = updater(prevList);
         if (nextList === prevList) return current;
         setUndoStack((stack) => [...stack.slice(-49), prevList]);
         setRedoStack([]);
+        const nextRecord = { ...prevRecord };
+        if (nextList.length > 0) nextRecord[annotationScopeKey] = [...nextList];
+        else delete nextRecord[annotationScopeKey];
         return {
           ...current,
-          annotations: nextList.length > 0 ? [...nextList] : undefined,
+          annotations: nextRecord,
         };
       });
       setDirty(true);
     },
-    [],
+    [annotationScopeKey],
   );
 
   const handleUndoAnnotation = useCallback(() => {
@@ -449,29 +470,35 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
       if (stack.length === 0) return stack;
       const previous = stack[stack.length - 1]!;
       setMap((current) => {
-        const curList = current.annotations ?? [];
+        const curList = (current.annotations ?? {})[annotationScopeKey] ?? [];
         setRedoStack((r) => [...r.slice(-49), curList]);
+        const nextRecord = { ...(current.annotations ?? {}) };
+        if (previous.length > 0) nextRecord[annotationScopeKey] = [...previous];
+        else delete nextRecord[annotationScopeKey];
         return {
           ...current,
-          annotations: previous.length > 0 ? [...previous] : undefined,
+          annotations: nextRecord,
         };
       });
       setDirty(true);
       setSelectedAnnotationId(null);
       return stack.slice(0, -1);
     });
-  }, []);
+  }, [annotationScopeKey]);
 
   const handleRedoAnnotation = useCallback(() => {
     setRedoStack((stack) => {
       if (stack.length === 0) return stack;
       const next = stack[stack.length - 1]!;
       setMap((current) => {
-        const curList = current.annotations ?? [];
+        const curList = (current.annotations ?? {})[annotationScopeKey] ?? [];
         setUndoStack((u) => [...u.slice(-49), curList]);
+        const nextRecord = { ...(current.annotations ?? {}) };
+        if (next.length > 0) nextRecord[annotationScopeKey] = [...next];
+        else delete nextRecord[annotationScopeKey];
         return {
           ...current,
-          annotations: next.length > 0 ? [...next] : undefined,
+          annotations: nextRecord,
         };
       });
       setDirty(true);
@@ -572,10 +599,11 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
         let minY = Number.POSITIVE_INFINITY;
         let maxY = Number.NEGATIVE_INFINITY;
         for (const loc of layerLocs) {
-          minX = Math.min(minX, loc.x);
-          maxX = Math.max(maxX, loc.x);
-          minY = Math.min(minY, loc.y);
-          maxY = Math.max(maxY, loc.y);
+          const lp = locCanvasXY(loc);
+          minX = Math.min(minX, lp.x);
+          maxX = Math.max(maxX, lp.x);
+          minY = Math.min(minY, lp.y);
+          maxY = Math.max(maxY, lp.y);
         }
         const spanW = maxX - minX;
         const spanH = maxY - minY;
@@ -948,7 +976,8 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
         guard.add(parent.id);
         top = parent;
       }
-      points.push({ x: top.x, y: top.y, chapterNumber: item.chapterNumber });
+      const topPos = locCanvasXY(top);
+      points.push({ x: topPos.x, y: topPos.y, chapterNumber: item.chapterNumber });
     }
     return points;
   }, [trackedCharacter, view, drillParentId, projection, asOfChapter, locationById]);
@@ -992,15 +1021,16 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
     return projection.disclosure.reader;
   }, [projection, perspectiveMode]);
 
-  const activeFrameDimensions = useMemo(() => {
+  const activeFrameDimensions = useMemo((): { width: number; height: number } => {
     if (drillParentId) {
       const parentLoc = map.locations.find((loc) => loc.id === drillParentId);
-      if (parentLoc?.submap) {
-        return { width: parentLoc.submap.frameWidth, height: parentLoc.submap.frameHeight };
+      const submapRaw = parentLoc?.submap as { frameWidth?: unknown; frameHeight?: unknown } | undefined;
+      if (typeof submapRaw?.frameWidth === "number" && typeof submapRaw?.frameHeight === "number") {
+        return { width: submapRaw.frameWidth, height: submapRaw.frameHeight };
       }
       return { width: 1_000, height: 700 };
     }
-    const bm = map.basemap ?? createClientDefaultBasemap();
+    const bm = normalizeClientBasemap(map.basemap);
     return { width: bm.worldWidth, height: bm.worldHeight };
   }, [drillParentId, map.locations, map.basemap]);
 
@@ -1019,12 +1049,13 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
         const dimmed = geoSpotlight ? !geoSpotlight.nodeIds.has(location.id) : false;
         const displayName = !dirty && projectedNameById.get(location.id) ? projectedNameById.get(location.id)! : location.name;
         const disclosureState = activeDisclosureByLocationId[location.id]?.state;
+        const canvasPos = locCanvasXY(location);
         const posX = drillParentId && location.relativePin
           ? Math.round(location.relativePin.x * activeFrameDimensions.width)
-          : location.x;
+          : canvasPos.x;
         const posY = drillParentId && location.relativePin
           ? Math.round(location.relativePin.y * activeFrameDimensions.height)
-          : location.y;
+          : canvasPos.y;
         const data: LocationNodeData = {
           name: displayName,
           kind: location.kind,
@@ -1181,7 +1212,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
       const nx = Math.round(node.position.x);
       const ny = Math.round(node.position.y);
       mutateMap((current) => {
-        const bm = current.basemap ?? createClientDefaultBasemap();
+        const bm = normalizeClientBasemap(current.basemap);
         const syncGeo = bm.mode === "earth" && drillParentId === null;
         return {
           ...current,
@@ -1232,7 +1263,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
         if (alreadyExists) return current;
         const fromLoc = current.locations.find((loc) => loc.id === fromId);
         const toLoc = current.locations.find((loc) => loc.id === toId);
-        const bm = current.basemap ?? createClientDefaultBasemap();
+        const bm = normalizeClientBasemap(current.basemap);
 
         let distance: number;
         let distanceUnit: "km" | "li" | undefined;
@@ -1242,8 +1273,10 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
           distanceUnit = "km";
           if (distance >= 1800) terrain = "air";
         } else {
+          const fp = fromLoc ? locCanvasXY(fromLoc) : undefined;
+          const tp = toLoc ? locCanvasXY(toLoc) : undefined;
           const pixelDist =
-            fromLoc && toLoc ? Math.hypot(toLoc.x - fromLoc.x, toLoc.y - fromLoc.y) : 100;
+            fp && tp ? Math.hypot(tp.x - fp.x, tp.y - fp.y) : 100;
           distance = Math.max(1, Math.round(pixelDist / Math.max(0.01, current.scale.pixelsPerUnit)));
           if (bm.mode === "fantasy" && fromLoc && toLoc && drillParentId === null) {
             const field = generateFantasyField({
@@ -1253,7 +1286,9 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
               cols: 96,
               rows: 52,
             });
-            terrain = inferEdgeTerrainOnFantasy(field, fromLoc, toLoc, bm.worldWidth, bm.worldHeight, bm.seaLevel);
+            if (fp && tp) {
+              terrain = inferEdgeTerrainOnFantasy(field, { ...fromLoc!, ...fp }, { ...toLoc!, ...tp }, bm.worldWidth, bm.worldHeight, bm.seaLevel);
+            }
           }
         }
         const nextEdge: WorldRouteEdge = {
@@ -1356,7 +1391,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
       );
       const col = siblings.length % 4;
       const row = Math.floor(siblings.length / 4);
-      const bm = current.basemap ?? createClientDefaultBasemap();
+      const bm = normalizeClientBasemap(current.basemap);
       const baseX = drillParentId === null ? Math.round(bm.worldWidth * 0.25) : Math.round(activeFrameDimensions.width * 0.2);
       const baseY = drillParentId === null ? Math.round(bm.worldHeight * 0.25) : Math.round(activeFrameDimensions.height * 0.2);
       const x = baseX + col * 200;
@@ -1500,9 +1535,11 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
         if (edge.terrain === "blocked") ctx.setLineDash([7, 5]);
         else if (edge.terrain === "portal") ctx.setLineDash([4, 5]);
         else if (edge.terrain === "sea") ctx.setLineDash([8, 6]);
+        const ap = locCanvasXY(a);
+        const bp = locCanvasXY(b);
         ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
+        ctx.moveTo(ap.x, ap.y);
+        ctx.lineTo(bp.x, bp.y);
         ctx.stroke();
         ctx.restore();
       }
@@ -1524,8 +1561,9 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
 
       // 第 4 层：舆图地标徽章 + 高对比描边宋体地名 + 在场角色微章
       for (const loc of visibleLocations) {
-        const px = loc.x;
-        const py = loc.y;
+        const lp = locCanvasXY(loc);
+        const px = lp.x;
+        const py = lp.y;
         const fac = loc.factionId ? factionById.get(loc.factionId) : undefined;
         const accent = fac ? resolveFactionColor(fac) : "#d97706";
         const isMajor = loc.kind === "capital" || (fac && fac.capitalLocationId === loc.id);
@@ -3156,7 +3194,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
               [scopeKey]: { ...existingLayer, activeVersionId: ver.versionId },
             };
             if (scopeKey === "root") {
-              const bm = current.basemap ?? createClientDefaultBasemap();
+              const bm = normalizeClientBasemap(current.basemap);
               return {
                 ...current,
                 layers: nextLayers,
@@ -3193,7 +3231,7 @@ function WorldMapStudioInner({ bookId, onOpenEntry, focusEntryId, className }: W
               },
             };
             if (scopeKey === "root") {
-              const bm = current.basemap ?? createClientDefaultBasemap();
+              const bm = normalizeClientBasemap(current.basemap);
               return {
                 ...current,
                 layers: nextLayers,

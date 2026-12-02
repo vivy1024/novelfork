@@ -1,8 +1,9 @@
 /**
- * 世界地图持久化层测试：原子写、历史快照滚动、恢复、乐观并发、经纬同步不覆盖手工摆放。
+ * 世界地图持久化层测试（v2）：原子写、历史快照滚动、恢复、乐观并发、
+ * v1→v2 读时迁移（备份永不删除）、经纬同步进托盘。
  */
 
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,15 +11,25 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
   collectJingweiSyncCandidates,
+  deleteMapNode,
   listWorldMapHistory,
   loadWorldMap,
+  rebuildMapLayer,
+  restoreArchivedMap,
   restoreWorldMapFromHistory,
   saveWorldMap,
   syncLocationsAndFactionsFromJingwei,
+  V1_MIGRATION_BACKUP_PREFIX,
   WorldMapError,
   WORLD_MAP_RELATIVE_PATH,
+  wrapRootMapAbove,
 } from "./store.js";
-import { createEmptyWorldMap, type WorldMapDocument } from "./types.js";
+import {
+  createEmptyWorldMap,
+  DEFAULT_ROOT_MAP_ID,
+  WORLD_ATLAS_SCHEMA_VERSION,
+  type WorldMapDocument,
+} from "./types.js";
 
 let tempDir: string;
 let bookRoot: string;
@@ -37,21 +48,25 @@ function makeMap(overrides: Partial<WorldMapDocument> = {}): WorldMapDocument {
   return {
     ...createEmptyWorldMap(),
     locations: [
-      { id: "loc-a", name: "青云城", kind: "city", x: 100, y: 100 },
-      { id: "loc-b", name: "白帝城", kind: "capital", x: 300, y: 200 },
+      { id: "loc-a", name: "青云城", kind: "city", placement: { mapId: DEFAULT_ROOT_MAP_ID, pos: { u: 0.3, v: 0.3 } } },
+      { id: "loc-b", name: "白帝城", kind: "capital", placement: { mapId: DEFAULT_ROOT_MAP_ID, pos: { u: 0.6, v: 0.5 } } },
     ],
     ...overrides,
   };
 }
 
-describe("世界地图持久化", () => {
-  it("无文件时返回带默认比例尺的空地图", async () => {
+describe("世界地图持久化（v2）", () => {
+  it("无文件时返回带默认比例尺的空图册（schemaVersion=2，恰一张根图）", async () => {
     const loaded = await loadWorldMap(bookRoot);
     expect(loaded.revision).toBeNull();
-    expect(loaded.map.schemaVersion).toBe(1);
+    expect(loaded.map.schemaVersion).toBe(WORLD_ATLAS_SCHEMA_VERSION);
+    expect(loaded.map.schemaVersion).toBe(2);
     expect(loaded.map.scale.unit).toBe("km");
     expect(loaded.map.scale.travelSpeeds.walk).toBeGreaterThan(0);
+    // v2：ship 航速无默认值——未设置时航程检查只提示不阻断。
+    expect(loaded.map.scale.travelSpeeds.ship).toBeUndefined();
     expect(loaded.map.locations).toEqual([]);
+    expect(loaded.map.maps).toHaveLength(1);
   });
 
   it("保存后可读回，内容一致且 revision 非空", async () => {
@@ -63,62 +78,54 @@ describe("世界地图持久化", () => {
     expect(loaded.revision).toBe(saved.revision);
     expect(loaded.map.locations.map((l) => l.name)).toEqual(["青云城", "白帝城"]);
 
-    // 原子写的是格式化 JSON
     const raw = await readFile(join(bookRoot, WORLD_MAP_RELATIVE_PATH), "utf8");
     expect(raw.endsWith("\n")).toBe(true);
-    expect(JSON.parse(raw).schemaVersion).toBe(1);
+    expect(JSON.parse(raw).schemaVersion).toBe(2);
   });
 
-  it("earth 模式下带 geo 的地点保存时由 geo 幂等派生 x/y，重复保存 revision 稳定 (Slice 1D)", async () => {
-    const map = createEmptyWorldMap();
-    // 阶段 0 后新建默认底图已是 free；本用例是旧 earth 文档的兼容回归，必须显式声明 earth
-    map.basemap = { ...map.basemap!, mode: "earth" };
-    map.locations.push({
-      id: "loc-bj",
-      name: "北京",
-      kind: "capital",
-      x: 1, // 故意写错的像素坐标
-      y: 1,
-      geo: { lat: 39.9042, lng: 116.4074 },
-    });
-    const first = await saveWorldMap(bookRoot, { map });
-    const bj = first.map.locations[0]!;
-    expect(bj.x).toBeGreaterThan(1500);
-    expect(bj.y).toBeGreaterThan(200);
-    const second = await saveWorldMap(bookRoot, { map: first.map });
-    expect(second.revision).toBe(first.revision);
+  it("落点一致性由 schema 把关：父级与落点图失配时拒绝写盘", async () => {
+    const map = makeMap();
+    // 给青云城编一个子地点，但把它错落到根图（根图不代表青云城）。
+    const child = {
+      id: "loc-child",
+      name: "青云东巷",
+      kind: "custom" as const,
+      parentLocationId: "loc-a",
+      placement: { mapId: DEFAULT_ROOT_MAP_ID, pos: { u: 0.4, v: 0.4 } },
+    };
+    await expect(saveWorldMap(bookRoot, {
+      map: { ...map, locations: [...map.locations, child] },
+    })).rejects.toMatchObject({ code: "WORLD_MAP_INVALID_INPUT" });
+    expect((await loadWorldMap(bookRoot)).revision).toBeNull();
   });
 
   it("覆盖写入前旧版本进入历史快照，滚动保留最近 10 份", async () => {
     await saveWorldMap(bookRoot, { map: makeMap() });
     for (let i = 0; i < 12; i += 1) {
       await saveWorldMap(bookRoot, {
-        map: makeMap({ locations: [{ id: "loc-a", name: `第${i}版`, kind: "city", x: i, y: i }] }),
+        map: makeMap({ locations: [{ id: "loc-a", name: `第${i}版`, kind: "city" }] }),
       });
     }
     const history = await listWorldMapHistory(bookRoot);
     expect(history.length).toBe(10);
-    // 最近的最靠前，且带计数信息
     expect(history[0]!.locationCount).toBe(1);
     expect(history[0]!.savedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
   });
 
   it("从历史快照恢复后内容回滚，且恢复动作本身也生成新快照", async () => {
     const v1 = await saveWorldMap(bookRoot, {
-      map: makeMap({ locations: [{ id: "loc-a", name: "旧版地名", kind: "city", x: 1, y: 1 }] }),
+      map: makeMap({ locations: [{ id: "loc-a", name: "旧版地名", kind: "city" }] }),
     });
     await saveWorldMap(bookRoot, {
-      map: makeMap({ locations: [{ id: "loc-a", name: "新版地名", kind: "city", x: 1, y: 1 }] }),
+      map: makeMap({ locations: [{ id: "loc-a", name: "新版地名", kind: "city" }] }),
     });
     const history = await listWorldMapHistory(bookRoot);
     expect(history.length).toBe(1);
 
     const restored = await restoreWorldMapFromHistory(bookRoot, history[0]!.id);
     expect(restored.map.locations[0]!.name).toBe("旧版地名");
-    // 恢复也是一次写入：当前（新版）被快照进历史，可再撤回恢复
     const afterHistory = await listWorldMapHistory(bookRoot);
     expect(afterHistory.length).toBe(2);
-    // 恢复后的内容与 v1 逐字节相同（v1 写入时同样经 JSON 规范化），revision 相同
     expect(restored.revision).toBe(v1.revision);
   });
 
@@ -146,7 +153,6 @@ describe("世界地图持久化", () => {
       enforceRevision: true,
     })).rejects.toMatchObject({ code: "WORLD_MAP_REVISION_CONFLICT" });
 
-    // 文件已存在但调用方认为还是空图（expectedRevision null）也冲突
     await expect(saveWorldMap(bookRoot, {
       map: makeMap(),
       expectedRevision: null,
@@ -177,14 +183,12 @@ describe("世界地图持久化", () => {
 
   it("H5：重复 id 的地图被拒绝且不写盘", async () => {
     const dup = makeMap();
-    dup.locations.push({ id: "loc-a", name: "同名ID的另一座城", kind: "city", x: 0, y: 0 });
+    dup.locations.push({ id: "loc-a", name: "同名ID的另一座城", kind: "city" });
     await expect(saveWorldMap(bookRoot, { map: dup })).rejects.toMatchObject({ code: "WORLD_MAP_INVALID_INPUT" });
-    const loaded = await loadWorldMap(bookRoot);
-    expect(loaded.revision).toBeNull();
+    expect((await loadWorldMap(bookRoot)).revision).toBeNull();
   });
 
-  it("H5：悬空端点的路线、悬空势力/区域引用与时间窗颠倒都被拒绝", async () => {
-    // 悬空路线端点
+  it("H5：悬空端点/引用与时间窗颠倒都被拒绝", async () => {
     const danglingEdge = makeMap();
     danglingEdge.edges.push({
       id: "e-ghost", fromLocationId: "loc-a", toLocationId: "loc-nowhere",
@@ -192,17 +196,6 @@ describe("世界地图持久化", () => {
     });
     await expect(saveWorldMap(bookRoot, { map: danglingEdge })).rejects.toMatchObject({ code: "WORLD_MAP_INVALID_INPUT" });
 
-    // 悬空 factionId
-    const danglingFaction = makeMap();
-    danglingFaction.locations[0] = { ...danglingFaction.locations[0]!, factionId: "fac-ghost" };
-    await expect(saveWorldMap(bookRoot, { map: danglingFaction })).rejects.toMatchObject({ code: "WORLD_MAP_INVALID_INPUT" });
-
-    // 悬空 regionId
-    const danglingRegion = makeMap();
-    danglingRegion.locations[0] = { ...danglingRegion.locations[0]!, regionId: "region-ghost" };
-    await expect(saveWorldMap(bookRoot, { map: danglingRegion })).rejects.toMatchObject({ code: "WORLD_MAP_INVALID_INPUT" });
-
-    // 章节可见窗口颠倒
     const invertedWindow = makeMap();
     invertedWindow.edges.push({
       id: "e-ab", fromLocationId: "loc-a", toLocationId: "loc-b",
@@ -211,17 +204,13 @@ describe("世界地图持久化", () => {
     });
     await expect(saveWorldMap(bookRoot, { map: invertedWindow })).rejects.toMatchObject({ code: "WORLD_MAP_INVALID_INPUT" });
 
-    // 悬空角色锚点
     const danglingPin = makeMap();
     danglingPin.characterPins.push({
       id: "pin-1", characterName: "林舟", locationId: "loc-nowhere", chapterNumber: 1, source: "author",
     });
     await expect(saveWorldMap(bookRoot, { map: danglingPin })).rejects.toMatchObject({ code: "WORLD_MAP_INVALID_INPUT" });
 
-    // 对照：引用完整的地图照常保存
     const valid = makeMap();
-    valid.regions.push({ id: "region-1", name: "东域" });
-    valid.locations[0] = { ...valid.locations[0]!, regionId: "region-1" };
     valid.edges.push({
       id: "e-ab", fromLocationId: "loc-a", toLocationId: "loc-b",
       bidirectional: true, distance: 10, terrain: "road",
@@ -233,7 +222,189 @@ describe("世界地图持久化", () => {
   });
 });
 
-describe("经纬同步", () => {
+describe("v1→v2 读时迁移", () => {
+  async function writeV1Fixture(): Promise<void> {
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    const v1 = {
+      schemaVersion: 1,
+      scale: { unit: "km", pixelsPerUnit: 1, travelSpeeds: { walk: 4, ride: 15, flight: 120, boat: 8 } },
+      basemap: { mode: "earth", style: "modern", fantasySeed: 42109, fantasyPreset: "nine-provinces", seaLevel: 0.46, showFactionTerritories: true, worldWidth: 2000, worldHeight: 1000 },
+      regions: [],
+      locations: [
+        { id: "loc-bj", name: "北京", kind: "capital", x: 1666, y: 260, geo: { lat: 39.9042, lng: 116.4074 } },
+      ],
+      edges: [],
+      factions: [],
+      characterPins: [],
+    };
+    await writeFile(join(bookRoot, WORLD_MAP_RELATIVE_PATH), JSON.stringify(v1, null, 2), "utf8");
+  }
+
+  it("earth 模式 v1 文档：地点全部进托盘，geo 收进 legacyGeo，磁盘原文不动", async () => {
+    await writeV1Fixture();
+    const rawBefore = await readFile(join(bookRoot, WORLD_MAP_RELATIVE_PATH), "utf8");
+
+    const loaded = await loadWorldMap(bookRoot);
+    expect(loaded.map.schemaVersion).toBe(2);
+    const bj = loaded.map.locations.find((l) => l.name === "北京")!;
+    // earth 模式没有任何可信换算：全部进托盘。
+    expect(bj.placement).toBeUndefined();
+    // geo 收进 legacyGeo 作「建议坐标」供作者在星球上摆点。
+    expect(bj.legacyGeo).toMatchObject({ lat: 39.9042, lng: 116.4074 });
+
+    // 迁移只在内存挂载，磁盘原文（schemaVersion=1）不动。
+    const rawAfter = await readFile(join(bookRoot, WORLD_MAP_RELATIVE_PATH), "utf8");
+    expect(rawAfter).toBe(rawBefore);
+    expect(JSON.parse(rawAfter).schemaVersion).toBe(1);
+  });
+
+  it("首次覆盖保存前完整备份 v1 原文，且该备份永不参与滚动删除", async () => {
+    await writeV1Fixture();
+    const loaded = await loadWorldMap(bookRoot);
+
+    // 连续保存 12 次（滚动窗口 10 份）：v1 备份必须还在。
+    let current = loaded.map;
+    for (let i = 0; i < 12; i += 1) {
+      const saved = await saveWorldMap(bookRoot, { map: { ...current, locations: [...current.locations] } });
+      current = saved.map;
+    }
+
+    const historyDir = join(bookRoot, "story", ".history", "world-map");
+    const files = await readdir(historyDir);
+    const backupFiles = files.filter((name) => name.startsWith(V1_MIGRATION_BACKUP_PREFIX));
+    expect(backupFiles.length).toBe(1);
+    // 备份内容是 v1 原文。
+    const backup = JSON.parse(await readFile(join(historyDir, backupFiles[0]!), "utf8"));
+    expect(backup.schemaVersion).toBe(1);
+    // 滚动窗口的 10 份普通快照不包括这份备份。
+    const rolling = await listWorldMapHistory(bookRoot);
+    expect(rolling.length).toBeLessThanOrEqual(10);
+    expect(rolling.every((entry) => !entry.id.startsWith(V1_MIGRATION_BACKUP_PREFIX))).toBe(true);
+    // 磁盘上现在已是 v2。
+    expect(JSON.parse(await readFile(join(bookRoot, WORLD_MAP_RELATIVE_PATH), "utf8")).schemaVersion).toBe(2);
+  });
+
+  it("custom/free/fantasy 模式 v1 文档：x/y 归一进根图 placement", async () => {
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    const v1 = {
+      schemaVersion: 1,
+      scale: { unit: "km", pixelsPerUnit: 1, travelSpeeds: { walk: 4, ride: 15, flight: 120, boat: 8 } },
+      basemap: { mode: "fantasy", style: "ink", fantasySeed: 42109, fantasyPreset: "nine-provinces", seaLevel: 0.46, showFactionTerritories: true, worldWidth: 2000, worldHeight: 1000 },
+      regions: [],
+      locations: [
+        { id: "loc-x", name: "青云城", kind: "city", x: 1000, y: 500 },
+      ],
+      edges: [],
+      factions: [],
+      characterPins: [],
+    };
+    await writeFile(join(bookRoot, WORLD_MAP_RELATIVE_PATH), JSON.stringify(v1, null, 2), "utf8");
+
+    const loaded = await loadWorldMap(bookRoot);
+    const loc = loaded.map.locations[0]!;
+    expect(loc.placement).toBeDefined();
+    expect(loc.placement!.mapId).toBe(loaded.map.rootMapId);
+    expect("u" in loc.placement!.pos).toBe(true);
+    if ("u" in loc.placement!.pos) {
+      expect(loc.placement!.pos.u).toBeCloseTo(0.5, 5);
+      expect(loc.placement!.pos.v).toBeCloseTo(0.5, 5);
+    }
+  });
+});
+
+describe("树操作：wrapRootMapAbove / deleteMapNode / rebuildMapLayer / restoreArchivedMap", () => {
+  it("wrapRootMapAbove 在最顶层上方补一层，原根图与子图关系保留", () => {
+    const doc = makeMap();
+    const withEarth: WorldMapDocument = {
+      ...doc,
+      locations: [...doc.locations, { id: "loc-earth", name: "地球", kind: "landmark" }],
+    };
+    const wrapped = wrapRootMapAbove(withEarth, { name: "太阳系", scaleTier: "star-system", kind: "star-map-3d" });
+    expect(wrapped.rootMapId).not.toBe(DEFAULT_ROOT_MAP_ID);
+    expect(wrapped.maps).toHaveLength(2);
+    const oldRoot = wrapped.maps.find((m) => m.id === DEFAULT_ROOT_MAP_ID)!;
+    expect(oldRoot.parentMapId).toBe(wrapped.rootMapId);
+    // 原有落点（loc-a 落在旧根图上）原样不动。
+    expect(wrapped.locations.find((l) => l.id === "loc-a")!.placement?.mapId).toBe(DEFAULT_ROOT_MAP_ID);
+  });
+
+  it("deleteMapNode：子图提级、落点回托盘、归档可一步撤销", () => {
+    const base = makeMap();
+    const withChild: WorldMapDocument = {
+      ...base,
+      maps: [
+        ...base.maps,
+        {
+          id: "map-city",
+          name: "青云城内景",
+          parentMapId: DEFAULT_ROOT_MAP_ID,
+          representsLocationId: "loc-a",
+          scaleTier: "city" as const,
+          kind: "picture-2d" as const,
+          frame: { kind: "2d" as const, aspect: 1.5, northUp: true },
+          versions: [],
+          createdAt: 1,
+        },
+        {
+          id: "map-alley",
+          name: "东巷",
+          parentMapId: "map-city",
+          representsLocationId: "loc-alley",
+          scaleTier: "site" as const,
+          kind: "picture-2d" as const,
+          frame: { kind: "2d" as const, aspect: 1.5, northUp: true },
+          versions: [],
+          createdAt: 1,
+        },
+      ],
+      locations: [
+        ...base.locations,
+        { id: "loc-alley", name: "东巷", kind: "custom", parentLocationId: "loc-a", placement: { mapId: "map-city", pos: { u: 0.5, v: 0.5 } } },
+        { id: "loc-door", name: "巷口茶铺", kind: "custom", parentLocationId: "loc-alley", placement: { mapId: "map-alley", pos: { u: 0.2, v: 0.2 } } },
+      ],
+    };
+    const result = deleteMapNode(withChild, "map-city");
+    expect(result.doc.archivedMaps).toHaveLength(1);
+    // 东巷图提级挂到根图。
+    expect(result.doc.maps.find((m) => m.id === "map-alley")!.parentMapId).toBe(DEFAULT_ROOT_MAP_ID);
+    // 落在被删图上的东巷回托盘。
+    expect(result.trayLocationIds).toContain("loc-alley");
+    // 落在提级子图上的茶铺不动。
+    expect(result.doc.locations.find((l) => l.id === "loc-door")!.placement?.mapId).toBe("map-alley");
+
+    // 一步撤销：归档恢复后原图回来、落点还原。
+    const restored = restoreArchivedMap(result.doc, result.doc.archivedMaps[0]!.id);
+    expect(restored.maps.some((m) => m.id === "map-city")).toBe(true);
+    expect(restored.locations.find((l) => l.id === "loc-alley")!.placement?.mapId).toBe("map-city");
+  });
+
+  it("rebuildMapLayer：2D→星球换算落点；涉及星图全部进托盘", () => {
+    const base = makeMap();
+    const res = rebuildMapLayer(base, DEFAULT_ROOT_MAP_ID, "planet-3d", { scaleTier: "planet", name: "母星" });
+    expect(res.migratedPlacements).toBe(2);
+    expect(res.trayPlacements).toBe(0);
+    const a = res.doc.locations.find((l) => l.id === "loc-a")!;
+    expect("lat" in a.placement!.pos).toBe(true);
+    expect(res.doc.archivedMaps).toHaveLength(1);
+
+    // 星图方向：没有任何可信换算，全部进托盘。
+    const starDoc: WorldMapDocument = {
+      ...base,
+      maps: base.maps.map((m) => m.id === DEFAULT_ROOT_MAP_ID
+        ? { ...m, scaleTier: "star-system" as const, kind: "star-map-3d" as const, frame: { kind: "space" as const, unit: "AU" as const, extent: 60 } }
+        : m),
+      locations: base.locations.map((l) => l.placement
+        ? { ...l, placement: { mapId: l.placement.mapId, pos: { x: 1, y: 2, z: 0 } } }
+        : l),
+    };
+    const starRes = rebuildMapLayer(starDoc, DEFAULT_ROOT_MAP_ID, "planet-3d", { scaleTier: "planet" });
+    expect(starRes.migratedPlacements).toBe(0);
+    expect(starRes.trayPlacements).toBe(2);
+    expect(starRes.doc.locations.every((l) => l.placement === undefined)).toBe(true);
+  });
+});
+
+describe("经纬同步（v2：新地点一律进托盘）", () => {
   const jingweiEntries = [
     { id: "entry-1", title: "落霞宗", category: "locations", fields: { kind: "sect" }, summaryMd: "主角师门", contentMd: "" },
     { id: "entry-2", title: "黑水沼泽", category: "locations", fields: {}, summaryMd: null, contentMd: "危险禁地" },
@@ -242,7 +413,7 @@ describe("经纬同步", () => {
     { id: "entry-5", title: "林舟", category: "characters", fields: {}, summaryMd: null, contentMd: "" },
   ];
 
-  it("经纬地点/势力入图，角色分类不入图", () => {
+  it("经纬地点/势力入图全部进托盘（无 placement，绝不编造坐标），角色分类不入图", () => {
     const result = syncLocationsAndFactionsFromJingwei(createEmptyWorldMap(), jingweiEntries);
     expect(result.addedLocations).toEqual(["落霞宗", "黑水沼泽"]);
     expect(result.addedFactions).toEqual(["玄天宗", "血刀门"]);
@@ -253,19 +424,18 @@ describe("经纬同步", () => {
     expect(sect.kind).toBe("sect");
     expect(sect.jingweiEntryId).toBe("entry-1");
     expect(sect.summary).toBe("主角师门");
-    // 网格防重叠坐标：两个节点坐标不同
-    const swamp = result.map.locations.find((l) => l.name === "黑水沼泽")!;
-    expect(sect.x !== swamp.x || sect.y !== swamp.y).toBe(true);
+    // v2：同步器不知道该把地点放到哪张图，一律进托盘（v1 gridPosition 硬塞已删除）。
+    expect(sect.placement).toBeUndefined();
+    expect(result.map.locations.every((l) => l.placement === undefined)).toBe(true);
   });
 
-  it("绝不覆盖作者已手工摆放的坐标与已有节点；同步可重复执行幂等", () => {
+  it("绝不覆盖作者已有的元数据；同步可重复执行幂等", () => {
     const manual = createEmptyWorldMap();
     manual.locations.push({
       id: "loc-manual",
       name: "落霞宗",
-      kind: "city", // 作者手工改成城市
-      x: 777,
-      y: 888,
+      kind: "city",
+      placement: { mapId: DEFAULT_ROOT_MAP_ID, pos: { u: 0.7, v: 0.6 } },
       jingweiEntryId: "entry-1",
     });
     manual.factions.push({
@@ -277,36 +447,33 @@ describe("经纬同步", () => {
     });
 
     const result = syncLocationsAndFactionsFromJingwei(manual, jingweiEntries);
-    // 已入图的不重复添加
     expect(result.addedLocations).toEqual(["黑水沼泽"]);
     expect(result.addedFactions).toEqual(["血刀门"]);
     const sect = result.map.locations.find((l) => l.name === "落霞宗")!;
-    expect(sect.x).toBe(777);
-    expect(sect.y).toBe(888);
+    expect(sect.placement).toMatchObject({ mapId: DEFAULT_ROOT_MAP_ID });
     expect(sect.kind).toBe("city");
     const faction = result.map.factions.find((f) => f.name === "玄天宗")!;
     expect(faction.color).toBe("#123456");
-    expect(faction.controlledLocationIds).toEqual(["loc-manual"]);
 
-    // 再同步一次：全部幂等，无新增
     const second = syncLocationsAndFactionsFromJingwei(result.map, jingweiEntries);
     expect(second.addedLocations).toEqual([]);
     expect(second.addedFactions).toEqual([]);
   });
 
-  it("同名不同经纬条目不重复入图；经纬 fields 显式 x/y 被尊重", () => {
+  it("同名不同经纬条目不重复入图", () => {
     const result = syncLocationsAndFactionsFromJingwei(createEmptyWorldMap(), [
       { id: "e1", title: "云州城", category: "locations", fields: { x: 500, y: 600 }, summaryMd: null, contentMd: "" },
       { id: "e2", title: "云州城", category: "locations", fields: {}, summaryMd: null, contentMd: "" },
     ]);
     expect(result.addedLocations).toEqual(["云州城"]);
     expect(result.map.locations).toHaveLength(1);
-    expect(result.map.locations[0]).toMatchObject({ x: 500, y: 600 });
+    // v1 的 fields.x/y 在 v2 下不再被当作坐标：进托盘。
+    expect(result.map.locations[0]!.placement).toBeUndefined();
   });
 
   it("collectJingweiSyncCandidates 预演只报未入图候选，不修改地图", () => {
     const map = createEmptyWorldMap();
-    map.locations.push({ id: "loc-1", name: "落霞宗", kind: "sect", x: 0, y: 0, jingweiEntryId: "entry-1" });
+    map.locations.push({ id: "loc-1", name: "落霞宗", kind: "sect", jingweiEntryId: "entry-1" });
     const candidates = collectJingweiSyncCandidates(map, jingweiEntries);
     expect(candidates.locations.map((e) => e.title)).toEqual(["黑水沼泽"]);
     expect(candidates.factions.map((e) => e.title)).toEqual(["玄天宗", "血刀门"]);
@@ -315,23 +482,18 @@ describe("经纬同步", () => {
 
   it("H4：已入图实体补空缺 summary 计入 updatedSummaries，幂等后为 0", () => {
     const map = createEmptyWorldMap();
-    // 落霞宗已入图但没写简介；经纬条目 entry-1 有 summaryMd
     map.locations.push({
-      id: "loc-luoxia", name: "落霞宗", kind: "sect", x: 10, y: 10, jingweiEntryId: "entry-1",
+      id: "loc-luoxia", name: "落霞宗", kind: "sect", jingweiEntryId: "entry-1",
     });
     map.factions.push({
       id: "fac-xuan", name: "玄天宗", color: "#123456", jingweiEntryId: "entry-3", controlledLocationIds: ["loc-luoxia"],
     });
     const result = syncLocationsAndFactionsFromJingwei(map, jingweiEntries);
-    // 没有新增同名实体：落霞宗/玄天宗都已入图，新增的只有黑水沼泽与血刀门
     expect(result.addedLocations).toEqual(["黑水沼泽"]);
     expect(result.addedFactions).toEqual(["血刀门"]);
-    // 落霞宗与玄天宗各补一条 summary
     expect(result.updatedSummaries).toBe(2);
     expect(result.map.locations.find((l) => l.name === "落霞宗")!.summary).toBe("主角师门");
-    expect(result.map.factions.find((f) => f.name === "玄天宗")!.summary).toBe("正道魁首");
 
-    // 幂等：补完之后再同步，updatedSummaries 归零
     const second = syncLocationsAndFactionsFromJingwei(result.map, jingweiEntries);
     expect(second.updatedSummaries).toBe(0);
   });

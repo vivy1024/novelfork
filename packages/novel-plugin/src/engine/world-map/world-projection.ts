@@ -31,8 +31,10 @@ import {
 import type {
   CharacterLocationPin,
   FactionStance,
+  Pos,
   WorldMapDocument,
 } from "./types.js";
+import { getChildMaps, getLocationsOnMap } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // 公共类型
@@ -51,6 +53,53 @@ export interface ProjectedCharacterLocation {
   readonly evidenceText?: string;
   readonly factionId?: string;
   readonly factionName?: string;
+  /** v2：该锚点地点的落点图与坐标（无 placement 的托盘地点缺省），供进度条轨迹回放。 */
+  readonly mapId?: string;
+  readonly pos?: Pos;
+}
+
+/**
+ * v2 子图探索聚合（§6.3）：以读者视角披露三态统计一张图子树内的地点——
+ * 有 revealed → "partial"（父图上的框显示为「部分已探索」）；
+ * 全部 revealed 且非空 → "explored"；没有任何非 hidden 地点 → "hidden"（主角视角下不显示框）。
+ */
+export type MapExplorationState = "hidden" | "partial" | "explored";
+
+export interface ProjectedMapChildFrame {
+  readonly childMapId: string;
+  readonly name: string;
+  readonly representsLocationId?: string;
+  readonly exploration: MapExplorationState;
+  readonly anchorExtentPresent: boolean;
+}
+
+export interface ProjectedMapGroup {
+  readonly mapId: string;
+  readonly parentMapId?: string;
+  readonly locations: ReadonlyArray<{
+    readonly locationId: string;
+    readonly name: string;
+    readonly pos: Pos;
+  }>;
+  /** 托盘地点（无落点）数量：供 UI 决定托盘徽标，不重复列详情。 */
+  readonly trayCount: number;
+  readonly childMaps: readonly ProjectedMapChildFrame[];
+}
+
+/** 截至投影章正在进行的航程（§3.7：乘员在航程中的位置等于飞船）。 */
+export interface ProjectedActiveVoyage {
+  readonly voyageId: string;
+  readonly name?: string;
+  readonly vesselLocationId?: string;
+  readonly passengers: readonly string[];
+  readonly fromLocationId: string;
+  readonly toLocationId: string;
+  readonly departChapter: number;
+  readonly arriveChapter?: number;
+  readonly durationHours?: number;
+  /** 0–1 进度（departStoryHours + durationHours 与故事日可推算时）。 */
+  readonly progress?: number;
+  readonly progressLabel?: string;
 }
 
 export interface ProjectedFactionRelation {
@@ -93,6 +142,10 @@ export interface WorldProjectionResult {
   readonly continuity: SpatialContinuityReport;
   /** 现算的地点披露三态（读者视角与可选主角视角）；只现算，绝不落盘。 */
   readonly disclosure: WorldProjectionDisclosure;
+  /** v2：按图分组的落点与子图探索聚合（§6.3），供地图树/画布直接消费。 */
+  readonly byMapId: Readonly<Record<string, ProjectedMapGroup>>;
+  /** 截至投影章正在进行的航程。 */
+  readonly activeVoyages: readonly ProjectedActiveVoyage[];
   /**
    * 体检输入的可序列化快照：带覆盖参数（角色过滤/容差/出行方式）重算体检时，
    * 用与投影完全一致的上下文重放 detectSpatialContinuityIssues，保证结论可复现。
@@ -462,6 +515,7 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
     const storyDay = chapterStoryDays.get(pin.chapterNumber);
     const factionId = characterFactions.get(pin.characterName);
     const faction = factionId ? factions.find((f) => f.id === factionId) : undefined;
+    const pinnedLocation = locations.find((loc) => loc.id === pin.locationId);
     return {
       characterName: pin.characterName,
       ...(pin.jingweiEntryId ? { jingweiEntryId: pin.jingweiEntryId } : {}),
@@ -474,6 +528,8 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
       ...(pin.note?.startsWith("[叙事记忆] ") ? { evidenceText: pin.note.slice("[叙事记忆] ".length) } : {}),
       ...(factionId ? { factionId } : {}),
       ...(faction ? { factionName: faction.name } : {}),
+      // v2 轨迹序列：落点图与坐标随锚点带出，进度条回放直接可用（托盘地点缺省）。
+      ...(pinnedLocation?.placement ? { mapId: pinnedLocation.placement.mapId, pos: pinnedLocation.placement.pos } : {}),
     };
   };
 
@@ -614,6 +670,98 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
     ...(povName ? { pov: { character: povName, byLocation: povDisclosureByLoc } } : {}),
   };
 
+  // ---- ⑩ v2 按图分组与子图探索聚合（§6.3） --------------------------------
+  // 探索态统计沿地图树子树聚合：一张子图（含其全部后代图）里有 revealed → partial，
+  // 全部 revealed → explored，没有任何非 hidden → hidden。
+  const subtreeLocationIdsOf = (mapId: string): Set<string> => {
+    const ids = new Set<string>();
+    const collect = (nodeId: string) => {
+      for (const loc of getLocationsOnMap(projectedMap, nodeId)) ids.add(loc.id);
+      for (const child of getChildMaps(projectedMap, nodeId)) {
+        // 子图的代表地点本身也是该子树的一部分（它决定父图上的框亮不亮）。
+        if (child.representsLocationId) ids.add(child.representsLocationId);
+        collect(child.id);
+      }
+    };
+    collect(mapId);
+    return ids;
+  };
+
+  const explorationOf = (mapId: string): MapExplorationState => {
+    const ids = subtreeLocationIdsOf(mapId);
+    let revealedCount = 0;
+    let nonHiddenCount = 0;
+    let totalWithState = 0;
+    for (const id of ids) {
+      const state = readerDisclosure[id]?.state;
+      if (!state) continue;
+      totalWithState += 1;
+      if (state !== "hidden") nonHiddenCount += 1;
+      if (state === "revealed") revealedCount += 1;
+    }
+    if (nonHiddenCount === 0) return "hidden";
+    if (totalWithState > 0 && revealedCount === totalWithState) return "explored";
+    return "partial";
+  };
+
+  const byMapId: Record<string, ProjectedMapGroup> = {};
+  const trayLocations = projectedMap.locations.filter((loc) => !loc.placement);
+  for (const mapNode of projectedMap.maps) {
+    const placedHere = getLocationsOnMap(projectedMap, mapNode.id);
+    const childFrames: ProjectedMapChildFrame[] = getChildMaps(projectedMap, mapNode.id).map((child) => ({
+      childMapId: child.id,
+      name: child.name,
+      ...(child.representsLocationId !== undefined ? { representsLocationId: child.representsLocationId } : {}),
+      exploration: explorationOf(child.id),
+      anchorExtentPresent: child.anchorExtent !== undefined,
+    }));
+    byMapId[mapNode.id] = {
+      mapId: mapNode.id,
+      ...(mapNode.parentMapId !== undefined ? { parentMapId: mapNode.parentMapId } : {}),
+      locations: placedHere.map((loc) => ({
+        locationId: loc.id,
+        name: loc.name,
+        pos: loc.placement!.pos,
+      })),
+      // 托盘计数只在根图上报（托盘是全书概念，不属于任何一张图）。
+      trayCount: mapNode.id === projectedMap.rootMapId ? trayLocations.length : 0,
+      childMaps: childFrames,
+    };
+  }
+
+  // ---- ⑪ 截至投影章正在进行的航程 ------------------------------------------
+  const activeVoyages: ProjectedActiveVoyage[] = projectedMap.voyages
+    .filter((voyage) =>
+      voyage.departChapter <= effectiveChapter
+      && (voyage.arriveChapter === undefined || voyage.arriveChapter >= effectiveChapter))
+    .map((voyage) => {
+      let progress: number | undefined;
+      let progressLabel: string | undefined;
+      if (voyage.departStoryHours !== undefined && voyage.durationHours !== undefined && voyage.durationHours > 0) {
+        const currentStoryDayAtChapter = chapterStoryDays.get(effectiveChapter);
+        if (currentStoryDayAtChapter !== undefined) {
+          const elapsed = Math.max(0, currentStoryDayAtChapter * 24 - voyage.departStoryHours);
+          progress = Math.min(1, elapsed / voyage.durationHours);
+          const elapsedDays = Math.floor(elapsed / 24);
+          const totalDays = Math.max(1, Math.round(voyage.durationHours / 24));
+          progressLabel = `第 ${elapsedDays}/${totalDays} 天`;
+        }
+      }
+      return {
+        voyageId: voyage.id,
+        ...(voyage.name ? { name: voyage.name } : {}),
+        ...(voyage.vesselLocationId ? { vesselLocationId: voyage.vesselLocationId } : {}),
+        passengers: voyage.passengers,
+        fromLocationId: voyage.fromLocationId,
+        toLocationId: voyage.toLocationId,
+        departChapter: voyage.departChapter,
+        ...(voyage.arriveChapter !== undefined ? { arriveChapter: voyage.arriveChapter } : {}),
+        ...(voyage.durationHours !== undefined ? { durationHours: voyage.durationHours } : {}),
+        ...(progress !== undefined ? { progress } : {}),
+        ...(progressLabel ? { progressLabel } : {}),
+      };
+    });
+
   return {
     map: projectedMap,
     ...(asOfChapter !== undefined ? { asOfChapter } : {}),
@@ -626,6 +774,8 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
     timelineTicks,
     continuity,
     disclosure,
+    byMapId,
+    activeVoyages,
     continuityContext: {
       chapterStoryDays: Object.fromEntries(chapterStoryDays),
       simultaneousChapterPairs: [...simultaneousChapterPairs].sort(),

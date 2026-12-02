@@ -15,18 +15,20 @@ import type {
   WorldLocationKind,
   WorldLocationNode,
   WorldMapAnnotation,
-  WorldMapBasemap,
-  WorldMapBasemapMode,
   WorldMapDocument,
   WorldMapShapeAnnotation,
   WorldMapStampAnnotation,
   WorldMapStrokeAnnotation,
   WorldMapTextAnnotation,
-  WorldMapVisualStyle,
   WorldRegion,
   WorldRouteEdge,
   WorldRouteTerrain,
 } from "../../../engine/world-map/types";
+import type {
+  WorldMapBasemap,
+  WorldMapBasemapMode,
+  WorldMapVisualStyle,
+} from "../../../engine/world-map/legacy-v1";
 import type {
   ShortestPathLeg,
   ShortestPathResult,
@@ -150,6 +152,23 @@ export const VISUAL_STYLE_META: Record<WorldMapVisualStyle, { readonly label: st
  * 新建地图的客户端默认底图：与后端 `createDefaultWorldMapBasemap()` 一致，
  * 空白自由画布 "free"，不再默认真实地球（阶段 0 返工）。
  */
+/**
+ * v2 桥接：map.basemap 是 deprecated passthrough（Record 形状），
+ * 前端按 v1 底图形状安全读取——字段缺失/形状不符时回落新建默认。
+ */
+export function normalizeClientBasemap(raw: unknown): WorldMapBasemap {
+  const candidate = raw as Partial<WorldMapBasemap> | undefined;
+  if (candidate && typeof candidate.mode === "string" && typeof candidate.worldWidth === "number") {
+    return candidate as WorldMapBasemap;
+  }
+  return createClientDefaultBasemap();
+}
+
+/** v2 桥接：deprecated x/y 可能缺省（托盘地点），画布渲染兜底为 0（保持 v1 行为）。 */
+export function locCanvasXY(loc: Pick<WorldLocationNode, "x" | "y">): { x: number; y: number } {
+  return { x: typeof loc.x === "number" ? loc.x : 0, y: typeof loc.y === "number" ? loc.y : 0 };
+}
+
 export function createClientDefaultBasemap(): WorldMapBasemap {
   return {
     mode: "free",
@@ -212,6 +231,7 @@ export const TRAVEL_MODE_META: Record<TravelMode, { readonly label: string }> = 
   ride: { label: "车骑" },
   flight: { label: "御剑/飞行" },
   boat: { label: "舟车/水路" },
+  ship: { label: "飞船/星舰" },
 };
 
 export const TERRAIN_META: Record<WorldRouteTerrain, { readonly label: string }> = {
@@ -222,6 +242,9 @@ export const TERRAIN_META: Record<WorldRouteTerrain, { readonly label: string }>
   portal: { label: "传送阵" },
   secret: { label: "密道" },
   blocked: { label: "封锁中断" },
+  passage: { label: "层间通道" },
+  "route-space": { label: "星际航线" },
+  jump: { label: "跃迁航线" },
 };
 
 export const FACTION_STANCE_META: Record<FactionStance, { readonly label: string; readonly stroke: string }> = {
@@ -232,21 +255,46 @@ export const FACTION_STANCE_META: Record<FactionStance, { readonly label: string
   vassal: { label: "附庸", stroke: "var(--info, #8b5cf6)" },
 };
 
+/**
+ * 新建地图的客户端空文档（v2 分层地图树形状）。
+ * 底图相关字段（createClientDefaultBasemap）是 v1 兼容遗留：v2 每张图的底图在 MapNode.versions 上。
+ */
 export function createClientEmptyWorldMap(): WorldMapDocument {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    rootMapId: "map-root",
     scale: {
       unit: "km",
       pixelsPerUnit: 1,
       travelSpeeds: { walk: 4, ride: 15, flight: 120, boat: 8 },
     },
-    basemap: createClientDefaultBasemap(),
+    maps: [
+      {
+        id: "map-root",
+        name: "世界顶层",
+        parentMapId: undefined,
+        scaleTier: "continent",
+        kind: "terrain-2d",
+        frame: { kind: "2d", aspect: 2, northUp: true },
+        versions: [],
+        provenance: { source: "author", status: "confirmed" },
+        createdAt: Date.now(),
+      },
+    ],
+    archivedMaps: [],
     regions: [],
     locations: [],
     edges: [],
     factions: [],
+    factionZones: [],
+    zones: [],
     characterPins: [],
-  };
+    voyages: [],
+    stages: [],
+    layers: {},
+    annotations: {},
+    basemap: createClientDefaultBasemap() as Record<string, unknown>,
+  } as unknown as WorldMapDocument;
 }
 
 export function formatDurationHours(hours: number | null | undefined): string {

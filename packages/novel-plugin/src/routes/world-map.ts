@@ -17,22 +17,31 @@ import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositorie
 import {
   buildSpatialBriefForChapter,
   collectJingweiSyncCandidates,
+  deleteMapNode,
   detectSpatialContinuityIssues,
   findShortestPath,
   generateSmartMapLayout,
   listWorldMapHistory,
   loadWorldMap,
+  MAP_KINDS,
   MAX_BASEMAP_ASSET_BYTES,
   queryRegionAndFactionContext,
   readWorldMapBasemapAsset,
+  rebuildMapLayer,
   resolveWorldProjection,
+  restoreArchivedMap,
   restoreWorldMapFromHistory,
   saveWorldMap,
   saveWorldMapBasemapAsset,
   syncLocationsAndFactionsFromJingwei,
   TRAVEL_MODES,
+  withWorldMapWrite,
   WorldMapError,
+  wrapRootMapAbove,
   type JingweiSyncEntry,
+  type MapFrame,
+  type MapKind,
+  type MapScaleTier,
   type TravelMode,
 } from "../engine/world-map/index.js";
 import type { RouterContext } from "./context.js";
@@ -281,6 +290,138 @@ export function createWorldMapRouter(
       updatedSummaries: result.updatedSummaries,
       changed: true,
     }, 201);
+  });
+
+  // -------------------------------------------------------------------------
+  // v2 树操作：重建这一层 / 补上层 / 删图 / 撤销归档（§3.4/§3.5）
+  // 全部经 withWorldMapWrite 串行化 + 原子写 + 每次保存自动落历史快照，
+  // 归档（archivedMaps）保证「撤销这一步」可一步恢复。
+  // -------------------------------------------------------------------------
+
+  /** 在读改写串行锁内执行一次结构变更并落盘（revision 冲突由 save 的 enforce 校验兜底）。 */
+  async function mutateAndSave(
+    bookRoot: string,
+    mutate: (map: import("../engine/world-map/index.js").WorldMapDocument) => {
+      doc: import("../engine/world-map/index.js").WorldMapDocument;
+    },
+  ) {
+    return withWorldMapWrite(bookRoot, async () => {
+      const loaded = await loadWorldMap(bookRoot);
+      const result = mutate(loaded.map);
+      const saved = await saveWorldMap(bookRoot, {
+        map: result.doc,
+        expectedRevision: loaded.revision,
+        enforceRevision: true,
+        alreadyLocked: true,
+      });
+      return saved;
+    });
+  }
+
+  app.post("/api/books/:bookId/world-map/rebuild", async (c) => {
+    const bookId = c.req.param("bookId");
+    assertBookId(bookId);
+    const body = await c.req.json().catch(() => null);
+    if (!isRecord(body) || typeof body.mapId !== "string" || typeof body.kind !== "string"
+      || !(MAP_KINDS as readonly string[]).includes(body.kind)) {
+      throw new WorldMapError("重建图层请求体必须是 { mapId, kind, scaleTier?, name?, frame?, aspectMode? }。", "WORLD_MAP_INVALID_INPUT", {
+        what: "重建图层需要目标图 id 与新图种。",
+        why: "新图种决定坐标系，缺了它无法换算或回托盘。",
+        next: `kind 取 ${MAP_KINDS.join("/")} 之一。`,
+      });
+    }
+    const aspectMode = body.aspectMode === "crop" ? "crop" as const : "fit" as const;
+    let rebuildResult: ReturnType<typeof rebuildMapLayer> | undefined;
+    const saved = await mutateAndSave(resolveBookRoot(bookId), (map) => {
+      rebuildResult = rebuildMapLayer(map, body.mapId as string, body.kind as MapKind, {
+        ...(typeof body.scaleTier === "string" ? { scaleTier: body.scaleTier as MapScaleTier } : {}),
+        ...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
+        ...(isRecord(body.frame) ? { frame: body.frame as unknown as MapFrame } : {}),
+        aspectMode,
+      });
+      return { doc: rebuildResult.doc };
+    });
+    return c.json({
+      ok: true,
+      map: saved.map,
+      revision: saved.revision,
+      newMapId: rebuildResult?.newMapId,
+      migratedPlacements: rebuildResult?.migratedPlacements ?? 0,
+      trayPlacements: rebuildResult?.trayPlacements ?? 0,
+    });
+  });
+
+  app.post("/api/books/:bookId/world-map/wrap-root", async (c) => {
+    const bookId = c.req.param("bookId");
+    assertBookId(bookId);
+    const body = await c.req.json().catch(() => null);
+    if (!isRecord(body) || typeof body.name !== "string" || !body.name.trim()
+      || typeof body.scaleTier !== "string" || typeof body.kind !== "string"
+      || !(MAP_KINDS as readonly string[]).includes(body.kind)) {
+      throw new WorldMapError("补上层请求体必须是 { name, scaleTier, kind, frame?, oldRootRepresentsLocationId? }。", "WORLD_MAP_INVALID_INPUT", {
+        what: "在最顶层上方补一层需要新图的名称、尺度与图种。",
+        why: "尺度图种在建图时绑定且之后只读，必须一次选对。",
+        next: "例如 { name: \"太阳系\", scaleTier: \"star-system\", kind: \"star-map-3d\" }。",
+      });
+    }
+    const oldRootRepresentsLocationId = typeof body.oldRootRepresentsLocationId === "string"
+      ? body.oldRootRepresentsLocationId.trim()
+      : undefined;
+    const saved = await mutateAndSave(resolveBookRoot(bookId), (map) => {
+      const wrapped = wrapRootMapAbove(map, {
+        name: (body.name as string).trim(),
+        scaleTier: body.scaleTier as MapScaleTier,
+        kind: body.kind as MapKind,
+        ...(isRecord(body.frame) ? { frame: body.frame as unknown as MapFrame } : {}),
+      });
+      const finalDoc = oldRootRepresentsLocationId
+        ? {
+            ...wrapped,
+            maps: wrapped.maps.map((node) =>
+              node.id === map.rootMapId ? { ...node, representsLocationId: oldRootRepresentsLocationId } : node),
+          }
+        : wrapped;
+      return { doc: finalDoc };
+    });
+    return c.json({ ok: true, map: saved.map, revision: saved.revision, newRootMapId: saved.map.rootMapId }, 201);
+  });
+
+  app.post("/api/books/:bookId/world-map/delete-map", async (c) => {
+    const bookId = c.req.param("bookId");
+    assertBookId(bookId);
+    const body = await c.req.json().catch(() => null);
+    if (!isRecord(body) || typeof body.mapId !== "string" || !body.mapId.trim()) {
+      throw new WorldMapError("删除地图请求体必须是 { mapId }。", "WORLD_MAP_INVALID_INPUT");
+    }
+    let deleteResult: ReturnType<typeof deleteMapNode> | undefined;
+    const saved = await mutateAndSave(resolveBookRoot(bookId), (map) => {
+      deleteResult = deleteMapNode(map, body.mapId as string);
+      return { doc: deleteResult.doc };
+    });
+    return c.json({
+      ok: true,
+      map: saved.map,
+      revision: saved.revision,
+      reparentedChildMapIds: deleteResult?.reparentedChildMapIds ?? [],
+      trayLocationIds: deleteResult?.trayLocationIds ?? [],
+    });
+  });
+
+  app.post("/api/books/:bookId/world-map/restore-archived", async (c) => {
+    const bookId = c.req.param("bookId");
+    assertBookId(bookId);
+    const body = await c.req.json().catch(() => null);
+    if (!isRecord(body) || typeof body.archivedId !== "string" || !body.archivedId.trim()) {
+      throw new WorldMapError("撤销归档请求体必须是 { archivedId }。", "WORLD_MAP_INVALID_INPUT", {
+        what: "需要指定要撤销的归档条目。",
+        why: "archivedMaps 里可能同时躺着多次重建/删除的历史，必须点名撤哪一个。",
+        next: "从 GET /world-map 返回的 map.archivedMaps 里挑 archivedId。",
+      });
+    }
+    const saved = await mutateAndSave(resolveBookRoot(bookId), (map) => ({
+      doc: restoreArchivedMap(map, body.archivedId as string),
+    }));
+    return c.json({ ok: true, map: saved.map, revision: saved.revision });
   });
 
   // -------------------------------------------------------------------------
