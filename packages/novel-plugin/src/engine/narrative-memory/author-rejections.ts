@@ -150,3 +150,18 @@ export function listRejections(storage: StorageDatabase, bookId: string, kind?: 
     : storage.sqlite.prepare<RejectionRow>(`${SELECT} WHERE book_id = ? ORDER BY created_at DESC`).all(bookId);
   return rows.map(toRecord).filter((item): item is AuthorRejection => item !== null);
 }
+
+/**
+ * 撤销一条否决记录：按 book_id + id 精准删除，绝不跨书误删（id 虽带书前缀，仍以两列联合判定为准）。
+ * 返回是否真正删掉了行；找不到时返回 false，由调用方决定 404 语义。
+ */
+export function removeAuthorRejection(storage: StorageDatabase, bookId: string, id: string): boolean {
+  ensureAuthorRejectionSchema(storage);
+  const trimmedBookId = bookId.trim();
+  const trimmedId = id.trim();
+  if (!trimmedBookId || !trimmedId) return false;
+  const result = storage.sqlite.prepare(
+    "DELETE FROM narrative_author_rejection WHERE book_id = ? AND id = ?",
+  ).run(trimmedBookId, trimmedId);
+  return result.changes > 0;
+}

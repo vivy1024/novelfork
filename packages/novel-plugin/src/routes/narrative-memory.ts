@@ -85,6 +85,13 @@ import {
   queryNarrativeFactHistory,
   retireNarrativeFact,
 } from "../engine/narrative-memory/fact-mutations.js";
+import {
+  AUTHOR_REJECTION_KINDS,
+  isAuthorRejectionKind,
+  listRejections,
+  removeAuthorRejection,
+  type AuthorRejectionKind,
+} from "../engine/narrative-memory/author-rejections.js";
 import { getLatestChapterRetrievalLog, getLatestNarrativeRetrievalLog } from "../engine/narrative-memory/storage.js";
 import { buildWriteInjectionReport } from "../engine/narrative-memory/write-injection-report.js";
 import { loadActiveWritingSkillsForBook } from "../handlers/writing-skill-handlers.js";
@@ -1105,6 +1112,46 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
       skipped,
       missing,
     });
+  });
+
+  /** 作者否决记录查询：前端否决管理页按 kind 过滤读取；kind 非法直接 400，不静默返回全部。 */
+  app.get(`${base}/rejections`, (c) => {
+    const bookId = c.req.param("bookId");
+    const kindRaw = c.req.query("kind")?.trim();
+    let kind: AuthorRejectionKind | undefined;
+    if (kindRaw) {
+      if (!isAuthorRejectionKind(kindRaw)) {
+        return c.json({
+          error: "invalid-input",
+          summary: `kind 只能是 ${AUTHOR_REJECTION_KINDS.join(" / ")}。`,
+        }, 400);
+      }
+      kind = kindRaw;
+    }
+    const items = listRejections(storage(), bookId, kind).map((entry) => ({
+      id: entry.id,
+      bookId: entry.bookId,
+      kind: entry.kind,
+      key: entry.key,
+      text: entry.text,
+      ...(entry.chapterNumber !== undefined ? { chapterNumber: entry.chapterNumber } : {}),
+      createdAt: entry.createdAt,
+    }));
+    return c.json({ bookId, total: items.length, items });
+  });
+
+  /** 撤销一条否决记录：id 需要 decodeURIComponent（id 内含「:」等字符）。删除按 book_id+id 双列精准匹配。 */
+  app.delete(`${base}/rejections/:id`, (c) => {
+    const bookId = c.req.param("bookId");
+    const id = decodeURIComponent(c.req.param("id"));
+    if (!id.trim()) {
+      return c.json({ ok: false, error: "invalid-input", summary: "id 不能为空。" }, 400);
+    }
+    const removed = removeAuthorRejection(storage(), bookId, id);
+    if (!removed) {
+      return c.json({ ok: false, error: "not-found", summary: "找不到这条否决记录。" }, 404);
+    }
+    return c.json({ ok: true, id, summary: "已撤销该条否决记录，后续需要时可再次提示。" });
   });
 
   app.get(`${base}/facts`, (c) => {

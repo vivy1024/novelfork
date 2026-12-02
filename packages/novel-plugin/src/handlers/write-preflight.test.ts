@@ -1012,3 +1012,149 @@ describe("批次 2：召回落盘、通道失败阻断与告警透传", () => {
     expect(result.recall).toBeDefined();
   });
 });
+
+describe("write.preflight 作者否决的写作建议（writing-suggestion 消费闭环）", () => {
+  it("结果带 rejectedWritingSuggestions，召回文本末尾列出「不要再提」清单", async () => {
+    const { recordAuthorRejection } = await import("../engine/narrative-memory/author-rejections.js");
+    recordAuthorRejection(activeStorage!, { bookId: "book-1", kind: "writing-suggestion", text: "不要给主角加系统面板" });
+    recordAuthorRejection(activeStorage!, { bookId: "book-1", kind: "writing-suggestion", text: "不要用倒叙开场" });
+    // 其他种类与其他书不该混进来。
+    recordAuthorRejection(activeStorage!, { bookId: "book-1", kind: "story-decision", key: "林远|death", text: "林远死亡" });
+    recordAuthorRejection(activeStorage!, { bookId: "book-2", kind: "writing-suggestion", text: "别书的建议" });
+
+    const bookRoot = join(tmpdir(), `novelfork-preflight-rej-${crypto.randomUUID()}`);
+    tempDirs.push(bookRoot);
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 1,
+      userDirectives: "开篇写主角下山寻仇，先从客栈冲突切入。",
+      storage: activeStorage,
+      bookRoot,
+      buildRecall: true,
+      cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
+    });
+
+    expect(result.blockers).toEqual([]);
+    expect(result.rejectedWritingSuggestions).toHaveLength(2);
+    expect(result.rejectedWritingSuggestions).toContain("不要给主角加系统面板");
+    expect(result.rejectedWritingSuggestions).toContain("不要用倒叙开场");
+    expect(result.rejectedWritingSuggestions).not.toContain("林远死亡");
+    expect(result.rejectedWritingSuggestions).not.toContain("别书的建议");
+    expect(result.recall?.text).toContain("【作者否决过的写作建议 · 不要再提】");
+    expect(result.recall?.text).toContain("作者此前明确否决过的写作建议（不要再提）：");
+    expect(result.recall?.text).toContain("- 不要给主角加系统面板");
+    expect(result.recall?.text).toContain("- 不要用倒叙开场");
+  });
+
+  it("没有否决记录时结果不带该字段，召回文本也没有否决清单", async () => {
+    const bookRoot = join(tmpdir(), `novelfork-preflight-rej-empty-${crypto.randomUUID()}`);
+    tempDirs.push(bookRoot);
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 1,
+      userDirectives: "开篇写主角下山寻仇，先从客栈冲突切入。",
+      storage: activeStorage,
+      bookRoot,
+      buildRecall: true,
+      cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
+    });
+    expect(result.rejectedWritingSuggestions).toBeUndefined();
+    expect(result.recall?.text).not.toContain("不要再提");
+  });
+
+  it("否决清单计入召回指纹：撤销一条后指纹变化，防过期召回漏带约束", async () => {
+    const { recordAuthorRejection, removeAuthorRejection } = await import("../engine/narrative-memory/author-rejections.js");
+    const recorded = recordAuthorRejection(activeStorage!, { bookId: "book-1", kind: "writing-suggestion", text: "不要写后宫线" });
+    const bookRoot = join(tmpdir(), `novelfork-preflight-rej-fp-${crypto.randomUUID()}`);
+    tempDirs.push(bookRoot);
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const base = {
+      bookId: "book-1",
+      chapterNumber: 1,
+      userDirectives: "开篇写主角下山寻仇，先从客栈冲突切入。",
+      storage: activeStorage!,
+      bookRoot,
+      buildRecall: true,
+      cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
+    };
+    const withRejection = await handleWritePreflight(base);
+    removeAuthorRejection(activeStorage!, "book-1", recorded.id);
+    const withoutRejection = await handleWritePreflight(base);
+    expect(withRejection.recall?.fingerprint).toBeTruthy();
+    expect(withoutRejection.recall?.fingerprint).toBeTruthy();
+    expect(withRejection.recall!.fingerprint).not.toBe(withoutRejection.recall!.fingerprint);
+  });
+});
+
+describe("write.preflight 拆书库知识书召回（knowledgeBookGuidance）", () => {
+  async function plantKnowledgeBook(bookRoot: string, dirName: string, items: ReadonlyArray<{ title: string; body: string }>): Promise<void> {
+    const reportDir = join(bookRoot, "story", "dissect-library", "知识书", dirName, "报告");
+    await mkdir(reportDir, { recursive: true });
+    const sections = items.map((item) => `### ${item.title}\n\n**核心方法** · 操作技巧\n\n${item.body}\n`).join("\n");
+    await writeFile(
+      join(reportDir, "本书精华.md"),
+      `---\n类型: "本书精华"\n---\n# 《${dirName}》本书精华\n\n## 值得掌握的核心内容\n\n${sections}`,
+      "utf8",
+    );
+  }
+
+  it("有知识书库时返回 knowledgeBookGuidance，formattedText 并入召回文本", async () => {
+    const bookRoot = join(tmpdir(), `novelfork-preflight-kb-${crypto.randomUUID()}`);
+    tempDirs.push(bookRoot);
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: "book-1", title: "测试书" }), "utf8");
+    await plantKnowledgeBook(bookRoot, "雪花写作法", [
+      { title: "场景清单", body: "每个场景列出视点人物、目标、冲突、挫折。" },
+      { title: "一句话概括", body: "用一句话写出故事核心。" },
+    ]);
+
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 1,
+      userDirectives: "开篇写客栈冲突场景，主角受挫。",
+      storage: activeStorage,
+      bookRoot,
+      buildRecall: true,
+      cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
+    });
+
+    expect(result.blockers).toEqual([]);
+    expect(result.knowledgeBookGuidance).toBeDefined();
+    expect(result.knowledgeBookGuidance!.totalBooks).toBe(1);
+    expect(result.knowledgeBookGuidance!.items[0]!.bookTitle).toBe("雪花写作法");
+    expect(result.knowledgeBookGuidance!.items[0]!.sourcePath).toContain("知识书/雪花写作法");
+    // 「场景」命中场景清单条目。
+    expect(result.knowledgeBookGuidance!.formattedText).toContain("场景清单");
+    expect(result.knowledgeBookGuidance!.charCount).toBe(result.knowledgeBookGuidance!.formattedText.length);
+    // formattedText 并入召回文本（写前摘要）。
+    expect(result.recall?.text).toContain("【知识书参考 · 拆书库方法论】");
+    expect(result.recall?.text).toContain("场景清单");
+  });
+
+  it("没有知识书库时安静省略（不报错、不带字段），异常也不阻断预检", async () => {
+    const bookRoot = join(tmpdir(), `novelfork-preflight-kb-empty-${crypto.randomUUID()}`);
+    tempDirs.push(bookRoot);
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: "book-1", title: "测试书" }), "utf8");
+
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 1,
+      userDirectives: "开篇写主角下山寻仇，先从客栈冲突切入。",
+      storage: activeStorage,
+      bookRoot,
+      buildRecall: true,
+      cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.knowledgeBookGuidance).toBeUndefined();
+    expect(result.recall?.text).not.toContain("知识书参考");
+  });
+});

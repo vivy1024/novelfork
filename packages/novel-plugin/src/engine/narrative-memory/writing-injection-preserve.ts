@@ -17,7 +17,7 @@ import { join } from "node:path";
 
 import { writeFileAtomic } from "../writing-resource/atomic-write.js";
 import { DEFAULT_NARRATIVE_MEMORY_CONFIG } from "./config.js";
-import { NARRATIVE_SECTION_TAGS, RECALL_DATA_NOTICE, wrapRecallData } from "./diagnostics.js";
+import { escapeRecallDelimiters, NARRATIVE_SECTION_TAGS, RECALL_DATA_NOTICE, wrapRecallData } from "./diagnostics.js";
 import { NarrativeRetrievalPurposeSchema, type NarrativeContextPackage, type NarrativeRetrievalPurpose } from "./types.js";
 
 export const WRITING_INJECTION_PRESERVE_FILE = "writing-injection-preserved.json";
@@ -195,4 +195,29 @@ export function renderWritingInjectionPreserve(
   if (oversized) return header;
   const body = filled.map(([key, sectionBody]) => wrapRecallData(NARRATIVE_SECTION_TAGS[key], sectionBody)).join("\n\n");
   return `${header}\n\n${body}`;
+}
+
+/** 编辑器内联写作的记忆摘要上限：轻量注入，不能喧宾夺主挤占正文上下文。 */
+export const INLINE_WRITE_MEMORY_MAX_CHARS = 800;
+
+/**
+ * 从保留件快照提取 ≤maxChars 字的紧凑记忆摘要（编辑器 inline-write 用）。
+ *
+ * 与 renderWritingInjectionPreserve 同源但目标不同：那边是逐趟系统提示的完整重放，
+ * 这边是给轻量子模型调用的一段「本书当前记忆要点」——
+ * 只拼接各通道内容本体，超预算截断，定界标签照常中和（磁盘快照不可信）。
+ * 快照为空或全部通道无内容时返回 null。
+ */
+export function compactWritingInjectionMemory(
+  snapshot: WritingInjectionPreserveSnapshot,
+  maxChars = INLINE_WRITE_MEMORY_MAX_CHARS,
+): string | null {
+  const parts = SECTION_KEYS
+    .map((key) => storedSectionBody(key, snapshot.sections[key] ?? "").trim())
+    .filter((body) => body.length > 0);
+  if (parts.length === 0) return null;
+  // 先中和再截断：中和是幂等字符替换，截断不会复活标签。
+  const joined = escapeRecallDelimiters(parts.join("\n\n"));
+  if (joined.length <= maxChars) return joined;
+  return `${joined.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }

@@ -528,3 +528,104 @@ describe("story-timeline 路由", () => {
     }
   });
 });
+
+describe("narrative-memory/rejections 路由：作者否决记录查询与撤销", () => {
+  it("GET 按 kind 过滤返回 { bookId, total, items }；非法 kind 返回 400", async () => {
+    const storage = await createStorage();
+    runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+    try {
+      const { recordAuthorRejection } = await import("../engine/narrative-memory/author-rejections.js");
+      recordAuthorRejection(storage, {
+        bookId: "book-1", kind: "writing-suggestion", text: "不要加系统面板", chapterNumber: 3,
+        now: () => new Date("2026-01-01T00:00:00.000Z"),
+      });
+      recordAuthorRejection(storage, {
+        bookId: "book-1", kind: "story-decision", key: "林远|death", text: "林远在第 20 章死亡",
+        now: () => new Date("2026-01-02T00:00:00.000Z"),
+      });
+
+      const app = createNarrativeMemoryRouter({ storage });
+      const all = await app.request("http://localhost/api/books/book-1/narrative-memory/rejections");
+      expect(all.status).toBe(200);
+      const allBody = await all.json() as any;
+      expect(allBody.bookId).toBe("book-1");
+      expect(allBody.total).toBe(2);
+      expect(allBody.items).toHaveLength(2);
+      expect(allBody.items[0]).toEqual(expect.objectContaining({
+        kind: "story-decision", key: "林远|death", text: "林远在第 20 章死亡", bookId: "book-1",
+      }));
+      expect(typeof allBody.items[0].id).toBe("string");
+      expect(typeof allBody.items[0].createdAt).toBe("string");
+      const writingItem = allBody.items.find((item: any) => item.kind === "writing-suggestion");
+      expect(writingItem.chapterNumber).toBe(3);
+      expect(allBody.items.find((item: any) => item.kind === "story-decision").chapterNumber).toBeUndefined();
+
+      const filtered = await app.request("http://localhost/api/books/book-1/narrative-memory/rejections?kind=writing-suggestion");
+      const filteredBody = await filtered.json() as any;
+      expect(filteredBody.total).toBe(1);
+      expect(filteredBody.items[0].text).toBe("不要加系统面板");
+
+      const invalid = await app.request("http://localhost/api/books/book-1/narrative-memory/rejections?kind=nonsense");
+      expect(invalid.status).toBe(400);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("DELETE 撤销成功返回 200 固定文案；找不到返回 404 固定文案；id 需 decodeURIComponent", async () => {
+    const storage = await createStorage();
+    runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+    try {
+      const { recordAuthorRejection } = await import("../engine/narrative-memory/author-rejections.js");
+      const recorded = recordAuthorRejection(storage, {
+        bookId: "book-1", kind: "writing-suggestion", text: "不要用倒叙开场",
+      });
+      expect(recorded.id).toContain(":");
+
+      const app = createNarrativeMemoryRouter({ storage });
+      const removed = await app.request(
+        `http://localhost/api/books/book-1/narrative-memory/rejections/${encodeURIComponent(recorded.id)}`,
+        { method: "DELETE" },
+      );
+      expect(removed.status).toBe(200);
+      expect(await removed.json()).toEqual({
+        ok: true,
+        id: recorded.id,
+        summary: "已撤销该条否决记录，后续需要时可再次提示。",
+      });
+
+      // 撤销后查询为空；再删一次 404。
+      const after = await (await app.request("http://localhost/api/books/book-1/narrative-memory/rejections")).json() as any;
+      expect(after.total).toBe(0);
+      const again = await app.request(
+        `http://localhost/api/books/book-1/narrative-memory/rejections/${encodeURIComponent(recorded.id)}`,
+        { method: "DELETE" },
+      );
+      expect(again.status).toBe(404);
+      expect(await again.json()).toEqual({ ok: false, error: "not-found", summary: "找不到这条否决记录。" });
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("DELETE 不跨书：用错 bookId 删同 id 返回 404，原记录仍在", async () => {
+    const storage = await createStorage();
+    runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+    try {
+      const { recordAuthorRejection } = await import("../engine/narrative-memory/author-rejections.js");
+      const recorded = recordAuthorRejection(storage, {
+        bookId: "book-1", kind: "writing-suggestion", text: "不要写后宫线",
+      });
+      const app = createNarrativeMemoryRouter({ storage });
+      const crossBook = await app.request(
+        `http://localhost/api/books/book-2/narrative-memory/rejections/${encodeURIComponent(recorded.id)}`,
+        { method: "DELETE" },
+      );
+      expect(crossBook.status).toBe(404);
+      const stillThere = await (await app.request("http://localhost/api/books/book-1/narrative-memory/rejections")).json() as any;
+      expect(stillThere.total).toBe(1);
+    } finally {
+      storage.close();
+    }
+  });
+});

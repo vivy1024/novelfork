@@ -27,7 +27,6 @@ import { runChapterSceneCheck, type ChapterSceneCheckResult } from "../engine/na
 import { reconcileCharacterKernel, pickRelatedRecords } from "../engine/narrative-memory/kernel-reconciler.js";
 import { NarrativeEventSchema, type NarrativeEvent } from "../engine/narrative-memory/types.js";
 import { foreshadowPhase } from "../engine/narrative-memory/foreshadow-phase.js";
-import { classifyOOC } from "../engine/narrative-memory/character-psychology.js";
 import { scoreChapterTension, TENSION_UNEVALUATED, type TensionDimensions } from "./chapter-tension-scoring.js";
 import {
   decideChapterSettlementIdempotency,
@@ -149,6 +148,30 @@ function ensureChapterSummarySection(storage: StorageDatabase, bookId: string, n
  */
 export function matchesChapterSummaryTitle(title: string, chapterNumber: number): boolean {
   return new RegExp(`^第\\s*${chapterNumber}\\s*章(?:摘要)?(?:$|[：:《])`, "u").test(title);
+}
+
+const SUMMARY_EXCERPT_HEAD = 1600;
+const SUMMARY_EXCERPT_MID = 800;
+const SUMMARY_EXCERPT_TAIL = 1500;
+const SUMMARY_MID_OMIT = "\n……（中段略）……\n";
+const SUMMARY_TAIL_OMIT = "\n……（后段略）……\n";
+
+/**
+ * 章摘要提示的正文取样：短章全文直给；长章取「开头 + 中段 + 结尾」三段，避免 slice(0, N)
+ * 只喂开头导致摘要不知道本章结尾发生了什么（章末钩子、反转、伤亡全在后段）。
+ * 头/中/尾按 1600:800:1500 的比例随 maxChars 缩放，结尾占比最大——摘要最需要收束信息。
+ */
+export function buildChapterSummaryExcerpt(content: string, maxChars = 4000): string {
+  if (content.length <= maxChars) return content;
+  const scale = maxChars / 4000;
+  const head = Math.floor(SUMMARY_EXCERPT_HEAD * scale);
+  const mid = Math.floor(SUMMARY_EXCERPT_MID * scale);
+  const tail = Math.floor(SUMMARY_EXCERPT_TAIL * scale);
+  const headText = content.slice(0, head);
+  const midStart = Math.floor((content.length - mid) / 2);
+  const midText = content.slice(midStart, midStart + mid);
+  const tailText = content.slice(content.length - tail);
+  return `${headText}${SUMMARY_MID_OMIT}${midText}${SUMMARY_TAIL_OMIT}${tailText}`;
 }
 
 function findChapterSummaryEntryId(storage: StorageDatabase, bookId: string, chapterNumber: number): string | undefined {
@@ -1307,17 +1330,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
           } else if (!result.ok && result.reason === "parse-failed") {
             warnings.push(`角色「${character}」内核重算输出无法解析：${result.error ?? "unknown"}`);
           } else if (result.ok) {
-            // T5 OOC 三分类：内核重算成功后检查行为是否偏离心理内核。
-            const oocResult = classifyOOC({
-              scars: [],
-              motivations: [],
-              behaviorSummary: input.content.slice(0, 500),
-              currentChapter: input.chapterNumber,
-            });
-            if (oocResult === "ooc") {
-              warnings.push(`OOC 预警：角色「${character}」本章行为缺乏心理支撑（无活跃伤痕或高执念驱动），建议复查。`);
-            }
-            // breakout（合理偏离/高光）不告警——那是好故事。
+            // 第一版仅重算并保存角色内核，暂不做启发式 OOC 告警，避免假检查误导。
           }
         } catch (error) {
           warnings.push(`角色「${character}」内核重算异常：${error instanceof Error ? error.message : String(error)}`);
@@ -1348,7 +1361,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
               "summary 必须是独立可读的一段话。不要输出张力评分——评分由独立的评估器负责。",
             ].join("\n"),
           },
-          { role: "user", content: `第${input.chapterNumber}章${input.title ? `《${input.title}》` : ""}正文：\n${input.content.slice(0, 3000)}` },
+          { role: "user", content: `第${input.chapterNumber}章${input.title ? `《${input.title}》` : ""}正文：\n${buildChapterSummaryExcerpt(input.content)}` },
         ],
         temperature: 0.2,
         maxTokens: 300,

@@ -1704,3 +1704,82 @@ describe("章后状态 delta：改写只保留最新一稿（F：改写旧章不
     }
   });
 });
+
+describe("buildChapterSummaryExcerpt 长章头中尾采样", () => {
+  it("短章（≤4000 字）原样返回全文，不做任何裁切", async () => {
+    const { buildChapterSummaryExcerpt } = await import("./chapter-settlement-service.js");
+    const short = "韩立走进药园，四处打量。".repeat(100); // 约 1300 字
+    expect(buildChapterSummaryExcerpt(short)).toBe(short);
+    expect(buildChapterSummaryExcerpt(short, 4000)).toBe(short);
+    // 自定义上限以下同样全文。
+    expect(buildChapterSummaryExcerpt("短短一章", 100)).toBe("短短一章");
+  });
+
+  it("长章保留开头、中段与结尾关键句，不再只喂开头 3000 字", async () => {
+    const { buildChapterSummaryExcerpt } = await import("./chapter-settlement-service.js");
+    const head = "开局入山";
+    const middle = "中段夺宝";
+    const tail = "结尾反杀";
+    const filler = " fillers 填充日常描写。".repeat(2000); // 数万字
+    const content = `${head}${filler}${middle}${filler}${tail}`;
+    expect(content.length).toBeGreaterThan(4000);
+
+    const excerpt = buildChapterSummaryExcerpt(content);
+    expect(excerpt.startsWith(head)).toBe(true);
+    expect(excerpt.endsWith(tail)).toBe(true);
+    expect(excerpt).toContain(middle);
+    expect(excerpt).toContain("……（中段略）……");
+    expect(excerpt).toContain("……（后段略）……");
+    // 采样总量受控：远小于原文，也不会小到丢失结构。
+    expect(excerpt.length).toBeLessThan(content.length / 4);
+    expect(excerpt.length).toBeGreaterThan(3000);
+  });
+
+  it("摘要 prompt 实际携带章末关键情节（端到端：长章结算后模型看得到结尾）", async () => {
+    const storage = await createSummaryStorage();
+    try {
+      const tailKey = "章末墨大夫现身收网";
+      const filler = "【地点】韩立抵达药园\n" + Array.from({ length: 900 }, () => "日常修炼灌水。").join("\n");
+      const content = `${filler}\n${tailKey}`;
+      expect(content.length).toBeGreaterThan(4000);
+
+      const prompts: string[] = [];
+      await settleConfirmedChapter({
+        bookId: "book-1",
+        chapterNumber: 12,
+        title: "药园试探",
+        content,
+      }, {
+        storage,
+        llmExtractor: markerExtractor(content),
+        kernelGenerateText: async (request) => {
+          prompts.push(request.messages.map((message) => message.content).join("\n"));
+          return { text: '{"summary":"韩立在药园遭逢收网。"}' };
+        },
+      });
+
+      const summaryPrompt = prompts.find((prompt) => prompt.includes("章节摘要器"));
+      expect(summaryPrompt).toBeTruthy();
+      expect(summaryPrompt).toContain(tailKey);
+      expect(summaryPrompt).toContain("……（中段略）……");
+    } finally {
+      storage.close();
+    }
+  });
+});
+
+describe("第一版不做启发式 OOC 告警（死分支移除契约）", () => {
+  it("结算源码不再调用 classifyOOC，也不再产生「OOC 预警」文案", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const { dirname, resolve } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const here = import.meta.url.startsWith("file:")
+      ? resolve(dirname(fileURLToPath(import.meta.url)), "./chapter-settlement-service.ts")
+      : resolve(process.cwd(), "src/handlers/chapter-settlement-service.ts");
+    const source = await readFile(here, "utf8");
+    expect(source).not.toContain("classifyOOC");
+    expect(source).not.toContain("OOC 预警");
+    // 死分支移除后必须留下设计注释，防止后人再补一个假检查。
+    expect(source).toContain("暂不做启发式 OOC 告警");
+  });
+});
