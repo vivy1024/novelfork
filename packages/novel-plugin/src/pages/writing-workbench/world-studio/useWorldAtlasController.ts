@@ -18,6 +18,8 @@ import {
   createPlaceLocationCommand,
   useMapCommandHistory,
 } from "./useMapCommandHistory";
+import type { TerrainGenerationParams } from "../../../engine/world-map/terrain";
+import type { SpacePlacementPayload } from "./space/FallbackSpaceView";
 import type { AtlasSelection } from "./views/Plane2DView";
 import type { MeasureOverlayState } from "./views/Plane2DOverlays";
 import type { InspectorTabKey } from "./WorldAtlasInspector";
@@ -30,7 +32,7 @@ import {
   type MapNode,
   type MapRecognitionStatus,
   type MapVersion,
-  type Pos2D,
+  type Pos,
   type ShortestPathResult,
   type SpatialContinuityReport,
   type WorldAtlasDocument,
@@ -205,8 +207,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     }
   }, [baseApi]);
 
-  const placeLocationOnCurrentMap = useCallback((locationId: string, pos: Pos2D) => {
-    if (!isPlane2D) return;
+  const placeLocationOnCurrentMap = useCallback((locationId: string, pos: Pos) => {
     const loc = doc.locations.find((item) => item.id === locationId);
     if (!loc) return;
     history.execute(createPlaceLocationCommand({
@@ -220,7 +221,55 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     setSelection({ kind: "location", id: loc.id });
     setJustPlacedLocationId(loc.id);
     setTimeout(() => setJustPlacedLocationId((cur) => (cur === loc.id ? null : cur)), 320);
-  }, [currentMap.id, currentMap.representsLocationId, doc.locations, history, isPlane2D]);
+  }, [currentMap.id, currentMap.representsLocationId, doc.locations, history]);
+
+  const placeLocationFromSpace = useCallback((locationId: string, payload: SpacePlacementPayload) => {
+    placeLocationOnCurrentMap(locationId, payload.pos);
+  }, [placeLocationOnCurrentMap]);
+
+  const saveTerrainParams = useCallback((params: TerrainGenerationParams) => {
+    const serialized: Record<string, unknown> = {
+      seed: params.seed,
+      template: params.template,
+      seaLevel: params.seaLevel,
+      cellCount: params.cellCount,
+      width: params.width,
+      height: params.height,
+      patches: params.patches.map((p) => ({ u: p.u, v: p.v, radius: p.radius, delta: p.delta })),
+    };
+    applyDocumentMutation((prev) => ({
+      ...prev,
+      maps: prev.maps.map((m) => {
+        if (m.id !== currentMap.id) return m;
+        const active = (m.activeVersionId ? m.versions.find((v) => v.versionId === m.activeVersionId) : undefined) ?? m.versions[0];
+        if (active) {
+          return {
+            ...m,
+            activeVersionId: active.versionId,
+            versions: m.versions.map((v) =>
+              v.versionId === active.versionId ? { ...v, generationParams: serialized } : v),
+          };
+        }
+        const seedHex = (Math.abs(Math.floor(params.seed)) >>> 0).toString(16).padStart(8, "0").slice(-8);
+        const newVersion: MapVersion = {
+          versionId: makeClientId("ver"),
+          assetId: `ma_terrain_${seedHex}`,
+          label: `地形种子 #${params.seed}`,
+          includeLocationIds: [],
+          recognitions: [],
+          generationParams: serialized,
+          createdAt: Date.now(),
+          createdBy: "author",
+        };
+        return {
+          ...m,
+          activeVersionId: newVersion.versionId,
+          versions: [newVersion],
+        };
+      }),
+    }));
+    showNotice("已更新地形生成参数，请记得保存地图");
+  }, [applyDocumentMutation, currentMap.id, showNotice]);
 
   const moveLocationToTray = useCallback((locationId: string) => {
     const loc = doc.locations.find((item) => item.id === locationId);
@@ -236,17 +285,22 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   }, [doc.locations, history]);
 
   const addLocationAtCenter = useCallback((name: string, kind: WorldLocationKind) => {
+    const defaultPos: Pos = currentMap.kind === "planet-3d"
+      ? { lat: 34.2, lon: 108.9 }
+      : currentMap.kind === "star-map-3d"
+        ? { x: 0, y: 0, z: 0 }
+        : { u: 0.5, v: 0.5 };
     const newLoc: WorldLocationNode = {
       id: makeClientId("loc"),
       name,
       kind,
-      ...(isPlane2D && currentMap.representsLocationId ? { parentLocationId: currentMap.representsLocationId } : {}),
-      ...(isPlane2D ? { placement: { mapId: currentMap.id, pos: { u: 0.5, v: 0.5 } } } : {}),
+      ...(currentMap.representsLocationId ? { parentLocationId: currentMap.representsLocationId } : {}),
+      placement: { mapId: currentMap.id, pos: defaultPos },
       provenance: { source: "author", status: "confirmed" },
     };
     history.execute(createAddLocationCommand(newLoc));
     setSelection({ kind: "location", id: newLoc.id });
-  }, [currentMap.id, currentMap.representsLocationId, history, isPlane2D]);
+  }, [currentMap.id, currentMap.kind, currentMap.representsLocationId, history]);
 
   const deleteEdgeById = useCallback((edgeId: string) => {
     const target = doc.edges.find((e) => e.id === edgeId);
@@ -735,6 +789,8 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     navigateToMap,
     refreshProjection,
     placeLocationOnCurrentMap,
+    placeLocationFromSpace,
+    saveTerrainParams,
     moveLocationToTray,
     addLocationAtCenter,
     deleteEdgeById,

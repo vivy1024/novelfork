@@ -264,10 +264,19 @@ export interface WorldMapApiHistoryResponse {
 }
 
 // ---------------------------------------------------------------------------
-// 阶段 2 可用图种元数据（3D 与地形图在阶段 3/4 交付，阶段 2 标「即将提供」）
+// 可用图种元数据（全部 5 种图种均已交付：2D 平面、2D 地形、3D 星球、3D 星图）
 // ---------------------------------------------------------------------------
 
-export const PHASE2_ENABLED_MAP_KINDS: ReadonlySet<MapKind> = new Set(["picture-2d", "sketch-2d"]);
+export const ENABLED_MAP_KINDS: ReadonlySet<MapKind> = new Set([
+  "picture-2d",
+  "sketch-2d",
+  "terrain-2d",
+  "planet-3d",
+  "star-map-3d",
+]);
+
+/** 兼容导出别名：保留既有引用不破坏类型。 */
+export const PHASE2_ENABLED_MAP_KINDS: ReadonlySet<MapKind> = ENABLED_MAP_KINDS;
 
 export const MAP_KIND_META: Readonly<Record<MapKind, {
   readonly label: string;
@@ -288,20 +297,17 @@ export const MAP_KIND_META: Readonly<Record<MapKind, {
   "terrain-2d": {
     label: "地形图（2D）",
     description: "程序化高程、河流、山脉与地名排布（适合架空大陆）",
-    enabledInCurrentPhase: false,
-    plannedPhaseNote: "即将提供（阶段 3）",
+    enabledInCurrentPhase: true,
   },
   "planet-3d": {
     label: "星球（3D）",
-    description: "可旋转立体星球与经纬框子图",
-    enabledInCurrentPhase: false,
-    plannedPhaseNote: "即将提供（阶段 4）",
+    description: "可旋转立体星球与经纬框子图（无 WebGL 自动降级平面展开）",
+    enabledInCurrentPhase: true,
   },
   "star-map-3d": {
     label: "星图（3D）",
-    description: "立体星域、航线与航程轨迹",
-    enabledInCurrentPhase: false,
-    plannedPhaseNote: "即将提供（阶段 4）",
+    description: "立体星域、航线与航程轨迹（无 WebGL 自动降级正交俯视）",
+    enabledInCurrentPhase: true,
   },
 };
 

@@ -261,6 +261,13 @@ export default defineConfig({
           if (normalizedId.includes("recharts") || normalizedId.includes("d3-") || normalizedId.includes("/d3/") || normalizedId.includes("victory-vendor")) {
             return "vendor-charts";
           }
+          if (
+            normalizedId.includes("/three/") ||
+            normalizedId.includes("/@react-three/") ||
+            normalizedId.includes("/camera-controls/")
+          ) {
+            return "vendor-3d";
+          }
           if (normalizedId.includes("@xyflow")) {
             return "vendor-flow";
           }

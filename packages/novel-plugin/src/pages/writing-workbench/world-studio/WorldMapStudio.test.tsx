@@ -484,7 +484,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     expect(screen.queryByTestId("rf-node-loc-tray-1")).toBeNull();
   });
 
-  it("建图向导按尺度动态过滤图种，3D/地形图种标注即将提供且禁选提交", async () => {
+  it("建图向导按尺度动态过滤图种，全部五类图种（含地形图/星球/星图）均已解锁可选", async () => {
     setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
     await waitFor(() => expect(screen.getByTestId("map-tree-create-btn")).toBeTruthy());
@@ -492,18 +492,22 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     fireEvent.click(screen.getByTestId("map-tree-create-btn"));
     await waitFor(() => expect(screen.getByTestId("map-create-wizard")).toBeTruthy());
 
-    // 切到「星球」尺度：只列 planet-3d，标即将提供且禁用
+    // 切到「星球」尺度：列出 planet-3d，已启用可选
     fireEvent.click(screen.getByTestId("wizard-scale-planet"));
     const planetKindBtn = screen.getByTestId("wizard-kind-planet-3d") as HTMLButtonElement;
-    expect(planetKindBtn.disabled).toBe(true);
-    expect(planetKindBtn.textContent).toContain("即将提供");
-    expect((screen.getByTestId("wizard-submit-btn") as HTMLButtonElement).disabled).toBe(true);
+    expect(planetKindBtn.disabled).toBe(false);
+    expect(planetKindBtn.getAttribute("data-coming-soon")).toBe("false");
 
-    // 切到「恒星系」尺度：只列 star-map-3d，标即将提供且禁用
+    // 切到「恒星系」尺度：列出 star-map-3d，已启用可选
     fireEvent.click(screen.getByTestId("wizard-scale-star-system"));
     const starKindBtn = screen.getByTestId("wizard-kind-star-map-3d") as HTMLButtonElement;
-    expect(starKindBtn.disabled).toBe(true);
-    expect(starKindBtn.textContent).toContain("即将提供");
+    expect(starKindBtn.disabled).toBe(false);
+    expect(starKindBtn.getAttribute("data-coming-soon")).toBe("false");
+
+    // 切到「大陆/洲」尺度：terrain-2d 已解锁可选
+    fireEvent.click(screen.getByTestId("wizard-scale-continent"));
+    const terrainKindBtn = screen.getByTestId("wizard-kind-terrain-2d") as HTMLButtonElement;
+    expect(terrainKindBtn.disabled).toBe(false);
 
     // 切到「城镇」尺度：列出 sketch-2d 与 picture-2d，且允许创建提交
     fireEvent.click(screen.getByTestId("wizard-scale-city"));
@@ -589,7 +593,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     });
   });
 
-  it("选中尚未实现的 3D/地形图节点时渲染友好占位并保留托盘，且 prefers-reduced-motion 下不生成缩放时长", async () => {
+  it("切到 terrain-2d 与 planet-3d 节点时分别挂载真实地形图与 3D/降级视图，且 prefers-reduced-motion 下不生成缩放时长", async () => {
     const originalMatchMedia = window.matchMedia;
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query === "(prefers-reduced-motion: reduce)",
@@ -603,10 +607,19 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     }));
     try {
       const base = buildSampleAtlas();
-      const withPlanet: WorldAtlasDocument = {
+      const withExtraKinds: WorldAtlasDocument = {
         ...base,
         maps: [
           ...base.maps,
+          {
+            id: "map-terrain",
+            name: "九州地形图",
+            parentMapId: "map-guanzhong",
+            scaleTier: "continent",
+            kind: "terrain-2d",
+            frame: { kind: "2d", aspect: 1.5, extentKm: { w: 2400, h: 1600 } },
+            versions: [],
+          },
           {
             id: "map-planet",
             name: "地球（立体预览）",
@@ -618,16 +631,21 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
           },
         ],
       };
-      setupMockApi(withPlanet);
+      setupMockApi(withExtraKinds);
       render(<WorldMapStudio bookId="book-1" />);
       await waitFor(() => expect(screen.getByTestId("plane-2d-view")).toBeTruthy());
 
       expect(screen.getByTestId("plane-2d-view").getAttribute("data-reduced-motion")).toBe("true");
       expect(mockFitView).toHaveBeenCalledWith(expect.objectContaining({ duration: 0 }));
 
-      // 切到 planet-3d 节点：展示友好占位 + 托盘可见，不崩溃
+      // 切到 terrain-2d 节点：挂载真实 TerrainView + 托盘可见
+      fireEvent.click(screen.getByTestId("map-tree-item-map-terrain"));
+      await waitFor(() => expect(screen.getByTestId("terrain-view")).toBeTruthy());
+      expect(screen.getByTestId("placement-tray")).toBeTruthy();
+
+      // 切到 planet-3d 节点：在 jsdom 无 WebGL 环境下平滑切到降级视图并保留托盘
       fireEvent.click(screen.getByTestId("map-tree-item-map-planet"));
-      expect(screen.getByTestId("upcoming-map-kind-placeholder")).toBeTruthy();
+      await waitFor(() => expect(screen.getByTestId("webgl-fallback-banner")).toBeTruthy());
       expect(screen.getByTestId("placement-tray")).toBeTruthy();
     } finally {
       window.matchMedia = originalMatchMedia;

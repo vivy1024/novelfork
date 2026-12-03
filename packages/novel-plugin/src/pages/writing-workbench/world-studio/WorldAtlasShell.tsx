@@ -5,22 +5,19 @@
  * 彻底移除旧四模式切换、画风切换、智能排图与在线瓦片入口。
  */
 
-import { useMemo } from "react";
+import { lazy, Suspense, useMemo } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
   ChevronRight,
   Eye,
-  Globe,
   Layers,
   Loader2,
-  Mountain,
   PanelLeftOpen,
   PanelRightOpen,
   Plus,
   RefreshCw,
   Save,
-  Sparkles,
   UserRound,
 } from "lucide-react";
 
@@ -33,14 +30,22 @@ import { PlacementTray } from "./PlacementTray";
 import { RebuildLayerDrawer } from "./RebuildLayerDrawer";
 import { useWorldAtlasController } from "./useWorldAtlasController";
 import { Plane2DView } from "./views/Plane2DView";
+import { TerrainView } from "./views/TerrainView";
 import { WorldAtlasInspector } from "./WorldAtlasInspector";
 import { WorldMapTree } from "./WorldMapTree";
 import { WorldMapVersionsDrawer } from "./WorldMapVersionsDrawer";
 import {
   MAP_KIND_LABELS,
-  MAP_KIND_META,
   SCALE_TIER_LABELS,
+  type Pos,
 } from "./world-map-client-types";
+
+const LazyPlanet3DView = lazy(() =>
+  import("./space/Planet3DView").then((m) => ({ default: m.Planet3DView })),
+);
+const LazyStarMap3DView = lazy(() =>
+  import("./space/StarMap3DView").then((m) => ({ default: m.StarMap3DView })),
+);
 
 export interface WorldAtlasShellProps {
   readonly bookId: string;
@@ -91,6 +96,12 @@ export function WorldAtlasShell({
     [currentMap.id, doc.locations],
   );
 
+  const defaultCenterPosForCurrentMap = useMemo<Pos>(() => {
+    if (currentMap.kind === "planet-3d") return { lat: 34.2, lon: 108.9 };
+    if (currentMap.kind === "star-map-3d") return { x: 0, y: 0, z: 0 };
+    return { u: 0.5, v: 0.5 };
+  }, [currentMap.kind]);
+
   const totalSyncPending = ctrl.syncCandidates.locations.length + ctrl.syncCandidates.factions.length;
   const cssMotionVars = (motion.reduced ? MAP_MOTION_REDUCED_CSS_VARS : MAP_MOTION_CSS_VARS) as React.CSSProperties;
 
@@ -113,6 +124,26 @@ export function WorldAtlasShell({
       </div>
     );
   }
+
+  const placementTraySlot = (
+    <PlacementTray
+      trayLocations={trayLocations}
+      currentMap={currentMap}
+      canDropOnCurrentMap
+      onPlaceAtCenter={(locId) => ctrl.placeLocationOnCurrentMap(locId, defaultCenterPosForCurrentMap)}
+      onSelectLocation={(locId) => {
+        ctrl.setSelection({ kind: "location", id: locId });
+        ctrl.setInspectorTab("location");
+        ctrl.setInspectorOpen(true);
+      }}
+    />
+  );
+
+  const handleSelectionChange = (next: typeof ctrl.selection) => {
+    ctrl.setSelection(next);
+    if (next?.kind === "location") ctrl.setInspectorTab("location");
+    else if (next?.kind === "edge") ctrl.setInspectorTab("route");
+  };
 
   return (
     <div
@@ -335,11 +366,7 @@ export function WorldAtlasShell({
               activeTool={ctrl.activeTool}
               onToolChange={ctrl.setActiveTool}
               selection={ctrl.selection}
-              onSelectionChange={(next) => {
-                ctrl.setSelection(next);
-                if (next?.kind === "location") ctrl.setInspectorTab("location");
-                else if (next?.kind === "edge") ctrl.setInspectorTab("route");
-              }}
+              onSelectionChange={handleSelectionChange}
               highlightedEdgeIds={highlightedEdgeIds}
               justPlacedLocationId={ctrl.justPlacedLocationId}
               motion={motion}
@@ -365,84 +392,76 @@ export function WorldAtlasShell({
               onUploadBasemapFile={ctrl.handleUploadBasemapFile}
               onOpenVersionsDrawer={() => ctrl.setVersionsOpen(true)}
               uploadingBasemap={ctrl.uploadingBasemap}
-              bottomRightSlot={
-                <PlacementTray
-                  trayLocations={trayLocations}
-                  currentMap={currentMap}
-                  canDropOnCurrentMap={isPlane2D}
-                  onPlaceAtCenter={(locId) => ctrl.placeLocationOnCurrentMap(locId, { u: 0.5, v: 0.5 })}
-                  onSelectLocation={(locId) => {
-                    ctrl.setSelection({ kind: "location", id: locId });
-                    ctrl.setInspectorTab("location");
-                    ctrl.setInspectorOpen(true);
-                  }}
-                />
-              }
+              bottomRightSlot={placementTraySlot}
             />
-          ) : (
-            <div
-              className="relative flex min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-muted/20 p-6 text-center"
-              data-testid="upcoming-map-kind-placeholder"
-              data-map-kind={currentMap.kind}
+          ) : currentMap.kind === "terrain-2d" ? (
+            <TerrainView
+              doc={doc}
+              currentMap={currentMap}
+              projection={projection}
+              perspectiveMode={perspectiveMode}
+              selection={ctrl.selection}
+              onSelectionChange={handleSelectionChange}
+              highlightedEdgeIds={highlightedEdgeIds}
+              motion={motion}
+              onDropTrayLocation={ctrl.placeLocationOnCurrentMap}
+              onPlaceLocationAt={ctrl.placeLocationOnCurrentMap}
+              onUpdateLocationPos={ctrl.placeLocationOnCurrentMap}
+              onSaveTerrainParams={ctrl.saveTerrainParams}
+              onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
+              onMeasureBetweenLocations={ctrl.handleMeasureBetweenLocations}
+              measureState={ctrl.measureState}
+              onSetMeasureState={ctrl.setMeasureState}
+              bottomRightSlot={placementTraySlot}
+            />
+          ) : currentMap.kind === "planet-3d" ? (
+            <Suspense
+              fallback={
+                <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-xs text-muted-foreground" data-testid="space-view-loading">
+                  <Loader2 className="size-4 animate-spin" />
+                  正在加载 3D 星球视图…
+                </div>
+              }
             >
-              <div className="flex size-12 items-center justify-center rounded-xl border border-border bg-card shadow-xs">
-                {currentMap.kind === "planet-3d" ? (
-                  <Globe className="size-6 text-primary" />
-                ) : currentMap.kind === "star-map-3d" ? (
-                  <Sparkles className="size-6 text-primary" />
-                ) : (
-                  <Mountain className="size-6 text-primary" />
-                )}
-              </div>
-              <div className="space-y-1">
-                <h3 className="text-sm font-semibold text-foreground">
-                  {currentMap.name} · {MAP_KIND_LABELS[currentMap.kind]}
-                </h3>
-                <p className="max-w-md text-xs text-muted-foreground">
-                  {MAP_KIND_META[currentMap.kind].plannedPhaseNote ?? "该图种渲染视图将在后续阶段提供"}。
-                  当前图层已登记 <span className="font-medium text-foreground tabular-nums">{currentMapLocations.length}</span> 个地点，数据完整保留；你也可以通过「重建这一层」将其换为 2D 平面图。
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    ctrl.setRebuildError(null);
-                    ctrl.setRebuildOpen(true);
-                  }}
-                >
-                  <RefreshCw className="mr-1.5 size-3.5" />
-                  重建这一层
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    ctrl.setWizardPreset({ mode: "child", parentMapId: currentMap.id });
-                    ctrl.setWizardOpen(true);
-                  }}
-                >
-                  <Plus className="mr-1.5 size-3.5" />
-                  在下方新建 2D 子图
-                </Button>
-              </div>
-              <div className="pointer-events-none absolute bottom-3 right-3 z-20">
-                <PlacementTray
-                  trayLocations={trayLocations}
-                  currentMap={currentMap}
-                  canDropOnCurrentMap={false}
-                  onPlaceAtCenter={() => undefined}
-                  onSelectLocation={(locId) => {
-                    ctrl.setSelection({ kind: "location", id: locId });
-                    ctrl.setInspectorTab("location");
-                    ctrl.setInspectorOpen(true);
-                  }}
-                />
-              </div>
-            </div>
+              <LazyPlanet3DView
+                bookId={bookId}
+                doc={doc}
+                currentMap={currentMap}
+                projection={projection}
+                perspectiveMode={perspectiveMode}
+                selection={ctrl.selection}
+                onSelectionChange={handleSelectionChange}
+                highlightedEdgeIds={highlightedEdgeIds}
+                motion={motion}
+                onPlaceLocation={ctrl.placeLocationFromSpace}
+                onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
+                bottomRightSlot={placementTraySlot}
+              />
+            </Suspense>
+          ) : (
+            <Suspense
+              fallback={
+                <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-xs text-muted-foreground" data-testid="space-view-loading">
+                  <Loader2 className="size-4 animate-spin" />
+                  正在加载 3D 星图视图…
+                </div>
+              }
+            >
+              <LazyStarMap3DView
+                bookId={bookId}
+                doc={doc}
+                currentMap={currentMap}
+                projection={projection}
+                perspectiveMode={perspectiveMode}
+                selection={ctrl.selection}
+                onSelectionChange={handleSelectionChange}
+                highlightedEdgeIds={highlightedEdgeIds}
+                motion={motion}
+                onPlaceLocation={ctrl.placeLocationFromSpace}
+                onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
+                bottomRightSlot={placementTraySlot}
+              />
+            </Suspense>
           )}
 
           {/* 底部常驻轻量章节视角栏 */}
