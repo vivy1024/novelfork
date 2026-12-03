@@ -5,7 +5,8 @@
  * 1. `picture-2d` 激活底图图片（object-contain，0–1 坐标不漂移）或 `sketch-2d` 10% 透明度网格；
  * 2. 势力范围多边形（OnlyWorlds Zone）与正在绘制的多边形草稿；
  * 3. 手绘标注 Canvas（笔触 / roughjs 图形 / 矢量图章 / 舆图文字）；
- * 4. 战争迷雾开荒层（`WorldMapFogLayer`，仅主角视角激活）。
+ * 4. 角色轨迹层（阶段 5：截至投影章的虚线折线 + 最新落位圆点标签，zIndex 0 不遮挡地点节点）；
+ * 5. 战争迷雾开荒层（`WorldMapFogLayer`，仅主角视角激活）。
  */
 
 import { memo, useEffect, useRef } from "react";
@@ -45,6 +46,23 @@ export interface Plane2DSurfaceLayerProps {
   readonly mapLocations: readonly WorldLocationNode[];
   readonly disclosureByLocationId: Readonly<Record<string, { readonly state: DisclosureState }>>;
   readonly reducedMotion: boolean;
+  /** 角色历史轨迹（已按章排序、已过滤到本图与投影章）。 */
+  readonly characterTracks?: readonly Plane2DCharacterTrack[];
+  /** 最新落位过渡时长（ms）；减少动效时为 0（立即跳变）。 */
+  readonly trackTransitionMs?: number;
+}
+
+export interface Plane2DCharacterTrack {
+  readonly characterName: string;
+  readonly points: readonly { readonly pos: Pos2D; readonly chapterNumber: number }[];
+}
+
+const TRACK_COLORS = ["var(--chart-1)", "var(--chart-2)", "var(--chart-3)", "var(--chart-4)", "var(--chart-5)"] as const;
+
+function trackColor(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  return TRACK_COLORS[hash % TRACK_COLORS.length]!;
 }
 
 export const Plane2DSurfaceLayer = memo(function Plane2DSurfaceLayer({
@@ -67,6 +85,8 @@ export const Plane2DSurfaceLayer = memo(function Plane2DSurfaceLayer({
   mapLocations,
   disclosureByLocationId,
   reducedMotion,
+  characterTracks = [],
+  trackTransitionMs = 220,
 }: Plane2DSurfaceLayerProps) {
   const drawCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -193,6 +213,62 @@ export const Plane2DSurfaceLayer = memo(function Plane2DSurfaceLayer({
           data-testid="plane-2d-annotations-canvas"
         />
       </div>
+
+      {characterTracks.length > 0 ? (
+        <svg
+          width={canvasW}
+          height={canvasH}
+          viewBox={`0 0 ${canvasW} ${canvasH}`}
+          className="pointer-events-none absolute left-0 top-0 overflow-visible"
+          style={{ zIndex: 0 }}
+          data-testid="plane-2d-character-tracks"
+          aria-hidden="true"
+        >
+          {characterTracks.map((track) => {
+            const color = trackColor(track.characterName);
+            const canvasPts = track.points.map((pt) => pos2DToCanvas(pt.pos, canvasW, canvasH));
+            const latest = canvasPts[canvasPts.length - 1]!;
+            const transitionMs = reducedMotion ? 0 : trackTransitionMs;
+            return (
+              <g key={track.characterName} data-testid={`plane-2d-track-${track.characterName}`}>
+                {canvasPts.length >= 2 ? (
+                  <polyline
+                    points={canvasPts.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ")}
+                    fill="none"
+                    stroke={color}
+                    strokeOpacity={0.55}
+                    strokeWidth={2}
+                    strokeDasharray="5 5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                ) : null}
+                <g
+                  data-testid={`plane-2d-track-head-${track.characterName}`}
+                  data-transition-ms={transitionMs}
+                  style={{
+                    transform: `translate(${latest.x.toFixed(1)}px, ${latest.y.toFixed(1)}px)`,
+                    transition: transitionMs > 0 ? `transform ${transitionMs}ms var(--motion-map-ease-out, ease-out)` : "none",
+                  }}
+                >
+                  <circle r={5} fill={color} fillOpacity={0.9} stroke="var(--background)" strokeWidth={1.5} />
+                  <text
+                    x={8}
+                    y={-8}
+                    fontSize={11}
+                    fill="var(--foreground)"
+                    stroke="var(--background)"
+                    strokeWidth={3}
+                    paintOrder="stroke"
+                  >
+                    {track.characterName}
+                  </text>
+                </g>
+              </g>
+            );
+          })}
+        </svg>
+      ) : null}
 
       <WorldMapFogLayer
         width={canvasW}

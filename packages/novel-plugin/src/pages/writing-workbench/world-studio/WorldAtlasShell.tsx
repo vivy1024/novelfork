@@ -5,12 +5,11 @@
  * 彻底移除旧四模式切换、画风切换、智能排图与在线瓦片入口。
  */
 
-import { lazy, Suspense, useMemo } from "react";
+import { lazy, Suspense, useCallback, useMemo } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
   ChevronRight,
-  Eye,
   Layers,
   Loader2,
   PanelLeftOpen,
@@ -18,12 +17,11 @@ import {
   Plus,
   RefreshCw,
   Save,
-  UserRound,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { ChapterScrubber } from "./ChapterScrubber";
 import { MapCreateWizard } from "./MapCreateWizard";
 import { MAP_MOTION_CSS_VARS, MAP_MOTION_REDUCED_CSS_VARS } from "./map-motion";
 import { PlacementTray } from "./PlacementTray";
@@ -101,6 +99,12 @@ export function WorldAtlasShell({
     if (currentMap.kind === "star-map-3d") return { x: 0, y: 0, z: 0 };
     return { u: 0.5, v: 0.5 };
   }, [currentMap.kind]);
+
+  const { setAsOfChapter, refreshProjection } = ctrl;
+  const handleChapterChange = useCallback((chapter: number | null) => {
+    setAsOfChapter(chapter);
+    void refreshProjection(chapter);
+  }, [refreshProjection, setAsOfChapter]);
 
   const totalSyncPending = ctrl.syncCandidates.locations.length + ctrl.syncCandidates.factions.length;
   const cssMotionVars = (motion.reduced ? MAP_MOTION_REDUCED_CSS_VARS : MAP_MOTION_CSS_VARS) as React.CSSProperties;
@@ -464,83 +468,15 @@ export function WorldAtlasShell({
             </Suspense>
           )}
 
-          {/* 底部常驻轻量章节视角栏 */}
-          <footer
-            className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-card/88 px-3 py-1.5 text-2xs"
-            data-testid="world-atlas-perspective-bar"
-          >
-            <div className="flex items-center gap-2">
-              <span className="text-muted-foreground">视角</span>
-              <div className="inline-flex rounded-md border border-border bg-background p-0.5">
-                <button
-                  type="button"
-                  onClick={() => ctrl.setPerspectiveMode("author")}
-                  data-testid="perspective-author-btn"
-                  className={`flex h-6 items-center gap-1 rounded px-2 text-2xs transition-colors ${
-                    perspectiveMode === "author"
-                      ? "bg-primary/15 font-medium text-primary"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  <Eye className="size-3" />
-                  作者视角
-                </button>
-                <button
-                  type="button"
-                  onClick={() => ctrl.setPerspectiveMode("pov")}
-                  data-testid="perspective-pov-btn"
-                  className={`flex h-6 items-center gap-1 rounded px-2 text-2xs transition-colors ${
-                    perspectiveMode === "pov"
-                      ? "bg-primary/15 font-medium text-primary"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  <UserRound className="size-3" />
-                  主角视角
-                </button>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <label className="flex items-center gap-1.5 text-muted-foreground">
-                <span>章节投影</span>
-                <Input
-                  aria-label="投影章节号"
-                  type="number"
-                  min={1}
-                  max={Math.max(1, projection?.maxChapter ?? 9999)}
-                  placeholder="全书最新"
-                  value={asOfChapter ?? ""}
-                  onChange={(e) => {
-                    const raw = e.currentTarget.value.trim();
-                    const parsed = raw ? Math.max(1, Number.parseInt(raw, 10) || 1) : null;
-                    ctrl.setAsOfChapter(parsed);
-                    void ctrl.refreshProjection(parsed);
-                  }}
-                  className="h-6 w-20 px-1.5 text-2xs tabular-nums"
-                />
-              </label>
-              {asOfChapter !== null ? (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  className="h-6 px-1.5 text-2xs"
-                  onClick={() => {
-                    ctrl.setAsOfChapter(null);
-                    void ctrl.refreshProjection(null);
-                  }}
-                >
-                  最新
-                </Button>
-              ) : null}
-              {projection ? (
-                <span className="hidden text-muted-foreground tabular-nums sm:inline">
-                  截至第 {asOfChapter ?? projection.maxChapter} 章 · {projection.characterPositions.length} 名角色在位
-                </span>
-              ) : null}
-            </div>
-          </footer>
+          {/* 底部常驻章节进度条：视角切换 + 章节拖动 + 按章回放 */}
+          <ChapterScrubber
+            perspectiveMode={perspectiveMode}
+            onPerspectiveChange={ctrl.setPerspectiveMode}
+            asOfChapter={asOfChapter}
+            onChapterChange={handleChapterChange}
+            projection={projection}
+            motion={motion}
+          />
         </main>
 
         {ctrl.inspectorOpen ? (

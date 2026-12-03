@@ -207,6 +207,21 @@ export function Plane2DView({
     return byLocId;
   }, [currentMap.id, doc.maps, projection]);
 
+  /** 角色轨迹（阶段 5）：只取落在本图、截至投影章的二维锚点，按章排序。 */
+  const characterTrackLines = useMemo(() => {
+    if (!projection) return [] as Array<{ readonly characterName: string; readonly points: readonly { readonly pos: Pos2D; readonly chapterNumber: number }[] }>;
+    const limit = projection.asOfChapter ?? projection.maxChapter;
+    const lines: Array<{ readonly characterName: string; readonly points: readonly { readonly pos: Pos2D; readonly chapterNumber: number }[] }> = [];
+    for (const [characterName, track] of Object.entries(projection.characterTracks)) {
+      const points = track
+        .filter((item) => item.mapId === currentMap.id && isPos2D(item.pos) && item.chapterNumber <= limit)
+        .map((item) => ({ pos: item.pos as Pos2D, chapterNumber: item.chapterNumber }))
+        .sort((a, b) => a.chapterNumber - b.chapterNumber);
+      if (points.length > 0) lines.push({ characterName, points });
+    }
+    return lines;
+  }, [currentMap.id, projection]);
+
   const residentsByLocationId = useMemo(() => {
     const map = new Map<string, string[]>();
     if (projection && projection.characterPositions.length > 0) {
@@ -589,6 +604,8 @@ export function Plane2DView({
             mapLocations={mapLocations}
             disclosureByLocationId={disclosureByLocationId}
             reducedMotion={motion.reduced}
+            characterTracks={characterTrackLines}
+            trackTransitionMs={motion.placeSpringMs}
           />
         </ViewportPortal>
       </ReactFlow>

@@ -6,6 +6,8 @@
  * - ≤ 2000 个天体用小球体；> 2000 自动切 `InstancedMesh`，且只给重点天体渲染 `<Html>` 中文标签；
  * - 航线只在选中 / 高亮时沿 dashOffset 流动，减少动效时静止；
  * - 双击关联子图的天体：800ms 镜头飞行（可跳过；减少动效时 160ms 淡入）后钻入；
+ * - 亮度迷雾（§6.3）：与降级视图共用 `resolveSpaceBodyAppearance`，主角视角 rumored 半亮 + 虚线环，作者视角 hidden 暗灰点；
+ * - 进行中航程：高亮已航行段 + 飞船当前位置（跃迁中段淡出、临近终点淡入；减少动效时直接落终点）；
  * - 组件卸载时显式释放自建几何体与材质。
  */
 
@@ -23,6 +25,7 @@ import {
   FallbackSpaceView,
   hasTrayDrag,
   readTrayDragLocationId,
+  resolveSpaceBodyAppearance,
   SpaceFlightOverlay,
   SpaceToolButton,
   type SpaceBody,
@@ -32,6 +35,16 @@ import { generateStarfield, sampleEllipse, sceneToSpace, spaceToScene, type Vec3
 import { detectWebGLSupport, watchWebGLContextLoss, WebGLErrorBoundary } from "./webgl-support";
 
 export type StarMap3DViewProps = Planet3DViewProps;
+
+/** 场景水平面（y 恒定）上的小圆，用于传闻天体的虚线环。 */
+function circlePoints(center: Vec3, radius: number, segments = 32): Vec3[] {
+  const pts: Vec3[] = [];
+  for (let i = 0; i <= segments; i += 1) {
+    const a = (i / segments) * Math.PI * 2;
+    pts.push([center[0] + Math.cos(a) * radius, center[1], center[2] + Math.sin(a) * radius]);
+  }
+  return pts;
+}
 
 const SCENE_COLORS = {
   background: "#070b16",
@@ -46,6 +59,9 @@ const SCENE_COLORS = {
   routeActive: "#ffd27a",
   ring: "#8aa0c8",
   measure: "#ff9f7a",
+  muted: "#6b7385",
+  traveled: "#ffb347",
+  vesselActive: "#ffe2a8",
 } as const;
 
 /** 星图在场景里统一缩放到半径约 10 个场景单位，避免 ly 量级坐标撑爆相机远平面。 */
@@ -80,8 +96,8 @@ export function StarMap3DView(props: StarMap3DViewProps) {
   useEffect(() => () => unwatchRef.current?.(), []);
 
   const scene = useMemo(
-    () => buildSpaceSceneData(props.doc, currentMap, props.projection, props.perspectiveMode),
-    [props.doc, currentMap, props.projection, props.perspectiveMode],
+    () => buildSpaceSceneData(props.doc, currentMap, props.projection, props.perspectiveMode, { reducedMotion: motion.reduced }),
+    [props.doc, currentMap, props.projection, props.perspectiveMode, motion.reduced],
   );
   const effectiveExtent = useMemo(() => {
     let maxDist = 0;
@@ -156,6 +172,7 @@ export function StarMap3DView(props: StarMap3DViewProps) {
       placementLocationId={armedLocationId}
       reason={reason}
       bottomRightSlot={bottomRightSlot}
+      reducedMotion={motion.reduced}
     />
   );
 
@@ -256,10 +273,12 @@ export function StarMap3DView(props: StarMap3DViewProps) {
         )) : null}
         {labeledBodies.map((body) => {
           const selected = body.id === selectedId;
+          const look = resolveSpaceBodyAppearance(body.disclosure, scene.perspectiveMode);
           return (
             <div
               key={body.id}
               data-star-label={`body:${body.id}`}
+              data-disclosure={body.disclosure}
               role="button"
               tabIndex={0}
               onClick={() => handleBodyClick(body)}
@@ -272,7 +291,10 @@ export function StarMap3DView(props: StarMap3DViewProps) {
               }`}
               style={{ opacity: 0 }}
             >
-              {body.name}
+              <span className={look.muted && !selected ? "text-muted-foreground" : undefined} style={{ opacity: selected ? 1 : Math.max(0.35, look.opacity) }}>
+                {body.name}
+                {body.disclosure === "rumored" ? "（传闻）" : null}
+              </span>
               {body.childMapId ? <span className="ml-1 text-muted-foreground">›</span> : null}
             </div>
           );
@@ -403,10 +425,14 @@ function StarMapScene(props: StarMapSceneProps) {
     const ringMaterial = new THREE.LineDashedMaterial({ color: SCENE_COLORS.ring, dashSize: 0.15, gapSize: 0.1, transparent: true, opacity: 0.6, depthWrite: false });
     const planeGeometry = new THREE.PlaneGeometry(SCENE_RADIUS * 40, SCENE_RADIUS * 40);
     const planeMaterial = new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide });
+    // 亮度迷雾材质：主角视角传闻半亮；作者视角传闻淡灰、隐藏暗灰。
+    const rumoredPovMaterial = new THREE.MeshBasicMaterial({ color: SCENE_COLORS.body, transparent: true, opacity: 0.48, depthWrite: false });
+    const rumoredAuthorMaterial = new THREE.MeshBasicMaterial({ color: SCENE_COLORS.muted, transparent: true, opacity: 0.62, depthWrite: false });
+    const hiddenAuthorMaterial = new THREE.MeshBasicMaterial({ color: SCENE_COLORS.muted, transparent: true, opacity: 0.32, depthWrite: false });
     return {
       starGeometry, starMaterial, bodyGeometry, vehicleGeometry, bodyMaterial, capitalMaterial, selectedMaterial, vehicleMaterial,
       sunGeometry, sunMaterial, glowGeometry, glowMaterial, endpointGeometry, endpointMaterial, orbitMaterial, ringMaterial,
-      planeGeometry, planeMaterial,
+      planeGeometry, planeMaterial, rumoredPovMaterial, rumoredAuthorMaterial, hiddenAuthorMaterial,
     };
   }, []);
   useEffect(() => () => {
@@ -656,18 +682,34 @@ function StarMapScene(props: StarMapSceneProps) {
       {scene.voyages.map((voyage) => {
         const highlighted = selectedId === voyage.fromId || selectedId === voyage.toId;
         return (
-          <Line
-            key={voyage.id}
-            points={voyage.points.map((p) => toScene(p))}
-            color={SCENE_COLORS.routeActive}
-            lineWidth={highlighted ? 2.2 : 1}
-            transparent
-            opacity={highlighted ? 0.95 : 0.35}
-            dashed={voyage.jump}
-            dashSize={0.2}
-            gapSize={0.15}
-            raycast={() => null}
-          />
+          <group key={voyage.id}>
+            <Line
+              points={voyage.points.map((p) => toScene(p))}
+              color={SCENE_COLORS.routeActive}
+              lineWidth={highlighted ? 2.2 : 1}
+              transparent
+              opacity={highlighted ? 0.95 : voyage.active ? 0.5 : 0.35}
+              dashed={voyage.jump}
+              dashSize={0.2}
+              gapSize={0.15}
+              raycast={() => null}
+            />
+            {voyage.active && voyage.traveled && voyage.traveled.length >= 2 ? (
+              <Line
+                points={voyage.traveled.map((p) => toScene(p))}
+                color={SCENE_COLORS.traveled}
+                lineWidth={2.6}
+                transparent
+                opacity={0.95}
+                raycast={() => null}
+              />
+            ) : null}
+            {voyage.active && voyage.vesselPos ? (
+              <mesh position={toScene(voyage.vesselPos)} geometry={resources.vehicleGeometry} scale={1.5} raycast={() => null}>
+                <meshBasicMaterial color={SCENE_COLORS.vesselActive} transparent opacity={voyage.vesselOpacity ?? 1} depthWrite={false} />
+              </mesh>
+            ) : null}
+          </group>
         );
       })}
 
@@ -694,18 +736,39 @@ function StarMapScene(props: StarMapSceneProps) {
       ) : (
         scene.bodies.map((body) => {
           const selected = body.id === selectedId || props.measureIds.includes(body.id);
+          const look = resolveSpaceBodyAppearance(body.disclosure, scene.perspectiveMode);
+          const fogMaterial = body.disclosure === "revealed"
+            ? null
+            : body.disclosure === "rumored"
+              ? (scene.perspectiveMode === "pov" ? resources.rumoredPovMaterial : resources.rumoredAuthorMaterial)
+              : resources.hiddenAuthorMaterial;
           const material = selected
             ? resources.selectedMaterial
-            : body.isVehicle ? resources.vehicleMaterial : body.kind === "capital" ? resources.capitalMaterial : resources.bodyMaterial;
+            : fogMaterial ?? (body.isVehicle ? resources.vehicleMaterial : body.kind === "capital" ? resources.capitalMaterial : resources.bodyMaterial);
+          const center = toScene(body.pos);
           return (
-            <mesh
-              key={body.id}
-              position={toScene(body.pos)}
-              geometry={body.isVehicle ? resources.vehicleGeometry : resources.bodyGeometry}
-              material={material}
-              scale={selected ? 1.4 : 1}
-              {...bodyHandlers(body)}
-            />
+            <group key={body.id}>
+              <mesh
+                position={center}
+                geometry={body.isVehicle ? resources.vehicleGeometry : resources.bodyGeometry}
+                material={material}
+                scale={selected ? 1.4 : 1}
+                {...bodyHandlers(body)}
+              />
+              {look.dashedRing ? (
+                <Line
+                  points={circlePoints(center, 0.2)}
+                  color={look.muted ? SCENE_COLORS.muted : SCENE_COLORS.ring}
+                  lineWidth={1}
+                  dashed
+                  dashSize={0.05}
+                  gapSize={0.04}
+                  transparent
+                  opacity={0.8}
+                  raycast={() => null}
+                />
+              ) : null}
+            </group>
           );
         })
       )}

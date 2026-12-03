@@ -119,6 +119,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
 
   const baseApi = `/api/books/${encodeURIComponent(bookId)}/world-map`;
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const projectionReqSeqRef = useRef(0);
 
   const showNotice = useCallback((text: string, tone: "info" | "error" = "info") => {
     setNotice({ text, tone });
@@ -198,9 +199,11 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   }, [currentMap.id]);
 
   const refreshProjection = useCallback(async (chapter: number | null) => {
+    const seq = ++projectionReqSeqRef.current;
     try {
       const qs = chapter !== null ? `?asOfChapter=${chapter}` : "";
       const res = await fetchJson<WorldMapApiProjectionResponse>(`${baseApi}/projection${qs}`);
+      if (seq !== projectionReqSeqRef.current) return;
       setProjection(res.projection ?? null);
     } catch {
       // 投影失败不阻断画布编辑
