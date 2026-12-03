@@ -28,7 +28,6 @@ import {
   deleteMapNode,
   detectSpatialContinuityIssues,
   findShortestPath,
-  generateSmartMapLayout,
   listWorldMapHistory,
   loadWorldMap,
   MAP_KINDS,
@@ -669,55 +668,6 @@ export function createWorldMapRouter(
       auditedVolumeCount: report.auditedVolumeCount,
       items: report.items,
       audit: report,
-    });
-  });
-
-  // -------------------------------------------------------------------------
-  // 一键智能排图（从经纬地点按地球经纬度或架空大陆方位自动布局 + 补主干路线）
-  // -------------------------------------------------------------------------
-  app.post("/api/books/:bookId/world-map/smart-layout", async (c) => {
-    const bookId = c.req.param("bookId");
-    assertBookId(bookId);
-    const body = await c.req.json().catch(() => null);
-    const bookRoot = resolveBookRoot(bookId);
-    const loaded = await loadWorldMap(bookRoot);
-    const entries = await loadJingweiEntries(bookId).catch(() => [] as JingweiSyncEntry[]);
-    const relayoutExisting = isRecord(body) && body.relayoutExisting === true;
-    const baseMap = isRecord(body) && isRecord(body.map) ? (body.map as typeof loaded.map) : loaded.map;
-    const result = generateSmartMapLayout({
-      map: baseMap,
-      entries: entries.map((entry) => ({
-        id: entry.id,
-        title: entry.title,
-        category: entry.category,
-        ...(entry.summaryMd ? { summary: entry.summaryMd } : {}),
-      })),
-      relayoutExisting,
-    });
-    if (isRecord(body) && body.persist === true) {
-      const saved = await saveWorldMap(bookRoot, {
-        map: result.map,
-        expectedRevision: loaded.revision,
-        enforceRevision: true,
-      });
-      return c.json({
-        ok: true,
-        map: saved.map,
-        revision: saved.revision,
-        summary: result.summary,
-        matchedEarthCities: result.matchedEarthCities,
-        addedLocations: result.addedLocations,
-        addedEdges: result.addedEdges,
-      });
-    }
-    return c.json({
-      ok: true,
-      map: result.map,
-      revision: loaded.revision,
-      summary: result.summary,
-      matchedEarthCities: result.matchedEarthCities,
-      addedLocations: result.addedLocations,
-      addedEdges: result.addedEdges,
     });
   });
 

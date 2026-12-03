@@ -371,13 +371,8 @@ describe("世界地图路由：统一空间查询", () => {
     expect(response.status).toBe(413);
   });
 
-  it("支持 smart-layout 一键智能排图与 basemap-assets 安全图片上传读取", async () => {
+  it("basemap-assets 安全图片上传读取", async () => {
     const server = await seed();
-    const layoutRes = await server.request("/api/books/book-1/world-map/smart-layout", json({ relayoutExisting: false }));
-    expect(layoutRes.status).toBe(200);
-    const layoutBody = await layoutRes.json();
-    expect(layoutBody.ok).toBe(true);
-    expect(typeof layoutBody.summary).toBe("string");
 
     // 上传合法 PNG 头
     const png = new Uint8Array(32);

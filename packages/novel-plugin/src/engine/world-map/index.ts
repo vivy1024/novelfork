@@ -217,40 +217,6 @@ export {
 } from "./map-write-ops.js";
 
 export {
-  canvasToGeo,
-  EARTH_CONTINENT_POLYGONS,
-  EARTH_PRESET_CITIES,
-  EARTH_REFERENCE_RIVERS,
-  findEarthCityByName,
-  geoToCanvas,
-  haversineKm,
-  searchEarthCities,
-  type CanvasPoint,
-  type EarthLandPolygon,
-  type EarthPresetCity,
-  type GeoPoint,
-} from "./earth-data.js";
-
-export {
-  computeFactionVoronoiGrid,
-  generateFantasyField,
-  inferEdgeTerrainOnFantasy,
-  sampleFantasyElevationAt,
-  sampleFantasyTerrainAt,
-  type FactionTerritorySeed,
-  type FactionVoronoiGrid,
-  type FantasyMountainPeak,
-  type FantasyTerrainBiome,
-  type FantasyTerrainField,
-} from "./fantasy-terrain.js";
-
-export {
-  generateSmartMapLayout,
-  type SmartLayoutEntryInput,
-  type SmartLayoutResult,
-} from "./smart-layout.js";
-
-export {
   deleteWorldMapBasemapAsset,
   detectSafeBasemapImage,
   isSafeBasemapAssetName,

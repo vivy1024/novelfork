@@ -38,9 +38,7 @@
     "@xyflow/react": "12.10.2",
     "allotment": "1.20.5",
     "camera-controls": "3.1.2",
-    "d3-contour": "4.0.3",
     "d3-delaunay": "6.0.6",
-    "d3-geo": "3.1.2",
     "d3-quadtree": "3.0.2",
     "hono": "4.7.0",
     "js-yaml": "4.1.1",
@@ -52,8 +50,6 @@
     "three": "0.187.0",
     "tinykeys": "4.0.0",
     "tiptap-markdown": "0.8.10",
-    "topojson-client": "3.1.0",
-    "world-atlas": "2.0.2",
     "zod": "4.3.6"
   },
   "peerDependencies": {
@@ -61,16 +57,13 @@
     "react-dom": ">=18.0.0"
   },
   "devDependencies": {
-    "@types/d3-contour": "3.0.6",
     "@types/d3-delaunay": "6.0.4",
-    "@types/d3-geo": "3.1.1",
     "@types/d3-quadtree": "3.0.6",
     "@types/js-yaml": "4.0.9",
     "@types/node": "22.0.0",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@types/three": "0.187.0",
-    "@types/topojson-client": "3.1.5",
     "typescript": "^5.7.0",
     "vitest": "3.0.0"
   }

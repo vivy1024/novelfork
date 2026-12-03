@@ -1,8 +1,8 @@
 /**
  * 世界地图前端类型契约（v2 分层地图树）—— 直接对齐后端 `engine/world-map` 与 `/api/books/:bookId/world-map` 路由。
  *
- * 兼容说明：旧文件（WorldMapBasemapLayer.tsx、fantasy-map-renderer.ts 等）将在阶段 7 删除，
- * 此处仅为其保留少量 deprecated 透传别名；新外壳与 2D 视图全部使用 v2 强类型。
+ * 阶段 7 已删除全部旧四模式文件（WorldMapBasemapLayer.tsx、fantasy-map-renderer.ts 等），
+ * 本文件只保留 v2 强类型与工具函数；v1 兼容类型请直接引用 `engine/world-map/legacy-v1`。
  */
 
 import {
@@ -59,11 +59,6 @@ import {
   type WorldRouteEdge,
   type WorldRouteTerrain,
 } from "../../../engine/world-map/types";
-import type {
-  WorldMapBasemap,
-  WorldMapBasemapMode,
-  WorldMapVisualStyle,
-} from "../../../engine/world-map/legacy-v1";
 import type {
   ShortestPathLeg,
   ShortestPathResult,
@@ -143,8 +138,6 @@ export type {
   WorldLocationKind,
   WorldLocationNode,
   WorldMapAnnotation,
-  WorldMapBasemap,
-  WorldMapBasemapMode,
   WorldMapDistanceUnit,
   WorldMapDocument,
   WorldMapHistoryEntry,
@@ -152,7 +145,6 @@ export type {
   WorldMapStampAnnotation,
   WorldMapStrokeAnnotation,
   WorldMapTextAnnotation,
-  WorldMapVisualStyle,
   WorldProjectionDisclosure,
   WorldProjectionResult,
   WorldRegion,
@@ -607,22 +599,4 @@ export function formatHistoryStamp(savedAt: string): string {
   if (Number.isNaN(date.getTime())) return savedAt;
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-// ---------------------------------------------------------------------------
-// @deprecated 仅保留给尚未在阶段 7 清理的旧文件编译兼容；新外壳禁止使用
-// ---------------------------------------------------------------------------
-
-/** @deprecated 阶段 7 随旧底图文件一并清理。 */
-export function createClientDefaultBasemap(): WorldMapBasemap {
-  return {
-    mode: "free",
-    style: "modern",
-    fantasySeed: 42109,
-    fantasyPreset: "nine-provinces",
-    seaLevel: 0.46,
-    showFactionTerritories: true,
-    worldWidth: 2000,
-    worldHeight: 1000,
-  };
 }
