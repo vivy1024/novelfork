@@ -12,6 +12,18 @@ NovelFork 许可证说明
    其中 main 跟随上游公开线，source/v<产品版本> 分支承载各发行版对应的完整源码快照。
    Runtime 部分文件级的修改按 MPL-2.0 继续提供；本仓库的 MIT 许可证不授予对 Runtime 的任何权利。
 
+4. 第三方开源代码与公有领域资产致谢（世界地图模块）：
+   - Azgaar Fantasy-Map-Generator（https://github.com/Azgaar/Fantasy-Map-Generator，MIT License）：
+     2D 地形图生成管线（高程模板、流量累积河流、分形海岸、山丘泊松采样与地名沿弧排布/LOD、比例尺取整算法）移植与借鉴。
+   - OnlyWorlds（https://github.com/OnlyWorlds/OnlyWorlds，MIT License）：
+     分层地图与叠层分离建模、多态落点、区域多边形与移动载具地点设计参考。
+   - 51mazi（https://github.com/xiaoshengxianjun/51mazi，MIT License）：
+     手绘工具模块化、快捷键布局与图章落位交互参考。
+   - three / @react-three/fiber / @react-three/drei / camera-controls（MIT License）与 d3-delaunay / d3-quadtree（ISC License）：
+     用于 2D 地形图 Voronoi/Quadtree 与 3D 星球/星图渲染。
+   - NASA Visible Earth — Blue Marble Next Generation（Public Domain，NASA Goddard Space Flight Center）：
+     `packages/novel-plugin/assets/world-map/earth-day-2048.jpg` 地球昼面离线贴图来源。
+
 ---
 
 NovelFork License Notice
@@ -30,3 +42,14 @@ NovelFork License Notice
    corresponding to each release.
    File-level modifications to the Runtime remain available under MPL-2.0; this repository's MIT License
    grants no rights to the Runtime.
+
+4. Third-party open-source attributions and public-domain assets (World Map):
+   - Azgaar Fantasy-Map-Generator (https://github.com/Azgaar/Fantasy-Map-Generator, MIT License):
+     Terrain generation pipeline (heightmap templates, flux-accumulated rivers, fractal coastlines, Poisson-sampled relief icons, label LOD/raycast placement, scale bar algorithm).
+   - OnlyWorlds (https://github.com/OnlyWorlds/OnlyWorlds, MIT License):
+     Hierarchical map vs. stack-layer modeling, polymorphic pins, polygon zones, and vehicle locations.
+   - 51mazi (https://github.com/xiaoshengxianjun/51mazi, MIT License):
+     Modular drawing tool architecture, shortcuts, and stamp drag placement reference.
+   - three, @react-three/fiber, @react-three/drei, camera-controls (MIT License); d3-delaunay, d3-quadtree (ISC License).
+   - NASA Visible Earth — Blue Marble Next Generation (Public Domain, NASA Goddard Space Flight Center):
+     Source imagery for the offline `packages/novel-plugin/assets/world-map/earth-day-2048.jpg` Earth day texture.

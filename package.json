@@ -86,7 +86,8 @@
       "narrafork>@tiptap/starter-kit": "3.27.3",
       "prosemirror-model": "1.25.11",
       "react": "19.2.5",
-      "react-dom": "19.2.5"
+      "react-dom": "19.2.5",
+      "camera-controls": "3.1.2"
     }
   },
   "workspaces": [

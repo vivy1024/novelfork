@@ -280,3 +280,5 @@ export {
   type StageValidationResult,
 } from "./stage-cards.js";
 
+export * from "./terrain/index.js";
+

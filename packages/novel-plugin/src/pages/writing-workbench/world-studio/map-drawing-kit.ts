@@ -319,6 +319,189 @@ function drawRoughShapeToCanvas(
   ctx.restore();
 }
 
+// ---------------------------------------------------------------------------
+// 铜版画地形图章（自 fantasy-map-renderer 的山峰/松林画法提炼）：
+// 几何统一输出 SVG path 字符串，SVG 图层（TerrainLayer）与 Canvas 2D（Path2D）共用同一份几何。
+// 所有坐标以「底边中心」为锚点，保证按 baseY 排序后近大远小、前后遮挡正确。
+// ---------------------------------------------------------------------------
+
+/** 铜版画图章 SVG 几何：受光面（遮挡背景）、背阴面、排线、轮廓与山脊/细节线。 */
+export interface EngravedStampPaths {
+  /** 受光面填充（用纸色/底色遮挡后方元素）。 */
+  readonly light: string;
+  /** 背阴面填充（低透明度墨色）。 */
+  readonly shade: string;
+  /** 背阴面排线（细线描边）。 */
+  readonly hatch: string;
+  /** 主轮廓（粗线描边）。 */
+  readonly outline: string;
+  /** 山脊、树干、城门等细节线（中线描边）。 */
+  readonly detail: string;
+}
+
+const f1 = (n: number) => n.toFixed(1);
+
+/** 铜版画山峰：左侧受光、右侧背阴面 + 3 道排线 + 山脊线。`size` 约为山高 1.3 倍。 */
+export function buildEngravedMountainPaths(x: number, y: number, size: number): EngravedStampPaths {
+  const hw = size * 0.92;
+  const h = size * 0.76;
+  const light = [
+    `M ${f1(x - hw)} ${f1(y)}`,
+    `Q ${f1(x - hw * 0.38)} ${f1(y - h * 0.38)} ${f1(x)} ${f1(y - h)}`,
+    `Q ${f1(x + hw * 0.38)} ${f1(y - h * 0.36)} ${f1(x + hw)} ${f1(y)}`,
+    `Q ${f1(x)} ${f1(y + h * 0.06)} ${f1(x - hw)} ${f1(y)} Z`,
+  ].join(" ");
+  const shade = [
+    `M ${f1(x)} ${f1(y - h)}`,
+    `L ${f1(x + hw)} ${f1(y)}`,
+    `Q ${f1(x + hw * 0.35)} ${f1(y + h * 0.08)} ${f1(x)} ${f1(y + h * 0.02)}`,
+    `Q ${f1(x + hw * 0.14)} ${f1(y - h * 0.48)} ${f1(x)} ${f1(y - h)} Z`,
+  ].join(" ");
+  const hatch: string[] = [];
+  for (let i = 1; i <= 3; i += 1) {
+    const t = i / 4;
+    hatch.push(
+      `M ${f1(x + hw * t * 0.18)} ${f1(y - h * (1 - t * 0.82))} L ${f1(x + hw * (0.28 + t * 0.58))} ${f1(y - h * (0.72 - t * 0.7))}`,
+    );
+  }
+  const outline = `M ${f1(x - hw)} ${f1(y)} Q ${f1(x - hw * 0.38)} ${f1(y - h * 0.38)} ${f1(x)} ${f1(y - h)} Q ${f1(x + hw * 0.38)} ${f1(y - h * 0.36)} ${f1(x + hw)} ${f1(y)}`;
+  const detail = `M ${f1(x)} ${f1(y - h)} Q ${f1(x + hw * 0.1)} ${f1(y - h * 0.48)} ${f1(x - hw * 0.06)} ${f1(y - h * 0.06)}`;
+  return { light, shade, hatch: hatch.join(" "), outline, detail };
+}
+
+/** 铜版画丘陵：低矮圆丘，右侧背阴 + 2 道短排线。 */
+export function buildEngravedHillPaths(x: number, y: number, size: number): EngravedStampPaths {
+  const hw = size * 0.9;
+  const h = size * 0.36;
+  const outline = `M ${f1(x - hw)} ${f1(y)} Q ${f1(x)} ${f1(y - h * 2)} ${f1(x + hw)} ${f1(y)}`;
+  const light = `${outline} Q ${f1(x)} ${f1(y + h * 0.12)} ${f1(x - hw)} ${f1(y)} Z`;
+  const shade = `M ${f1(x)} ${f1(y - h)} Q ${f1(x + hw * 0.55)} ${f1(y - h * 0.95)} ${f1(x + hw)} ${f1(y)} Q ${f1(x + hw * 0.4)} ${f1(y + h * 0.08)} ${f1(x + hw * 0.08)} ${f1(y)} Q ${f1(x + hw * 0.18)} ${f1(y - h * 0.5)} ${f1(x)} ${f1(y - h)} Z`;
+  const hatch = [
+    `M ${f1(x + hw * 0.3)} ${f1(y - h * 0.72)} L ${f1(x + hw * 0.62)} ${f1(y - h * 0.18)}`,
+    `M ${f1(x + hw * 0.55)} ${f1(y - h * 0.58)} L ${f1(x + hw * 0.8)} ${f1(y - h * 0.12)}`,
+  ].join(" ");
+  const detail = `M ${f1(x - hw * 0.12)} ${f1(y - h * 0.9)} Q ${f1(x + hw * 0.02)} ${f1(y - h * 0.5)} ${f1(x - hw * 0.05)} ${f1(y - h * 0.1)}`;
+  return { light, shade, hatch, outline, detail };
+}
+
+function engravedTreeCrown(cx: number, by: number, s: number): string {
+  // 以树干底为锚点：原画法中心在 (0,0)，树干底在 +0.85s
+  const oy = by - s * 0.85;
+  return [
+    `M ${f1(cx)} ${f1(oy - s * 1.45)}`,
+    `L ${f1(cx - s * 0.7)} ${f1(oy - s * 0.35)}`,
+    `L ${f1(cx - s * 0.36)} ${f1(oy - s * 0.35)}`,
+    `L ${f1(cx - s * 0.85)} ${f1(oy + s * 0.45)}`,
+    `L ${f1(cx + s * 0.85)} ${f1(oy + s * 0.45)}`,
+    `L ${f1(cx + s * 0.36)} ${f1(oy - s * 0.35)}`,
+    `L ${f1(cx + s * 0.7)} ${f1(oy - s * 0.35)} Z`,
+  ].join(" ");
+}
+
+/** 铜版画林木集群：后排两株 + 前排一株小松，右半冠排线。`scale` 0.7..1.45。 */
+export function buildEngravedForestPaths(x: number, y: number, scale: number): EngravedStampPaths {
+  const s = 6.5 * scale;
+  const trees: Array<readonly [number, number, number]> = [
+    [x - s * 0.95, y - s * 0.38, s * 0.86],
+    [x + s * 1.0, y - s * 0.32, s * 0.92],
+    [x, y, s],
+  ];
+  const crowns = trees.map(([cx, by, ts]) => engravedTreeCrown(cx, by, ts)).join(" ");
+  const trunks = trees
+    .map(([cx, by, ts]) => `M ${f1(cx)} ${f1(by - ts * 0.4)} L ${f1(cx)} ${f1(by)}`)
+    .join(" ");
+  const shade = trees
+    .map(([cx, by, ts]) => {
+      const oy = by - ts * 0.85;
+      return `M ${f1(cx)} ${f1(oy - ts * 1.45)} L ${f1(cx + ts * 0.7)} ${f1(oy - ts * 0.35)} L ${f1(cx + ts * 0.36)} ${f1(oy - ts * 0.35)} L ${f1(cx + ts * 0.85)} ${f1(oy + ts * 0.45)} L ${f1(cx)} ${f1(oy + ts * 0.45)} Z`;
+    })
+    .join(" ");
+  const hatch = trees
+    .map(([cx, by, ts]) => {
+      const oy = by - ts * 0.85;
+      return `M ${f1(cx + ts * 0.15)} ${f1(oy - ts * 0.05)} L ${f1(cx + ts * 0.55)} ${f1(oy + ts * 0.32)}`;
+    })
+    .join(" ");
+  return { light: crowns, shade, hatch, outline: crowns, detail: trunks };
+}
+
+/** 铜版画城堡：双塔城墙 + 拱门 + 旗帜，右塔背阴。 */
+export function buildEngravedCastlePaths(x: number, y: number, size: number): EngravedStampPaths {
+  const w = size;
+  const left = x - w * 0.5;
+  const right = x + w * 0.5;
+  const top = y - w * 0.5;
+  const towerTop = y - w * 0.78;
+  const outline = [
+    `M ${f1(left)} ${f1(y)} V ${f1(towerTop)} H ${f1(left + w * 0.22)} V ${f1(top)}`,
+    `H ${f1(right - w * 0.22)} V ${f1(towerTop)} H ${f1(right)} V ${f1(y)} Z`,
+  ].join(" ");
+  const shade = `M ${f1(right - w * 0.22)} ${f1(y)} V ${f1(towerTop)} H ${f1(right)} V ${f1(y)} Z`;
+  const hatch = [
+    `M ${f1(left + w * 0.3)} ${f1(top + w * 0.12)} H ${f1(left + w * 0.38)}`,
+    `M ${f1(right - w * 0.38)} ${f1(top + w * 0.12)} H ${f1(right - w * 0.3)}`,
+  ].join(" ");
+  const detail = [
+    `M ${f1(x - w * 0.1)} ${f1(y)} V ${f1(y - w * 0.18)} Q ${f1(x)} ${f1(y - w * 0.3)} ${f1(x + w * 0.1)} ${f1(y - w * 0.18)} V ${f1(y)}`,
+    `M ${f1(x)} ${f1(top)} V ${f1(top - w * 0.32)} L ${f1(x + w * 0.16)} ${f1(top - w * 0.25)} L ${f1(x)} ${f1(top - w * 0.18)}`,
+  ].join(" ");
+  return { light: outline, shade, hatch, outline, detail };
+}
+
+export interface EngravedInkStyle {
+  /** 墨线颜色。 */
+  readonly ink: string;
+  /** 受光面底色（遮挡后方元素）。 */
+  readonly light: string;
+  /** 背阴面透明度（相对墨色），默认 0.26。 */
+  readonly shadeAlpha?: number;
+  /** 线宽倍率，默认 1。 */
+  readonly weight?: number;
+}
+
+function strokeEngravedPaths(ctx: CanvasRenderingContext2D, paths: EngravedStampPaths, style: EngravedInkStyle) {
+  if (typeof Path2D === "undefined") return;
+  const weight = style.weight ?? 1;
+  const baseAlpha = ctx.globalAlpha;
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.fillStyle = style.light;
+  ctx.fill(new Path2D(paths.light));
+  ctx.fillStyle = style.ink;
+  ctx.globalAlpha = baseAlpha * (style.shadeAlpha ?? 0.26);
+  ctx.fill(new Path2D(paths.shade));
+  ctx.globalAlpha = baseAlpha;
+  ctx.strokeStyle = style.ink;
+  ctx.lineWidth = 0.7 * weight;
+  ctx.stroke(new Path2D(paths.hatch));
+  ctx.lineWidth = 1.15 * weight;
+  ctx.stroke(new Path2D(paths.outline));
+  ctx.lineWidth = 0.9 * weight;
+  ctx.stroke(new Path2D(paths.detail));
+  ctx.restore();
+}
+
+/** Canvas 绘制铜版画山峰（底边中心锚点）。 */
+export function drawEngravedMountainStamp(ctx: CanvasRenderingContext2D, x: number, y: number, size: number, style: EngravedInkStyle) {
+  strokeEngravedPaths(ctx, buildEngravedMountainPaths(x, y, size), style);
+}
+
+/** Canvas 绘制铜版画丘陵（底边中心锚点）。 */
+export function drawEngravedHillStamp(ctx: CanvasRenderingContext2D, x: number, y: number, size: number, style: EngravedInkStyle) {
+  strokeEngravedPaths(ctx, buildEngravedHillPaths(x, y, size), style);
+}
+
+/** Canvas 绘制铜版画林木集群（底边中心锚点）。 */
+export function drawEngravedForestStamp(ctx: CanvasRenderingContext2D, x: number, y: number, scale: number, style: EngravedInkStyle) {
+  strokeEngravedPaths(ctx, buildEngravedForestPaths(x, y, scale), { ...style, shadeAlpha: style.shadeAlpha ?? 0.32 });
+}
+
+/** Canvas 绘制铜版画城堡（底边中心锚点）。 */
+export function drawEngravedCastleStamp(ctx: CanvasRenderingContext2D, x: number, y: number, size: number, style: EngravedInkStyle) {
+  strokeEngravedPaths(ctx, buildEngravedCastlePaths(x, y, size), style);
+}
+
 function drawStampToCanvas(ctx: CanvasRenderingContext2D, stamp: WorldMapStampAnnotation, isDark: boolean) {
   const meta = MAP_STAMP_BY_KIND[stamp.stampKind];
   if (!meta) return;
@@ -333,29 +516,17 @@ function drawStampToCanvas(ctx: CanvasRenderingContext2D, stamp: WorldMapStampAn
     ctx.rotate((stamp.rotation * Math.PI) / 180);
   }
 
-  // 轻微舆图投影底晕，让图章压在复杂地形上仍然一眼清晰
-  ctx.save();
-  ctx.scale(scaleFactor, scaleFactor);
-  ctx.translate(-12, -12);
-
-  if (typeof Path2D !== "undefined") {
-    if (meta.fills) {
-      ctx.fillStyle = color;
-      ctx.globalAlpha = stamp.opacity * 0.24;
-      for (const pathStr of meta.fills) {
-        ctx.fill(new Path2D(pathStr));
-      }
-    }
-    ctx.globalAlpha = stamp.opacity;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.65;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    for (const pathStr of meta.strokes) {
-      ctx.stroke(new Path2D(pathStr));
-    }
+  const engravedLight = isDark ? "rgba(15, 23, 42, 0.55)" : "rgba(255, 251, 240, 0.85)";
+  if (stamp.stampKind === "mountain") {
+    // 铜版画山峰：底边落在图章框下沿附近，保持与原 24 视框图章同等视觉重心
+    drawEngravedMountainStamp(ctx, 0, baseSize * 0.36, baseSize * 0.62, { ink: color, light: engravedLight });
+  } else if (stamp.stampKind === "forest") {
+    drawEngravedForestStamp(ctx, 0, baseSize * 0.36, baseSize / 22, { ink: color, light: engravedLight });
+  } else if (stamp.stampKind === "castle") {
+    drawEngravedCastleStamp(ctx, 0, baseSize * 0.38, baseSize * 0.72, { ink: color, light: engravedLight });
+  } else {
+    drawVectorStampGlyph(ctx, meta, color, stamp.opacity, scaleFactor);
   }
-  ctx.restore();
 
   if (stamp.label) {
     ctx.font = `600 ${Math.round(12 * Math.max(0.85, Math.min(1.4, stamp.scale)))}px "Noto Serif SC", "Songti SC", serif`;
@@ -367,6 +538,39 @@ function drawStampToCanvas(ctx: CanvasRenderingContext2D, stamp: WorldMapStampAn
     ctx.strokeText(stamp.label, 0, textY);
     ctx.fillStyle = isDark ? "#f1e8d6" : "#2c2218";
     ctx.fillText(stamp.label, 0, textY);
+  }
+  ctx.restore();
+}
+
+/** 24×24 视框矢量图章（非铜版画类图章的通用画法）。 */
+function drawVectorStampGlyph(
+  ctx: CanvasRenderingContext2D,
+  meta: MapStampMeta,
+  color: string,
+  opacity: number,
+  scaleFactor: number,
+) {
+  // 轻微舆图投影底晕，让图章压在复杂地形上仍然一眼清晰
+  ctx.save();
+  ctx.scale(scaleFactor, scaleFactor);
+  ctx.translate(-12, -12);
+
+  if (typeof Path2D !== "undefined") {
+    if (meta.fills) {
+      ctx.fillStyle = color;
+      ctx.globalAlpha = opacity * 0.24;
+      for (const pathStr of meta.fills) {
+        ctx.fill(new Path2D(pathStr));
+      }
+    }
+    ctx.globalAlpha = opacity;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.65;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (const pathStr of meta.strokes) {
+      ctx.stroke(new Path2D(pathStr));
+    }
   }
   ctx.restore();
 }
