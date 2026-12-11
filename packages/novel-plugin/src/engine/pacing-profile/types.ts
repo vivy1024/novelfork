@@ -3,13 +3,16 @@
  *
  * 所有与「多少章 / 多少字 / 多大比例」相关的节奏判断都从这里取值，不在业务代码里写死数字。
  * 取值优先级（高 → 低）：
- *   1. 作者覆写（book.json `pacingOverrides`）
+ *   1. 作者覆写（book.json `pacingOverrides`，旧版手调数值）
  *   2. 伏笔 / 卷自身数据（伏笔约定回收章、当前卷章号区间）——由调用方在具体判定时使用
- *   3. 所选写作法的节奏锚点（engine/writing-methods）
- *   4. 规则默认值（rules.ts，每条带出处）
+ *   3. 本书节奏档位（book.json `pacingPreset`，presets.ts 的命名档位）
+ *   4. 所选写作法的节奏锚点（engine/writing-methods）
+ *   5. 规则默认值（rules.ts，每条带出处）
  *
  * 字数为第一性：写作规律按「字数」存，章数 = ceil(字数 / chapterWordCount) 在运行时换算。
  */
+
+import type { PacingPresetId, PacingPresetSelection } from "./presets.js";
 
 /** writing：有写作出处的规律；engineering：工程参数（提醒条数、展示截断等），同样可覆写。 */
 export type PacingRuleGroup = "writing" | "engineering";
@@ -74,8 +77,8 @@ export type PacingRuleId =
   | "rhythmWeightPayoff" // 节奏分析权重：爽点
   | "rhythmWeightHook"; // 节奏分析权重：钩子
 
-/** 每个解析值的来源层级，供设置页展示「这个数从哪来」。 */
-export type PacingValueOrigin = "author" | "method" | "default";
+/** 每个解析值的来源层级：作者手调 / 本书节奏档位 / 写作法 / 默认。 */
+export type PacingValueOrigin = "author" | "preset" | "method" | "default";
 
 export interface PacingResolvedValue {
   readonly id: PacingRuleId;
@@ -85,6 +88,8 @@ export interface PacingResolvedValue {
   /** origin=method 时给出写作法 id 与锚点出处。 */
   readonly methodId?: string;
   readonly methodSource?: PacingRuleSource;
+  /** origin=preset 时给出档位 id。 */
+  readonly presetId?: PacingPresetId;
 }
 
 /** 卷章号区间（闭区间）；来自 outline-volume 的当前卷。 */
@@ -101,6 +106,10 @@ export interface PacingProfile {
   readonly targetChapters: number;
   /** 当前所选写作法 id（book.json writingMethodId，缺省为起点默认方法）。 */
   readonly writingMethodId: string;
+  /** 本书节奏档位；手调数值（pacingOverrides / 旧伏笔阈值）生效时为 custom。 */
+  readonly pacingPreset: PacingPresetSelection;
+  /** 切换命名档位时停用的旧自定义是否可恢复。 */
+  readonly hasInactiveCustomPacing: boolean;
   /** 当前章所在卷的章号区间；没有卷纲时为 undefined。 */
   readonly currentVolume?: PacingVolumeRange;
   readonly values: Readonly<Record<PacingRuleId, PacingResolvedValue>>;

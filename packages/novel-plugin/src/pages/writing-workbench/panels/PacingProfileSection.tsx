@@ -36,12 +36,14 @@ export interface PacingProfileSectionProps {
 
 const ORIGIN_LABEL: Readonly<Record<PacingValueOrigin, string>> = {
   author: "作者覆写",
+  preset: "本书节奏档位",
   method: "写作法",
   default: "默认",
 };
 
 const ORIGIN_CLASS: Readonly<Record<PacingValueOrigin, string>> = {
   author: "border-primary/40 bg-primary/10 text-primary",
+  preset: "border-border bg-secondary text-secondary-foreground",
   method: "border-border bg-secondary text-secondary-foreground",
   default: "border-border text-muted-foreground",
 };

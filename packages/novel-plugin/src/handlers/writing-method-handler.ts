@@ -3,7 +3,7 @@
  *
  * 作者主导：suggest / inspire 只返回建议，绝不写入；叙述者用 AskUserQuestion 让作者挑，
  * 作者选定后再用对应写入工具（jingwei.write / outline.volume / hooks.manage）落库。
- * set 只改 book.json writingMethodId，仅在作者确认后调用。
+ * set 只改 book.json writingMethodId；pace 只改本书节奏配置；两者都仅在作者确认后调用。
  */
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -15,8 +15,18 @@ import { BookConfigUnreadableError, updateBookConfig } from "../engine/book-conf
 import { loadDueForeshadows } from "../engine/narrative-memory/foreshadow-due.js";
 import { foreshadowPhase, selectDormantHooks } from "../engine/narrative-memory/foreshadow-phase.js";
 import { loadForeshadowStates } from "../engine/narrative-taxonomy/foreshadow-states.js";
+import {
+  CUSTOM_PACING_PRESET_DESCRIPTION,
+  PACING_PRESETS,
+  PACING_PRESET_IDS,
+  RESTORE_CUSTOM_PACING_DESCRIPTION,
+  isPacingPresetSelection,
+  pacingPresetLabel,
+  type PacingPresetSelection,
+} from "../engine/pacing-profile/presets.js";
 import { pacingChapters } from "../engine/pacing-profile/profile.js";
 import { loadPacingProfile } from "../engine/pacing-profile/resolve.js";
+import { savePacingPreset } from "../engine/pacing-profile/save.js";
 import type { PacingProfile, PacingRuleId } from "../engine/pacing-profile/types.js";
 import {
   describeWritingMethodPacingChanges,
@@ -32,7 +42,7 @@ import {
   type WritingMethodStageInfo,
 } from "../engine/writing-methods/index.js";
 
-export const WRITING_METHOD_ACTIONS = ["list", "get", "set", "suggest", "inspire"] as const;
+export const WRITING_METHOD_ACTIONS = ["list", "get", "set", "pace", "suggest", "inspire"] as const;
 export type WritingMethodAction = (typeof WRITING_METHOD_ACTIONS)[number];
 
 export interface WritingMethodToolDeps {
@@ -131,7 +141,26 @@ const PACING_GLANCE_RULES: readonly PacingRuleId[] = [
   "outlineBatchMaxChapters",
 ];
 
-const ORIGIN_NOTE = { author: "作者设定", method: "写作法", default: "默认" } as const;
+const ORIGIN_NOTE = { author: "作者设定", preset: "本书节奏档位", method: "写作法", default: "默认" } as const;
+
+/** 本书节奏档位：给叙述者看档位名与一句话说明，不报阈值数字。 */
+function pacingPresetGlance(profile: PacingProfile) {
+  const current = profile.pacingPreset;
+  const ids: readonly PacingPresetSelection[] = current === "custom" || profile.hasInactiveCustomPacing
+    ? [...PACING_PRESET_IDS, "custom"]
+    : PACING_PRESET_IDS;
+  const options = ids.map((id) => ({
+    id,
+    label: pacingPresetLabel(id),
+    description: id === "custom"
+      ? (current === "custom" ? CUSTOM_PACING_PRESET_DESCRIPTION : RESTORE_CUSTOM_PACING_DESCRIPTION)
+      : PACING_PRESETS[id].description,
+    current: id === current,
+  }));
+  const description = current === "custom" ? CUSTOM_PACING_PRESET_DESCRIPTION : PACING_PRESETS[current].description;
+  const restoreNote = profile.hasInactiveCustomPacing ? RESTORE_CUSTOM_PACING_DESCRIPTION : "";
+  return { current, options, text: `本书节奏档位：${pacingPresetLabel(current)}（${description}）${restoreNote}` };
+}
 
 function pacingGlance(profile: PacingProfile) {
   const intervals = PACING_GLANCE_RULES.map((id) => {
@@ -186,6 +215,7 @@ async function actionGet(input: Readonly<Record<string, unknown>>, deps: Writing
   const next = nextWritingMethodAnchor(stage, currentChapter);
   const pacing = pacingChangesOf(method, context.profile);
   const glance = pacingGlance(context.profile);
+  const preset = pacingPresetGlance(context.profile);
   const parts = [
     `当前写作法「${method.name}」${context.fallback ? `（book.json 指定的「${context.requestedId}」找不到，已按默认方法）` : ""}。`,
     currentLayer ? `正在推进「${currentLayer.title}」：${currentLayer.questions.join(" ")}` : "各层都已有产出。",
@@ -193,6 +223,7 @@ async function actionGet(input: Readonly<Record<string, unknown>>, deps: Writing
     `第 ${currentChapter} 章三问：${stage.chapterQuestions.join(" ")}`,
     pacing.text,
     glance.text,
+    preset.text,
   ].filter(Boolean);
   return ok(parts.join("\n"), {
     method: briefMethod(method),
@@ -209,6 +240,8 @@ async function actionGet(input: Readonly<Record<string, unknown>>, deps: Writing
     pacingChanges: pacing.changes,
     pacingIntervals: glance.intervals,
     volumeStageLayout: glance.layout,
+    pacingPreset: preset.current,
+    pacingPresetOptions: preset.options,
     selfChecks: method.selfChecks ?? [],
     sources: method.sources,
   });
@@ -219,6 +252,8 @@ async function actionSet(input: Readonly<Record<string, unknown>>, deps: Writing
   if (!methodId) return fail("method-id-required", "set 需要 methodId；先用 list 看可选写作法。");
   const method = await getWritingMethod(methodId, deps.bookRoot);
   if (!method) return fail("unknown-writing-method", `没有 id 为「${methodId}」的写作法；先用 list 看可选写作法。`);
+  // 切换前先记下原写作法：结果卡据此提供「撤销本次修改」（切回去），不用作者自己回忆。
+  const previous = await getBookWritingMethod(deps.bookRoot);
   try {
     const written = await updateBookConfig(deps.bookRoot, (current) => {
       if (!current) return null;
@@ -231,9 +266,36 @@ async function actionSet(input: Readonly<Record<string, unknown>>, deps: Writing
   }
   const pacing = pacingChangesOf(method);
   return ok(`已切换为「${method.name}」。此操作仅在作者确认后调用；之后层问题、本章三问与节奏锚点都按新写作法换算。\n${pacing.text}`, {
+    action: "set",
     method: briefMethod(method),
+    previousMethodId: previous.method.id,
+    previousMethodName: previous.method.name,
     pacingChanges: pacing.changes,
   });
+}
+
+async function actionPace(input: Readonly<Record<string, unknown>>, deps: WritingMethodToolDeps): Promise<WritingMethodToolResult> {
+  const pace = typeof input.pace === "string" ? input.pace.trim().toLowerCase() : "";
+  const names = PACING_PRESET_IDS.map((id) => `${id}（${PACING_PRESETS[id].label}）`).join(" | ");
+  if (!isPacingPresetSelection(pace)) return fail("invalid-pacing-preset", `pace 需要档位：${names}；有保留设置时用 custom 恢复。`);
+  const saved = await savePacingPreset(deps.bookRoot, pace);
+  if (!saved.ok) return fail(saved.code, saved.explanation);
+  const label = pacingPresetLabel(saved.selection);
+  const description = pace === "custom"
+    ? (saved.selection === "custom" ? "原有手调设置正在生效。" : "已恢复原有设置；没有生效的手调数值，提醒按原档位换算。")
+    : PACING_PRESETS[pace].description;
+  const restoreNote = saved.hasInactiveCustomPacing ? RESTORE_CUSTOM_PACING_DESCRIPTION : "";
+  return ok(
+    `本书节奏当前为「${label}」：${description}此操作仅在作者确认后调用。${restoreNote}`,
+    {
+      action: "pace",
+      pacingPreset: saved.selection,
+      label,
+      previousPacingPreset: saved.previous,
+      previousLabel: pacingPresetLabel(saved.previous),
+      hasInactiveCustomPacing: saved.hasInactiveCustomPacing,
+    },
+  );
 }
 
 function pickLayer(method: WritingMethod, layerId: string | undefined, stage: WritingMethodStageInfo): WritingMethodLayer | undefined {
@@ -475,6 +537,8 @@ export async function handleWritingMethod(
       return actionGet(input, deps);
     case "set":
       return actionSet(input, deps);
+    case "pace":
+      return actionPace(input, deps);
     case "suggest":
       return actionSuggest(input, deps);
     case "inspire":

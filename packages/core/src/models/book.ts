@@ -75,6 +75,11 @@ export const BookConfigSchema = z.object({
    * 未登记 id 或越界值在解析时忽略。优先级：作者覆写 > 伏笔/卷自身数据 > 写作法锚点 > 规则默认。
    */
   pacingOverrides: z.record(z.string(), z.number()).optional(),
+  /**
+   * 本书节奏档位（novel-plugin engine/pacing-profile/presets.ts）：快节奏爽文 / 标准 / 慢热长线。
+   * 作者在「本书设置 › 本书节奏」选，叙述者经 writing.method pace 选；缺省为标准。pacingOverrides 仍优先。
+   */
+  pacingPreset: z.enum(["brisk", "standard", "slow-burn"]).optional(),
 });
 
 export type BookConfig = z.infer<typeof BookConfigSchema>;

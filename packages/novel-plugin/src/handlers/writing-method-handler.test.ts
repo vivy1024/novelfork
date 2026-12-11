@@ -67,6 +67,52 @@ describe("writing.method 工具", () => {
     expect(result.summary).toContain("第 3 章三问");
   });
 
+  it("pace：切档后旧手调数值停用但可恢复，其他字段保留；未知档位拒绝", async () => {
+    const original = {
+      pacingOverrides: { localStallWords: 20000 },
+      foreshadowDebtThresholds: { watchChapters: 5, overdueChapters: 12 },
+    };
+    await writeFile(join(root, "book.json"), JSON.stringify({
+      id: "book-1", title: "测试", targetChapters: 80, chapterWordCount: 3000, tone: "冷峻", ...original,
+    }), "utf8");
+    const before = await handleWritingMethod({ action: "get" }, deps());
+    expect(before.ok && before.data.pacingPreset).toBe("custom");
+    expect(before.summary).toContain("本书节奏档位：自定义（保持原样）");
+
+    const bad = await handleWritingMethod({ action: "pace", pace: "turbo" }, deps());
+    expect(bad).toMatchObject({ ok: false, error: "invalid-pacing-preset" });
+    expect(bad.summary).toContain("slow-burn（慢热长线）");
+
+    const result = await handleWritingMethod({ action: "pace", pace: "brisk" }, deps());
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.summary).toContain("「快节奏爽文」");
+    expect(result.summary).toContain("仅在作者确认后调用");
+    expect(result.summary).not.toMatch(/\d/);
+    expect(result.summary).toContain("已保留，当前不生效");
+    expect(result.data).toMatchObject({ action: "pace", pacingPreset: "brisk", previousPacingPreset: "custom", hasInactiveCustomPacing: true });
+    const saved = JSON.parse(await readFile(join(root, "book.json"), "utf8")) as Record<string, unknown>;
+    expect(saved).toMatchObject({ pacingPreset: "brisk", tone: "冷峻", targetChapters: 80 });
+    expect(saved.pacingOverrides).toBeUndefined();
+    expect(saved.foreshadowDebtThresholds).toBeUndefined();
+    expect(saved.inactivePacingCustom).toEqual(original);
+
+    const after = await handleWritingMethod({ action: "get" }, deps());
+    expect(after.ok && after.data.pacingPreset).toBe("brisk");
+    const options = (after.ok ? after.data.pacingPresetOptions : []) as Array<{ id: string; current: boolean }>;
+    expect(options.filter((option) => option.current).map((option) => option.id)).toEqual(["brisk"]);
+    expect(options).toContainEqual(expect.objectContaining({ id: "custom", current: false }));
+    // 节奏间隔按档位换算：小高潮间隔从默认约 4 章收紧到 2 章
+    const intervals = (after.ok ? after.data.pacingIntervals : []) as Array<{ id: string; chapters: number; origin: string }>;
+    expect(intervals.find((item) => item.id === "climaxSmallWords")).toMatchObject({ chapters: 2, origin: "preset" });
+
+    const restore = await handleWritingMethod({ action: "pace", pace: "custom" }, deps());
+    expect(restore).toMatchObject({ ok: true, data: { pacingPreset: "custom", previousPacingPreset: "brisk", hasInactiveCustomPacing: false } });
+    const restored = JSON.parse(await readFile(join(root, "book.json"), "utf8")) as Record<string, unknown>;
+    expect(restored).toMatchObject(original);
+    expect(restored.inactivePacingCustom).toBeUndefined();
+  });
+
   it("set：只改 book.json 的 writingMethodId，提醒作者确认；未知 id 拒绝", async () => {
     const bad = await handleWritingMethod({ action: "set", methodId: "nope" }, deps());
     expect(bad).toMatchObject({ ok: false, error: "unknown-writing-method" });
@@ -77,6 +123,18 @@ describe("writing.method 工具", () => {
     expect(saved).toMatchObject({ writingMethodId: "story-engineering", tone: "冷峻", targetChapters: 80 });
     const after = await handleWritingMethod({ action: "get" }, deps());
     expect(after.ok && (after.data.method as { id: string }).id).toBe("story-engineering");
+  });
+
+  it("set：结果带回 previousMethodId 供结果卡一键撤销（T2.3）", async () => {
+    const first = await handleWritingMethod({ action: "set", methodId: "story-engineering" }, deps());
+    expect(first.ok).toBe(true);
+    const firstData = first.data as Record<string, unknown>;
+    // 首次设置时书里原本没有写作法 → previousMethodId 为 null/缺省都接受，关键是字段存在语义
+    const second = await handleWritingMethod({ action: "set", methodId: "mckee-three-act" }, deps());
+    expect(second.ok).toBe(true);
+    const secondData = second.data as Record<string, unknown>;
+    expect(secondData.previousMethodId).toBe("story-engineering");
+    expect((secondData.method as { id: string }).id).toBe("mckee-three-act");
   });
 
   it("suggest 没有模型时返回规则化引导问题，不写入", async () => {

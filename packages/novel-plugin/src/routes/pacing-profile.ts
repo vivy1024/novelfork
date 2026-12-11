@@ -1,7 +1,8 @@
 /**
  * 节奏档案路由：
  * - GET /api/books/:bookId/pacing-profile   每项值 + 来源层级（作者 / 写作法 / 默认）+ 出处 + 章数换算
- * - PUT /api/books/:bookId/pacing-overrides 作者覆写：{ overrides: { [ruleId]: number | null } }，null = 恢复默认
+ * - PUT /api/books/:bookId/pacing-preset    选择命名档位或用 { preset: "custom" } 恢复手调设置
+ * - PUT /api/books/:bookId/pacing-overrides 作者覆写：{ overrides: { [ruleId]: number | null } }，null = 恢复默认（旧接口，界面已不再调用）
  *
  * 书根只走服务端可信解析（resolveBookRoot / ctx.state.bookDir），bookId 先过 isSafeBookId。
  * 挂载在产品 Runtime 的 book 路由守卫之下，与世界地图等路由同一层鉴权。
@@ -12,7 +13,10 @@ import { getStorageDatabase, isSafeBookId, type StorageDatabase } from "@vivy102
 import { BookConfigUnreadableError, updateBookConfig } from "../engine/book-config/book-config-lock.js";
 import { DEFAULT_CHAPTER_WORD_COUNT } from "../engine/pacing-profile/convert.js";
 import { pacingProfileToPayload } from "../engine/pacing-profile/payload.js";
+import { PACING_PRESETS, PACING_PRESET_IDS, isPacingPresetSelection } from "../engine/pacing-profile/presets.js";
+import { restoreInactivePacingCustom } from "../engine/pacing-profile/profile.js";
 import { loadPacingProfile } from "../engine/pacing-profile/resolve.js";
+import { savePacingPreset } from "../engine/pacing-profile/save.js";
 import { PACING_RULES, isPacingRuleId } from "../engine/pacing-profile/rules.js";
 import type { PacingRuleId } from "../engine/pacing-profile/types.js";
 import type { RouterContext } from "./context.js";
@@ -121,6 +125,25 @@ export function createPacingProfileRouter(ctx: RouterContext, options: CreatePac
     return c.json(pacingProfileToPayload(await load(bookId)));
   });
 
+  app.put("/api/books/:bookId/pacing-preset", async (c) => {
+    const bookId = c.req.param("bookId");
+    if (!isSafeBookId(bookId)) return c.json(failure("invalid-book-id", "书籍 ID 不合法，本书节奏没有保存。请从书架重新打开这本书。"), 400);
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json(failure("invalid-json", "请求体不是合法 JSON，本书节奏没有保存。"), 400);
+    }
+    const preset = body && typeof body === "object" ? (body as Record<string, unknown>).preset : undefined;
+    if (!isPacingPresetSelection(preset)) {
+      const names = PACING_PRESET_IDS.map((id) => `「${PACING_PRESETS[id].label}」`).join("、");
+      return c.json(failure("invalid-pacing-preset", `本书节奏可选 ${names}，或在有保留设置时恢复「自定义」。本次没有保存。`), 400);
+    }
+    const saved = await savePacingPreset(bookRootOf(bookId), preset);
+    if (!saved.ok) return c.json(failure(saved.code, saved.explanation), saved.code === "book-not-found" ? 404 : 422);
+    return c.json(pacingProfileToPayload(await load(bookId)));
+  });
+
   app.put("/api/books/:bookId/pacing-overrides", async (c) => {
     const bookId = c.req.param("bookId");
     if (!isSafeBookId(bookId)) return c.json(failure("invalid-book-id", "书籍 ID 不合法，节奏档案没有保存。请从书架重新打开这本书。"), 400);
@@ -136,14 +159,16 @@ export function createPacingProfileRouter(ctx: RouterContext, options: CreatePac
     try {
       const written = await updateBookConfig(bookRootOf(bookId), (current) => {
         if (!current) return null;
-        const previous = current.pacingOverrides && typeof current.pacingOverrides === "object" && !Array.isArray(current.pacingOverrides)
-          ? current.pacingOverrides as Record<string, unknown>
+        // 显式编辑自定义时先还原原值再应用修改，避免产生一份活跃覆写和另一份停用覆写。
+        const config = touched.size > 0 ? (restoreInactivePacingCustom(current) ?? current) : current;
+        const previous = config.pacingOverrides && typeof config.pacingOverrides === "object" && !Array.isArray(config.pacingOverrides)
+          ? config.pacingOverrides as Record<string, unknown>
           : {};
         const next: Record<string, unknown> = { ...previous, ...checked.set };
         for (const id of checked.clear) delete next[id];
-        const { pacingOverrides: _old, ...rest } = current;
+        const { pacingOverrides: _old, ...rest } = config;
         // 动到伏笔两条规则时，旧字段并入 pacingOverrides 后删除，避免它在「恢复默认」后继续冒充作者覆写。
-        if (foldLegacyForeshadowThresholds(current, next, touched)) delete rest.foreshadowDebtThresholds;
+        if (foldLegacyForeshadowThresholds(config, next, touched)) delete rest.foreshadowDebtThresholds;
         return {
           ...rest,
           ...(Object.keys(next).length > 0 ? { pacingOverrides: next } : {}),

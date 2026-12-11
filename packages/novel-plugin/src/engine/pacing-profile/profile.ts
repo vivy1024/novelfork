@@ -1,9 +1,10 @@
 /**
- * 节奏档案纯函数：作者覆写 > 写作法锚点 > 规则默认。无 Node 依赖，前端组件可直接引用。
+ * 节奏档案纯函数：作者覆写 > 本书节奏档位 > 写作法锚点 > 规则默认。无 Node 依赖，前端组件可直接引用。
  * 伏笔约定回收章、当前卷章号区间这类「对象自身数据」由各判定处直接使用，优先于档案里的通用阈值。
  */
 import { DEFAULT_WRITING_METHOD_ID } from "../writing-methods/types.js";
 import { DEFAULT_CHAPTER_WORD_COUNT, ratioToChapter, wordsToChapters } from "./convert.js";
+import { PACING_PRESETS, readStoredPacingPresetId, type PacingPresetSelection } from "./presets.js";
 import { PACING_RULE_IDS, PACING_RULES, isPacingRuleId } from "./rules.js";
 import type {
   PacingMethodOverride,
@@ -50,6 +51,46 @@ function readAuthorOverrides(bookConfig: Record<string, unknown>, chapterWordCou
   return result;
 }
 
+const CUSTOM_OVERRIDE_FIELDS = ["pacingOverrides", "foreshadowDebtThresholds"] as const;
+
+/** 只搬运原始配置；包括旧档位（供自定义未覆盖的规则回落），不在切档时校验或转换数值。 */
+export function capturePacingCustom(config: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!CUSTOM_OVERRIDE_FIELDS.some((key) => Object.hasOwn(config, key))) return undefined;
+  return Object.fromEntries([...CUSTOM_OVERRIDE_FIELDS, "pacingPreset"]
+    .filter((key) => Object.hasOwn(config, key))
+    .map((key) => [key, config[key]]));
+}
+
+/** 只用于判断可恢复性及还原；停用字段不进入规则解析。 */
+export function readInactivePacingCustom(config: Record<string, unknown>): Record<string, unknown> | undefined {
+  const inactive = config.inactivePacingCustom;
+  return inactive && typeof inactive === "object" && !Array.isArray(inactive)
+    ? capturePacingCustom(inactive as Record<string, unknown>)
+    : undefined;
+}
+
+/** 还原至原字段并拿掉停用副本。旧覆写 API 显式修改自定义时，也先从这里取回原配置。 */
+export function restoreInactivePacingCustom(config: Record<string, unknown>): Record<string, unknown> | undefined {
+  const inactive = readInactivePacingCustom(config);
+  if (!inactive) return undefined;
+  const { pacingOverrides, foreshadowDebtThresholds, pacingPreset, inactivePacingCustom, ...rest } = config;
+  return { ...rest, ...inactive };
+}
+
+/** book.json 里是否留有生效的手调数值（pacingOverrides 或旧伏笔阈值）；有就是「自定义」档。 */
+export function hasAuthorPacingOverrides(bookConfig: Record<string, unknown> | null | undefined): boolean {
+  const config = bookConfig ?? {};
+  return Object.keys(readAuthorOverrides(config, positiveInt(config.chapterWordCount, DEFAULT_CHAPTER_WORD_COUNT))).length > 0;
+}
+
+/**
+ * 本书当前节奏档位：留有手调数值的旧书算「自定义（保持原样）」——那些数值仍优先生效；
+ * 否则取 book.json 的 pacingPreset，缺省为「标准」。
+ */
+export function resolvePacingPresetSelection(bookConfig: Record<string, unknown> | null | undefined): PacingPresetSelection {
+  return hasAuthorPacingOverrides(bookConfig) ? "custom" : readStoredPacingPresetId(bookConfig);
+}
+
 export function resolvePacingProfile(input: ResolvePacingProfileInput): PacingProfile {
   const bookConfig = input.bookConfig ?? {};
   const chapterWordCount = positiveInt(bookConfig.chapterWordCount, DEFAULT_CHAPTER_WORD_COUNT);
@@ -58,6 +99,7 @@ export function resolvePacingProfile(input: ResolvePacingProfileInput): PacingPr
     ? bookConfig.writingMethodId.trim()
     : DEFAULT_WRITING_METHOD_ID;
   const author = readAuthorOverrides(bookConfig, chapterWordCount);
+  const preset = PACING_PRESETS[readStoredPacingPresetId(bookConfig)];
   const method: PacingMethodOverride | undefined = input.method;
 
   const values = {} as Record<PacingRuleId, PacingResolvedValue>;
@@ -66,6 +108,11 @@ export function resolvePacingProfile(input: ResolvePacingProfileInput): PacingPr
     const authorValue = author[id];
     if (authorValue !== undefined) {
       values[id] = { id, value: authorValue, origin: "author", rule };
+      continue;
+    }
+    const presetValue = preset.values[id];
+    if (presetValue !== undefined && inRange(id, presetValue)) {
+      values[id] = { id, value: presetValue, origin: "preset", rule, presetId: preset.id };
       continue;
     }
     const methodValue = method?.values[id];
@@ -88,6 +135,8 @@ export function resolvePacingProfile(input: ResolvePacingProfileInput): PacingPr
     chapterWordCount,
     targetChapters,
     writingMethodId,
+    pacingPreset: Object.keys(author).length > 0 ? "custom" : preset.id,
+    hasInactiveCustomPacing: readInactivePacingCustom(bookConfig) !== undefined,
     ...(input.currentVolume ? { currentVolume: input.currentVolume } : {}),
     values,
   };

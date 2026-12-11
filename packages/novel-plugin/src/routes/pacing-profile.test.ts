@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import type { PacingProfilePayload } from "../engine/pacing-profile/payload.js";
 import type { RouterContext } from "./context.js";
 import { checkPacingOverrides, createPacingProfileRouter } from "./pacing-profile.js";
 
@@ -165,5 +166,125 @@ describe("checkPacingOverrides", () => {
   it("区分写入与清除", () => {
     expect(checkPacingOverrides({ remindLimit: 5, finaleWords: null })).toEqual({ ok: true, set: { remindLimit: 5 }, clear: ["finaleWords"] });
     expect(checkPacingOverrides([]).ok).toBe(false);
+  });
+});
+
+describe("本书节奏档位（pacingPreset）", () => {
+  it("GET 返回档位：没设置按「标准」，留有手调数值的旧书为「自定义」", async () => {
+    await writeBook({ chapterWordCount: 3000 });
+    const fresh = await (await router().request("/api/books/book-1/pacing-profile")).json() as { pacingPreset: string };
+    expect(fresh.pacingPreset).toBe("standard");
+
+    await writeBook({ chapterWordCount: 3000, pacingOverrides: { localStallWords: 20000 } });
+    const custom = await (await router().request("/api/books/book-1/pacing-profile")).json() as { pacingPreset: string };
+    expect(custom.pacingPreset).toBe("custom");
+
+    await writeBook({ chapterWordCount: 3000, foreshadowDebtThresholds: { watchChapters: 5, overdueChapters: 12 } });
+    const legacy = await (await router().request("/api/books/book-1/pacing-profile")).json() as { pacingPreset: string };
+    expect(legacy.pacingPreset).toBe("custom");
+  });
+
+  const putPreset = (preset: string) => router().request("/api/books/book-1/pacing-preset", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ preset }),
+  });
+
+  it("两个旧字段停用后不影响命名档位，多次切档和刷新后仍能原样恢复", async () => {
+    const original = {
+      pacingPreset: "slow-burn", // 旧配置中，未手调的规则也可能回落到已有的命名档位。
+      pacingOverrides: { localStallWords: 20000, remindLimit: 9, unknownRule: "旧值" },
+      foreshadowDebtThresholds: { watchChapters: 5, overdueChapters: 12, note: "保留原值" },
+    };
+    const otherFields = { chapterWordCount: 3000, tone: "冷峻", writingMethodId: "mckee-three-act" };
+    await writeBook({ ...original, ...otherFields });
+    const refresh = async () => (await router().request("/api/books/book-1/pacing-profile")).json<PacingProfilePayload>();
+    const before = await refresh();
+    expect(before).toMatchObject({ pacingPreset: "custom", hasInactiveCustomPacing: false });
+
+    const res = await putPreset("brisk");
+    expect(res.status).toBe(200);
+    const body = await res.json<PacingProfilePayload>();
+    expect(body).toMatchObject({ pacingPreset: "brisk", hasInactiveCustomPacing: true });
+    expect(body.items.find((item) => item.id === "localStallWords")).toMatchObject({ value: 6000, origin: "preset", presetId: "brisk", chapters: 2 });
+    expect(body.items.find((item) => item.id === "foreshadowWatchWords")).toMatchObject({ value: 6000, origin: "preset" });
+    expect(body.items.find((item) => item.id === "foreshadowOverdueWords")).toMatchObject({ value: 20000, origin: "preset" });
+    expect(body.items.find((item) => item.id === "remindLimit")).toMatchObject({ origin: "default" });
+    expect(await refresh()).toEqual(body);
+
+    for (const preset of ["slow-burn", "standard", "brisk"]) {
+      expect((await putPreset(preset)).status).toBe(200);
+      expect(await refresh()).toMatchObject({ pacingPreset: preset, hasInactiveCustomPacing: true });
+      const saved = await readBook();
+      expect(saved.pacingOverrides).toBeUndefined();
+      expect(saved.foreshadowDebtThresholds).toBeUndefined();
+      expect(saved.inactivePacingCustom).toEqual(original);
+      expect(saved).toMatchObject(otherFields);
+    }
+
+    expect((await putPreset("custom")).status).toBe(200);
+    expect(await refresh()).toEqual(before);
+    const restored = await readBook();
+    expect(restored.inactivePacingCustom).toBeUndefined();
+    expect(restored).toMatchObject({ ...original, ...otherFields });
+    expect((await putPreset("standard")).status).toBe(200);
+    expect((await readBook()).inactivePacingCustom).toEqual(original);
+  });
+
+  it("旧覆写 API 从停用的配置恢复后应用修改，不产生两份覆写", async () => {
+    await writeBook({ pacingOverrides: { remindLimit: 9 }, foreshadowDebtThresholds: { watchChapters: 5, overdueChapters: 12 } });
+    expect((await putPreset("brisk")).status).toBe(200);
+    const res = await router().request("/api/books/book-1/pacing-overrides", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ overrides: { localStallWords: 20000 } }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ pacingPreset: "custom", hasInactiveCustomPacing: false });
+    const saved = await readBook();
+    expect(saved).toMatchObject({ pacingOverrides: { remindLimit: 9, localStallWords: 20000 }, foreshadowDebtThresholds: { watchChapters: 5, overdueChapters: 12 } });
+    expect(saved.inactivePacingCustom).toBeUndefined();
+    expect(saved.pacingPreset).toBeUndefined();
+  });
+
+  it("「慢热长线」放宽伏笔与高潮间隔；「标准」回到规则默认", async () => {
+    await writeBook({ chapterWordCount: 3000 });
+    const slow = await (await router().request("/api/books/book-1/pacing-preset", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ preset: "slow-burn" }),
+    })).json() as { pacingPreset: string; items: Array<Record<string, unknown>> };
+    expect(slow.pacingPreset).toBe("slow-burn");
+    expect(slow.items.find((item) => item.id === "foreshadowOverdueWords")).toMatchObject({ value: 60000, origin: "preset" });
+
+    const standard = await (await router().request("/api/books/book-1/pacing-preset", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ preset: "standard" }),
+    })).json() as { pacingPreset: string; items: Array<Record<string, unknown>> };
+    expect(standard.pacingPreset).toBe("standard");
+    expect(standard.items.find((item) => item.id === "foreshadowOverdueWords")).toMatchObject({ value: 30000, origin: "default" });
+    expect((await readBook()).pacingPreset).toBe("standard");
+  });
+
+  it("不认识的档位 400 且带说明，不写盘；书不存在 404", async () => {
+    await writeBook({ chapterWordCount: 3000 });
+    const bad = await putPreset("turbo");
+    expect(bad.status).toBe(400);
+    const failure = await bad.json() as { code: string; explanation: string };
+    expect(failure.code).toBe("invalid-pacing-preset");
+    expect(failure.explanation).toContain("快节奏爽文");
+
+    const unavailable = await putPreset("custom");
+    expect(unavailable.status).toBe(422);
+    expect(await unavailable.json()).toMatchObject({ code: "no-custom-pacing", explanation: expect.stringContaining("没有保留过") });
+    expect((await readBook()).pacingPreset).toBeUndefined();
+
+    const missing = await router().request("/api/books/missing/pacing-preset", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ preset: "brisk" }),
+    });
+    expect(missing.status).toBe(404);
   });
 });

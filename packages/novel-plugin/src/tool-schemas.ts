@@ -1318,10 +1318,11 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
     type: "object",
     properties: {
       action: enumSchema(
-        ["list", "get", "set", "suggest", "inspire"],
-        "list 可选写作法 | get 当前写作法、层问题、本章三问与节奏锚点 | set 切换（作者确认后）| suggest 某层给方向 | inspire 按进度给灵感；suggest/inspire 只建议不写入。",
+        ["list", "get", "set", "pace", "suggest", "inspire"],
+        "list 可选写作法 | get 当前写作法、层问题、本章三问、节奏锚点与本书节奏档位 | set 切换（作者确认后）| pace 设本书节奏档位（作者确认后）| suggest 某层给方向 | inspire 按进度给灵感；suggest/inspire 只建议不写入。",
       ),
       methodId: stringSchema("set：写作法 id。"),
+      pace: enumSchema(["brisk", "standard", "slow-burn", "custom"], "pace：brisk 快节奏爽文 | standard 标准 | slow-burn 慢热长线 | custom 恢复已保留的自定义节奏。"),
       layerId: stringSchema("suggest：层 id，缺省当前层。"),
       chapterNumber: numberSchema("章号，缺省下一章。"),
       note: stringSchema("作者的想法或卡点。"),

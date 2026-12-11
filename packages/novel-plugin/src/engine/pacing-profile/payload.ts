@@ -5,6 +5,7 @@
  * （pacingChapters 等）——组件里不写任何节奏数字，加载前用 DEFAULT_PACING_PROFILE。
  */
 import { wordsToChapters } from "./convert.js";
+import { isPacingPresetId, type PacingPresetId, type PacingPresetSelection } from "./presets.js";
 import { DEFAULT_PACING_PROFILE, resolvePacingProfile } from "./profile.js";
 import { PACING_RULE_IDS, isPacingRuleId } from "./rules.js";
 import type {
@@ -31,6 +32,7 @@ export interface PacingProfileItemPayload {
   readonly source?: PacingRuleSource;
   readonly methodId?: string;
   readonly methodSource?: PacingRuleSource;
+  readonly presetId?: PacingPresetId;
   readonly min: number;
   readonly max: number;
 }
@@ -41,6 +43,9 @@ export interface PacingProfilePayload {
   readonly chapterWordCount: number;
   readonly targetChapters: number;
   readonly writingMethodId: string;
+  /** 本书节奏档位（brisk / standard / slow-burn），手调数值生效时为 custom。 */
+  readonly pacingPreset: PacingPresetSelection;
+  readonly hasInactiveCustomPacing: boolean;
   readonly currentVolume?: PacingVolumeRange;
   readonly items: readonly PacingProfileItemPayload[];
 }
@@ -62,6 +67,7 @@ export function pacingProfileToPayload(profile: PacingProfile): PacingProfilePay
       ...(rule.source ? { source: rule.source } : {}),
       ...(entry.methodId ? { methodId: entry.methodId } : {}),
       ...(entry.methodSource ? { methodSource: entry.methodSource } : {}),
+      ...(entry.presetId ? { presetId: entry.presetId } : {}),
       min: rule.min,
       max: rule.max,
     };
@@ -72,6 +78,8 @@ export function pacingProfileToPayload(profile: PacingProfile): PacingProfilePay
     chapterWordCount: profile.chapterWordCount,
     targetChapters: profile.targetChapters,
     writingMethodId: profile.writingMethodId,
+    pacingPreset: profile.pacingPreset,
+    hasInactiveCustomPacing: profile.hasInactiveCustomPacing,
     ...(profile.currentVolume ? { currentVolume: profile.currentVolume } : {}),
     items,
   };
@@ -101,11 +109,15 @@ export function pacingProfileFromPayload(payload: Partial<PacingProfilePayload> 
     values[id] = {
       id,
       value: item.value,
-      origin: item.origin === "author" || item.origin === "method" ? item.origin : "default",
+      origin: item.origin === "author" || item.origin === "preset" || item.origin === "method" ? item.origin : "default",
       rule,
       ...(item.methodId ? { methodId: item.methodId } : {}),
       ...(item.methodSource ? { methodSource: item.methodSource } : {}),
+      ...(isPacingPresetId(item.presetId) ? { presetId: item.presetId } : {}),
     };
   }
-  return { ...base, values };
+  const pacingPreset: PacingPresetSelection = payload.pacingPreset === "custom" || isPacingPresetId(payload.pacingPreset)
+    ? payload.pacingPreset
+    : base.pacingPreset;
+  return { ...base, pacingPreset, hasInactiveCustomPacing: payload.hasInactiveCustomPacing === true, values };
 }

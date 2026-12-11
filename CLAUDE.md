@@ -236,7 +236,7 @@ NarraFork/novelfork-runtime      公开 fork，分支 novelfork/upgrade-<版本>
 | 章后事实与事件流 | Narrative Memory（`narrative_fact` / `narrative_event`） | 无文件权威源 |
 | 角色弧 beats | `jingwei_character_arc` | 无 |
 | 文风 | 每书一份 `story/style_preset.json`：通用写法、带证据及审核状态的来源规则/范文、本书声音与原则、统计指纹、作者硬约束（`customConstraints`）。指南由已确认且可迁移的规则派生；本书设定仍归经纬 | 旧 `story/style_profile.json` 仅在没有新预设时只读兼容，首次显式保存后不再生效；导入正文不得覆盖文风。自动蒸馏与按场景范文检索见 T2.2 / T2.4；硬约束不进合成指南，只随人文化润色与划词 AI 的叙述者指令注入 |
-| 节奏阈值（章数 / 字数 / 比例） | `packages/novel-plugin/src/engine/pacing-profile/rules.ts` 默认值 + book.json `pacingOverrides` 作者覆写；写作法锚点为中间层 | 业务代码不得另写节奏数字；旧字段 `foreshadowDebtThresholds` 只读映射为伏笔两条规则 |
+| 节奏阈值（章数 / 字数 / 比例） | `packages/novel-plugin/src/engine/pacing-profile/rules.ts` 默认值 + `presets.ts` 命名档位（book.json `pacingPreset`）+ book.json `pacingOverrides` 作者覆写；写作法锚点为中间层 | 业务代码不得另写节奏数字；旧字段 `foreshadowDebtThresholds` 只读映射为伏笔两条规则 |
 | 设计令牌 | 根 `DESIGN.md` | `packages/studio/src/styles/novelfork-themes.css` 由 `design:tokens` 生成 |
 | 诊断结果（preflight / publish / audit） | 不落盘，一次性返回 | 无 |
 
@@ -317,7 +317,7 @@ NarraFork/novelfork-runtime      公开 fork，分支 novelfork/upgrade-<版本>
 | 主题与设计令牌 | 五套书房主题（绿格稿纸默认 / 书函藏青 / 夜更烛光 / 朱砂印谱 / 天青汝窑），各含浅色深色，嵌入的 Runtime 界面一同切换（`runtime-host-theme.css`）。令牌唯一权威源是根 `DESIGN.md`，`pnpm --dir packages/studio run design:tokens` 生成 `novelfork-themes.css`，测试校验一致 |
 | 叙述者工具 | 27 个小说工具（`handlers/tool-registry.ts` 的 `NOVEL_READY_RUNTIME_TOOL_NAMES`，在 v0.1.1 的 25 个之上加了 `media.manage`、`writing.method`）；产品叙述者默认不带 Bash / Terminal / Browser，按套路装载。清单与分组见 [docs/architecture/README.md](docs/architecture/README.md) |
 | 写作闭环 | `chapter.preflight` → `chapter.blueprint` → Runtime `Write` → `chapter.commit`（内部跑审计、落盘并自动派发 `memory.settle`）。真实链路与已知断点见 [docs/architecture/写作闭环.md](docs/architecture/写作闭环.md) |
-| 节奏档案 | 节奏阈值由 `engine/pacing-profile` 解析（作者覆写 > 写作法锚点 > 规则默认，字数按本书每章字数换算章数）。作者入口在「本书设置 › 写作参数 › 节奏档案」；按书接通进行中，残留清单见 [docs/architecture/节奏档案.md](docs/architecture/节奏档案.md) |
+| 节奏档案 | 节奏阈值由 `engine/pacing-profile` 解析（作者旧手调数值 > 本书节奏档位 > 写作法锚点 > 规则默认，字数按本书每章字数换算章数）。作者入口在「本书设置 › 本书节奏」：只选「快节奏爽文 / 标准 / 慢热长线」三档（`presets.ts`，存 book.json `pacingPreset`），界面不显示阈值数字；叙述者经 `writing.method` 的 `pace` 动作按书代选。旧书留有手调阈值时显示「自定义」；选档只停用并保留旧值，切回自定义可原样恢复。残留清单见 [docs/architecture/节奏档案.md](docs/architecture/节奏档案.md) |
 | 伏笔 | 债务判定收敛到 `foreshadow-debts`，阈值来自节奏档案：默认 1 万字进入留意、3 万字判逾期（每章 3000 字时约 4 / 10 章）；旧字段 `foreshadowDebtThresholds` 仍映射为这两条覆写 |
 | 工作流 | 方案是节点图（起点 / 工序 / 汇合 / 终点，按结果分支、打回上游），分草稿 / 已发布并带版本号；越出当前工序的写类小说工具会被拦下（只约束小说工具） |
 | 画布 | 工作流画布与故事树统一用 React Flow；视口按「作品 + 视图」记在浏览器里，节点坐标不存（工作流方案的节点位置除外） |

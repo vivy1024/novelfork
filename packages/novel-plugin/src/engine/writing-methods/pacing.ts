@@ -105,6 +105,7 @@ export interface VolumeStageLayout {
 
 function originText(value: PacingResolvedValue): string {
   if (value.origin === "author") return "作者设定";
+  if (value.origin === "preset") return "本书节奏档位";
   if (value.origin === "method") return `写作法锚点：${sourceText(value.methodSource) || value.methodId || "当前写作法"}`;
   return "规则默认";
 }

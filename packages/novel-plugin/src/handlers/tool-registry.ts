@@ -469,7 +469,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
     description: "写作法",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["writing.method"]!),
     risk: "draft-write",
-    resolveRisk: (input) => (normalizedAction(input) === "set" ? "draft-write" : "read"),
+    resolveRisk: (input) => (normalizedAction(input) === "set" || normalizedAction(input) === "pace" ? "draft-write" : "read"),
     renderer: "generic",
     enabledForModes: ALL_SESSION_PERMISSION_MODES,
     scope: "novel",
