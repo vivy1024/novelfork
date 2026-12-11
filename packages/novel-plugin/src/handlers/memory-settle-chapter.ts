@@ -18,6 +18,11 @@ import type { ChapterEventExtractorInput } from "../engine/narrative-memory/chap
 import type { ChapterSettlementResult } from "../engine/narrative-memory/settlement-risk-gate.js";
 import { handleChapterRead } from "./chapter-read.js";
 import { settleConfirmedChapter } from "./chapter-settlement-service.js";
+import {
+  clearChapterSettlementTransient,
+  markChapterSettlementFailed,
+  markChapterSettlementStarted,
+} from "./chapter-writing-state.js";
 import { formatAuthorExplanation } from "./diagnostic-explanation.js";
 import { formatForeshadowSuggestionPrompt, formatStoryDecisionNoticePrompt } from "./foreshadow-suggestions.js";
 
@@ -109,6 +114,11 @@ export async function handleMemorySettleChapter(input: MemorySettleChapterInput)
     { bookRoot: input.bookRoot, storage },
   );
   if (!read.ok || !read.data?.content?.trim()) {
+    markChapterSettlementFailed(bookId, chapterNumber, {
+      step: "读取已保存正文",
+      code: "chapter-not-persisted",
+      message: `第${chapterNumber}章没有可读的已保存正文，章后结算无法进行。`,
+    });
     return {
       ok: false,
       error: "chapter-not-persisted",
@@ -121,38 +131,58 @@ export async function handleMemorySettleChapter(input: MemorySettleChapterInput)
     };
   }
 
-  const settlement = await settleConfirmedChapter(
-    {
-      bookId,
-      chapterId: `chapter:${chapterNumber}`,
-      chapterNumber,
-      title: input.title?.trim() || `第${chapterNumber}章`,
-      content: read.data.content,
-      confirmedAt: (input.now?.() ?? new Date()).toISOString(),
-      ...(input.force ? { force: true } : {}),
-    },
-    {
-      storage,
-      bookRoot: input.bookRoot,
-      ...(input.llmExtractor ? { llmExtractor: input.llmExtractor } : {}),
-      ...(input.kernelGenerateText ? { kernelGenerateText: input.kernelGenerateText } : {}),
-      ...(input.now ? { now: input.now } : {}),
-    },
-  );
+  markChapterSettlementStarted(bookId, chapterNumber);
+  let settlement: ChapterSettlementResult;
+  try {
+    settlement = await settleConfirmedChapter(
+      {
+        bookId,
+        chapterId: `chapter:${chapterNumber}`,
+        chapterNumber,
+        title: input.title?.trim() || `第${chapterNumber}章`,
+        content: read.data.content,
+        confirmedAt: (input.now?.() ?? new Date()).toISOString(),
+        ...(input.force ? { force: true } : {}),
+      },
+      {
+        storage,
+        bookRoot: input.bookRoot,
+        ...(input.llmExtractor ? { llmExtractor: input.llmExtractor } : {}),
+        ...(input.kernelGenerateText ? { kernelGenerateText: input.kernelGenerateText } : {}),
+        ...(input.now ? { now: input.now } : {}),
+      },
+    );
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    markChapterSettlementFailed(bookId, chapterNumber, {
+      step: "执行章后结算",
+      code: "settlement-exception",
+      message: msg,
+    });
+    throw error;
+  }
 
   // 抽取失败必须表达成工具失败：agent 看到 ok=false 会二次调用本工具重试。
   // 若报成成功，管线会把「正文已保存但结算没做」藏进提醒里，漏抽更晚才暴露。
   if (settlement.status === "failed") {
+    const failSummary = settlement.explanation
+      ? formatAuthorExplanation(settlement.explanation)
+      : (settlement.warnings[0] ?? "结算失败，请重试。");
+    markChapterSettlementFailed(bookId, chapterNumber, {
+      step: "模型抽取章后事实",
+      code: settlement.error ?? "settlement-failed",
+      message: settlement.explanation?.whatHappened ?? settlement.warnings[0] ?? "章后事实抽取未完成。",
+    });
     return {
       ok: false,
       error: settlement.error ?? "settlement-failed",
-      summary: settlement.explanation
-        ? formatAuthorExplanation(settlement.explanation)
-        : (settlement.warnings[0] ?? "结算失败，请重试。"),
+      summary: failSummary,
       chapterNumber,
       settlement,
     };
   }
+
+  clearChapterSettlementTransient(bookId, chapterNumber);
 
   const alreadySettled = settlement.status === "skipped" && settlement.skipReason === "already-settled";
   return {

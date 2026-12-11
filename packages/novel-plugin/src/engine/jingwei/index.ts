@@ -35,7 +35,6 @@ export { analyzeCoreShiftImpact, type AnalyzeCoreShiftImpactInput, type CoreShif
 
 // Long-novel coherence
 export { buildChangeExtractionPrompt, applyChapterChanges, type ChapterChange } from "./context/auto-update.js";
-export { buildChapterBriefing } from "./context/chapter-briefing.js";
 
 // Preset reflection
 export { buildPresetReflectionPrompt, parsePresetSuggestions, type PresetSuggestion } from "./context/preset-reflection.js";

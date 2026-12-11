@@ -572,7 +572,7 @@ function buildTimeline(
 ): TimelineEntry[] {
   const byChapter = new Map<number, TimelineEntry>();
   for (const entry of entries) {
-    if (entry.category !== "chapter-summaries") continue;
+    if (entry.category !== "chapter-summaries" || entry.lifecycle === "archived") continue;
     const fields = entry.fields ?? {};
     const chapter = toChapter(fields.chapterNumber) ?? toChapter(fields.chapter_number);
     if (chapter === undefined) continue;

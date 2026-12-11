@@ -77,7 +77,7 @@ const NOVEL_TOOL_ROUTINE_SPECS: Readonly<Record<string, NovelToolRoutineSpec>> =
   "workflow.step": ["workflow", "工作流工序", "Workflow step", "工作流运行中读取当前工序、提交产物或报告阻塞", "Read current step, submit output or report blocker in a workflow run", R],
   "workflow.manage": ["workflow", "工作流方案", "Workflow manager", "列出、查看、编辑工作流方案草稿或在章节上启动运行", "List, inspect, edit workflow recipes or start a workflow run", R],
   "media.manage": ["workflow", "多模态媒体与制图", "Media assets", "查询多模态端点与资产、确认后生成地图底图/角色立绘/分镜并绑定实体", "List media providers/assets, generate images/videos with confirmation and bind entities", R],
-  "writing.method": ["write", "写作法", "Writing method", "按本书写作法查层问题与节奏锚点、切换方法、给方向与灵感（只建议不写入）", "Writing method layers, pacing anchors, switching, and suggestion-only ideas", R],
+  "writing.method": ["write", "写作法", "Writing method", "按本书写作法查层问题与节奏锚点、切换方法、设本书节奏档位、给方向与灵感（只建议不写入）", "Writing method layers, pacing anchors, switching, book pacing preset, and suggestion-only ideas", R],
 };
 
 /** 工具名 → 套路 id：`novelfork.` + 工具名（点号保留，下划线换连字符）。 */

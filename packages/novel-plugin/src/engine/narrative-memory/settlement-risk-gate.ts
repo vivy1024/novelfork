@@ -183,21 +183,14 @@ function isLowRiskEventType(eventType: NarrativeEventType): boolean {
     || eventType === "timeline_advanced";
 }
 
-export type SettlementRiskOptions = Readonly<{
-  minConfidence?: number;
-  autoApplyLowRisk?: boolean;
-  autoApplyMediumRisk?: boolean;
-  highRiskAlwaysPending?: boolean;
-}>;
+// 置信度门槛固定；只有旧书显式选择时，可信高风险才改为待确认。
+export const SETTLEMENT_MIN_CONFIDENCE = 0.75;
 
 export function decideSettlementRisk(
   draft: NarrativeEventDraft,
-  options: SettlementRiskOptions = {},
+  options: { readonly highRiskAlwaysPending?: boolean } = {},
 ): SettlementRiskDecision {
-  const minConfidence = options.minConfidence ?? 0.75;
-  const autoApplyLowRisk = options.autoApplyLowRisk ?? true;
-  const autoApplyMediumRisk = options.autoApplyMediumRisk ?? true;
-  const highRiskAlwaysPending = options.highRiskAlwaysPending ?? false;
+  const minConfidence = SETTLEMENT_MIN_CONFIDENCE;
 
   for (const field of REQUIRED_FIELDS) {
     if (!draft[field]?.trim()) {
@@ -214,11 +207,6 @@ export function decideSettlementRisk(
   }
 
   const highRisk = draft.eventType === "world_fact_introduced" || hasHighRiskTerm(draft);
-  // 产品决策：AI 写入直接生效，不再默认把高风险事件扣成待审；作者拿不准时由 AI 在对话里问。
-  // highRiskAlwaysPending 仅作为本书显式配置保留（默认 false）。
-  if (highRiskAlwaysPending && highRisk) {
-    return { decision: "pending", riskLevel: "high", reason: "高风险事件：本书配置要求高风险事件先进待确认，不阻断后续写作。" };
-  }
 
   if (draft.confidence < minConfidence) {
     return {
@@ -228,17 +216,14 @@ export function decideSettlementRisk(
     };
   }
 
-  const low = isLowRiskEventType(draft.eventType);
-  const riskLevel: NarrativeEventRiskLevel = low ? "low" : "medium";
-
-  if (low && !autoApplyLowRisk) {
-    return { decision: "pending", riskLevel: "low", reason: "配置关闭了低风险自动应用，事件进入待审。" };
-  }
-  if (!low && !autoApplyMediumRisk) {
-    return { decision: "pending", riskLevel: "medium", reason: "配置关闭了中风险自动应用，事件进入待审。" };
-  }
-
   if (highRisk) {
+    if (options.highRiskAlwaysPending === true) {
+      return {
+        decision: "pending",
+        riskLevel: "high",
+        reason: "本书已开启高风险待确认；这条抽取可能改变设定或不可逆状态，作者核对正文证据后再确认生效。",
+      };
+    }
     return {
       decision: "auto_apply",
       riskLevel: "high",
@@ -246,9 +231,10 @@ export function decideSettlementRisk(
     };
   }
 
+  const low = isLowRiskEventType(draft.eventType);
   return {
     decision: "auto_apply",
-    riskLevel,
+    riskLevel: low ? "low" : "medium",
     reason: "章后结算自动应用：有正文证据且置信度足够；作者可在叙事记忆历史中回看。",
   };
 }

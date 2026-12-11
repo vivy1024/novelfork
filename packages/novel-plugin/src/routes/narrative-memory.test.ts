@@ -317,15 +317,24 @@ describe("narrative memory observability router", () => {
 
       const defaults = await app.request("http://localhost/api/books/book-1/narrative-memory/config");
       expect(defaults.status).toBe(200);
-      expect(await defaults.json()).toMatchObject({ config: { settlement: { enabled: true }, retrieval: { maxTokens: 24000, channels: { facts: true } } } });
+      // 零参数化：配置只剩两个功能开关（波动召回、角色内核），其余都是内置固定行为。
+      const defaultsPayload = await defaults.json() as { config: Record<string, unknown> & { retrieval: Record<string, unknown> } };
+      expect(defaultsPayload).toMatchObject({ config: { retrieval: { waveEnabled: false }, characterKernel: { enabled: false } } });
+      expect(Object.keys(defaultsPayload.config).sort()).toEqual(["characterKernel", "retrieval"]);
+      expect(Object.keys(defaultsPayload.config.retrieval)).toEqual(["waveEnabled"]);
 
+      // 旧客户端传来的已删字段（台账、召回预算、通道）静默剥离，只落两个开关。
       const saved = await app.request("http://localhost/api/books/book-1/narrative-memory/config", {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ config: { ledger: { currentViewLimit: 12 }, retrieval: { channels: { facts: false } } } }),
+        body: JSON.stringify({ config: { ledger: { closeSupersededFacts: false }, retrieval: { waveEnabled: true, maxTokens: 16000, channels: { facts: false } } } }),
       });
       expect(saved.status).toBe(200);
-      expect(await saved.json()).toMatchObject({ config: { ledger: { currentViewLimit: 12 }, retrieval: { channels: { facts: false } } } });
+      const savedPayload = await saved.json() as { config: Record<string, unknown> & { retrieval: Record<string, unknown> } };
+      expect(savedPayload).toMatchObject({ config: { retrieval: { waveEnabled: true }, characterKernel: { enabled: false } } });
+      expect(savedPayload.config.ledger).toBeUndefined();
+      expect(savedPayload.config.retrieval.maxTokens).toBeUndefined();
+      expect(savedPayload.config.retrieval.channels).toBeUndefined();
 
       const current = await app.request("http://localhost/api/books/book-1/narrative-memory/current");
       expect(current.status).toBe(200);

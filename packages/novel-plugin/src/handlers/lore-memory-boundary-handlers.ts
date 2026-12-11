@@ -11,7 +11,17 @@ import { findHardOverflowWarning, hardOverflowExplanation } from "../engine/narr
 import { preserveLatestWritingInjection } from "../engine/narrative-memory/writing-injection-preserve.js";
 import { createSiliconFlowEmbeddingProvider, loadEntityVectorsFromStore, similarityFromVectors } from "../engine/narrative-memory/embedding-provider.js";
 import { loadEmbeddingConfig } from "../engine/narrative-memory/embedding-settings.js";
-import { loadNarrativeMemoryConfig } from "../engine/narrative-memory/config.js";
+import {
+  DEFAULT_NARRATIVE_MEMORY_CONFIG,
+  NARRATIVE_MEMORY_CONFIG_DESCRIPTIONS,
+  hasAdjustableConfigKeys,
+  listNarrativeMemoryConfigHistory,
+  loadNarrativeMemoryConfig,
+  parseNarrativeMemoryConfigPatch,
+  rollbackNarrativeMemoryConfig,
+  updateNarrativeMemoryConfigWithHistory,
+} from "../engine/narrative-memory/config.js";
+import { DEFAULT_TOTAL_NARRATIVE_BUDGET } from "../engine/narrative-memory/budget.js";
 import { resolveWritingLayers } from "../engine/writing-layers/layer-store.js";
 import { loadSceneVoiceConstraints } from "../engine/writing-layers/character-voice-context.js";
 import { applyNarrativeEvents } from "../engine/narrative-memory/reducer.js";
@@ -48,7 +58,8 @@ export interface MemoryReadInput {
   /** 点名实体：write profile 超 6/8/3 上限时仍保留。 */
   namedEntities?: string[];
   sceneText?: string;
-  budgetTokens?: number;
+  // 记忆系统零参数化：召回预算是内置固定值，memory.read 不再接受 budgetTokens 调预算；
+  // 需要更轻量的召回时点名 channels 按需取用。
   channels?: string[];
   /** Trusted absolute book root for loading book.json narrativeMemory config. */
   bookRoot?: string;
@@ -71,8 +82,24 @@ export interface MemoryGraphInput {
 
 export interface MemoryEventsInput {
   bookId: string;
-  action: "list" | "create" | "approve" | "reject" | "undo_fact" | "reject_suggestion";
+  action:
+    | "list"
+    | "create"
+    | "approve"
+    | "reject"
+    | "undo_fact"
+    | "reject_suggestion"
+    | "config_read"
+    | "config_update"
+    | "config_history"
+    | "config_rollback";
   eventId?: string;
+  /** config_update：要修改的配置补丁对象（如 { retrieval: { maxTokens: 32000 } }）。 */
+  patch?: Record<string, unknown>;
+  /** config_rollback：回滚到该改动记录之前的状态。 */
+  revisionId?: string;
+  /** config_rollback：设为 true 一键恢复默认配置。 */
+  resetToDefault?: boolean;
   /** reject_suggestion：被作者否决的建议种类（缺省 foreshadow-suggestion）。 */
   kind?: string;
   /** reject_suggestion：建议标题（伏笔名 / 写作建议标题）；story-decision 时与 subject 二选一。 */
@@ -124,14 +151,14 @@ function mapPurpose(purpose: MemoryReadInput["purpose"]): NarrativeRetrievalPurp
   }
 }
 
+/** 点名通道时的通道预算：固定软预算在圈定通道间均分。召回预算内置固定，没有任何调预算的入参。 */
 function channelBudgetPolicy(input: MemoryReadInput): { maxTokens?: number; channelBudgets?: Record<string, number> } | undefined {
-  const policy: { maxTokens?: number; channelBudgets?: Record<string, number> } = {};
-  if (input.budgetTokens) policy.maxTokens = input.budgetTokens;
-  if (input.channels && input.channels.length > 0 && input.budgetTokens) {
-    const perChannel = Math.max(1, Math.floor(input.budgetTokens / input.channels.length));
-    policy.channelBudgets = Object.fromEntries(input.channels.map((channel) => [channel, perChannel]));
-  }
-  return Object.keys(policy).length > 0 ? policy : undefined;
+  if (!input.channels || input.channels.length === 0) return undefined;
+  const perChannel = Math.max(1, Math.floor(DEFAULT_TOTAL_NARRATIVE_BUDGET / input.channels.length));
+  return {
+    maxTokens: DEFAULT_TOTAL_NARRATIVE_BUDGET,
+    channelBudgets: Object.fromEntries(input.channels.map((channel) => [channel, perChannel])),
+  };
 }
 
 /** 显式圈定了通道、且没有覆盖全部召回通道：这是一次部分重取，不是完整写作注入。 */
@@ -155,12 +182,13 @@ export async function handleMemoryRead(input: MemoryReadInput): Promise<ToolResu
   const writingLayers = bookRoot
     ? await resolveWritingLayers({ bookRoot, storage, bookId }).catch(() => null)
     : null;
-  const maxTokens = input.budgetTokens ?? memoryConfig?.retrieval.maxTokens;
   const namedEntities = [...(input.namedEntities ?? []), ...(input.entities ?? [])];
   // 写作与修改时注入点名角色的已确认声线；按名字精确匹配，只会命中角色条目。
   const sceneVoices = input.purpose === "write" || input.purpose === "revise"
     ? await loadSceneVoiceConstraints({ storage, bookId, characterNames: namedEntities }).catch(() => null)
     : null;
+  // 语义召回不做本书开关：loadEmbeddingConfig 拿到可用配置就自动用，没配就不用。
+  const embeddingConfig = await loadEmbeddingConfig(storage).catch(() => null);
   const result = await buildNarrativeContext({
     storage,
     bookId,
@@ -169,26 +197,18 @@ export async function handleMemoryRead(input: MemoryReadInput): Promise<ToolResu
     sceneText: input.sceneText,
     entities: input.entities ?? [],
     namedEntities,
-    maxTokens,
-    budgetPolicy: channelBudgetPolicy({ ...input, budgetTokens: maxTokens }),
-    enabledChannels: memoryConfig?.retrieval.channels,
+    maxTokens: DEFAULT_TOTAL_NARRATIVE_BUDGET,
+    budgetPolicy: channelBudgetPolicy(input),
     waveConfig: { enabled: memoryConfig?.retrieval.waveEnabled ?? false },
-    semanticConfig: { enabled: memoryConfig?.retrieval.semanticEnabled ?? false },
-    ...(memoryConfig?.retrieval.semanticEnabled
-      ? await (async () => {
-        const embeddingConfig = await loadEmbeddingConfig(storage);
-        return embeddingConfig ? { semanticProvider: createSiliconFlowEmbeddingProvider(embeddingConfig) } : {};
-      })()
-      : {}),
+    semanticConfig: { enabled: Boolean(embeddingConfig) },
+    ...(embeddingConfig ? { semanticProvider: createSiliconFlowEmbeddingProvider(embeddingConfig) } : {}),
     ...(writingLayers?.styleGuideText ? { styleGuideText: writingLayers.styleGuideText } : {}),
     ...(writingLayers?.stylePreset ? { stylePreset: writingLayers.stylePreset } : {}),
     ...(sceneVoices?.text ? { voiceConstraints: sceneVoices.text } : {}),
     ...(writingLayers?.bookDesignText ? { bookDesignText: writingLayers.bookDesignText } : {}),
     // 角色内核：config.characterKernel.enabled=false（默认）时通道内部直接跳过。
     ...(memoryConfig?.characterKernel ? { characterKernelConfig: memoryConfig.characterKernel } : {}),
-    ...(memoryConfig?.retrieval.writeProfile ? { writeProfileCaps: memoryConfig.retrieval.writeProfile } : {}),
     ...(bookRoot ? { bookRoot } : {}),
-    ...(memoryConfig?.retrieval.proseEvidence ? { proseEvidence: memoryConfig.retrieval.proseEvidence } : {}),
   });
 
   // T4.7：写作向召回的保护预算溢出，改「静默降级继续」为「显式报错」。
@@ -652,6 +672,103 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
   ensureNarrativeMemorySchema(storage);
   const action = input.action ?? "list";
 
+  if (action === "config_read") {
+    const bookRoot = input.bookRoot?.trim();
+    if (!bookRoot) return { ok: false, error: "invalid-input", summary: "缺少书籍目录（bookRoot），无法读取叙事记忆配置。" };
+    try {
+      const current = await loadNarrativeMemoryConfig(bookId, bookRoot);
+      const recentHistory = await listNarrativeMemoryConfigHistory(bookId, bookRoot, 5);
+      // 记忆系统零参数化：配置只剩两个功能开关；结算/召回预算/台账等全部是内置固定行为，没有可调参数。
+      const switches = `波动召回 ${current.retrieval.waveEnabled ? "开" : "关"}、角色内核 ${current.characterKernel.enabled ? "开" : "关"}`;
+      return {
+        ok: true,
+        summary: `已读取本书叙事记忆配置：${switches}（近期改动 ${recentHistory.length} 条）。其余行为（结算、召回预算、台账、语义召回）全部是内置固定行为，不可调。`,
+        data: {
+          current,
+          defaults: DEFAULT_NARRATIVE_MEMORY_CONFIG,
+          descriptions: NARRATIVE_MEMORY_CONFIG_DESCRIPTIONS,
+          recentHistory,
+        },
+      };
+    } catch (error) {
+      return { ok: false, error: "config-read-failed", summary: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  if (action === "config_update") {
+    const bookRoot = input.bookRoot?.trim();
+    if (!bookRoot) return { ok: false, error: "invalid-input", summary: "缺少书籍目录（bookRoot），无法修改叙事记忆配置。" };
+    if (!input.patch || typeof input.patch !== "object" || Array.isArray(input.patch)) {
+      return { ok: false, error: "invalid-input", summary: "config_update 需要提供 patch 对象。" };
+    }
+    const reason = typeof input.reason === "string" ? input.reason.trim() : "";
+    if (!reason) {
+      return { ok: false, error: "invalid-input", summary: "config_update 必须提供 reason，说明调整理由。" };
+    }
+    try {
+      // zod 非 strict 会剥离已删除的旧字段；patch 被剥空说明模型还在调已删的参数，如实报错并指到两个开关。
+      const patch = parseNarrativeMemoryConfigPatch(input.patch);
+      if (!hasAdjustableConfigKeys(patch)) {
+        return {
+          ok: false,
+          error: "invalid-config",
+          summary: "patch 里没有可调的配置项。叙事记忆只剩两个功能开关：retrieval.waveEnabled（波动召回）与 characterKernel.enabled（角色内核）；结算、召回预算、语义召回、休眠伏笔、台账全部是内置固定行为，不能调。",
+        };
+      }
+      const { config, revision } = await updateNarrativeMemoryConfigWithHistory(bookId, bookRoot, patch, {
+        reason,
+        actor: "assistant",
+      });
+      return {
+        ok: true,
+        summary: `已更新叙事记忆配置并记录改动 ${revision.id}（理由：${revision.reason}）。`,
+        data: { config, revision },
+      };
+    } catch (error) {
+      return { ok: false, error: "invalid-config", summary: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  if (action === "config_history") {
+    const bookRoot = input.bookRoot?.trim();
+    if (!bookRoot) return { ok: false, error: "invalid-input", summary: "缺少书籍目录（bookRoot），无法查看叙事记忆配置改动历史。" };
+    try {
+      const limit = typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
+        ? Math.trunc(input.limit)
+        : 20;
+      const history = await listNarrativeMemoryConfigHistory(bookId, bookRoot, limit);
+      return {
+        ok: true,
+        summary: `共查到 ${history.length} 条叙事记忆配置改动记录。`,
+        data: { history, total: history.length },
+      };
+    } catch (error) {
+      return { ok: false, error: "config-history-failed", summary: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  if (action === "config_rollback") {
+    const bookRoot = input.bookRoot?.trim();
+    if (!bookRoot) return { ok: false, error: "invalid-input", summary: "缺少书籍目录（bookRoot），无法回滚叙事记忆配置。" };
+    try {
+      const { config, revision } = await rollbackNarrativeMemoryConfig(bookId, bookRoot, {
+        ...(input.revisionId ? { revisionId: input.revisionId } : {}),
+        ...(input.resetToDefault ? { resetToDefault: true } : {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+        actor: "assistant",
+      });
+      return {
+        ok: true,
+        summary: input.resetToDefault
+          ? `已一键恢复叙事记忆默认配置（记录 ${revision.id}）。`
+          : `已回滚到记录 ${input.revisionId} 之前的叙事记忆配置（新记录 ${revision.id}）。`,
+        data: { config, revision },
+      };
+    } catch (error) {
+      return { ok: false, error: "config-rollback-failed", summary: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   if (action === "list") {
     const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset >= 0
       ? Math.trunc(input.offset)
@@ -851,9 +968,6 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
       ...(input.editEvidenceText?.trim() ? { evidenceText: input.editEvidenceText.trim() } : {}),
       status: "applied",
     };
-    const config = input.bookRoot?.trim()
-      ? await loadNarrativeMemoryConfig(bookId, input.bookRoot).catch(() => null)
-      : null;
     type ApplyResult = ReturnType<typeof applyNarrativeEvents>;
     class EventApprovalError extends Error {
       constructor(readonly code: "event-apply-failed" | "event-not-applied", message: string, readonly applied?: ApplyResult) {
@@ -872,9 +986,8 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
           appliedAt: undefined,
         });
         if (!updatedEvent) throw new EventApprovalError("event-not-applied", `事件 ${event.id} 不存在或已被其他操作处理。`);
-        applied = applyNarrativeEvents(storage, bookId, [approvedEvent], {
-          closeSupersededFacts: config?.ledger.closeSupersededFacts ?? true,
-        });
+        // 台账固定行为：被取代的旧状态永远关闭（reducer 内置），不再有本书开关。
+        applied = applyNarrativeEvents(storage, bookId, [approvedEvent]);
         if (applied.failedEvents.length > 0) {
           throw new EventApprovalError("event-apply-failed", `批准事件 ${event.id} 失败：${applied.failedEvents[0]?.error ?? "unknown"}`, applied);
         }
@@ -902,5 +1015,6 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
     const updated = updateNarrativeEventStatus(storage, { id: event.id, status: "rejected" });
     return { ok: true, summary: `已拒绝 Pending NarrativeEvent：${input.eventId}。`, data: { event: updated ?? event, reason: input.reason } };
   }
-  return { ok: false, error: "invalid-action", summary: "action 必须是 list | create | approve | reject | undo_fact | reject_suggestion。" };
+
+  return { ok: false, error: "invalid-action", summary: "action 必须是 list | create | approve | reject | undo_fact | reject_suggestion | config_read | config_update | config_history | config_rollback。" };
 }

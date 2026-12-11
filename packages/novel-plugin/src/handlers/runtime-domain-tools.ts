@@ -37,6 +37,10 @@ import type { PacingProfile } from "../engine/pacing-profile/types.js";
 import { buildForeshadowDebts, foreshadowDebtThresholdsFromProfile } from "../engine/narrative-taxonomy/foreshadow-debts.js";
 import { handleSceneSpec, getCachedSceneSpec, type SceneSpec } from "./scene-spec-handler.js";
 import { executeWorkflowRecipeTool } from "./workflow-recipe-tools.js";
+import {
+  resolveChapterWritingState,
+  validateCommitModeAgainstWritingState,
+} from "./chapter-writing-state.js";
 import { executeWorkflowRunTool } from "./workflow-run-tools.js";
 import { getApprovedProse, getApprovedSceneSpec } from "../engine/workflows/run-service.js";
 import { getActiveWorkflowRunForNarrator } from "../engine/workflows/run-store.js";
@@ -630,6 +634,79 @@ async function bookDissect(
   return ok(result.summary, result);
 }
 
+/**
+ * book.import 精读系 action 分发：全部走全局共享拆书中心编排，
+ * 返回结构 ok/fail 与 RuntimeToolResult 约定一致。
+ */
+async function bookImportReading(
+  action: string,
+  input: Readonly<Record<string, unknown>>,
+  binding: TrustedRuntimeBookBinding,
+): Promise<RuntimeToolResult> {
+  const readingActions = new Set([
+    "reading_list_books",
+    "reading_begin",
+    "reading_window",
+    "reading_save",
+    "lookup_paragraph",
+    "search_evidence",
+    "evidence_log",
+    "compare",
+    "safe_reference",
+  ]);
+  const practiceActions = new Set([
+    "practice_open",
+    "practice_draft",
+    "practice_review",
+    "practice_sessions",
+    "practice_session",
+    "practice_ime_dict",
+  ]);
+  if (!readingActions.has(action) && !practiceActions.has(action)) {
+    return fail(
+      "invalid-action",
+      `未知的 book.import action：${action || String(input.action ?? "")}。支持 import_chapters | dissect | reading_list_books | reading_begin | reading_window | reading_save | lookup_paragraph | search_evidence | evidence_log | compare | safe_reference | practice_open | practice_draft | practice_review | practice_sessions | practice_session | practice_ime_dict。`,
+    );
+  }
+  const result = await (async () => {
+    if (practiceActions.has(action)) {
+      // 刻意练笔工坊：出题/交稿/看稿校验/练笔历史/输入法词库导出。
+      // NO_GHOSTWRITING——宿主只出题与校验，正文永远作者写。
+      const practice = await import("./practice.js");
+      const deps = {
+        bookRoot: binding.root,
+        bookId: binding.bookId,
+        ...(action === "practice_ime_dict" ? { storage: getStorageDatabase() } : {}),
+      };
+      switch (action) {
+        case "practice_open": return practice.handlePracticeOpen(deps, input);
+        case "practice_draft": return practice.handlePracticeDraft(deps, input);
+        case "practice_review": return practice.handlePracticeReview(deps, input);
+        case "practice_sessions": return practice.handlePracticeSessions(deps);
+        case "practice_session": return practice.handlePracticeSession(deps, input);
+        case "practice_ime_dict": return practice.handlePracticeImeDict(deps, input);
+        default: return null;
+      }
+    }
+    const handlers = await import("./dissect-reading.js");
+    const deps = { bookRoot: binding.root };
+    switch (action) {
+      case "reading_list_books": return handlers.handleReadingListBooks(deps);
+      case "reading_begin": return handlers.handleReadingBegin(deps, input);
+      case "reading_window": return handlers.handleReadingWindow(deps, input);
+      case "reading_save": return handlers.handleReadingSave(deps, input);
+      case "lookup_paragraph": return handlers.handleLookupParagraph(deps, input);
+      case "search_evidence": return handlers.handleSearchEvidence(deps, input);
+      case "evidence_log": return handlers.handleEvidenceLog(deps, input);
+      case "compare": return handlers.handleCompare(deps, input);
+      case "safe_reference": return handlers.handleSafeReference(deps, input);
+      default: return null;
+    }
+  })();
+  if (!result) return fail("invalid-action", `未知的 book.import action：${action}。`);
+  return result.ok ? ok(result.summary, result.data) : fail(result.error ?? "reading-failed", result.summary, result.data);
+}
+
 async function outlineVolume(
   input: Readonly<Record<string, unknown>>,
   binding: TrustedRuntimeBookBinding,
@@ -1049,6 +1126,9 @@ async function readChapterContentFromDisk(
       throw error;
     }
     const parsed = parseChapterFileName(basename(resolvedPath));
+    if (chapterNumber && parsed && parsed.number !== chapterNumber) {
+      return { ok: false, result: fail("invalid-input", `filePath 指向第 ${parsed.number} 章，但提交目标是第 ${chapterNumber} 章。请使用同一章的正文路径和蓝图。`) };
+    }
     const resolvedNumber = chapterNumber ?? parsed?.number ?? null;
     if (!resolvedNumber) {
       return { ok: false, result: fail("invalid-input", "无法从 filePath 解析章节号，请显式传入 chapterNumber。") };
@@ -1120,8 +1200,10 @@ async function chapterCommit(
     input = resolved.input;
   }
 
-  const mode = input.mode === "revision" ? "revision" : "new";
+  const explicitMode = input.mode === "revision" ? "revision" : input.mode === "new" ? "new" : undefined;
+  const mode = explicitMode ?? "new";
   let content = typeof input.content === "string" && input.content.trim() ? input.content : "";
+  let needsDiskMatch = content.length === 0;
   let chapterNumber = positiveInteger(input.chapterNumber)
     ?? positiveInteger(record(input.sceneSpec)?.chapter);
   let inferredTitle = typeof input.title === "string" && input.title.trim() ? input.title.trim() : undefined;
@@ -1136,6 +1218,37 @@ async function chapterCommit(
 
   if (!content.trim()) {
     return fail("content-required", "章节正文为空；请先用原生 Write/Edit 写入完整正文后再调用 chapter.commit。");
+  }
+
+  const inlineSceneSpec = record(input.sceneSpec) as SceneSpec | undefined;
+  const sceneSpec = mode === "new"
+    ? inlineSceneSpec ?? (chapterNumber ? getCachedSceneSpec(binding.bookId, chapterNumber) ?? undefined : undefined)
+    : undefined;
+  if (sceneSpec && (!chapterNumber || positiveInteger(sceneSpec.chapter) !== chapterNumber)) {
+    return fail("invalid-input", "sceneSpec 必须对应提交的同一章节；请核对 chapterNumber、filePath 与蓝图章号。");
+  }
+
+  // 默认 new 通过合法缓存蓝图提交时，也要和显式 mode 一样检查，不得绕过改旧章保护。
+  if (chapterNumber && (explicitMode !== undefined || sceneSpec !== undefined)) {
+    const writingState = await resolveChapterWritingState({
+      bookId: binding.bookId,
+      bookRoot: binding.root,
+      chapterNumber,
+      ...(mode === "new" ? { hasBlueprint: Boolean(sceneSpec) } : {}),
+      storage: getStorageDatabase(),
+    });
+    const gate = validateCommitModeAgainstWritingState(mode, writingState);
+    // 直传正文只用于尚未写盘的章节。已有磁盘草稿时，蓝图不能放行覆盖不同正文。
+    needsDiskMatch ||= writingState.existingWordCount > 0;
+    if (!gate.ok) {
+      return fail(gate.error, gate.summary, {
+        ok: false,
+        code: gate.error,
+        error: gate.summary,
+        explanation: gate.explanation,
+        writingState,
+      });
+    }
   }
 
   // mode="revision"：已有章节改稿提交（校验长度/技能/高风险门禁、更新索引、自动重结算）
@@ -1187,19 +1300,30 @@ async function chapterCommit(
     return settlementFailed ? fail("settlement-pending", summary, data) : ok(summary, data);
   }
 
-  // mode="new"：写新章入库（优先取显式 sceneSpec，缺省自动复用 chapter.blueprint 缓存）
-  let sceneSpec = record(input.sceneSpec) as SceneSpec | undefined;
-  if (!sceneSpec && chapterNumber) {
-    sceneSpec = getCachedSceneSpec(binding.bookId, chapterNumber) ?? undefined;
-  }
+  // mode="new"：同一份显式或缓存蓝图进入正式写章校验，不为磁盘手稿补造蓝图。
   if (!sceneSpec) {
-    return fail("scene-spec-required", "缺少本章蓝图（sceneSpec）：请先调用 chapter.blueprint 提交并缓存本章蓝图，或在本次调用中传入 sceneSpec。", {
-      ok: false,
-      code: "scene-spec-required",
-      error: "缺少本章蓝图（sceneSpec）：请先调用 chapter.blueprint 提交并缓存本章蓝图，或在本次调用中传入 sceneSpec。",
-    });
+    const explanation = {
+      whatHappened: "缺少本章蓝图（sceneSpec），没有执行新章入库。",
+      whyItMatters: "新章必须使用实际写作蓝图校验，既有手稿或旧章则不需要补造蓝图。",
+      suggestedAction: "若是新章，先调用 chapter.blueprint 提交真实蓝图；若是已有手稿或旧章，使用 mode=\"revision\"。",
+    };
+    const summary = `${explanation.whatHappened} ${explanation.suggestedAction}`;
+    return fail("scene-spec-required", summary, { ok: false, code: "scene-spec-required", error: summary, explanation });
   }
 
+  const expectedHash = (typeof input.expectedHash === "string" ? input.expectedHash.trim() : "")
+    || (typeof input.expectedChapterHash === "string" ? input.expectedChapterHash.trim() : "");
+  const draftHash = needsDiskMatch ? createHash("sha256").update(content, "utf8").digest("hex") : undefined;
+  if (draftHash && expectedHash && expectedHash !== draftHash) {
+    const explanation = {
+      whatHappened: "本次提交的正文与指定的预期版本不同，未保存。",
+      whyItMatters: "继续提交可能覆盖作者或其他写入方刚保存的内容。",
+      suggestedAction: "重新读取磁盘正文，再用 filePath 提交该章节。",
+    };
+    return fail("chapter-conflict", explanation.whatHappened, { code: "chapter-conflict", explanation });
+  }
+  // 复用管线的指纹门禁，把校验基线前移到 Runtime 读稿；同号手稿不能只凭蓝图被改写。
+  const saveHash = draftHash ?? expectedHash;
   context.emitOutput?.("正在审计校验并正式入库章节正文…");
   const llmExtractor = context.generateText ? createRuntimeChapterEventExtractor(context.generateText) : undefined;
   const result = await executePipelineWrite(
@@ -1211,9 +1335,8 @@ async function chapterCommit(
       ...(typeof input.previousChapterTail === "string" ? { previousChapterTail: input.previousChapterTail } : {}),
       ...(context.loadedSkills ? { loadedSkills: context.loadedSkills } : {}),
       ...(typeof input.requireFactCheckPass === "boolean" ? { requireFactCheckPass: input.requireFactCheckPass } : {}),
-      ...(typeof input.expectedHash === "string" ? { expectedHash: input.expectedHash } : {}),
+      ...(saveHash ? { expectedHash: saveHash } : {}),
       ...(typeof input.expectedVersion === "number" ? { expectedVersion: input.expectedVersion } : {}),
-      ...(typeof input.expectedChapterHash === "string" ? { expectedChapterHash: input.expectedChapterHash } : {}),
       ...(typeof input.expectedChapterVersion === "number" ? { expectedChapterVersion: input.expectedChapterVersion } : {}),
     },
     {
@@ -1384,7 +1507,7 @@ export async function executeRuntimeDomainTool(
       const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
       if (action === "import_chapters") return importChapters(input, binding, context);
       if (action === "dissect") return bookDissect(input, binding, context);
-      return fail("invalid-action", `未知的 book.import action：${String(input.action ?? "")}。支持 import_chapters | dissect。`);
+      return bookImportReading(action, input, binding);
     }
     case "style_manage": {
       const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
@@ -1433,7 +1556,7 @@ export async function executeRuntimeDomainTool(
         : fail(result.error, result.summary, { renderer: result.renderer, ...(result.data ?? {}) });
     }
     case "writing_method": {
-      // suggest / inspire 只返回建议不写入；set 只改 book.json writingMethodId。
+      // suggest / inspire 只返回建议不写入；set 只改 book.json writingMethodId；pace 只改本书节奏档位（pacingPreset）。
       let storage: ReturnType<typeof getStorageDatabase> | undefined;
       try {
         storage = getStorageDatabase();

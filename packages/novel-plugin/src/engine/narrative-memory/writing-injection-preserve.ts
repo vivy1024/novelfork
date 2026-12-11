@@ -16,27 +16,18 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { writeFileAtomic } from "../writing-resource/atomic-write.js";
-import { DEFAULT_NARRATIVE_MEMORY_CONFIG } from "./config.js";
 import { escapeRecallDelimiters, NARRATIVE_SECTION_TAGS, RECALL_DATA_NOTICE, wrapRecallData } from "./diagnostics.js";
 import { NarrativeRetrievalPurposeSchema, type NarrativeContextPackage, type NarrativeRetrievalPurpose } from "./types.js";
 
 export const WRITING_INJECTION_PRESERVE_FILE = "writing-injection-preserved.json";
 
 /**
- * 保留件随每趟对话重建进系统提示，原文过大时每趟都重复付这份 token，压缩省下的空间又被占回去。
- * 超过这个估算量只注入头部与重取指引，不注入原文（整件略过并写明，不做静默裁剪）。
- *
- * 取值依据：直接引用默认召回预算（narrativeMemory.retrieval.maxTokens 的默认值）。保留件重放的就是
- * 一次完整写作注入，上限应与生成它的召回预算同一把尺。估算尺 CJK 化后默认召回预算已由 8000 迁到
- * 24000（config.ts 的口径迁移：旧 8000 ≈ 新 24000），此前写死的 8000 没跟着迁，导致默认预算内的
- * 完整注入也被判超限、只剩头部。
- */
-/**
- * 保留件随每趟对话重建进系统提示，上限收紧到 4000 估算 token：
+ * 保留件随每趟对话重建进系统提示，上限收紧到 4000 估算 token（内置固定值）：
  * 既能让会话压缩后保留核心上下文，又避免每轮把 12 KB+ 的巨型历史快照重复灌进 system prompt。
  * 超过上限时只注入紧凑头部与按通道重取指引，不做静默裁剪。
+ * 记忆系统零参数化后不再引用配置：召回预算本身就是内置固定值，这里与它同一把尺取常量。
  */
-export const WRITING_INJECTION_PRESERVE_MAX_TOKENS = Math.min(4000, DEFAULT_NARRATIVE_MEMORY_CONFIG.retrieval.maxTokens);
+export const WRITING_INJECTION_PRESERVE_MAX_TOKENS = 4000;
 
 type SectionKey = keyof NarrativeContextPackage["sections"];
 

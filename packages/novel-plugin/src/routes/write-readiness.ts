@@ -8,6 +8,10 @@
 
 import { Hono } from "hono";
 
+import {
+  resolveBookWritingStateSummary,
+  resolveChapterWritingState,
+} from "../handlers/chapter-writing-state.js";
 import { handleWritePreflight } from "../handlers/write-preflight.js";
 import { handleOutlineVolume } from "../handlers/outline-volume.js";
 
@@ -38,6 +42,26 @@ export function createWriteReadinessRouter(options: CreateWriteReadinessRouterOp
       return c.json(result);
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : "预检失败" }, 500);
+    }
+  });
+
+  app.get("/api/books/:bookId/write/state", async (c) => {
+    const bookId = c.req.param("bookId");
+    const rawChapter = c.req.query("chapterNumber");
+    const parsedChapter = rawChapter !== undefined && rawChapter !== "" ? Number(rawChapter) : undefined;
+    try {
+      const bookRoot = options.resolveBookRoot(bookId);
+      const summary = await resolveBookWritingStateSummary({ bookId, bookRoot });
+      const chapterState = typeof parsedChapter === "number" && Number.isInteger(parsedChapter) && parsedChapter > 0
+        ? await resolveChapterWritingState({ bookId, bookRoot, chapterNumber: parsedChapter })
+        : undefined;
+      return c.json({
+        ok: true,
+        summary,
+        ...(chapterState ? { writingState: chapterState } : {}),
+      });
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : "读取写章状态失败" }, 500);
     }
   });
 

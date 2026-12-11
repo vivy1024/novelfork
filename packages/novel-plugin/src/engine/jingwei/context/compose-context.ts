@@ -138,19 +138,42 @@ export function composeJingweiContext(
   options: ComposeJingweiContextOptions,
 ): ComposedJingweiContextResult {
   const formatted = sortByContextPriority(items).map(formatJingweiContextItem);
-  // T4.7 口径：默认与叙事记忆全局预算同尺（等容于旧英文尺 8000）
-  const budgeted = applyTokenBudget(formatted, options.tokenBudget ?? 24000);
-  const droppedIndexBlock = formatDroppedPointersIndex(
-    budgeted.droppedPointers,
-    budgeted.droppedIds.length,
-  );
+  const totalBudget = options.tokenBudget ?? 24000;
+
+  // 第一趟：满额预算装箱。没有任何条目被裁掉时不需要回读索引，直接返回（不浪费预算）。
+  let pass = applyTokenBudget(formatted, totalBudget);
+  if (pass.droppedIds.length === 0) {
+    return {
+      items: pass.items,
+      totalTokens: pass.totalTokens,
+      droppedIds: pass.droppedIds,
+      droppedPointers: pass.droppedPointers,
+      mode: options.mode,
+    };
+  }
+
+  // 有条目被裁掉：回读索引本身也计入总预算（诚实计费）。
+  // 从总预算里预留索引的实际体积重新装箱；装箱后被裁掉的条目变多、索引可能变长，
+  // 所以按新索引体积再预留，直到「条目 + 索引 ≤ 总预算」。索引体积有上限，几趟内必然收敛。
+  // 索引始终依据最后一趟的丢弃集合生成，指针与 droppedIds 严格一致。
+  let droppedIndexBlock = formatDroppedPointersIndex(pass.droppedPointers, pass.droppedIds.length);
+  for (let attempt = 0; attempt < 4 && droppedIndexBlock; attempt += 1) {
+    const indexTokens = estimateTokens(droppedIndexBlock);
+    if (pass.totalTokens + indexTokens <= totalBudget) break;
+    const next = applyTokenBudget(formatted, Math.max(0, totalBudget - indexTokens));
+    const stuck = next.totalTokens >= pass.totalTokens;
+    pass = next;
+    droppedIndexBlock = formatDroppedPointersIndex(pass.droppedPointers, pass.droppedIds.length);
+    // 条目已无可再退（只剩受保护条目或预算已为 0）：如实计费，不再空转。
+    if (stuck) break;
+  }
 
   if (!droppedIndexBlock) {
     return {
-      items: budgeted.items,
-      totalTokens: budgeted.totalTokens,
-      droppedIds: budgeted.droppedIds,
-      droppedPointers: budgeted.droppedPointers,
+      items: pass.items,
+      totalTokens: pass.totalTokens,
+      droppedIds: pass.droppedIds,
+      droppedPointers: pass.droppedPointers,
       mode: options.mode,
     };
   }
@@ -167,10 +190,11 @@ export function composeJingweiContext(
   };
 
   return {
-    items: [...budgeted.items, indexItem],
-    totalTokens: budgeted.totalTokens,
-    droppedIds: budgeted.droppedIds,
-    droppedPointers: budgeted.droppedPointers,
+    items: [...pass.items, indexItem],
+    // 诚实计费：totalTokens 包含回读索引。预算比索引本身还小时如实超出，不假装没超。
+    totalTokens: pass.totalTokens + indexItem.estimatedTokens,
+    droppedIds: pass.droppedIds,
+    droppedPointers: pass.droppedPointers,
     droppedIndexBlock,
     mode: options.mode,
   };

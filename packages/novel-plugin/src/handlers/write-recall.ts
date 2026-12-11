@@ -20,9 +20,10 @@ import { composeCustomConstraintsSection } from "../engine/writing-layers/style-
 import { resolveWritingLayers } from "../engine/writing-layers/layer-store.js";
 import { loadPacingProfile } from "../engine/pacing-profile/resolve.js";
 import type { PacingProfile } from "../engine/pacing-profile/types.js";
+import { buildPreflightSpatialSummary, type PreflightSpatialSummary } from "../engine/world-map/spatial-memory-sync.js";
 import type { SceneSpec } from "./scene-spec-handler.js";
 
-/** 估算口径已 CJK 感知（budget 注释）：旧 16_000 英文口径 ≈ 新 24_000 真实容量。 */
+/** 写作召回软预算：内置固定值（与 budget.ts 的 DEFAULT_TOTAL_NARRATIVE_BUDGET 同口径），不再可从配置或入参调整。 */
 export const DEFAULT_WRITE_RECALL_MAX_TOKENS = 24_000;
 
 export interface WriteChapterRecallInput {
@@ -45,6 +46,12 @@ export interface WriteChapterRecallInput {
   readonly logPrefix?: string;
   /** 调用方已解析的节奏档案；不传则现读。 */
   readonly pacingProfile?: PacingProfile;
+  /** 本章意图（来自 chapter.blueprint 的 userDirectives 或本章指示）；进必带档。 */
+  readonly chapterIntent?: string;
+  /** 本章规划留白文本；进必带档。 */
+  readonly chapterSceneGapsText?: string;
+  /** 调用方已算好的空间摘要；不传则由 write-recall 统一现算，确保与 chapter.commit 同口径且计入同一预算。 */
+  readonly spatialSummary?: PreflightSpatialSummary | null;
 }
 
 function sceneSpecText(sceneSpec: SceneSpec): string {
@@ -100,6 +107,18 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
   }
   const hardConstraints = composeCustomConstraintsSection(writingLayers?.stylePreset?.customConstraints);
   const customConstraintsText = hardConstraints.length > 0 ? hardConstraints.join("\n") : "";
+  const spatialSummary = input.spatialSummary !== undefined
+    ? (input.spatialSummary ?? undefined)
+    : await buildPreflightSpatialSummary(bookRoot, { chapterNumber: input.chapterNumber, storage, bookId }).catch(() => undefined) ?? undefined;
+  const chapterIntent = input.chapterIntent?.trim()
+    || (sceneSpec as { userDirectives?: string } | undefined)?.userDirectives?.trim()
+    || input.sceneText?.trim()
+    || "";
+  const currentFocusText = writingLayers?.bookDesign?.currentFocus?.trim() || "";
+  const authorIntentText = writingLayers?.bookDesign?.authorIntent?.trim() || "";
+
+  // 语义召回不做本书开关：loadEmbeddingConfig 拿到可用配置就自动用，没配就不用。
+  const embeddingConfig = await loadEmbeddingConfig(storage).catch(() => null);
   return buildNarrativeContext({
     storage,
     bookId,
@@ -108,18 +127,12 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
     ...(sceneSpec ? { sceneSpec } : {}),
     sceneText: sceneSpec ? sceneSpecText(sceneSpec) : (input.sceneText ?? ""),
     entities: sceneSpec ? sceneSpecEntities(sceneSpec) : characterNames,
-    maxTokens: memoryConfig?.retrieval.maxTokens ?? DEFAULT_WRITE_RECALL_MAX_TOKENS,
+    maxTokens: DEFAULT_WRITE_RECALL_MAX_TOKENS,
     previousChapterTail: input.previousChapterTail,
     runtimeSnapshot,
-    enabledChannels: memoryConfig?.retrieval.channels,
     waveConfig: { enabled: memoryConfig?.retrieval.waveEnabled ?? false },
-    semanticConfig: { enabled: memoryConfig?.retrieval.semanticEnabled ?? false },
-    ...(memoryConfig?.retrieval.semanticEnabled
-      ? await (async () => {
-        const embeddingConfig = await loadEmbeddingConfig(storage);
-        return embeddingConfig ? { semanticProvider: createSiliconFlowEmbeddingProvider(embeddingConfig) } : {};
-      })()
-      : {}),
+    semanticConfig: { enabled: Boolean(embeddingConfig) },
+    ...(embeddingConfig ? { semanticProvider: createSiliconFlowEmbeddingProvider(embeddingConfig) } : {}),
     ...(customConstraintsText ? { bookRulesText: customConstraintsText } : {}),
     ...(writingLayers?.styleGuideText ? { styleGuideText: writingLayers.styleGuideText } : {}),
     ...(writingLayers?.stylePreset ? { stylePreset: writingLayers.stylePreset } : {}),
@@ -130,17 +143,22 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
     ...(sceneVoices?.profiles.length ? { voiceProfiles: sceneVoices.profiles } : {}),
     ...(staleSettlementChapters.length > 0 ? { staleSettlementChapters } : {}),
     ...(writingLayers?.bookDesignText ? { bookDesignText: writingLayers.bookDesignText } : {}),
+    // 作者意图三件套（进必带档）
+    ...(chapterIntent ? { chapterIntent } : {}),
+    ...(currentFocusText ? { currentFocusText } : {}),
+    ...(authorIntentText ? { authorIntentText } : {}),
+    // 本章规划留白（进必带档）
+    ...(input.chapterSceneGapsText ? { chapterSceneGapsText: input.chapterSceneGapsText } : {}),
+    // 本章空间上下文（必带部分进必带档，其余进候选池，计入同一预算）
+    ...(spatialSummary ? { spatialSummary } : {}),
     // 角色内核：config.characterKernel.enabled=false（默认）时通道内部直接跳过。
     ...(memoryConfig?.characterKernel ? { characterKernelConfig: memoryConfig.characterKernel } : {}),
-    ...(memoryConfig?.retrieval.writeProfile ? { writeProfileCaps: memoryConfig.retrieval.writeProfile } : {}),
-    // 原文证据：按可信书根读章节正文；段数 / 字数 / 近章窗口按本书配置。
+    // 原文证据：按可信书根读章节正文。
     bookRoot,
-    ...(memoryConfig?.retrieval.proseEvidence ? { proseEvidence: memoryConfig.retrieval.proseEvidence } : {}),
-    // 休眠长线伏笔提醒：叙事记忆配置显式值优先，否则按本书节奏档案（读者记忆窗口 / 每次提醒条数）。
+    // 休眠长线伏笔提醒：阈值/条数是内置默认（hooks-channel），有本书节奏档案时按档案收紧
+    // （读者记忆窗口 / 每次提醒条数）。不再有本书配置项。
     // preflight 与 pipeline.write 都经这里，两边召回包同口径。
     dormantHooks: {
-      ...(memoryConfig?.retrieval.dormantHookChapters !== undefined ? { thresholdChapters: memoryConfig.retrieval.dormantHookChapters } : {}),
-      ...(memoryConfig?.retrieval.dormantHookLimit !== undefined ? { limit: memoryConfig.retrieval.dormantHookLimit } : {}),
       ...(pacingProfile ? { pacingProfile } : {}),
     },
   });

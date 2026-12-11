@@ -1,7 +1,7 @@
 import { getStorageDatabase } from "@vivy1024/novelfork-core";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
-import { loadNarrativeMemoryConfig } from "../engine/narrative-memory/config.js";
+// 叙事记忆零参数化：bulk_approve 不再需要读本书配置（被取代旧状态永远关闭，见 reducer.ts）。
 import { narrativeFactSlotKey, normalizeSlotPart } from "../engine/narrative-memory/slot-key.js";
 import { applyNarrativeEvents } from "../engine/narrative-memory/reducer.js";
 import {
@@ -858,16 +858,6 @@ function invalidFilterKeys(kind: Extract<MemoryEntryKind, "fact" | "event">, fil
   return invalid;
 }
 
-async function shouldCloseSupersededFacts(input: MemoryBaseInput): Promise<boolean> {
-  if (!input.bookRoot?.trim()) return true;
-  try {
-    return (await loadNarrativeMemoryConfig(input.bookId, input.bookRoot)).ledger.closeSupersededFacts;
-  } catch {
-    // Keep lifecycle convergence enabled if the trusted config is temporarily unreadable.
-    return true;
-  }
-}
-
 function resolveEventIds(storage: StorageDatabase, bookId: string, input: Pick<MemoryBulkApproveInput, "eventIds" | "filter" | "limit">): string[] | ToolFailure {
   const explicitIds = normalizeIds(input.eventIds);
   if (explicitIds.length > 0) return explicitIds;
@@ -890,7 +880,6 @@ export async function handleMemoryBulkApprove(input: MemoryBulkApproveInput): Pr
   if (isToolResult(resolvedIds)) return resolvedIds;
   const ids = resolvedIds.slice(0, clampLimit(input.limit, 100, 200));
   if (ids.length === 0) return fail("invalid-input", "memory.bulk_approve 需要 eventIds 或能匹配事件的 filter。");
-  const closeSupersededFacts = await shouldCloseSupersededFacts(input);
   const approved: any[] = [];
   const pending: any[] = [];
   const skipped: any[] = [];
@@ -899,7 +888,8 @@ export async function handleMemoryBulkApprove(input: MemoryBulkApproveInput): Pr
     const event = getEvent(storage, bookId, id);
     if (!event) { failed.push({ id, error: "not-found" }); continue; }
     if (event.status !== "pending") { skipped.push({ id, status: event.status, reason: "not-pending" }); continue; }
-    const applied = applyNarrativeEvents(storage, bookId, [{ ...event, status: "applied" }], { closeSupersededFacts });
+    // 台账固定行为：被取代的旧状态永远关闭（reducer 内置），不再有本书开关。
+    const applied = applyNarrativeEvents(storage, bookId, [{ ...event, status: "applied" }]);
     if (applied.failedEvents.length > 0) {
       failed.push({ id, error: applied.failedEvents[0]?.error ?? "apply-failed" });
       continue;

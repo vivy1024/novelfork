@@ -254,9 +254,19 @@ export function inspectSceneCraftFindings(scenes: readonly SceneSpecScene[]): Sc
       }
     }
   }
-  // 章级戏源告警：多数场景既未挂回前提也未标机制卡 → 戏多半是借来的骨架
+  // 章级戏源告警（两条互补）：
+  // 1. 借骨场次严格超过半数（borrowedCount * 2 > totalScenes）→ 戏多半是借来的骨架，恰好一半不算多数；
+  // 2. ≥2 场时没有任何一场挂回前提或机制卡、且也没有借骨标注 → 戏源完全没标。
+  const borrowedCount = scenes.filter((scene) => scene.premiseFit?.source === "borrowed").length;
+  if (borrowedCount * 2 > scenes.length) {
+    findings.push({
+      sceneIndex: 0,
+      code: "borrowed-skeleton-majority",
+      message: `本章 ${scenes.length} 场里有 ${borrowedCount} 场是借骨（超过半数）。借骨可以用，但过半意味着本章的核多半不是从本书前提长出来的——把主力场改挂回本书前提/机制卡，或至少让借骨场服务于本书的因果线。`,
+    });
+  }
   const traced = scenes.filter((scene) => scene.premiseFit && scene.premiseFit.source !== "borrowed").length;
-  if (scenes.length >= 2 && traced === 0) {
+  if (scenes.length >= 2 && traced === 0 && borrowedCount === 0) {
     findings.push({
       sceneIndex: 0,
       code: "borrowed-skeleton-majority",
@@ -442,6 +452,18 @@ export function getCachedSceneSpec(bookId: string, chapterNumber: number, now = 
     return null;
   }
   return entry.spec;
+}
+
+/** 清理缓存蓝图（供测试隔离或重置会话使用）。 */
+export function clearCachedSceneSpecs(bookId?: string): void {
+  if (!bookId) {
+    validatedSceneSpecCache.clear();
+    return;
+  }
+  const prefix = `${bookId}::`;
+  for (const key of [...validatedSceneSpecCache.keys()]) {
+    if (key.startsWith(prefix)) validatedSceneSpecCache.delete(key);
+  }
 }
 
 // ─── Handler ─────────────────────────────────────────────────────────────────

@@ -33,6 +33,7 @@ import {
   isTerminalSettlementStatus,
   readChapterSettlementRecord,
   recordChapterSettlement,
+  withChapterSettlementAttempt,
   type ChapterSettlementIdempotencyDecision,
 } from "../engine/narrative-memory/settlement-idempotency.js";
 import {
@@ -59,7 +60,9 @@ import { getJingweiCategoryAliases, sqlInPlaceholders } from "../engine/jingwei/
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import type { DiagnosticExplanation } from "./diagnostic-explanation.js";
 import { syncCharacterPinsFromEvents } from "../engine/world-map/spatial-memory-sync.js";
+import { syncUnplacedLocationsToTray } from "../engine/world-map/location-memory-projection.js";
 import { explainSpatialIssue } from "../engine/narrative-memory/consistency-detect.js";
+import { withChapterIndexLock } from "../engine/writing-resource/chapter-index-lock.js";
 
 export type ChapterSettlementOptions = Readonly<{
   storage?: StorageDatabase;
@@ -307,6 +310,68 @@ function eventId(input: ChapterSettlementInput, draft: NarrativeEventDraft): str
   ].join(":");
 }
 
+/**
+ * 因果链「原始抽取序号」对齐（P1 修复）。
+ *
+ * LLM 的 causedBy 序号指向它自己输出 events 数组的下标，而抽取器在校验（证据必须是正文原文）、
+ * 去重时还会丢弃一些条目：只有 `extraction.drafts`（已存活的草案）能到结算主体，其中第 k 条
+ * 对应的原始数组下标必须先对齐出来，否则一旦前面有丢弃项，后面所有序号引用都会错位。
+ *
+ * 对齐按存活草案的先后顺序在原始数组上向前推进（两侧都保序），用不因归一化改写的字段
+ * （eventType 恒等、evidenceText 只 trim）做主匹配键，subject/predicate/object 做候选评分；
+ * 个别对不上的草案再按「未占用的原始下标」顺序兜底。全部失败时该草案无 rawIndex，
+ * 它的序号类 causedBy 只会落空（宁可漏不可错），不会绑错。
+ */
+function alignRawExtractionIndices(
+  rawEvents: readonly unknown[],
+  drafts: readonly NarrativeEventDraft[],
+): Map<NarrativeEventDraft, number> {
+  const rawRecords = rawEvents.map((raw): Record<string, unknown> | null =>
+    typeof raw === "object" && raw !== null && !Array.isArray(raw) ? raw as Record<string, unknown> : null);
+  const text = (value: unknown): string => typeof value === "string" ? value.trim() : "";
+  const claimed = new Set<number>();
+  const aligned = new Map<NarrativeEventDraft, number>();
+
+  const passes: Array<(draft: NarrativeEventDraft, raw: Record<string, unknown>) => boolean> = [
+    (draft, raw) => draft.evidenceText.trim() !== "" && text(raw.evidenceText) === draft.evidenceText.trim(),
+    (draft, raw) => text(raw.subject) === draft.subject.trim() && text(raw.predicate) === draft.predicate.trim(),
+    (draft, raw) => text(raw.subject) === draft.subject.trim() && text(raw.object) === draft.object.trim(),
+    (draft, raw) => text(raw.predicate) === draft.predicate.trim() && text(raw.object) === draft.object.trim(),
+  ];
+
+  let cursor = 0;
+  for (const pass of passes) {
+    cursor = 0;
+    for (const draft of drafts) {
+      if (aligned.has(draft)) continue;
+      for (let index = cursor; index < rawRecords.length; index += 1) {
+        if (claimed.has(index)) continue;
+        const raw = rawRecords[index];
+        if (!raw) continue;
+        if (text(raw.eventType) !== draft.eventType) continue;
+        if (!pass(draft, raw)) continue;
+        aligned.set(draft, index);
+        claimed.add(index);
+        cursor = index + 1;
+        break;
+      }
+    }
+  }
+
+  // 对不上的草案不强行认领下标：宁可它的序号引用落空，也不能错位绑到别的事件。
+  return aligned;
+}
+
+/** 从 llmExtractor 的返回值里取出原始 events 数组（数组形态或 { events } 对象形态），不改其内容。 */
+function readRawExtractorEvents(payload: unknown): readonly unknown[] {
+  if (Array.isArray(payload)) return payload;
+  if (payload && typeof payload === "object") {
+    const events = (payload as Record<string, unknown>).events;
+    if (Array.isArray(events)) return events;
+  }
+  return [];
+}
+
 function materializeEvent(input: ChapterSettlementInput, draft: NarrativeEventDraft, decision: SettlementRiskDecision, now: Date): NarrativeEvent {
   const status = decision.decision === "auto_apply" ? "applied" : "pending";
   const createdAt = (input.confirmedAt ? new Date(input.confirmedAt) : now).toISOString();
@@ -330,6 +395,10 @@ function materializeEvent(input: ChapterSettlementInput, draft: NarrativeEventDr
     createdAt,
     appliedAt: status === "applied" ? createdAt : undefined,
   });
+}
+
+function isUnappliedHighRisk(event: NarrativeEvent): boolean {
+  return event.riskLevel === "high" && event.status !== "applied";
 }
 
 function readExistingEvent(storage: StorageDatabase, id: string): NarrativeEvent | undefined {
@@ -577,6 +646,11 @@ function normalizeRefText(value: string): string {
  * 两处都与历史行的先后无关，所以只读这两类行：全部伏笔事件，加上 id 或主体能与本批 causedBy 对上的事件
  * （主体含空白的行先取出、再按同一折叠规则在这里筛）。输出与读整本历史完全相同，
  * 而每章结算不再把全书全部事件读进内存。
+ *
+ * 状态约束（P1 修复）：只允许 status='applied' 的已生效事件参与跨章因果回查。
+ * rejected（作者已否决）事件进因果链等于把不存在的事实当成前驱；pending 是未经确认的
+ * 机器猜测，作者仍可能驳回；已丢弃的事件物理上已搬进 narrative_event_trash 不在主表。
+ * 本批刚结算的 provisional 事件走 batch 通道，不受此约束影响。
  */
 function loadCausalHistory(
   storage: StorageDatabase,
@@ -604,7 +678,7 @@ function loadCausalHistory(
   const rows = storage.sqlite.prepare<CausalHistoryRow>(`
     SELECT id, chapter_number AS chapterNumber, event_type AS eventType, subject, predicate, object
     FROM narrative_event
-    WHERE book_id = ? AND chapter_number <= ?
+    WHERE book_id = ? AND chapter_number <= ? AND status = 'applied'
       AND (event_type IN (${hookPlaceholders})${refClause})
     ORDER BY chapter_number ASC, created_at ASC, id ASC
   `).all(bookId, chapterNumber, ...HOOK_EVENT_TYPES, ...(refs.length > 0 ? [...refs, ...refs, WHITESPACE_GLOB] : []));
@@ -729,8 +803,34 @@ function assertSettlementLedgerUnchanged(
 
 export async function settleConfirmedChapter(input: ChapterSettlementInput, options: ChapterSettlementOptions = {}): Promise<ChapterSettlementResult> {
   const storage = options.storage ?? getStorageDatabase();
+  return withChapterSettlementAttempt(storage, input.bookId, input.chapterNumber, async (signal) => {
+    try {
+      const result = await settleChapter(input, options, storage, signal);
+      if (!signal.aborted) return result;
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
+    return failed(input, "chapter-replaced-during-settlement", {
+      whatHappened: `第${input.chapterNumber}章在结算期间被回收或恢复，本次结算已中止。`,
+      whyItMatters: "即使恢复稿与原稿文字相同，也不能沿用正在执行的旧结算。",
+      suggestedAction: "确认当前章节正文后，再结算一次。",
+    });
+  });
+}
+
+async function settleChapter(
+  input: ChapterSettlementInput, options: ChapterSettlementOptions, storage: StorageDatabase, signal: AbortSignal,
+): Promise<ChapterSettlementResult> {
+  const bookRoot = options.bookRoot?.trim() ? options.bookRoot : undefined;
+  // 不在索引锁内等待模型；只将校验和短时的持久化一起串行化。
+  function publishCurrent<T>(publish: () => T | Promise<T>): Promise<T> {
+    const run = async () => { signal.throwIfAborted(); return publish(); };
+    return bookRoot ? withChapterIndexLock(bookRoot, run) : run();
+  }
   ensureNarrativeMemorySchema(storage);
 
+  // 记忆系统零参数化：结算永远开启、永远用模型抽取——没有可用模型就如实报错（下方
+  // settlement-extractor-unavailable），不用规则兜底冒充。按书读取角色内核与旧书的高风险待确认选择。
   let config = options.config ?? DEFAULT_NARRATIVE_MEMORY_CONFIG;
   if (!options.config && options.bookRoot?.trim()) {
     try {
@@ -738,10 +838,6 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     } catch {
       config = DEFAULT_NARRATIVE_MEMORY_CONFIG;
     }
-  }
-
-  if (!config.settlement.enabled) {
-    return skipped(input, "叙事记忆结算已在本书配置中关闭。", { skipReason: "settlement-disabled" });
   }
 
   if (!input.content.trim()) {
@@ -775,22 +871,6 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     );
   }
 
-  // 作者在 book.json 里明确关闭了 LLM 抽取：不抽也不假装成功，跳过并说明。
-  if (!config.settlement.useLlmExtraction) {
-    return skipped(
-      input,
-      "这本书关掉了从正文自动抽记忆，本次没有结算。",
-      {
-        skipReason: "extraction-disabled",
-        explanation: {
-          whatHappened: `第${input.chapterNumber}章没有结算：这本书关掉了从正文自动抽记忆。`,
-          whyItMatters: "关掉之后不会凭空记假账，所以本章记忆还是空的。",
-          suggestedAction: "若需要跟上记忆，打开写作设置里的叙事记忆自动抽取，再让叙述者结算这一章。",
-        },
-      },
-    );
-  }
-
   if (!options.llmExtractor) {
     return failed(
       input,
@@ -804,6 +884,8 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
   }
 
   let extraction: ChapterEventExtractionResult;
+  /** LLM 原始输出 events 数组（未校验/未去重/未归一化）：causedBy 序号语义以它的下标为准。 */
+  let rawExtractorEvents: readonly unknown[] = [];
   const entityDictionary = buildEntityDictionary(storage, input.bookId);
   // 抽取前取出当前台账 open fact 快照，注入 LLM prompt 让其只抽增量、沿用已有槽位。
   // 按本章出场实体挑选（不是只取最近更新的若干条），长书里久未出场的老角色回归时也能看到他的已有状态。
@@ -828,6 +910,9 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
   try {
     // 实体身份链：结算前从经纬构建实体字典，注入抽取 prompt 并在写入端归一化。
     // 字典为空（书还没有实体条目/表未建）时 extractNarrativeEventsFromChapter 内部按无字典降级。
+    // llmExtractor 之外包一层只读捕获：LLM 原始 events 数组（校验/去重前的完整列表），
+    // causedBy 的序号语义以它的下标为准；抓取失败只损失序号对齐精度，不影响抽取主体。
+    const baseExtractor = options.llmExtractor;
     extraction = await extractNarrativeEventsFromChapter({
       bookId: input.bookId,
       chapterNumber: input.chapterNumber,
@@ -836,7 +921,17 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
       currentLedger,
       entityDictionary,
       openForeshadows,
-      llmExtractor: options.llmExtractor,
+      llmExtractor: baseExtractor
+        ? async (extractorInput) => {
+          const payload = await baseExtractor(extractorInput);
+          try {
+            rawExtractorEvents = readRawExtractorEvents(payload);
+          } catch {
+            rawExtractorEvents = [];
+          }
+          return payload;
+        }
+        : options.llmExtractor,
     });
   } catch (error) {
     // 模型输出解析失败（截断、没有 JSON、JSON 无效）要说清原因：作者据此决定重试还是换模型。
@@ -857,6 +952,11 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
   }
   const warnings = [...extraction.warnings];
   let draftPool = extraction.drafts;
+  // 因果链精确映射（P1 修复）：把存活草案对齐回 LLM 原始输出数组的下标。
+  // 之后无论哪些草案被分流（转伏笔建议 / transient 过滤 / 超上限截断 / 风控丢弃），
+  // causedBy 序号都映射回它本来指向的那一条：持久化了的绑真实 eventId，
+  // 未持久化的（如 transient）安全置空，绝不错位绑到邻居。
+  const rawIndexByDraft = alignRawExtractionIndices(rawExtractorEvents, extraction.drafts);
   /** T4 证据链：逐草案决策记录（含沙漏拦截），结算成功后随指纹落盘。 */
   const evidenceDrafts: Array<{
     eventType: string;
@@ -1000,12 +1100,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
   const pendingDecisions: SettlementRiskDecision[] = [];
 
   for (const draft of draftPool) {
-    const decision = decideSettlementRisk(draft, {
-      minConfidence: config.settlement.minConfidence,
-      autoApplyLowRisk: config.settlement.autoApplyLowRisk,
-      autoApplyMediumRisk: config.settlement.autoApplyMediumRisk,
-      highRiskAlwaysPending: config.settlement.highRiskAlwaysPending,
-    });
+    const decision = decideSettlementRisk(draft, config.settlement);
     if (decision.decision === "reject") {
       warnings.push(`丢弃事件草案：${decision.reason}`);
       evidenceDrafts.push({
@@ -1025,43 +1120,123 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
 
   const now = options.now?.() ?? new Date();
   const provisional = pendingDrafts.map((draft, index) => materializeEvent(input, draft, pendingDecisions[index]!, now));
+
+  // 因果链精确映射（P1 修复）：原始抽取序号 → 持久化 eventId。
+  // 走到这里仍未入库的草案（转伏笔建议 / transient 只留证据 / 超上限截断 / 风控丢弃）
+  // 不在映射里：序号指向它们时因果边置空，绝不 reinterpret 成邻居的下标。
+  const rawIndexToEventId = new Map<number, string>();
+  for (const [index, draft] of pendingDrafts.entries()) {
+    const rawIndex = rawIndexByDraft.get(draft);
+    if (rawIndex !== undefined && !rawIndexToEventId.has(rawIndex)) {
+      rawIndexToEventId.set(rawIndex, provisional[index]!.id);
+    }
+  }
+  // 描述类引用（subject / subject|predicate）的防错位护栏：
+  // 引用在本批只命中「未持久化」草案（最典型：transient）时，禁向历史下落——
+  // 否则会绑到此前章节同主体的无关事件上。本批同时存在持久化命中时不压制，
+  // 由 resolveCausedByRefs 按既有「最近前驱」语义选择。
+  const persistedDraftSet = new Set<NarrativeEventDraft>(pendingDrafts);
+  const unpersistedSubjectKeys = new Set<string>();
+  const unpersistedPairKeys = new Set<string>();
+  for (const draft of extraction.drafts) {
+    if (persistedDraftSet.has(draft)) continue;
+    const subject = normalizeRefText(draft.subject);
+    const predicate = normalizeRefText(draft.predicate);
+    if (subject) {
+      unpersistedSubjectKeys.add(subject);
+      if (predicate) unpersistedPairKeys.add(`${subject}|${predicate}`);
+    }
+  }
+
   const hookLinks = inferHookCausalLinks([...historyEvents, ...provisional]);
   for (const [index, draft] of pendingDrafts.entries()) {
     const event = provisional[index]!;
-    const resolved = resolveCausedByRefs({
-      refs: draft.causedBy ?? [],
-      current: event,
-      batch: provisional,
-      history: historyEvents,
-    });
+    const refs = draft.causedBy ?? [];
+    const preResolved: string[] = [];
+    const resolverRefs: string[] = [];
+    for (const ref of refs) {
+      const text = normalizeRefText(ref);
+      if (/^\d+$/u.test(text)) {
+        // 序号引用：0 起始、以 LLM 原始输出数组下标为准（抽取提示词的明确约定）。
+        // 先按纯数字事件 id 直接命中（极少数自定义 id 全数字时与原语义一致），再按下标映射；
+        // 在范围内但未持久化（如 transient）→ 丢弃该边，绝不 reinterpret 成邻居；
+        // 只有越界的数字才按 1 起始写法兜底（越界不存在 0 起始所指，不会错绑）。
+        const asId = resolveCausedByRefs({ refs: [text], current: event, batch: [], history: historyEvents });
+        if (asId.length > 0) {
+          preResolved.push(...asId);
+          continue;
+        }
+        const rawIndex = Number(text);
+        const inRange = rawIndex >= 0 && rawIndex < rawExtractorEvents.length;
+        const candidates: number[] = inRange
+          ? [rawIndex]
+          : rawIndex >= 1 && rawIndex - 1 < rawExtractorEvents.length
+            ? [rawIndex - 1]
+            : [];
+        for (const candidate of candidates) {
+          const targetId = rawIndexToEventId.get(candidate);
+          if (targetId && targetId !== event.id) {
+            preResolved.push(targetId);
+            break;
+          }
+        }
+        continue;
+      }
+      if (!text) continue;
+      if (text.includes("|")) {
+        const [subjectPart, predicatePart] = text.split("|", 2);
+        const pairKey = `${normalizeRefText(subjectPart ?? "")}|${normalizeRefText(predicatePart ?? "")}`;
+        if (unpersistedPairKeys.has(pairKey)) continue;
+      } else if (unpersistedSubjectKeys.has(text)) {
+        continue;
+      }
+      resolverRefs.push(ref);
+    }
+    const resolved = [
+      ...preResolved,
+      ...resolveCausedByRefs({
+        refs: resolverRefs,
+        current: event,
+        batch: provisional,
+        history: historyEvents,
+      }),
+    ];
     const causedBy = [...new Set([...(hookLinks.get(event.id) ?? []), ...resolved])];
     const withCauses = causedBy.length > 0 ? { ...event, causedBy } : { ...event };
+    const decision = pendingDecisions[index]!;
     evidenceDrafts.push({
       eventType: draft.eventType,
       subject: draft.subject,
       predicate: draft.predicate,
       object: draft.object,
       ...(draft.confidence !== undefined ? { confidence: draft.confidence } : {}),
-      ...(pendingDecisions[index]?.riskLevel ? { riskLevel: pendingDecisions[index]!.riskLevel } : {}),
-      outcome: pendingDecisions[index]?.decision === "auto_apply" ? "auto-apply" : "pending-review",
+      riskLevel: decision.riskLevel,
+      outcome: decision.decision === "auto_apply" ? "auto-apply" : "pending-review",
+      ...(isUnappliedHighRisk(withCauses) ? { reason: decision.reason } : {}),
       eventId: withCauses.id,
     });
     events.push(withCauses);
   }
 
+  // 结构打分在同步提交事务里跑，本书节奏档案（悬空伏笔线）要在事务前读好；读不到按规则默认。
+  const structurePacingProfile = await loadSettlementPacingProfile(input, options, storage);
+  // 高风险待确认只留事件和证据，不写入生效状态。重结算沿用既有裁决（包括仍待确认的事件）。
+  const stateEvents = events.filter((event) => !isUnappliedHighRisk(
+    idempotency.decision === "resettle" ? readExistingEvent(storage, event.id) ?? event : event,
+  ));
   const settledAt = (input.confirmedAt ? new Date(input.confirmedAt) : (options.now?.() ?? new Date())).toISOString();
   const chapterStateDelta: ChapterStateDelta = {
     chapterNumber: input.chapterNumber,
     origin: `settle:${idempotency.fingerprint}:${idempotency.record ? idempotency.record.settlementCount + 1 : 1}`,
     ...(input.title ? { title: input.title } : {}),
-    characters: events
+    characters: stateEvents
       .filter((event) => event.eventType === "character_state_changed")
       .map((event) => ({
         characterId: event.subject,
         currentState: event.object,
         knowledge: [],
       })),
-    relationships: events
+    relationships: stateEvents
       .filter((event) => event.eventType === "relationship_changed")
       .map((event) => ({
         source: event.subject,
@@ -1071,7 +1246,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
         status: "evolving" as const,
         description: event.evidenceText,
       })),
-    hooks: events.flatMap((event) => {
+    hooks: stateEvents.flatMap((event) => {
       if (
         event.eventType !== "hook_planted"
         && event.eventType !== "hook_progressed"
@@ -1093,12 +1268,12 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
         notes: event.evidenceText || event.object,
       }];
     }),
-    ...(events.find((event) => event.eventType === "timeline_advanced")
+    ...(stateEvents.find((event) => event.eventType === "timeline_advanced")
       ? {
         timeline: {
           chapter: input.chapterNumber,
-          storyTime: events.find((event) => event.eventType === "timeline_advanced")!.object,
-          label: events.find((event) => event.eventType === "timeline_advanced")!.predicate,
+          storyTime: stateEvents.find((event) => event.eventType === "timeline_advanced")!.object,
+          label: stateEvents.find((event) => event.eventType === "timeline_advanced")!.predicate,
           durationFromPrev: "",
         },
       }
@@ -1108,8 +1283,6 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     knowledge: [],
     notes: warnings.slice(0, 8),
   };
-  // 结构打分在同步提交事务里跑，本书节奏档案（悬空伏笔线）要在事务前读好；读不到按规则默认。
-  const structurePacingProfile = await loadSettlementPacingProfile(input, options, storage);
   let commit: {
     readonly persisted: PersistedSettlementEvents;
     readonly applied: ReturnType<typeof applyNarrativeEvents>;
@@ -1120,7 +1293,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     readonly stateFingerprint: string;
   };
   try {
-    const committed = commitChapterStateDelta(storage, {
+    const committed = await publishCurrent(() => commitChapterStateDelta(storage, {
       bookId: input.bookId,
       delta: chapterStateDelta,
       ...(typeof input.expectedStateRevision === "number" ? { expectedStateRevision: input.expectedStateRevision } : {}),
@@ -1133,9 +1306,8 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
         const persisted = persistSettlementEvents(storage, events, warnings);
         const eventResults = [...persisted.all];
 
-        const applied = applyNarrativeEvents(storage, input.bookId, persisted.reducible, {
-          closeSupersededFacts: config.ledger.closeSupersededFacts,
-        });
+        // 台账固定行为：被新状态取代的旧状态永远关闭，没有本书开关。
+        const applied = applyNarrativeEvents(storage, input.bookId, persisted.reducible);
         if (applied.failedEvents.length > 0) {
           const details = applied.failedEvents
             .map((failed) => `${failed.id}: ${failed.error}`)
@@ -1208,6 +1380,9 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
             return {
               ...entry,
               ...(eventStatus ? { eventStatus } : {}),
+              ...(eventStatus === "pending" && entry.riskLevel === "high" && entry.outcome === "auto-apply"
+                ? { outcome: "pending-review", reason: "此高风险事件仍待核对，尚未写入事实。" }
+                : {}),
             };
           }),
         };
@@ -1231,7 +1406,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
 
         return { persisted, applied, eventResults, downgradedPendingIds, record };
       },
-    });
+    }));
     if (committed.idempotent || !committed.projection) {
       throw new Error("chapter-state-delta-replayed-without-projection");
     }
@@ -1263,7 +1438,9 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
     );
   }
 
+  signal.throwIfAborted();
   const { persisted, applied, eventResults, downgradedPendingIds, record, stateRevision, stateFingerprint } = commit;
+  const derivedEvents = eventResults.filter((event) => !isUnappliedHighRisk(event));
 
   // 实体索引（参与者 / 关系边 / 状态流水）由经纬 + 记忆派生；失败不影响已提交的结算。
   // 结果与整本重建逐行一致，只把变化的行写回：结算之外的写入（审批、手工改事实、回收站恢复）也在这里一并追上。
@@ -1302,12 +1479,14 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
 
   // 角色内核重算（CharacterKernelConfig.enabled 时才生效）。
   // 失败只 warn 不阻断：内核是增强信息，结算主体（facts/events）已成功落库。
+  signal.throwIfAborted();
   if (config.characterKernel.enabled) {
     if (!options.kernelGenerateText) {
       warnings.push("角色内核已启用，但当前会话没法重算角色状态，本章先跳过。");
     } else {
+      const generateText = options.kernelGenerateText;
       const chapterCharacters = new Set<string>();
-      for (const event of eventResults) {
+      for (const event of derivedEvents) {
         chapterCharacters.add(event.subject);
         chapterCharacters.add(event.object);
       }
@@ -1321,8 +1500,13 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
             characterId: character,
             config: config.characterKernel,
             chapterExcerpt: input.content,
-            relatedRecords: pickRelatedRecords(eventResults, character),
-            generateText: options.kernelGenerateText,
+            relatedRecords: pickRelatedRecords(derivedEvents, character),
+            generateText: async (request) => {
+              signal.throwIfAborted();
+              const response = await generateText(request);
+              signal.throwIfAborted();
+              return response;
+            },
             ...(options.now ? { now: options.now } : {}),
           });
           if (!result.ok && result.reason === "llm-failed") {
@@ -1345,10 +1529,10 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
   // T1 张力评分与摘要解耦为第二个独立调用（墨枢方案）：模型经常在混合契约里丢掉
   // tensionScore 导致断流；独立小调用 + 容错解析 + -1 未评估哨兵根治该问题。
   // 失败只 warn 不阻断：摘要是增强信息，结算主体（facts/events）已成功落库。
-  if (config.settlement.autoChapterSummary === false) {
-    // 作者显式关闭时不调用 LLM，也不产生额外告警。
-  } else if (!options.kernelGenerateText) {
-    warnings.push("本章自动摘要已启用，但当前会话没法生成摘要，先跳过。");
+  // 记忆系统零参数化：章摘要永远自动生成（没有开关）；没有可用模型时如实告知跳过。
+  signal.throwIfAborted();
+  if (!options.kernelGenerateText) {
+    warnings.push("当前会话没有可用模型，本章自动摘要先跳过。");
   } else {
     try {
       const summaryResponse = await options.kernelGenerateText({
@@ -1366,6 +1550,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
         temperature: 0.2,
         maxTokens: 300,
       });
+      signal.throwIfAborted();
       let summaryText = "";
       try {
         const fenced = summaryResponse.text.match(/```(?:json)?\s*([\s\S]*?)```/iu)?.[1]?.trim();
@@ -1387,7 +1572,7 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
         let previousScore100: number | undefined;
         if (previousEntryId) {
           const row = storage.sqlite.prepare<{ fields_json: string | null }>(
-            "SELECT fields_json FROM story_jingwei_entry WHERE id = ? AND deleted_at IS NULL",
+            "SELECT fields_json FROM story_jingwei_entry WHERE id = ? AND deleted_at IS NULL AND COALESCE(lifecycle, 'active') <> 'archived'",
           ).get(previousEntryId);
           const prevScore = parseSummaryFields(row?.fields_json).tension_score;
           if (typeof prevScore === "number" && prevScore >= 0) previousScore100 = Math.round(prevScore * 10);
@@ -1403,35 +1588,26 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
           options.kernelGenerateText,
         );
 
-        if (scored.status === "evaluated") {
-          await upsertChapterSummaryEntry({
-            storage,
-            bookId: input.bookId,
-            chapterNumber: input.chapterNumber,
-            title: input.title,
-            summary: summaryText,
-            tensionScore: scored.composite,
-            tensionDims: scored.dims,
-            now: options.now?.() ?? new Date(),
-          });
-        } else {
-          // -1 哨兵持久化：前端据此区分「低分」与「评分失败」，绝不伪造中性分。
-          await upsertChapterSummaryEntry({
-            storage,
-            bookId: input.bookId,
-            chapterNumber: input.chapterNumber,
-            title: input.title,
-            summary: summaryText,
-            tensionScore: TENSION_UNEVALUATED,
-            now: options.now?.() ?? new Date(),
-          });
+        await publishCurrent(() => upsertChapterSummaryEntry({
+          storage,
+          bookId: input.bookId,
+          chapterNumber: input.chapterNumber,
+          title: input.title,
+          summary: summaryText,
+          // -1 哨兵区分「低分」与「评分失败」，不伪造中性分。
+          ...(scored.status === "evaluated" ? { tensionScore: scored.composite, tensionDims: scored.dims }
+            : { tensionScore: TENSION_UNEVALUATED }),
+          now: options.now?.() ?? new Date(),
+        }));
+        if (scored.status !== "evaluated") {
           warnings.push(`本章张力评分失败，已标记未评估（${TENSION_UNEVALUATED}）：${scored.reason}`);
         }
         // 层级前情：本章章摘要变了 → 覆盖本章的卷摘要 / 全书梗概标过期；再把刷新排进后台队列
         // （卷写完或当前卷每满一段时生成卷摘要，必要时生成全书梗概）。排队即返回，不等模型，失败只记日志、下次重试。
         try {
-          markArcSummariesStaleForChapter(storage, input.bookId, input.chapterNumber);
           const arcPacingProfile = await loadSettlementPacingProfile(input, options, storage);
+          signal.throwIfAborted();
+          markArcSummariesStaleForChapter(storage, input.bookId, input.chapterNumber);
           (options.arcSummaryScheduler ?? scheduleArcSummaryRefresh)({
             storage,
             bookId: input.bookId,
@@ -1451,9 +1627,10 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
   // 世界地图空间校验（Slice 1B-2 收口双写）：实体索引已刷新完成，直接基于 narrative_state_change + 作者锚点
   // 做三源投影体检，不再新写 derived 锚点；带三段式 explanation，任何失败只记 warning，绝不阻断或回滚结算。
   let spatialCheck: { readonly found: number; readonly summary: string } | undefined;
-  if (options.bookRoot?.trim()) {
+  signal.throwIfAborted();
+  if (bookRoot) {
     try {
-      const spatial = await syncCharacterPinsFromEvents(options.bookRoot, {
+      const spatial = await syncCharacterPinsFromEvents(bookRoot, {
         chapterNumber: input.chapterNumber,
         events: eventResults,
         skipDerivedPinWrite: true,
@@ -1467,7 +1644,18 @@ export async function settleConfirmedChapter(input: ChapterSettlementInput, opti
           `[空间连续性] 发生了什么：${exp.whatHappened}｜为什么要看：${exp.whyItMatters}｜建议怎么做：${exp.suggestedAction}`,
         );
       }
+      const traySync = await publishCurrent(() => syncUnplacedLocationsToTray(bookRoot, {
+        chapterNumber: input.chapterNumber,
+        events: derivedEvents,
+      }));
+      const trayAddedNames = new Set(traySync.addedTrayLocations.map((item) => item.name));
       for (const missing of spatial.unresolvedLocations.slice(0, 5)) {
+        if (trayAddedNames.has(missing.name)) {
+          warnings.push(
+            `[地图待放置托盘] 第 ${missing.chapter} 章新出场地点「${missing.name}」已自动放入世界地图「待放置托盘」，可在地图页拖上画布或忽略。`,
+          );
+          continue;
+        }
         warnings.push(
           `[空间未登记地点] 发生了什么：第 ${missing.chapter} 章事件提到「${missing.characterName}」前往/位于「${missing.name}」，但该地点尚未登记在世界地图中。｜为什么要看：未落图的地点无法参与路程耗时与连续性校验。｜建议怎么做：调用 jingwei.write(action="map", mapAction="upsert_location", location={ name: "${missing.name}" }) 补登该地点（待审），或在世界地图中手动添加。`,
         );
@@ -1557,7 +1745,7 @@ export function collectStoryDecisionNotices(
   bookId: string,
   events: readonly NarrativeEvent[],
 ): StoryDecisionNotice[] {
-  const flagged = events.filter((event) => event.storyDecision && event.status !== "rejected");
+  const flagged = events.filter((event) => event.storyDecision && event.status !== "rejected" && !isUnappliedHighRisk(event));
   if (flagged.length === 0) return [];
   const rejected = loadRejectedKeys(storage, bookId, "story-decision");
   const seen = new Set<string>();

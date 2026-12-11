@@ -155,18 +155,20 @@ describe("canonical Jingwei context", () => {
       id: "side-merchant",
       title: "沈掌柜",
       importance: 20,
-      contentMd: "黑市情报贩子，掌管城南三间暗阁，擅长伪造玉简并在多方势力之间周旋牟利，隐藏真实身份多年未曾暴露。",
+      contentMd: "黑市情报贩子，掌管城南三间暗阁，擅长伪造玉简并在多方势力之间周旋牟利，隐藏真实身份多年未曾暴露。".repeat(4),
       visibilityRule: { type: "tracked", keywords: ["黑市"] },
     });
     await createEntry(storage, {
       id: "side-guard",
       title: "赵统领",
       importance: 10,
-      contentMd: "城防营副统领，早年受过林家恩惠，但因宗门禁令始终不敢明面相助，只在暗中传递巡逻换防时刻表。",
+      contentMd: "城防营副统领，早年受过林家恩惠，但因宗门禁令始终不敢明面相助，只在暗中传递巡逻换防时刻表。".repeat(4),
       visibilityRule: { type: "tracked", keywords: ["黑市"] },
     });
 
-    const tokenBudget = 30;
+    // 回读索引本身计入总预算（诚实计费）：旁支条目正文远长于它的索引指针，
+    // 预算留得下「主角 + 索引」、装不下旁支正文，旁支才会被折进索引。
+    const tokenBudget = 200;
     const result = await buildJingweiContext({
       storage,
       bookId: "book-1",
@@ -227,10 +229,10 @@ describe("canonical Jingwei context", () => {
       bookId: "book-1",
       currentChapter: 12,
       sceneText: "主角踏入边陲城池。",
-      tokenBudget: 20,
+      tokenBudget: MAX_DROPPED_INDEX_BLOCK_TOKENS + 25,
     });
 
-    expect(result.totalTokens).toBeLessThanOrEqual(20);
+    expect(result.totalTokens).toBeLessThanOrEqual(MAX_DROPPED_INDEX_BLOCK_TOKENS + 25);
     expect(result.droppedIds.length).toBe(36);
     expect(result.droppedPointers.length).toBe(MAX_DROPPED_ENTRY_POINTERS);
     expect(result.droppedIndexBlock).toBeDefined();

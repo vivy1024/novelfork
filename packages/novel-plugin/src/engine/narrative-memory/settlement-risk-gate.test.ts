@@ -36,8 +36,13 @@ describe("settlement risk gate", () => {
     expect(decideSettlementRisk(draft({ eventType: "hook_resolved", subject: "小瓶", predicate: "核心伏笔回收", object: "证明能催熟药草" }))).toMatchObject({ decision: "auto_apply", riskLevel: "high" });
   });
 
-  it("still holds high-risk events pending only when the book explicitly opts in", () => {
-    expect(decideSettlementRisk(draft({ eventType: "world_fact_introduced", subject: "世界规则", predicate: "改变", object: "灵根可被后天逆转" }), { highRiskAlwaysPending: true })).toMatchObject({ decision: "pending", riskLevel: "high" });
+  it("只有显式开启时可信高风险进待确认，低置信度仍走原来的中风险待确认", () => {
+    const high = draft({ eventType: "world_fact_introduced", confidence: 0.75 });
+    const enabled = { highRiskAlwaysPending: true };
+    expect(decideSettlementRisk(high, enabled)).toMatchObject({ decision: "pending", riskLevel: "high", reason: expect.stringContaining("核对正文证据") });
+    expect(decideSettlementRisk(high, { highRiskAlwaysPending: false })).toMatchObject({ decision: "auto_apply", riskLevel: "high" });
+    expect(decideSettlementRisk({ ...high, confidence: 0.74 }, enabled)).toMatchObject({ decision: "pending", riskLevel: "medium" });
+    expect(decideSettlementRisk(draft(), enabled)).toMatchObject({ decision: "auto_apply", riskLevel: "low" });
   });
 
   it("rejects incomplete drafts without evidence before persistence", () => {

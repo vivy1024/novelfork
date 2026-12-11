@@ -135,7 +135,7 @@ describe("Narrative diagnostics and section formatting", () => {
       card({ id: "hard", channel: "hard", title: "硬规则", content: "hard", brief: "h", estimatedTokens: 100 }),
       card({ id: "style", channel: "style", title: "风格", content: "style", brief: "s", estimatedTokens: 100, priority: 1 }),
     ];
-    const budget = packNarrativeContext(cards, { maxTokens: 1, channelBudgets: { hard: 1, style: 0 } });
+    const budget = packNarrativeContext(cards, { maxTokens: 1 });
     const diagnostics = buildNarrativeRetrievalDiagnostics({
       startedAt: 100,
       endedAt: 145,

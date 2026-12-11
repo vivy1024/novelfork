@@ -33,7 +33,7 @@ export interface ReconciledChapterFile extends ChapterContentChange {
  * 判定规则：
  * - 文件修改时间不晚于索引记录时间，且索引带正文指纹 → 视为未变，不读正文；
  * - 否则读正文比指纹，指纹相同只刷新记录时间，避免下次重读；
- * - 新出现的章节文件按"从 0 字新增"处理。
+ * - 新出现的章节文件按"从 0 字新增"处理；布局同步只补磁盘登记，正式保存才移除登记标记。
  *
  * 这里只更新索引并返回变更清单；写作日志与审计标记由调用方对每条变更执行 `applyChapterContentChange`。
  */

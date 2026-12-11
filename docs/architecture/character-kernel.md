@@ -23,25 +23,25 @@
   - 不做算法复杂识别（"心理弯曲检测 / OOC 检测"）——第一版只做存储与注入，检测将在后续版本基于内核数据再做。
   - 不在本迭代处理 predicate 词表归一化（那是 memory.write 的另一个问题；设计关联放在 §7）。
 
-## 2. 全自由配置原则（硬约束，写在前面）
+## 2. 零参数原则（2026-12 记忆系统零参数化后的现状）
 
-整个 Feature 不引入任何硬编码枚举、模板、词表。所有可配置项都来自作品级或全局级配置，未配置时用默认实现。三层优先级：作品配置 > 全局默认 > 内置默认值。
+记忆系统不向作者或 AI 暴露调参旋钮。角色内核只保留一个功能开关，其余行为全部内置固定：
 
 ```ts
 interface CharacterKernelConfig {
-  /** 总开关；**默认 false**（不改写老书行为，不消耗 LLM 预算） */
+  /** 唯一开关；默认 false（不改写老书行为，不消耗模型预算）。作者或 AI 可按书开启。 */
   enabled: boolean;
-  /** 生成 prompt 自定义；null = 使用内置极简模板 */
-  promptTemplate: string | null;
-  /** 写章前的注入预算（占总召回预算的比例上限，0–0.5），默认 0.1 */
-  injectBudgetRatio: number;
-  /** 每角色内核正文最大长度（字），0 = 不截断；默认 200 */
-  stateSummaryMaxChars: number;
-  /** 结算时触发的最小 eventTypes（自由文本列表，非枚举，见下），默认空 = 任意事件都会触发 */
-  triggerEventTypes: string[];
-  /** 内核字段定义：数组式描述，完全自定义；author 可为角色增加字段 */
-  fields: KernelFieldSpec[];
 }
+```
+
+- 字段定义：固定使用内置 `DEFAULT_KERNEL_FIELDS`（动机 / 情绪重心 / 矛盾轴 / 当前状态等）。
+- 提示词：固定使用内置 `DEFAULT_RECONCILE_PROMPT`。
+- 每角色当前状态截断：固定使用内置 `DEFAULT_KERNEL_STATE_SUMMARY_MAX_CHARS`。
+- 注入预算：并入写前召回统一预算（内置软预算 + 硬上限），不再有单独比例。
+- 触发事件：任意结算事件都会触发，不再按事件类型过滤。
+- 兼容：旧书 `book.json` 里残留的 `promptTemplate` / `injectBudgetRatio` / `stateSummaryMaxChars` / `triggerEventTypes` / `fields` 读取时静默忽略。
+
+下面的 `KernelFieldSpec` 描述的是内置字段表的结构，不是可配置项：
 
 interface KernelFieldSpec {
   key: string;              // 字段键（如 "motivation"）
@@ -139,7 +139,7 @@ settleChapter
 
 `BookSettingsPanel` → `NarrativeMemorySettingsSection` 下新增 **“角色内核”子区**（独立折叠打开/AUTO铅笔默认关）：
 
-- **配置面板**：启用开关、injectBudgetRatio、每角色最大长度、triggerEventTypes、字段表编辑器（加/删/改 KernelFieldSpec，基本小红卡片）
+- **配置**：只有启用开关（由 AI 通过 `memory.events` 的 config 动作按书开启，作者界面不放调参面板）
 - **现有内核预览**：表格列出本作品的现有 roles，点击展开看各字段当前内容 + 更新时间 + “手动重算此角色”按钮（外层再跑 settlement 不好处理，第一版先不给自动重算按钮，仅读）
 
 > 写作工作台 IDE 侧栏的 SkillsAndStyleSidebarPanel 已独立存在，不进任何设置界面。ConfigSection（pkg section、pluginsTooltip）不在本阶段调整。

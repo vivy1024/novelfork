@@ -65,12 +65,11 @@ describe("style channel", () => {
 
     const budgeted = packNarrativeContext([
       card({ id: "hard:canon", channel: "hard", title: "硬设定", content: "世界观硬事实不可改写。", priority: 100, importance: 100, estimatedTokens: 20 }),
-      card({ id: "state:current", channel: "state", title: "当前状态", content: "角色仍在药园。", priority: 80, importance: 80, estimatedTokens: 20 }),
-      card({ id: "facts:known", channel: "facts", title: "已知事实", content: "小瓶只能催熟药草。", priority: 75, importance: 75, estimatedTokens: 20 }),
-      ...styleResult.cards.map((styleCard) => ({ ...styleCard, estimatedTokens: 200 })),
+      card({ id: "state:current", channel: "state", title: "当前状态", content: "角色仍在药园。", priority: 80, importance: 80, score: 80, estimatedTokens: 20 }),
+      card({ id: "facts:known", channel: "facts", title: "已知事实", content: "小瓶只能催熟药草。", priority: 75, importance: 75, score: 75, estimatedTokens: 20 }),
+      ...styleResult.cards.map((styleCard) => ({ ...styleCard, score: 10, estimatedTokens: 200 })),
     ], {
-      maxTokens: 90,
-      channelBudgets: { hard: 90, state: 30, facts: 30, style: 1 },
+      maxTokens: 60,
     });
 
     expect(styleResult.cards.every((item) => item.channel === "style")).toBe(true);

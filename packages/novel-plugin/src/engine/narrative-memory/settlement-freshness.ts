@@ -13,7 +13,7 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { listChapterFiles, readChapterIndex } from "../writing-resource/chapter-layout.js";
-import { chapterContentFingerprint, ensureSettlementLedgerSchema } from "./settlement-idempotency.js";
+import { chapterContentFingerprint } from "./settlement-idempotency.js";
 
 export type ChapterSettlementFreshnessStatus = "fresh" | "stale" | "unsettled" | "uncommitted" | "unknown";
 
@@ -116,18 +116,34 @@ async function fileFingerprint(cache: Map<string, CachedFingerprint>, path: stri
   return fingerprint;
 }
 
+/** 台账表是否已存在（只读探测，绝不 CREATE——T4.4：GET 路径严格零写入）。 */
+function settlementLedgerTableExists(storage: StorageDatabase): boolean {
+  try {
+    const row = storage.sqlite
+      .prepare<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'narrative_chapter_settlement'")
+      .get();
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
 export async function readBookSettlementFreshness(
   storage: StorageDatabase,
   bookId: string,
   bookRoot: string,
 ): Promise<BookSettlementFreshness> {
-  ensureSettlementLedgerSchema(storage);
+  // T4.4：本函数只读。台账表由首次结算（写路径）经 ensureSettlementLedgerSchema 创建；
+  // 表尚不存在等于「一章都没结算过」，直接按未结算处理，不在 GET 里 CREATE TABLE。
+  const ledgerExists = settlementLedgerTableExists(storage);
   const index = await readChapterIndex(bookRoot);
-  const rows = storage.sqlite
-    .prepare<{ chapter_number: number; content_fingerprint: string; settled_at: string }>(
-      "SELECT chapter_number, content_fingerprint, settled_at FROM narrative_chapter_settlement WHERE book_id = ?",
-    )
-    .all(bookId);
+  const rows = ledgerExists
+    ? storage.sqlite
+      .prepare<{ chapter_number: number; content_fingerprint: string; settled_at: string }>(
+        "SELECT chapter_number, content_fingerprint, settled_at FROM narrative_chapter_settlement WHERE book_id = ?",
+      )
+      .all(bookId)
+    : [];
   const settledByChapter = new Map(rows.map((row) => [row.chapter_number, row] as const));
 
   // 指纹按磁盘正文现算，不信索引里的 contentHash：回退改了文件后索引仍可能是回退前的旧值（对账还没跑）。

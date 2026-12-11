@@ -35,8 +35,7 @@ describe("packNarrativeContext", () => {
     const result = packNarrativeContext([
       card({ id: "hard-1", channel: "hard", title: "硬约束", content: "硬约束 full", normal: "硬约束 normal", summary: "硬约束 summary", brief: "硬约束 brief", estimatedTokens: 500, priority: 10 }),
     ], {
-      maxTokens: 20,
-      channelBudgets: { hard: 1 },
+      maxTokens: 1,
     });
 
     expect(result.cards.map((item) => item.card.id)).toEqual(["hard-1"]);
@@ -139,20 +138,18 @@ describe("packNarrativeContext", () => {
 });
 
 describe("层级前情档位与实体型 canon（长篇）", () => {
-  it("层级前情档单独装箱：按 priority 先降档、后丢弃最低档（全书梗概先走），不占 timeline 份额", () => {
+  it("统一候选池装箱：层级前情与前章尾部按优先级/分值竞争，高优保留、低优（全书梗概/远卷）先落入目录", () => {
     const arc = (id: string, priority: number) => card({
       id, channel: "timeline", title: id, content: "长".repeat(400), summary: "短".repeat(60), brief: "简".repeat(30),
-      tags: ["story-arc"], priority, estimatedTokens: 400,
+      tags: ["story-arc"], priority, score: priority, estimatedTokens: 400,
     });
-    const tail = card({ id: "tail", channel: "timeline", title: "前章尾部", content: "尾".repeat(100), brief: "尾", priority: 88, estimatedTokens: 100 });
+    const tail = card({ id: "tail", channel: "timeline", title: "前章尾部", content: "尾".repeat(100), brief: "尾", priority: 88, score: 88, estimatedTokens: 100 });
     const result = packNarrativeContext([arc("current", 56), arc("vol-5", 48), arc("synopsis", 12), tail], {
-      channelBudgets: { timeline: 100 },
-      storyArcBudget: 50,
+      maxTokens: 150,
     });
-    expect(result.storyArcBudget).toBe(50);
-    // timeline 自己的份额照常装前章尾部
+    // 高优前章尾部先装入
     expect(result.cards.map((item) => item.card.id)).toContain("tail");
-    // 全降到 brief 仍超：先丢全书梗概，再丢最远前卷，本卷前情保住
+    // 剩余 50 token 只够保住降档后的本卷前情，更低优的全书梗概与远卷落入目录
     expect(result.droppedCards.map((item) => item.id).sort()).toEqual(["synopsis", "vol-5"]);
     expect(result.cards.find((item) => item.card.id === "current")?.detailLevel).toBe("brief");
   });
@@ -173,12 +170,13 @@ describe("层级前情档位与实体型 canon（长篇）", () => {
     expect(result.droppedCards.map((item) => item.id)).toEqual(["other"]);
   });
 
-  it("出场实体的 canon 设定真被裁掉时，warnings 点名，不静默", () => {
+  it("出场实体的 canon 设定属必带档：极紧预算下降档不丢，装不下时产出诚实溢出告警", () => {
     const result = packNarrativeContext([
       card({ id: "canon-a", channel: "state", title: "角色甲", content: "甲".repeat(200), brief: "甲".repeat(50), tags: ["entity-canon"], priority: 90, estimatedTokens: 200 }),
-    ], { channelBudgets: { state: 10 } });
-    expect(result.droppedCards.map((item) => item.id)).toEqual(["canon-a"]);
-    expect(result.warnings.some((warning) => warning.includes("出场实体设定未能注入") && warning.includes("角色甲"))).toBe(true);
+    ], { maxTokens: 10 });
+    expect(result.cards.map((item) => item.card.id)).toEqual(["canon-a"]);
+    expect(result.droppedCards).toHaveLength(0);
+    expect(result.warnings.some((warning) => warning.includes("hard channel exceeds hard cap after degradation"))).toBe(true);
   });
 });
 
@@ -204,7 +202,9 @@ describe("关键通道裁剪点名告警（批次 2：state/hooks/facts 被裁�
     expect(stateWarning).toContain("《小瓶的秘密》");
     expect(stateWarning).toContain("共 4 条");
     expect(stateWarning).not.toContain("《第四条状态》");
-    expect(stateWarning).toContain("调高本书召回预算");
+    // 零参数化：告警不再建议调预算（没有调预算的口子），只建议精简内容或按需取用。
+    expect(stateWarning).not.toContain("调高本书召回预算");
+    expect(stateWarning).toContain("精简");
 
     const hookWarning = result.warnings.find((warning) => warning.includes("伏笔线索"));
     expect(hookWarning).toBeTruthy();

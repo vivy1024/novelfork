@@ -148,6 +148,22 @@ describe("chapter.commit mode=revision（整章改稿直接提交）", () => {
     const index = JSON.parse(await readFile(join(testDir, "chapters", "index.json"), "utf8")) as Array<{ number: number }>;
     expect(index.map((entry) => entry.number)).toEqual([3]);
   });
+
+  it("已有章节显式传 mode=new 时拒绝覆盖，并返回三段式 explanation 指引改走 mode=revision", async () => {
+    const before = "第一段既有成稿。\r\n\r\n第二段既有成稿。";
+    await seedChapter(3, before);
+    const result = await commit({
+      chapterNumber: 3,
+      mode: "new",
+      content: "试图用新章通道覆盖的正文",
+    });
+    expect(result?.ok).toBe(false);
+    expect(result?.error).toBe("commit-mode-mismatch");
+    const data = result?.data as { explanation?: { whatHappened?: string; suggestedAction?: string } } | undefined;
+    expect(data?.explanation?.whatHappened).toContain("第 3 章");
+    expect(data?.explanation?.suggestedAction).toContain('mode="revision"');
+    expect(await readFile(chapterFile(), "utf8")).toBe(before);
+  });
 });
 
 describe("jingwei.write action=propose（原 lore.propose_update）", () => {

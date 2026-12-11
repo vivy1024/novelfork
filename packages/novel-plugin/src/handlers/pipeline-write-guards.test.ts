@@ -15,8 +15,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const hooks = vi.hoisted(() => ({
   /** 审计阶段的钩子：模拟 pipeline.write 跑到审计时作者另一路改稿。 */
   onAudit: null as null | (() => Promise<void>),
-  /** 让召回包带上硬通道溢出告警。 */
-  forceOverflow: false,
   /** 统计一章全流程 buildNarrativeContext 被调了几次（批次 2 断言只调 1 次）。 */
   buildRecallCalls: 0,
 }));
@@ -39,15 +37,7 @@ vi.mock("../engine/narrative-memory/build-narrative-context.js", async (importOr
     ...actual,
     buildNarrativeContext: async (...args: Parameters<typeof actual.buildNarrativeContext>) => {
       hooks.buildRecallCalls += 1;
-      const pack = await actual.buildNarrativeContext(...args);
-      if (!hooks.forceOverflow) return pack;
-      return {
-        ...pack,
-        diagnostics: {
-          ...pack.diagnostics,
-          warnings: [...pack.diagnostics.warnings, "hard channel exceeds budget after degradation: 30000"],
-        },
-      };
+      return actual.buildNarrativeContext(...args);
     },
   };
 });
@@ -150,7 +140,6 @@ function writeOptions(sessionId: string = SESSION) {
 
 beforeEach(async () => {
   hooks.onAudit = null;
-  hooks.forceOverflow = false;
   hooks.buildRecallCalls = 0;
   resetWriteRecallsForTest();
   await seedBook();
@@ -293,7 +282,25 @@ describe("问题 2：写前召回（服务端记录，模型不传凭证）", ()
   });
 
   it("超预算时 preflight 阶段就以 memory-budget-overflow 拦下，不签凭证", async () => {
-    hooks.forceOverflow = true;
+    // 预算已是内置固定值（软预算 24000、硬上限 48000），不能调。用真实数据构造硬溢出：
+    // 写作规则类条目全量进 hard（必带档），320 条 × 每条约 180 token 的 brief 地板 ≈ 57400 > 48000，
+    // 全部降档后仍超硬上限 → 召回真实产出 hard channel exceeds hard cap 告警，preflight 拦下。
+    // seedCanon 先建书行与外键所需的分区基线，再插注水条目。
+    await seedCanon();
+    const sections = createStoryJingweiSectionRepository(storage);
+    const entries = createStoryJingweiEntryRepository(storage);
+    await sections.create(section({ id: "sec-rules-overflow", key: "rules", name: "写作规则" }));
+    const ruleBody = "本条铁律规定世界底层法则与人物行为禁区，任何章节在任何场景下均不得违背此核心硬约束设定。".repeat(4);
+    for (let i = 1; i <= 320; i += 1) {
+      await entries.create(entry({
+        id: `rule-overflow-${i}`,
+        sectionId: "sec-rules-overflow",
+        category: "rules",
+        layer: "canon",
+        title: `核心不可违背硬性叙事铁律条目第${i}号`,
+        contentMd: ruleBody,
+      }));
+    }
     const result = await preflight(2);
     expect(result.ok).toBe(false);
     expect(result.recall).toBeUndefined();

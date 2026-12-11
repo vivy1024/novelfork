@@ -260,6 +260,8 @@ export function createWritingResourceFileStore(
       content = content ?? await readChapterBody(nextPath) ?? "";
       entry.wordCount = input.wordCount ?? chapterWordCount(content, countingMode);
       entry.contentHash = chapterContentFingerprint(content);
+      // 编辑器保存 / 正式提交把已发现的磁盘稿升为正式章节；仅改标题不确认正文。
+      if (input.content !== undefined) delete entry.diskRegistrationOnly;
       entry.updatedAt = new Date(input.updatedAt ?? Date.now()).toISOString();
       const fileModifiedAt = await observedModifiedAt(nextPath);
       if (fileModifiedAt !== undefined) entry.fileModifiedAt = fileModifiedAt;

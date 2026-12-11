@@ -368,6 +368,8 @@ export const DroppedCardSummarySchema = z.object({
   channel: z.string(),
   sourceType: z.string().optional(),
   sourceId: z.string().optional(),
+  chapter: nonNegativeInteger.optional(),
+  summary: z.string().optional(),
   refetchHint: z.string().optional(),
 });
 export type DroppedCardSummary = Readonly<{
@@ -376,12 +378,19 @@ export type DroppedCardSummary = Readonly<{
   channel: string;
   sourceType?: string;
   sourceId?: string;
+  chapter?: number;
+  summary?: string;
   refetchHint?: string;
 }>;
 
 export const NarrativeRetrievalDiagnosticsSchema = z.object({
   totalMs: nonNegativeNumber,
   totalEstimatedTokens: nonNegativeInteger,
+  mustHaveEstimatedTokens: nonNegativeInteger.optional(),
+  poolEstimatedTokens: nonNegativeInteger.optional(),
+  mustHaveCardIds: z.array(z.string()).optional(),
+  poolCardIds: z.array(z.string()).optional(),
+  candidateIndexCard: z.string().optional(),
   channelStats: z.array(NarrativeChannelStatSchema).default([]),
   injectedTokensByChannel: z.record(z.string(), nonNegativeInteger).default({}),
   droppedCardIds: z.array(z.string()).default([]),
@@ -395,6 +404,11 @@ export const NarrativeRetrievalDiagnosticsSchema = z.object({
 export type NarrativeRetrievalDiagnostics = Readonly<{
   totalMs: number;
   totalEstimatedTokens: number;
+  mustHaveEstimatedTokens?: number;
+  poolEstimatedTokens?: number;
+  mustHaveCardIds?: readonly string[];
+  poolCardIds?: readonly string[];
+  candidateIndexCard?: string;
   channelStats: readonly NarrativeChannelStat[];
   injectedTokensByChannel: Readonly<Record<string, number>>;
   droppedCardIds: readonly string[];
@@ -448,6 +462,12 @@ export const NarrativeContextPackageSchema = z.object({
     knowledge: z.string().default(""),
     "prose-evidence": z.string().default(""),
   }),
+  /** 与通道视图同源的写作注入顺序；旧召回包缺省时仍可按 sections 回放。 */
+  writingContext: z.object({
+    static: z.string(),
+    semiStatic: z.string(),
+    dynamic: z.string(),
+  }).optional(),
   diagnostics: NarrativeRetrievalDiagnosticsSchema,
   writeProfile: WriteProfileSchema.optional(),
 });
@@ -469,6 +489,7 @@ export type NarrativeContextPackage = Readonly<{
     knowledge: string;
     "prose-evidence": string;
   }>;
+  writingContext?: Readonly<{ static: string; semiStatic: string; dynamic: string }>;
   diagnostics: NarrativeRetrievalDiagnostics;
   writeProfile?: unknown;
 }>;
@@ -496,32 +517,24 @@ export const KernelFieldSpecSchema = z.object({
 });
 export type KernelFieldSpec = Readonly<z.infer<typeof KernelFieldSpecSchema>>;
 
+// 记忆系统零参数化（2026-10-31）：角色内核只保留「这本书要不要启用」一个功能开关。
+// 字段集合、stateSummary 截断长度、抽取提示词全部是代码内置固定行为
+// （DEFAULT_KERNEL_FIELDS / DEFAULT_KERNEL_STATE_SUMMARY_MAX_CHARS / kernel-reconciler 内置模板），
+// 不再有 injectBudgetRatio（两档注入统一候选池后已无意义）与 triggerEventTypes。
 export const CharacterKernelConfigSchema = z.object({
   /** 总开关；默认关闭（不改老书行为、不消耗 LLM 预算） */
   enabled: z.boolean(),
-  /** 重算 prompt 覆盖；null = 用内置模板 */
-  promptTemplate: z.string().nullable(),
-  /** 写章注入预算（占总召回预算比例 0–0.5） */
-  injectBudgetRatio: z.number().min(0).max(0.5),
-  /** 每角色 stateSummary 类长字段截断上限（字）；0 = 不截断 */
-  stateSummaryMaxChars: nonNegativeInteger,
-  /** 触发结算重算的事件类型；空数组 = 任意事件类型都触发 */
-  triggerEventTypes: z.array(z.string()),
-  /** 字段定义；空数组 = 用内核代码内置默认 */
-  fields: z.array(KernelFieldSpecSchema),
 });
 export type CharacterKernelConfig = Readonly<z.infer<typeof CharacterKernelConfigSchema>>;
 
 export const DEFAULT_CHARACTER_KERNEL_CONFIG: CharacterKernelConfig = {
   enabled: false,
-  promptTemplate: null,
-  injectBudgetRatio: 0.1,
-  stateSummaryMaxChars: 200,
-  triggerEventTypes: [],
-  fields: [],
 };
 
-/** 内置默认字段集（配置 fields=[] 时生效；都可以被配置覆盖）。 */
+/** 每角色 stateSummary 类长字段截断上限（字）：内置固定值，不再可配置。 */
+export const DEFAULT_KERNEL_STATE_SUMMARY_MAX_CHARS = 200;
+
+/** 内置默认字段集：角色内核的唯一字段口径，不再可被配置覆盖。 */
 export const DEFAULT_KERNEL_FIELDS: readonly KernelFieldSpec[] = [
   { key: "motivation", label: "核心动机", kind: "short_text", llmExtract: true, injectOnWrite: true, injectPriority: 100 },
   { key: "emotionalCenter", label: "情绪重心", kind: "short_text", llmExtract: true, injectOnWrite: true, injectPriority: 90 },

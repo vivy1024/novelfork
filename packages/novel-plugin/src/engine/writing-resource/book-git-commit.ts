@@ -187,6 +187,8 @@ export async function autoCommitBookChapter(
     committed = await runGit(bookRoot, commitArgs, FALLBACK_GIT_IDENTITY);
   }
   if (!committed.ok) {
+    // 提交失败时必须重置暂存区，避免这些文件被意外包含进用户后续的手动提交或其他自动提交中。
+    await runGit(bookRoot, ["reset", "--", ...stagePaths]);
     return { ok: false, status: "failed", commitMessage: message, reason: committed.detail };
   }
 

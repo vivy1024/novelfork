@@ -162,7 +162,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "chapter.blueprint",
     description:
-      "chapter.preflight 后（结合 jingwei.read / memory.read 备齐上下文）调用：校验并缓存结构化写作蓝图（Scene Spec），写正文前必调。返回 planMarkdown 后用 EnterPlanMode + ExitPlanMode（inline_plan）呈作者审批，通过后再写正文。userDirectives 须≥8 字。",
+      "chapter.preflight 后（结合 jingwei.read/memory.read 备齐上下文）调用：校验并缓存写作蓝图，写正文前必调；仅当作者要求先审细纲或 writingState.requiresConfirmation=true 时用 EnterPlanMode+ExitPlanMode（inline_plan）呈批，否则直接写正文。userDirectives 须≥8 字。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["chapter.blueprint"]!),
     risk: "read",
     renderer: "scene.spec",
@@ -303,12 +303,12 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "memory.events",
     description:
-      "叙事事件管理：action=list 列出待确认事件 | create 记录事件（events[] 批量，直接生效）| approve/reject | bulk_approve | undo_fact 撤销错误事实。",
+      "叙事事件与记忆配置管理：list 待确认事件 | create | approve/reject | bulk_approve | undo_fact；config 系列读写与回滚配置（config_update 必填 reason）。配置只有 waveEnabled 与 characterKernel.enabled 两个开关，其余全是内置固定行为，不能调参，超预算只能精简必带资料。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["memory.events"]!),
     risk: "draft-write",
     resolveRisk: (input) => {
       const action = normalizedAction(input);
-      if (action === "list") return "read";
+      if (action === "list" || action === "config_read" || action === "config_history") return "read";
       if (action === "approve" || action === "reject" || action === "bulk_approve" || action === "undo_fact") return "confirmed-write";
       return "draft-write";
     },
@@ -377,13 +377,28 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "book.import",
     description:
-      "旧书导入与拆书：\n- action=import_chapters：切章导入 .txt/.md 文本或书根内 filePath（默认 autoSettle 与 extractBrief）。\n- action=dissect：按目的（写后续/同人/改编/AI漫剧剧本）拆解正文抽取经纬草稿（apply=true 写入，settle=true 结算）。",
+      "旧书导入拆书、共享精读与刻意练笔中心：import_chapters 导入（默认 autoSettle）| dissect 按目的（写后续/同人/改编/AI漫剧）抽经纬草稿（apply/settle）| 精读 reading_begin 领方法卡→reading_window 调原文→lookup_paragraph/search_evidence 取证→reading_save 交批注落盘 | compare 零正文横评带 draft 熔断 | safe_reference 脱敏素材卡 | 练笔 practice_open 出题（只出题不写正文）→practice_draft 存作者稿领双视角看稿协议→practice_review 交看稿（宿主校验两视角+各一追问+只改一件事，不合格打回），practice_sessions/practice_session 查历史与前后稿对照，practice_ime_dict 导输入法词库。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["book.import"]!),
     risk: "confirmed-write",
     resolveRisk: (input) => {
       const action = normalizedAction(input);
       if (action === "dissect") {
         return input?.apply === true || input?.settle === true ? "draft-write" : "read";
+      }
+      if (action === "reading_save") {
+        return input?.forceOverwriteUserEdits === true ? "confirmed-write" : "draft-write";
+      }
+      if (action === "reading_begin") return "draft-write";
+      if (
+        action === "reading_list_books" || action === "reading_window" || action === "lookup_paragraph"
+        || action === "search_evidence" || action === "evidence_log" || action === "compare" || action === "safe_reference"
+        || action === "practice_sessions" || action === "practice_session" || action === "practice_ime_dict"
+      ) {
+        return "read";
+      }
+      if (action === "practice_open" || action === "practice_draft" || action === "practice_review") {
+        // 练笔写入只落在 practice/ 目录的练笔记录，不碰正文与经纬，按草稿级风险。
+        return "draft-write";
       }
       return "confirmed-write";
     },

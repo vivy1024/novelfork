@@ -250,6 +250,7 @@ export class CockpitService {
         WHERE book_id = ?
           AND category IN (${sqlInPlaceholders(summaryCategories)})
           AND deleted_at IS NULL
+          AND COALESCE(lifecycle, 'active') <> 'archived'
         ORDER BY sort_order DESC, updated_at DESC
         LIMIT 10
       `).all(bookId, ...summaryCategories) as Array<{ title: string; content_md: string; fields_json: string; related_chapter_numbers_json: string }>;

@@ -969,7 +969,7 @@ async function executePipelineWriteUnlocked(
         ok: false,
         code: "memory-budget-overflow",
         error: hardOverflowExplanation(hardOverflow, "pipeline-write"),
-        summary: "写作资料超出保护预算，本章未写。",
+        summary: "写作资料超出召回硬上限，本章未写。",
       };
     }
 

@@ -948,16 +948,19 @@ describe("批次 2：召回落盘、通道失败阻断与告警透传", () => {
 
   it("关键卡片被预算裁掉时告警透传进 preflight warnings 与 warningItems", async () => {
     insertNarrativeEvent(activeStorage!, appliedEvent({ id: "e-trim", chapterNumber: 1 }));
-    // 插入一批长文本 state 事实并设到合法预算下限（500 token，RetrievalConfigSchema.maxTokens min=500），
-    // 确保 state 通道在装箱时真实裁掉至少一张卡，验证预算裁剪告警一路透传到 preflight。
+    // 预算已是内置固定值（软预算 24000），不能再调小。构造超软预算的必带档（写作规则类
+    // canon 条目全量进 hard，属必带档）：全部降档到 brief 地板后仍越过软预算 → 候选池剩余
+    // 预算归零，facts 通道事实整卡被裁，验证裁剪告警一路透传到 preflight。
+    // 160 条 × 每条约 180 token 的 brief 地板 ≈ 28700 token，介于软预算 24000 与硬上限 48000 之间：
+    // 够挤光候选池，又不触发 memory-budget-overflow 阻断。
     const { insertNarrativeFact } = await import("../engine/narrative-memory/storage.js");
     const ts = new Date(0).toISOString();
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 24; i += 1) {
       insertNarrativeFact(activeStorage!, {
         id: `fact-trim-${i}`,
         bookId: "book-1",
         category: "state",
-        subject: "韩立",
+        subject: `韩立${i}`,
         predicate: `当前状态${i}`,
         object: `第${i}项详尽的伤势与心理记录：${"药园试探后的细微反应与灵力流动轨迹。".repeat(25)}`,
         layer: "dynamic",
@@ -970,7 +973,51 @@ describe("批次 2：召回落盘、通道失败阻断与告警透传", () => {
         updatedAt: ts,
       });
     }
-    const bookRoot = await recallBookRoot({ narrativeMemory: { retrieval: { maxTokens: 500 } } });
+    const { createStoryJingweiSectionRepository } = await import("../engine/jingwei/repositories/section-repo.js");
+    const { createStoryJingweiEntryRepository } = await import("../engine/jingwei/repositories/entry-repo.js");
+    const now = new Date("2026-06-22T00:00:00.000Z");
+    await createStoryJingweiSectionRepository(activeStorage!).create({
+      bookId: "book-1",
+      id: "sec-rules-trim",
+      key: "rules",
+      name: "写作规则",
+      description: "",
+      icon: null,
+      order: 0,
+      enabled: true,
+      showInSidebar: true,
+      participatesInAi: true,
+      defaultVisibility: "tracked",
+      fieldsJson: [],
+      builtinKind: null,
+      sourceTemplate: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const entries = createStoryJingweiEntryRepository(activeStorage!);
+    for (let i = 1; i <= 160; i += 1) {
+      await entries.create({
+        bookId: "book-1",
+        id: `rule-trim-${i}`,
+        sectionId: "sec-rules-trim",
+        category: "rules",
+        layer: "canon",
+        title: `核心不可违背硬性叙事铁律条目第${i}号`,
+        contentMd: `本条铁律规定第${i}项世界底层法则与人物行为禁区，任何章节在任何场景下均不得违背此核心硬约束设定。`.repeat(4),
+        tags: [],
+        aliases: [],
+        customFields: {},
+        relatedChapterNumbers: [],
+        relatedEntryIds: [],
+        visibilityRule: { type: "tracked" },
+        participatesInAi: true,
+        tokenBudget: null,
+        priorityTier: "auto",
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    const bookRoot = await recallBookRoot();
     const { handleWritePreflight } = await import("./write-preflight.js");
     const result = await handleWritePreflight({
       bookId: "book-1",

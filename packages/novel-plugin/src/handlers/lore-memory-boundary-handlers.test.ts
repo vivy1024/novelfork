@@ -115,16 +115,29 @@ function initJingweiSchema(storage: StorageDatabase): void {
   `);
 }
 
-/** 本书规则的唯一来源是经纬「写作规则」分类：直接插一条已确认的巨型规则（本套件未建全文索引表，不走仓储）。 */
-function insertHugeBookRule(storage: StorageDatabase): void {
+/**
+ * 本书规则的唯一来源是经纬「写作规则」分类：直接插多条已确认硬规则。
+ * 默认规模刻意按内置硬上限定标：规则卡的 brief 被截到 180 字符（CJK ≈180 token），
+ * 320 条规则卡即便全部降到 brief，必带档合计（320×180=57600）也超过硬上限 48000（软预算 24000 的 2 倍）。
+ */
+function insertHugeBookRule(storage: StorageDatabase, options: { count?: number; contentRepeat?: number } = {}): void {
+  const count = options.count ?? 320;
+  const contentRepeat = options.contentRepeat ?? 4;
   storage.sqlite.prepare(`
     INSERT INTO story_jingwei_section (id, book_id, key, name, builtin_kind, created_at, updated_at)
     VALUES ('sec-rules', 'book-1', 'rules', '写作规则', 'rules', 0, 0)
   `).run();
-  storage.sqlite.prepare(`
+  const stmt = storage.sqlite.prepare(`
     INSERT INTO story_jingwei_entry (id, book_id, section_id, title, content_md, category, status, layer, created_at, updated_at)
-    VALUES ('rule-huge', 'book-1', 'sec-rules', '写作硬规则', ?, 'rules', 'confirmed', 'canon', 0, 0)
-  `).run("这是一份写作硬规则。".repeat(120));
+    VALUES (?, 'book-1', 'sec-rules', ?, ?, 'rules', 'confirmed', 'canon', 0, 0)
+  `);
+  for (let i = 1; i <= count; i += 1) {
+    stmt.run(
+      `rule-huge-${i}`,
+      `核心不可违背硬性世界观与叙事禁区铁律条目第${i}号`,
+      `本条铁律规定第${i}项世界底层法则与人物行为禁区，任何章节在任何场景下均不得违背此核心硬约束设定。`.repeat(contentRepeat),
+    );
+  }
 }
 
 async function createBookRoot(narrativeMemory: Record<string, unknown>): Promise<string> {
@@ -227,8 +240,9 @@ describe("lore-memory-boundary handlers", () => {
     expect(listPendingNarrativeEvents(activeStorage!, { bookId: "book-1" })).toHaveLength(2);
   });
 
-  it("honors the book lifecycle setting when an author approves an event", async () => {
+  it("被新状态取代的旧状态永远关闭（零参数化固定行为，没有 closeSupersededFacts 开关）", async () => {
     const { handleMemoryEvents } = await import("./lore-memory-boundary-handlers.js");
+    // 旧书即使残留 closeSupersededFacts:false 配置也不再生效：台账固定行为是永远关闭被取代的旧状态。
     const bookRoot = await createBookRoot({ ledger: { closeSupersededFacts: false } });
     insertNarrativeFact(activeStorage!, fact({
       id: "retained-state",
@@ -243,7 +257,7 @@ describe("lore-memory-boundary handlers", () => {
 
     expect(result.ok).toBe(true);
     const retained = queryNarrativeFacts(activeStorage!, { bookId: "book-1", entities: ["韩立"] }).find((item) => item.id === "retained-state");
-    expect(retained?.validUntilChapter).toBeUndefined();
+    expect(retained?.validUntilChapter).toBe(12);
   });
 
   it("persists edit-approve fields before writing the matching narrative fact", async () => {
@@ -267,19 +281,29 @@ describe("lore-memory-boundary handlers", () => {
     expect(written).toMatchObject({ subject: "韩立（伪装）", predicate: "情绪", object: "更加谨慎", evidenceText: "韩立收敛气息，决定继续隐忍。", subjectEntryId: "entry-hanli", objectEntryId: "entry-cautious" });
   });
 
-  it("applies trusted book retrieval settings in memory.read", async () => {
+  it("召回预算是内置固定值：book.json 残留 maxTokens 配置不再生效，总量按固定预算裁剪", async () => {
     const { handleMemoryRead } = await import("./lore-memory-boundary-handlers.js");
+    // 零参数化：retrieval.maxTokens 已删除，旧书残留值静默忽略；召回按内置软预算 24000 打包。
     const bookRoot = await createBookRoot({
       retrieval: {
         maxTokens: 500,
-        channels: { state: false, timeline: false, hooks: false, facts: false, style: false, semantic: false },
       },
     });
-    insertNarrativeFact(activeStorage!, fact({ id: "hidden-fact", subject: "韩立", predicate: "状态", object: "谨慎", validFromChapter: 1 }));
+    for (let i = 0; i < 40; i += 1) {
+      insertNarrativeFact(activeStorage!, fact({
+        id: `bg-fact-${i}`,
+        subject: "韩立",
+        predicate: `过往传闻${i}`,
+        object: `一段出场角色相关的长篇过往传闻描述内容编号-${i}-${"细节补充记录".repeat(12)}`,
+        category: "world_rule",
+        confidence: 0.4,
+        validFromChapter: 1,
+      }));
+    }
 
     const result = await handleMemoryRead({
       bookId: "book-1",
-      purpose: "write",
+      purpose: "audit",
       chapterNumber: 12,
       entities: ["韩立"],
       bookRoot,
@@ -287,12 +311,10 @@ describe("lore-memory-boundary handlers", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    const diagnostics = result.data.diagnostics as { channelStats: Array<{ channel: string; status: string }> };
-    expect(diagnostics.channelStats).toEqual(expect.arrayContaining([
-      expect.objectContaining({ channel: "state", status: "skipped" }),
-      expect.objectContaining({ channel: "facts", status: "skipped" }),
-    ]));
-    expect((result.data.cards as Array<{ sourceId: string }>).some((card) => card.sourceId === "hidden-fact")).toBe(false);
+    const diagnostics = result.data.diagnostics as { totalEstimatedTokens: number; droppedCardIds: string[] };
+    // 固定预算 24000 下这批小卡全部装得下、总量远超 500：证明 maxTokens:500 的残留配置没有生效。
+    expect(diagnostics.totalEstimatedTokens).toBeGreaterThan(500);
+    expect(diagnostics.totalEstimatedTokens).toBeLessThanOrEqual(24000);
   });
 
   it("filters memory.graph events by view, focus entity, and chapter range", async () => {
@@ -609,9 +631,10 @@ describe("lore-memory-boundary handlers", () => {
     const { handleMemoryRead } = await import("./lore-memory-boundary-handlers.js");
     // hard 通道要读 jingwei 表；本测试套件的存储只建了叙事表，补上与仓储一致的建表。
     initJingweiSchema(activeStorage!);
-    // 硬规则卡走 hard 通道且不可整卡丢弃；一条巨型「写作规则」条目让
-    // 它降到 brief 也塞不进缩小后的 hard 预算（maxTokens 500 下 hard 份额 ~88 token）。
-    const bookRoot = await createBookRoot({ retrieval: { maxTokens: 500 } });
+    // 零参数化：预算没有可调入口（retrieval.maxTokens 等残留一律静默忽略）。
+    // 溢出只能靠真实的必带档体量触发：320 条已确认写作规则卡，即便全部降到 brief（180 字截断），
+    // 必带档合计也越过内置硬上限 48000（软预算 24000 的 2 倍）。
+    const bookRoot = await createBookRoot({});
     insertHugeBookRule(activeStorage!);
 
     const result = await handleMemoryRead({
@@ -625,15 +648,21 @@ describe("lore-memory-boundary handlers", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error).toBe("memory-budget-overflow");
-    expect(result.summary).toContain("写作资料超出保护预算");
+    expect(result.summary).toContain("写作资料超出召回硬上限");
     expect(result.summary).toContain("不许被静默裁掉");
-    expect(result.summary).toContain("retrieval.maxTokens");
+    // 报错须点名占用最大的必带资料、建议精简，且不得建议调预算。
+    expect(result.summary).toContain("占用最大的必带资料");
+    expect(result.summary).toContain("铁律条目");
+    expect(result.summary).toContain("精简");
+    expect(result.summary).not.toContain("retrieval.maxTokens");
+    // 不得出现「调大/调高/增大预算」这类建议句式（「不能调大」这类零参数化否定表述不受影响）。
+    expect(result.summary).not.toMatch(/(调大|调高|增大|增加|上调)\s*(本书)?\s*(召回)?\s*预算/);
   });
 
   it("同样的溢出下，非写作用途保留 ok:true + warnings（研究类不被预算卡死）", async () => {
     const { handleMemoryRead } = await import("./lore-memory-boundary-handlers.js");
     initJingweiSchema(activeStorage!);
-    const bookRoot = await createBookRoot({ retrieval: { maxTokens: 500 } });
+    const bookRoot = await createBookRoot({});
     insertHugeBookRule(activeStorage!);
 
     const result = await handleMemoryRead({
@@ -650,7 +679,7 @@ describe("lore-memory-boundary handlers", () => {
     expect(result.data.package).toBeUndefined();
     expect(typeof result.data.markdown).toBe("string");
     const warnings = result.data.warnings as string[];
-    expect(warnings.some((warning) => warning.includes("hard channel exceeds budget"))).toBe(true);
+    expect(warnings.some((warning) => warning.includes("hard channel exceeds hard cap"))).toBe(true);
   });
 
   describe("T-05c：写作注入保留件只由完整写作注入覆盖", () => {

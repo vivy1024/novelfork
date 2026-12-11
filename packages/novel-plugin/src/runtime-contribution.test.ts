@@ -468,19 +468,28 @@ describe("novel Runtime contribution", () => {
     seedAppliedEvent(storage, 1);
     const content = "新的正文。".repeat(600);
     try {
-      recordWriteRecall({ sessionId: "session-1", bookId: "trusted", chapterNumber: 1, packageFingerprint: "test" });
-      const result = await tool("chapter.commit").handler(
+      // 旧夹具索引缺少 updatedAt，即使服务只能从磁盘找到第 1 章，也不能按默认 new 覆盖手稿。
+      const conflict = await tool("chapter.commit").handler(
         { chapterNumber: 1, content, sceneSpec: { ...chapterSceneSpec, chapter: 1 } },
         context(trusted.projectRoot, { bookId: "trusted", root: trusted.bookRoot }),
       );
+      expect(conflict).toMatchObject({ ok: false, error: "chapter-conflict" });
 
-      expect(result.data).toMatchObject({ saved: true, chapterNumber: 1, wordCount: 3000 });
-      // 入库会按蓝图标题重命名正式章文件：以返回的 path 为准，不写死文件名。
+      // 第 2 章尚未写盘，允许直传正文；第 1 章的事件为新章提供前文。
+      recordWriteRecall({ sessionId: "session-1", bookId: "trusted", chapterNumber: 2, packageFingerprint: "test" });
+      const result = await tool("chapter.commit").handler(
+        { chapterNumber: 2, content, sceneSpec: { ...chapterSceneSpec, chapter: 2 } },
+        context(trusted.projectRoot, { bookId: "trusted", root: trusted.bookRoot }),
+      );
+
+      expect(result.data).toMatchObject({ saved: true, chapterNumber: 2, wordCount: 3000 });
       const savedPath = (result.data as { path?: string } | undefined)?.path ?? "";
-      expect(savedPath).toContain("0001");
+      expect(savedPath).toContain("0002");
       expect(await readFile(join(trusted.bookRoot, savedPath), "utf8")).toBe(content);
+      expect(await readFile(join(trusted.bookRoot, "chapters", "卷01", "0001-test.md"), "utf8")).toBe("旧正文");
       expect(JSON.parse(await readFile(join(trusted.bookRoot, "chapters", "index.json"), "utf8"))).toMatchObject([
-        { number: 1, wordCount: 3000 },
+        { number: 1 },
+        { number: 2, wordCount: 3000 },
       ]);
     } finally {
       closeStorageDatabase();
@@ -494,15 +503,19 @@ describe("novel Runtime contribution", () => {
     ensureNarrativeMemorySchema(storage);
     seedAppliedEvent(storage, 1);
     try {
-      recordWriteRecall({ sessionId: "session-1", bookId: "trusted", chapterNumber: 1, packageFingerprint: "test" });
+      const content = "不卡字数限制的自由长度正文内容。";
+      recordWriteRecall({ sessionId: "session-1", bookId: "trusted", chapterNumber: 2, packageFingerprint: "test" });
       const result = await tool("chapter.commit").handler(
-        { chapterNumber: 1, content: "不卡字数限制的自由长度正文内容。", sceneSpec: { ...chapterSceneSpec, chapter: 1 } },
+        { chapterNumber: 2, content, sceneSpec: { ...chapterSceneSpec, chapter: 2 } },
         context(trusted.projectRoot, { bookId: "trusted", root: trusted.bookRoot }),
       );
 
       // 已全面解除字数硬限制：不再因字数拒存，短章同样直接落盘保存。
       expect(result.error).not.toBe("length-out-of-range");
-      expect(result.data).toMatchObject({ saved: true, chapterNumber: 1 });
+      expect(result.data).toMatchObject({ saved: true, chapterNumber: 2 });
+      const savedPath = (result.data as { path?: string } | undefined)?.path ?? "";
+      expect(await readFile(join(trusted.bookRoot, savedPath), "utf8")).toBe(content);
+      expect(await readFile(join(trusted.bookRoot, "chapters", "卷01", "0001-test.md"), "utf8")).toBe("原始正文");
     } finally {
       closeStorageDatabase();
     }

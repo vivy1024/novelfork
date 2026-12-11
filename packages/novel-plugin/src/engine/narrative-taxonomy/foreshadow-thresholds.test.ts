@@ -13,7 +13,6 @@ import {
 } from "./foreshadow-debts";
 import { loadForeshadowDebtThresholds } from "./foreshadow-debts-load";
 import { computeForeshadowingDebt } from "../jingwei/foreshadowing-debt";
-import { computeNarrativeContractHitRate } from "../jingwei/context/chapter-briefing";
 
 describe("伏笔阈值：作者按书设置", () => {
   it("合法阈值原样通过", () => {
@@ -97,21 +96,5 @@ describe("伏笔阈值：作者按书设置", () => {
     });
     expect(debt.level).toBe("overdue");
     expect(debt.explanation).toContain("40 章阈值");
-  });
-
-  it("写前简报的叙事契约命中率按本书阈值判超期", () => {
-    // 只用到 sqlite.prepare(...).all(...)：契约链表为空，经纬里一条悬置 20 章的伏笔。
-    const storage = {
-      sqlite: {
-        prepare: (sql: string) => ({
-          all: () => sql.includes("jingwei_causal_chains")
-            ? []
-            : [{ fields_json: JSON.stringify({ plantedChapter: 1, status: "planted" }), lifecycle: "active" }],
-        }),
-      },
-    } as unknown as Parameters<typeof computeNarrativeContractHitRate>[0];
-    // 默认超期线 12 章 → 超期，命中率 0；这本书设成 30 章 → 未超期，分母为 0 返回 null。
-    expect(computeNarrativeContractHitRate(storage, "book-1", 21)).toBe(0);
-    expect(computeNarrativeContractHitRate(storage, "book-1", 21, { watchChapters: 10, overdueChapters: 30 })).toBeNull();
   });
 });

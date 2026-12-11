@@ -26,6 +26,12 @@ checks:
 2. **场景矛盾**：这一章谁和谁在争什么，为什么现在必须争。
 3. **信息矛盾**：读者已经知道什么、本章要新知道什么、还该被瞒着什么。
 
+## 分支推演先行（可选）
+
+作者要求「推演下章走向 / 给几个方向」，或本章尚无明确章纲且作者意图模糊时，先给 2–3 张彼此独立、各约百字的剧情走向卡，不直接铺开正文。每张用一句话说清核心冲突与人物抉择、顺手推进的线索、章末钩子或余韵及风险，供作者比较取舍。
+
+走向卡只留在对话中作为候选，不是已发生的剧情；作者拍板前，不调用 `jingwei_write`，也不写正文或调用 `chapter_commit`，不修改正式设定、大纲或正史状态。作者已有明确章纲与写作意图时，不必额外停下来选卡。
+
 ## 创作视角铁律
 
 - 每章只从当前 POV 角色出发；不写他不可能知道的信息（知识越界），有限第三人称也**不能写角色此刻看不见的自己**（例如「她抬起无比羞怯的眼睛」——她自己看不见自己的眼睛）。
@@ -75,10 +81,10 @@ checks:
 
 ## 操作（NovelFork）
 
-1. `chapter_preflight` 确认可写，取本章召回包（recall.text）和目标章节路径（targetChapterPath）；预检不过就停。用 Skill 读取相关写作技能。
+1. `chapter_preflight` 确认可写，读取 `writingState`（区分 `intent=new/continue/revise`、`commitMode` 与 `requiresConfirmation`）、本章召回包（返回结果里 recall 字段的文本）和目标路径（`targetChapterPath`）；预检不过就停。用 Skill 读取相关写作技能。
 2. `jingwei_read` 查出场角色/地点/规则；需要补看某一栏（如角色近况）再用 `memory_read`。禁止现编设定。
-3. 用 `chapter_blueprint` 校验并缓存本章蓝图（含 beatBudget），拿到 `planMarkdown` 后立即通过 `EnterPlanMode` + `ExitPlanMode`（`mode="inline"`，直接传 `planMarkdown`）呈给作者审阅修改；审批通过后再开写。
-4. **以召回包和已批蓝图为依据**，用原生 `Write` 流式写入预检的 `targetChapterPath`（写作台实时呈现草稿，勿自行拼路径或覆盖作者的改动）；写完后调 `chapter_commit` 完成审计、正式入库、自动 Git 记录并结算。召回过期就重新预检，其他阻断按提示用原生 `Edit` 修正后重调 `chapter_commit`，不把落盘草稿当成完稿。
+3. 新章用 `chapter_blueprint` 校验并缓存本章蓝图（含 beatBudget）：仅当作者明确要求先审细纲或 `writingState.requiresConfirmation=true` 时，通过 `EnterPlanMode` + `ExitPlanMode`（`mode="inline"`，直接传 `planMarkdown`）呈作者审阅后再写；否则直接动笔。若 `writingState.intent=continue`，先 `Read` 草稿尾段对齐文脉后续写；若 `intent=revise`，未经作者明确确认重写/精修前严禁覆盖已有正式章。
+4. **以召回包和蓝图为依据**，用原生 `Write` / `Edit` 写入预检的 `targetChapterPath`（写作台实时呈现草稿，勿自行拼路径或无故覆盖作者手改）；写完后调 `chapter_commit`（`mode` 按 `writingState.commitMode` 传 `new` 或 `revision`）完成审计、正式入库、自动 Git 记录并结算。召回过期就重新预检，其他阻断按提示用原生 `Edit` 修正后重调 `chapter_commit`，不把落盘草稿当成完稿。
 5. 同轮收尾：结算失败用 `memory_settle` 传 chapterNumber；从正文提取的新设定用 `jingwei_write` 直接写入（layer=dynamic）；结算返回的伏笔建议与故事走向提示，用 AskUserQuestion 一次问清作者，作者说不要的用 `memory_events`（action=reject_suggestion）记下。
 
 ## 禁止

@@ -25,7 +25,13 @@ export type ChapterIndexRecord = Record<string, unknown> & {
   contentHash?: string;
   /** 上次观察到的文件修改时间（毫秒，取整）。对账只拿它判断文件是否被动过，不影响 updatedAt 的含义。 */
   fileModifiedAt?: number;
+  /** 目录扫描补登记，不是正式写章。正式保存后移除；没有标记的旧索引按已入库保护。 */
+  diskRegistrationOnly?: true;
 };
+
+export function isDiskRegistrationOnly(entry: object): boolean {
+  return "diskRegistrationOnly" in entry && entry.diskRegistrationOnly === true;
+}
 
 export interface ChapterFileEntry extends ParsedChapterFile {
   /** Relative to the book root, e.g. chapters/卷01/0001_标题.md. */
@@ -279,7 +285,7 @@ export async function synchronizeChapterLayout(
       changed = true;
       const previous = byNumber.get(parsed.number);
       byNumber.set(parsed.number, {
-        ...(previous ?? {}),
+        ...(previous ?? { diskRegistrationOnly: true as const }),
         number: parsed.number,
         title: previous?.title || chapterTitleFromContent(parsed, content),
         fileName: targetRelativePath,
@@ -308,6 +314,7 @@ export async function synchronizeChapterLayout(
       fileName: file.chapterRelativePath,
       wordCount: chapterWordCount(content, options.countingMode),
       updatedAt: info?.mtime.toISOString() ?? new Date().toISOString(),
+      diskRegistrationOnly: true,
       contentHash: chapterContentFingerprint(content),
       ...(info ? { fileModifiedAt: Math.floor(info.mtimeMs) } : {}),
     });

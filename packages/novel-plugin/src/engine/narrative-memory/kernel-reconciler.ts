@@ -4,9 +4,9 @@
  * 在 settleChapter 事件归约完成后，对出场角色逐个调用 LLM，把本章新增的
  * facts/events + 正文摘录归纳成"这个角色现在是谁"的内核字段覆盖。
  *
- * 自由配置：字段集合完全来自 CharacterKernelConfig.fields（llmExtract=true
- * 的才参与生成），prompt 可被 promptTemplate 覆盖；enabled=false 时整个
- * reconciler 是 no-op。
+ * 记忆系统零参数化：字段集合（DEFAULT_KERNEL_FIELDS 里 llmExtract=true 的）、
+ * 提示词模板、长字段截断长度全部是内置固定行为；配置只剩 enabled 一个开关，
+ * enabled=false 时整个 reconciler 是 no-op。
  */
 
 import { z } from "zod";
@@ -23,6 +23,7 @@ import {
 } from "./entity-dictionary.js";
 import {
   DEFAULT_KERNEL_FIELDS,
+  DEFAULT_KERNEL_STATE_SUMMARY_MAX_CHARS,
   type CharacterKernel,
   type CharacterKernelConfig,
   type KernelFieldSpec,
@@ -72,9 +73,8 @@ export type KernelReconcilerResult =
   | { readonly ok: true; readonly kernel: CharacterKernel }
   | { readonly ok: false; readonly reason: "skipped-disabled" | "skipped-no-fields" | "llm-failed" | "parse-failed"; readonly error?: string };
 
-function activeFields(config: CharacterKernelConfig): readonly KernelFieldSpec[] {
-  const source = config.fields.length > 0 ? config.fields : DEFAULT_KERNEL_FIELDS;
-  return source.filter((field) => field.llmExtract);
+function activeFields(): readonly KernelFieldSpec[] {
+  return DEFAULT_KERNEL_FIELDS.filter((field) => field.llmExtract);
 }
 
 function formatExistingKernel(kernel: CharacterKernel | undefined, fields: readonly KernelFieldSpec[]): string {
@@ -131,7 +131,7 @@ export async function reconcileCharacterKernel(input: KernelReconcilerInput): Pr
   if (!input.config.enabled) {
     return { ok: false, reason: "skipped-disabled" };
   }
-  const fields = activeFields(input.config);
+  const fields = activeFields();
   if (fields.length === 0) {
     return { ok: false, reason: "skipped-no-fields" };
   }
@@ -150,7 +150,7 @@ export async function reconcileCharacterKernel(input: KernelReconcilerInput): Pr
   }
 
   const existing = getCharacterKernel(input.storage, input.bookId, characterId);
-  const system = input.config.promptTemplate?.trim() || DEFAULT_RECONCILE_PROMPT;
+  const system = DEFAULT_RECONCILE_PROMPT;
   const user = buildUserPrompt({ ...input, characterId }, fields, existing);
 
   let rawText: string;
@@ -184,8 +184,8 @@ export async function reconcileCharacterKernel(input: KernelReconcilerInput): Pr
     if (!declaredKeys.has(key)) continue;
     const spec = fields.find((field) => field.key === key)!;
     let value = coerceFieldValue(spec.kind, rawValue);
-    if (typeof value === "string" && input.config.stateSummaryMaxChars > 0 && spec.kind === "long_text") {
-      value = value.slice(0, input.config.stateSummaryMaxChars);
+    if (typeof value === "string" && spec.kind === "long_text") {
+      value = value.slice(0, DEFAULT_KERNEL_STATE_SUMMARY_MAX_CHARS);
     }
     mergedFields[key] = value;
   }

@@ -1,274 +1,272 @@
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { z } from "zod";
 
 import { updateBookConfig } from "../book-config/book-config-lock.js";
+import { CharacterKernelConfigSchema, DEFAULT_CHARACTER_KERNEL_CONFIG } from "./types.js";
 
-import {
-  CharacterKernelConfigSchema,
-  DEFAULT_CHARACTER_KERNEL_CONFIG,
-  type CharacterKernelConfig,
-} from "./types.js";
-import { DEFAULT_WRITE_PROFILE_CAPS, type WriteProfileCaps } from "./write-profile.js";
-
-const DEFAULT_SETTLEMENT_CONFIG = {
-  enabled: true,
-  autoApplyLowRisk: true,
-  autoApplyMediumRisk: true,
-  highRiskAlwaysPending: false,
-  minConfidence: 0.75,
-  // 审批门禁降级后默认直接生效，作者手改槽位由 reducer 的 manual 槽位保护兜底；
-  // 误抽事实可通过「最近改动与冲突」或 memory.events(action="undo_fact") 一键撤销。
-  useLlmExtraction: true,
-  autoChapterSummary: true,
-};
-
-const DEFAULT_LEDGER_CONFIG = {
-  closeSupersededFacts: true,
-  currentViewLimit: 80,
-};
-
-const DEFAULT_RETRIEVAL_CHANNELS_CONFIG = {
-  state: true,
-  timeline: true,
-  hooks: true,
-  facts: true,
-  style: true,
-  semantic: true,
-  "character-kernel": true,
-  "recent-summary": true,
-  "prose-evidence": true,
-};
-
-/** 原文证据：从近章窗口之前的正文里捞的段落数与总字数上限（默认 3 段 / 1200 字）。 */
-const DEFAULT_PROSE_EVIDENCE_CONFIG = {
-  maxPassages: 3,
-  maxChars: 1200,
-  recentWindow: 5,
-};
-
-const DEFAULT_RETRIEVAL_CONFIG = {
-  // 估算口径已 CJK 感知（token-budget.ts 注释）：旧 8000 英文口径 ≈ 新 24000 真实容量。
-  maxTokens: 24000,
-  channels: DEFAULT_RETRIEVAL_CHANNELS_CONFIG,
-  waveEnabled: false,
-  semanticEnabled: false,
-  writeProfile: DEFAULT_WRITE_PROFILE_CAPS,
-  proseEvidence: DEFAULT_PROSE_EVIDENCE_CONFIG,
-};
-
-const SettlementConfigSchema = z.object({
-  enabled: z.boolean().default(DEFAULT_SETTLEMENT_CONFIG.enabled),
-  autoApplyLowRisk: z.boolean().default(DEFAULT_SETTLEMENT_CONFIG.autoApplyLowRisk),
-  autoApplyMediumRisk: z.boolean().default(DEFAULT_SETTLEMENT_CONFIG.autoApplyMediumRisk),
-  highRiskAlwaysPending: z.boolean().default(DEFAULT_SETTLEMENT_CONFIG.highRiskAlwaysPending),
-  minConfidence: z.number().min(0).max(1).default(DEFAULT_SETTLEMENT_CONFIG.minConfidence),
-  useLlmExtraction: z.boolean().default(DEFAULT_SETTLEMENT_CONFIG.useLlmExtraction),
-  autoChapterSummary: z.boolean().default(DEFAULT_SETTLEMENT_CONFIG.autoChapterSummary),
-}).default(DEFAULT_SETTLEMENT_CONFIG);
-
-const LedgerConfigSchema = z.object({
-  closeSupersededFacts: z.boolean().default(DEFAULT_LEDGER_CONFIG.closeSupersededFacts),
-  currentViewLimit: z.number().int().min(1).max(500).default(DEFAULT_LEDGER_CONFIG.currentViewLimit),
-}).default(DEFAULT_LEDGER_CONFIG);
-
-const RetrievalChannelsConfigSchema = z.object({
-  state: z.boolean().default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG.state),
-  timeline: z.boolean().default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG.timeline),
-  hooks: z.boolean().default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG.hooks),
-  facts: z.boolean().default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG.facts),
-  style: z.boolean().default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG.style),
-  semantic: z.boolean().default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG.semantic),
-  "character-kernel": z.boolean().default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG["character-kernel"]),
-  "recent-summary": z.boolean().default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG["recent-summary"]),
-  "prose-evidence": z.boolean().default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG["prose-evidence"]),
-}).default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG);
-
-const WriteProfileCapsSchema = z.object({
-  coreCharacters: z.number().int().min(1).max(30).default(DEFAULT_WRITE_PROFILE_CAPS.coreCharacters),
-  activeHooks: z.number().int().min(1).max(40).default(DEFAULT_WRITE_PROFILE_CAPS.activeHooks),
-  recentSummaries: z.number().int().min(1).max(20).default(DEFAULT_WRITE_PROFILE_CAPS.recentSummaries),
-}).default(DEFAULT_WRITE_PROFILE_CAPS);
-
-const ProseEvidenceConfigSchema = z.object({
-  maxPassages: z.number().int().min(0).max(10).default(DEFAULT_PROSE_EVIDENCE_CONFIG.maxPassages),
-  maxChars: z.number().int().min(0).max(6000).default(DEFAULT_PROSE_EVIDENCE_CONFIG.maxChars),
-  /** 近章窗口：最近这么多章由近章摘要覆盖，原文证据只从更早的章里找。 */
-  recentWindow: z.number().int().min(0).max(100).default(DEFAULT_PROSE_EVIDENCE_CONFIG.recentWindow),
-}).default(DEFAULT_PROSE_EVIDENCE_CONFIG);
-
-const RetrievalConfigSchema = z.object({
-  maxTokens: z.number().int().min(500).max(100_000).default(DEFAULT_RETRIEVAL_CONFIG.maxTokens),
-  /** Per-channel recall switches; hard constraints are intentionally excluded. */
-  channels: RetrievalChannelsConfigSchema.default(DEFAULT_RETRIEVAL_CHANNELS_CONFIG),
-  waveEnabled: z.boolean().default(DEFAULT_RETRIEVAL_CONFIG.waveEnabled),
-  /** Enables the embedding-backed semantic channel when that channel is switched on. */
-  semanticEnabled: z.boolean().default(DEFAULT_RETRIEVAL_CONFIG.semanticEnabled),
-  /** 休眠长线伏笔提醒阈值（章）：未回收伏笔超过这么多章没推进就在写前提醒；缺省 30（DEFAULT_DORMANT_HOOK_CHAPTERS）。 */
-  dormantHookChapters: z.number().int().min(1).max(1000).optional(),
-  /** 休眠长线伏笔每次最多提醒几条；0 = 关闭；缺省 3（DEFAULT_DORMANT_HOOK_LIMIT）。 */
-  dormantHookLimit: z.number().int().min(0).max(20).optional(),
-  /** 写前七栏条目上限：角色 / 伏笔 / 近章。点名实体仍可超过上限保留。 */
-  writeProfile: WriteProfileCapsSchema,
-  /** 原文证据通道的段数 / 字数 / 近章窗口；开关在 channels["prose-evidence"]。 */
-  proseEvidence: ProseEvidenceConfigSchema,
-}).default(DEFAULT_RETRIEVAL_CONFIG);
-
-export const NarrativeMemoryConfigSchema = z.object({
-  version: z.literal(1).default(1),
-  settlement: SettlementConfigSchema,
-  ledger: LedgerConfigSchema,
-  retrieval: RetrievalConfigSchema,
-  characterKernel: CharacterKernelConfigSchema.default(DEFAULT_CHARACTER_KERNEL_CONFIG),
+/**
+ * 叙事记忆系统零参数化（2026-10-31 用户拍板）：
+ *
+ * 记忆系统本身不该有参数。数值旋钮、阈值、提示词模板一律内置为代码里的固定行为：
+ * - 结算永远开启、永远用模型抽取（无可用模型就如实报错）、自动生成章摘要、
+ *   可信改动默认直接生效、抽错可一键撤销；置信度门槛是代码内常量；
+ * - 台账永远关闭被新状态取代的旧状态；
+ * - 召回预算是内置固定值（见 build-narrative-context.ts 的
+ *   NARRATIVE_RECALL_BUDGET_TOKENS / NARRATIVE_RECALL_HARD_MAX_TOKENS），必带档不降格、
+ *   只允许在必带档撑爆硬上限时显式报错，没有任何「调大预算」的口子；
+ * - 语义召回不做开关：配好 embedding 就自动用，没配就不用；
+ * - 休眠伏笔阈值/条数内置默认，并按本书节奏档案收紧；
+ * - 角色内核的字段集合/截断长度/提示词全部内置。
+ *
+ * 这里只剩两个「这本书要不要用某种能力」的功能开关，由 AI 按书情况开关，作者也可直接跟 AI 说：
+ * - retrieval.waveEnabled      —— 波动召回（中长期记忆共振波）
+ * - characterKernel.enabled    —— 角色内核（默认关）
+ *
+ * 兼容：只保留旧书明确存下的 settlement.highRiskAlwaysPending（布尔值），不恢复配置入口。
+ * 其他已删字段读时静默忽略，不回写清理，真正保存时再剥离。配置回滚只作用于上述两个开关。
+ */
+const NarrativeMemoryConfigSchema = z.object({
+  retrieval: z.object({
+    /** 波动召回（中长期记忆共振波）：默认关；开卷/多卷长线作品可由 AI 按书开启。 */
+    waveEnabled: z.boolean().default(false),
+  }).default({ waveEnabled: false }),
+  characterKernel: CharacterKernelConfigSchema.default({ ...DEFAULT_CHARACTER_KERNEL_CONFIG }),
 });
+const LegacyHighRiskConfigSchema = z.object({
+  settlement: z.object({ highRiskAlwaysPending: z.boolean() }),
+});
+export type NarrativeMemoryConfig = z.infer<typeof NarrativeMemoryConfigSchema> & Partial<z.infer<typeof LegacyHighRiskConfigSchema>>;
 
-export type NarrativeMemoryConfig = z.infer<typeof NarrativeMemoryConfigSchema> & {
-  characterKernel: CharacterKernelConfig;
+/** 只有两个功能开关可改：patch 只允许这两个键，已删字段静默剥离（空 patch = 无改动）。 */
+const NarrativeMemoryConfigPatchSchema = z.object({
+  retrieval: z.object({
+    waveEnabled: z.boolean().optional(),
+  }).optional(),
+  characterKernel: z.object({
+    enabled: z.boolean().optional(),
+  }).optional(),
+});
+export type NarrativeMemoryConfigPatch = z.infer<typeof NarrativeMemoryConfigPatchSchema>;
+
+/** 给 AI / 作者看的配置项说明（config_read 会带上）。 */
+export const NARRATIVE_MEMORY_CONFIG_DESCRIPTIONS: Record<string, string> = {
+  "retrieval.waveEnabled":
+    "波动召回开关：开启后，召回时会沿时间波峰带出与当前情节共振的中长期记忆（旧章节的呼应场景）。适合长线多卷作品；短篇/单线通常不需要。",
+  "characterKernel.enabled":
+    "角色内核开关：开启后，结算时由模型为主要角色维护「动机/情绪重心/矛盾轴/当前状态」等内核档案，写章时注入，防止人物写崩。默认关闭以省模型预算。",
 };
 
-export type NarrativeMemoryConfigPatch = {
-  version?: 1;
-  settlement?: Partial<NarrativeMemoryConfig["settlement"]>;
-  ledger?: Partial<NarrativeMemoryConfig["ledger"]>;
-  retrieval?: Omit<Partial<NarrativeMemoryConfig["retrieval"]>, "channels" | "writeProfile" | "proseEvidence"> & {
-    channels?: Partial<NarrativeMemoryConfig["retrieval"]["channels"]>;
-    writeProfile?: Partial<WriteProfileCaps>;
-    proseEvidence?: Partial<NarrativeMemoryConfig["retrieval"]["proseEvidence"]>;
-  };
-  characterKernel?: Partial<CharacterKernelConfig>;
-};
+export const MAX_NARRATIVE_MEMORY_CONFIG_HISTORY = 50;
 
-export const DEFAULT_NARRATIVE_MEMORY_CONFIG: NarrativeMemoryConfig =
-  NarrativeMemoryConfigSchema.parse({});
+const configRevisionSchema = z.object({
+  id: z.string().min(1),
+  at: z.string().min(1),
+  actor: z.enum(["author", "assistant"]),
+  reason: z.string().min(1),
+  before: z.unknown(),
+  after: z.unknown(),
+});
+export type NarrativeMemoryConfigRevision = z.infer<typeof configRevisionSchema>;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+export const DEFAULT_NARRATIVE_MEMORY_CONFIG: NarrativeMemoryConfig = NarrativeMemoryConfigSchema.parse({});
+
+interface BookConfigFileShape {
+  narrativeMemory?: unknown;
+  narrativeMemoryConfigHistory?: unknown;
 }
 
-function deepMergeConfig(
-  base: NarrativeMemoryConfig,
-  patch: NarrativeMemoryConfigPatch,
-): NarrativeMemoryConfig {
-  return NarrativeMemoryConfigSchema.parse({
-    version: 1,
-    settlement: { ...base.settlement, ...(patch.settlement ?? {}) },
-    ledger: { ...base.ledger, ...(patch.ledger ?? {}) },
-    retrieval: {
-      ...base.retrieval,
-      ...(patch.retrieval ?? {}),
-      channels: {
-        ...base.retrieval.channels,
-        ...(patch.retrieval?.channels ?? {}),
-      },
-      writeProfile: {
-        ...base.retrieval.writeProfile,
-        ...(patch.retrieval?.writeProfile ?? {}),
-      },
-      proseEvidence: {
-        ...base.retrieval.proseEvidence,
-        ...(patch.retrieval?.proseEvidence ?? {}),
-      },
-    },
-    characterKernel: { ...base.characterKernel, ...(patch.characterKernel ?? {}) },
-  });
-}
-
-function bookConfigPath(bookRoot: string): string {
-  return join(bookRoot, "book.json");
-}
-
-async function readBookJson(bookRoot: string): Promise<Record<string, unknown>> {
-  const raw = await readFile(bookConfigPath(bookRoot), "utf8").catch(() => null);
+async function readBookConfigFile(bookRoot: string): Promise<BookConfigFileShape> {
+  const raw = await readFile(`${bookRoot}/book.json`, "utf8").catch(() => "");
   if (!raw) return {};
   try {
-    const parsed: unknown = JSON.parse(raw);
-    return isPlainObject(parsed) ? parsed : {};
+    return JSON.parse(raw) as BookConfigFileShape;
   } catch {
     return {};
   }
 }
 
-/**
- * Load per-book narrative memory settings from book.json.
- * Missing or partial fields fall back to safe product defaults.
- */
-export async function loadNarrativeMemoryConfig(
-  bookId: string,
-  bookRoot: string,
-): Promise<NarrativeMemoryConfig> {
-  const normalizedBookId = bookId.trim();
-  if (!normalizedBookId) throw new Error("bookId 必填。");
-  if (!bookRoot.trim()) throw new Error("bookRoot 必填。");
-
-  const book = await readBookJson(bookRoot);
-  if (typeof book.id === "string" && book.id.trim() && book.id.trim() !== normalizedBookId) {
-    throw new Error("book.json does not match the trusted book binding.");
-  }
-
-  return storedNarrativeMemoryConfig(book);
+/** 单独解析兼容字段，旧书其他脏值不会丢掉明确的风险选择，反之亦然。 */
+function parseStoredConfig(input: unknown): NarrativeMemoryConfig {
+  const config = NarrativeMemoryConfigSchema.safeParse(input);
+  const legacyHighRisk = LegacyHighRiskConfigSchema.safeParse(input);
+  return {
+    ...(config.success ? config.data : DEFAULT_NARRATIVE_MEMORY_CONFIG),
+    ...(legacyHighRisk.success ? legacyHighRisk.data : {}),
+  };
 }
 
-/** 从 book.json 对象里取出叙事记忆配置并补齐默认值（含 T4.7 口径迁移）。 */
-function storedNarrativeMemoryConfig(book: Record<string, unknown>): NarrativeMemoryConfig {
-  const stored = book.narrativeMemory;
-  if (!isPlainObject(stored)) return { ...DEFAULT_NARRATIVE_MEMORY_CONFIG };
-
-  // 口径迁移（T4.7）：估算尺由英文 len/4 改 CJK 感知后，恰好落在旧默认值 8000
-  // 上的存量（保存过自定义配置的书固化的是旧默认）按等容量映射到新默认 24000；
-  // 作者显式调过的其他值保持原样（无论新旧尺他们都是刻意的，由作者在「写作可见」里看效果后再调）。
-  const merged = deepMergeConfig(DEFAULT_NARRATIVE_MEMORY_CONFIG, stored as NarrativeMemoryConfigPatch);
-  const storedMax = (stored as { retrieval?: { maxTokens?: unknown } }).retrieval?.maxTokens;
-  if (storedMax === 8000 && merged.retrieval.maxTokens === 8000) {
-    merged.retrieval = { ...merged.retrieval, maxTokens: 24000 };
-  }
-  return merged;
+export async function loadNarrativeMemoryConfig(bookId: string, bookRoot: string): Promise<NarrativeMemoryConfig> {
+  void bookId;
+  const file = await readBookConfigFile(bookRoot);
+  return parseStoredConfig(file.narrativeMemory);
 }
 
-/**
- * Merge patch into existing narrativeMemory config and write book.json.
- */
+export function parseNarrativeMemoryConfigPatch(input: unknown): NarrativeMemoryConfigPatch {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("config patch 必须是对象");
+  }
+  // zod 非 strict：已删除的旧字段（maxTokens、settlement.* 等）静默剥离，不报错。
+  return NarrativeMemoryConfigPatchSchema.parse(input);
+}
+
+/** patch 里是否含有真正可调的键（已删字段被剥离后剩下的空壳不算）。 */
+export function hasAdjustableConfigKeys(patch: NarrativeMemoryConfigPatch): boolean {
+  return patch.retrieval?.waveEnabled !== undefined || patch.characterKernel?.enabled !== undefined;
+}
+
+function deepMergeConfig(current: NarrativeMemoryConfig, patch: NarrativeMemoryConfigPatch): NarrativeMemoryConfig {
+  return {
+    ...current,
+    retrieval: { ...current.retrieval, ...(patch.retrieval ?? {}) },
+    characterKernel: { ...current.characterKernel, ...(patch.characterKernel ?? {}) },
+  };
+}
+
 export async function saveNarrativeMemoryConfig(
   bookId: string,
   bookRoot: string,
   patch: NarrativeMemoryConfigPatch,
 ): Promise<NarrativeMemoryConfig> {
-  const normalizedBookId = bookId.trim();
-  if (!normalizedBookId) throw new Error("bookId 必填。");
-  if (!bookRoot.trim()) throw new Error("bookRoot 必填。");
-
-  // 锁内重读最新 book.json 再合并写回（原子写），不与书籍设置、章节保存等其他写入方互相冲掉字段。
-  // 读不出或解析失败时直接报错，不把损坏的 book.json 覆盖成只剩叙事记忆配置的残缺内容。
-  let next: NarrativeMemoryConfig | undefined;
-  await updateBookConfig(bookRoot, (book) => {
-    const current = book ?? {};
-    if (typeof current.id === "string" && current.id.trim() && current.id.trim() !== normalizedBookId) {
-      throw new Error("book.json does not match the trusted book binding.");
-    }
-    next = deepMergeConfig(storedNarrativeMemoryConfig(current), patch);
-    return {
-      ...current,
-      id: typeof current.id === "string" && current.id.trim() ? current.id : normalizedBookId,
-      narrativeMemory: next,
-      updatedAt: new Date().toISOString(),
-    };
+  void bookId;
+  // 加锁串行化读-改-写，保存只写回新结构（zod 剥离旧字段后的形态）。
+  let result: NarrativeMemoryConfig = { ...DEFAULT_NARRATIVE_MEMORY_CONFIG };
+  await updateBookConfig(bookRoot, (data) => {
+    const full = data ?? {};
+    const current = parseStoredConfig(full.narrativeMemory);
+    const next = deepMergeConfig(current, patch);
+    full.narrativeMemory = next;
+    result = next;
+    return full;
   });
-  return next as NarrativeMemoryConfig;
+  return result;
 }
 
-export function parseNarrativeMemoryConfigPatch(raw: unknown): NarrativeMemoryConfigPatch {
-  if (!isPlainObject(raw)) throw new Error("配置体必须是对象。");
-  const settlement = isPlainObject(raw.settlement) ? raw.settlement : undefined;
-  const ledger = isPlainObject(raw.ledger) ? raw.ledger : undefined;
-  const retrieval = isPlainObject(raw.retrieval) ? raw.retrieval : undefined;
-  // Validate by merging into defaults (rejects illegal types/ranges).
-  deepMergeConfig(DEFAULT_NARRATIVE_MEMORY_CONFIG, {
-    settlement: settlement as NarrativeMemoryConfigPatch["settlement"],
-    ledger: ledger as NarrativeMemoryConfigPatch["ledger"],
-    retrieval: retrieval as NarrativeMemoryConfigPatch["retrieval"],
+export interface NarrativeMemoryConfigHistoryEntry {
+  readonly id: string;
+  readonly at: string;
+  readonly actor: "author" | "assistant";
+  readonly reason: string;
+  readonly before: NarrativeMemoryConfig;
+  readonly after: NarrativeMemoryConfig;
+}
+
+function parseHistory(input: unknown): NarrativeMemoryConfigRevision[] {
+  if (!Array.isArray(input)) return [];
+  const out: NarrativeMemoryConfigRevision[] = [];
+  for (const item of input) {
+    try {
+      out.push(configRevisionSchema.parse(item));
+    } catch {
+      // 单条损坏的历史记录不阻塞其余记录
+    }
+  }
+  return out;
+}
+
+/**
+ * 历史里的 before/after 可能是旧结构；返回已知字段，回滚只改两个可调开关。
+ */
+function parseHistoricalConfig(input: unknown): NarrativeMemoryConfig {
+  return parseStoredConfig(input);
+}
+
+export async function listNarrativeMemoryConfigHistory(
+  bookId: string,
+  bookRoot: string,
+  limit = 20,
+): Promise<NarrativeMemoryConfigHistoryEntry[]> {
+  void bookId;
+  const file = await readBookConfigFile(bookRoot);
+  return parseHistory(file.narrativeMemoryConfigHistory)
+    .slice()
+    .reverse()
+    .slice(0, Math.max(1, limit))
+    .map((rev) => ({
+      id: rev.id,
+      at: rev.at,
+      actor: rev.actor,
+      reason: rev.reason,
+      before: parseHistoricalConfig(rev.before),
+      after: parseHistoricalConfig(rev.after),
+    }));
+}
+
+export async function updateNarrativeMemoryConfigWithHistory(
+  bookId: string,
+  bookRoot: string,
+  patch: NarrativeMemoryConfigPatch,
+  meta: { reason: string; actor?: "author" | "assistant" },
+): Promise<{ config: NarrativeMemoryConfig; revision: NarrativeMemoryConfigRevision }> {
+  void bookId;
+  const reason = meta.reason.trim();
+  if (!reason) throw new Error("config_update 需要非空 reason，说明为什么改配置");
+  let result: { config: NarrativeMemoryConfig; revision: NarrativeMemoryConfigRevision } | undefined;
+  await updateBookConfig(bookRoot, (data) => {
+    const full = data ?? {};
+    const current = parseStoredConfig(full.narrativeMemory);
+    const next = deepMergeConfig(current, patch);
+    const revision: NarrativeMemoryConfigRevision = {
+      id: `cfgrev-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`,
+      at: new Date().toISOString(),
+      actor: meta.actor ?? "assistant",
+      reason,
+      before: current,
+      after: next,
+    };
+    const history = [...parseHistory(full.narrativeMemoryConfigHistory), revision].slice(-MAX_NARRATIVE_MEMORY_CONFIG_HISTORY);
+    full.narrativeMemory = next;
+    full.narrativeMemoryConfigHistory = history;
+    result = { config: next, revision };
+    return full;
   });
-  return {
-    settlement: settlement as NarrativeMemoryConfigPatch["settlement"],
-    ledger: ledger as NarrativeMemoryConfigPatch["ledger"],
-    retrieval: retrieval as NarrativeMemoryConfigPatch["retrieval"],
-  };
+  if (!result) throw new Error("叙事记忆配置写入失败。");
+  return result;
+}
+
+export async function rollbackNarrativeMemoryConfig(
+  bookId: string,
+  bookRoot: string,
+  input: { revisionId?: string; resetToDefault?: boolean; reason?: string; actor?: "author" | "assistant" },
+): Promise<{ config: NarrativeMemoryConfig; revision: NarrativeMemoryConfigRevision }> {
+  void bookId;
+  const file = await readBookConfigFile(bookRoot);
+  const history = parseHistory(file.narrativeMemoryConfigHistory);
+
+  let target: NarrativeMemoryConfig;
+  let rollbackLabel: string;
+  if (input.resetToDefault) {
+    target = { ...DEFAULT_NARRATIVE_MEMORY_CONFIG };
+    rollbackLabel = "恢复默认配置";
+  } else if (input.revisionId) {
+    const rev = history.find((r) => r.id === input.revisionId);
+    if (!rev) throw new Error(`找不到配置历史记录：${input.revisionId}`);
+    target = parseHistoricalConfig(rev.before);
+    rollbackLabel = `回滚到 ${rev.id} 之前`;
+  } else {
+    throw new Error("需要 revisionId 或 resetToDefault");
+  }
+
+  const reason = (input.reason ?? "").trim() || rollbackLabel;
+  let result: { config: NarrativeMemoryConfig; revision: NarrativeMemoryConfigRevision } | undefined;
+  await updateBookConfig(bookRoot, (data) => {
+    const full = data ?? {};
+    const current = parseStoredConfig(full.narrativeMemory);
+    const next = deepMergeConfig(current, target);
+    const revision: NarrativeMemoryConfigRevision = {
+      id: `cfgrev-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`,
+      at: new Date().toISOString(),
+      actor: input.actor ?? "assistant",
+      reason,
+      before: current,
+      after: next,
+    };
+    const nextHistory = [...parseHistory(full.narrativeMemoryConfigHistory), revision].slice(-MAX_NARRATIVE_MEMORY_CONFIG_HISTORY);
+    full.narrativeMemory = next;
+    full.narrativeMemoryConfigHistory = nextHistory;
+    result = { config: next, revision };
+    return full;
+  });
+  if (!result) throw new Error("叙事记忆配置写入失败。");
+  return result;
 }

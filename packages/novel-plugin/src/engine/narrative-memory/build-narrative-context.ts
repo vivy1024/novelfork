@@ -4,7 +4,7 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import type { SceneSpec } from "../../handlers/scene-spec-handler.js";
 import type { StylePreset } from "../writing-layers/style-preset.js";
-import { packNarrativeContext, resolveNarrativeChannelBudgets, type NarrativeBudgetPolicy } from "./budget.js";
+import { packNarrativeContext, resolveNarrativeChannelBudgets, type NarrativeBudgetPolicy, type NarrativeBudgetResult, type PackedNarrativeContextCard } from "./budget.js";
 import { runChannelWithTimeout, type ChannelResult, type NarrativeRetrievalChannel } from "./channels.js";
 import { createFactsChannel } from "./channels/facts-channel.js";
 import { createHardChannel } from "./channels/hard-channel.js";
@@ -15,7 +15,7 @@ import { createProseEvidenceChannel } from "./channels/prose-evidence-channel.js
 import { createRecentSummaryChannel } from "./channels/recent-summary-channel.js";
 import { createSceneSpecChannel } from "./channels/scene-spec-channel.js";
 import { createSemanticChannel, type NarrativeEmbeddingProvider } from "./channels/semantic-channel.js";
-import { createStateChannel } from "./channels/state-channel.js";
+import { createStateChannel, ENTITY_CANON_TAG } from "./channels/state-channel.js";
 import { createStoryArcChannel } from "./channels/story-arc-channel.js";
 import { createStyleChannel } from "./channels/style-channel.js";
 import { listScenesByChapter, type NarrativeScene } from "./scene-store.js";
@@ -29,7 +29,6 @@ import { normalizeCategory } from "../jingwei/unified-categories.js";
 import { stripParentheticalSuffix } from "./entity-dictionary.js";
 import { buildNarrativeRetrievalDiagnostics, formatNarrativeSections, persistNarrativeRetrievalLog } from "./diagnostics.js";
 import {
-  applyWriteProfileCountCaps,
   buildWriteProfile,
   DEFAULT_WRITE_PROFILE_CAPS,
   type WriteProfileCaps,
@@ -42,6 +41,7 @@ import {
   NarrativeContextPackageSchema,
   WaveMemoryConfigSchema,
   DEFAULT_KERNEL_FIELDS,
+  DEFAULT_KERNEL_STATE_SUMMARY_MAX_CHARS,
   type BuildNarrativeContextInput,
   type CharacterKernelConfig,
   type NarrativeContextCard,
@@ -55,6 +55,8 @@ import { rerankByGeodesicEnergy } from "./wave/geodesic-rerank.js";
 import { buildNarrativeTagGraph } from "./wave/tag-graph.js";
 import { routeNarrativeSpikes } from "./wave/spike-routing.js";
 import type { PacingProfile } from "../pacing-profile/types.js";
+import type { PreflightSpatialSummary } from "../world-map/spatial-memory-sync.js";
+import { MUST_HAVE_TAG } from "./budget.js";
 
 export type BuildNarrativeContextRuntimeInput = BuildNarrativeContextInput & Readonly<{
   storage: StorageDatabase;
@@ -102,15 +104,26 @@ export type BuildNarrativeContextRuntimeInput = BuildNarrativeContextInput & Rea
   /**
    * 休眠长线伏笔提醒：thresholdChapters 章没推进的未回收伏笔出提醒卡，最多 limit 条（0 = 关闭）。
    * 缺省值按 pacingProfile（readerMemoryWords 换算章数 / remindLimit；无档案时用规则默认）。
-   * 调用方通常传 memoryConfig.retrieval.dormantHookChapters / dormantHookLimit 与本书节奏档案。
+   * 本书配置项已删除（记忆系统零参数化），生产链路只传本书节奏档案；
+   * thresholdChapters/limit 保留为引擎内部测试钩子。
    */
   dormantHooks?: Readonly<{ thresholdChapters?: number; limit?: number; pacingProfile?: PacingProfile }>;
   /**
    * 书籍目录（可信绑定）。给了才有原文证据通道：从近章窗口之前的章节正文里捞少量相关段落。
-   * proseEvidence 是段数 / 字数 / 近章窗口，调用方通常传 memoryConfig.retrieval.proseEvidence。
+   * proseEvidence 是段数 / 字数 / 近章窗口，均为内置默认，保留为引擎内部测试钩子。
    */
   bookRoot?: string;
   proseEvidence?: Readonly<{ maxPassages?: number; maxChars?: number; recentWindow?: number }>;
+  /** 作者意图三件套：本章意图（来自 chapter.blueprint 的 userDirectives 或本章指示）。 */
+  chapterIntent?: string;
+  /** 作者意图三件套：当前阶段方针（来自经纬创作罗盘 current-focus）。 */
+  currentFocusText?: string;
+  /** 作者意图三件套：全书长线意图（来自 story/author_intent.md）。 */
+  authorIntentText?: string;
+  /** 本章规划留白（进必带档）。 */
+  chapterSceneGapsText?: string;
+  /** 本章空间摘要（来自 spatial-memory-sync.ts 的 buildPreflightSpatialSummary）：必带部分进必带档，其余进候选池。 */
+  spatialSummary?: PreflightSpatialSummary;
 }>;
 
 function disabledChannelResult(channel: NarrativeContextChannel | "story-arc"): ChannelResult {
@@ -157,7 +170,7 @@ function annotateStyleSampleOutcome(
       .filter((card) => card.channel === "style" && card.tags.includes("style-sample"))
       .map((card) => ({ cardId: card.id, reason: "全局上下文预算不足，打包时整段裁掉。" }));
     const warnings = droppedSamples.length > 0
-      ? [...result.warnings, `文风范文：发生了什么：已选的 ${droppedSamples.length} 段范文在全局预算打包时被裁掉（${droppedSamples.map((item) => item.cardId).join("、")}）。为什么要看：这些写法示范最终没有进入写作上下文。建议怎么做：调高本书召回预算，或减少其它通道的注入量。`]
+      ? [...result.warnings, `文风范文：发生了什么：已选的 ${droppedSamples.length} 段范文在全局预算打包时被裁掉（${droppedSamples.map((item) => item.cardId).join("、")}）。为什么要看：这些写法示范最终没有进入写作上下文。建议怎么做：召回预算是内置固定值不能调大，请精简其它通道占预算的资料（硬设定、出场实体设定），或取消勾选部分范文后重试。`]
       : result.warnings;
     return {
       ...result,
@@ -453,6 +466,312 @@ function buildRumoredDisclosureCards(
   });
 }
 
+function buildAuthorIntentCards(
+  bookId: string,
+  input: {
+    readonly chapterIntent?: string;
+    readonly currentFocusText?: string;
+    readonly authorIntentText?: string;
+    readonly jingweiEntries?: readonly StoryJingweiEntryRecord[];
+  },
+): NarrativeContextCard[] {
+  const cards: NarrativeContextCard[] = [];
+  const chapterIntent = input.chapterIntent?.trim();
+  if (chapterIntent) {
+    cards.push(NarrativeContextCardSchema.parse({
+      id: "hard:author-intent:chapter",
+      bookId,
+      sourceType: "scene-spec",
+      sourceId: "author-intent:chapter",
+      channel: "hard",
+      title: "本章意图",
+      content: chapterIntent,
+      brief: chapterIntent.slice(0, 180),
+      tags: ["hard", MUST_HAVE_TAG, "author-intent", "chapter-intent"],
+      entities: [],
+      priority: 100,
+      importance: 100,
+      accessCount: 0,
+      reason: "作者意图三件套：本章意图，必带档不可丢弃。",
+      estimatedTokens: Math.max(1, estimateTokens(chapterIntent)),
+    }));
+  }
+
+  let focusText = input.currentFocusText?.trim() ?? "";
+  if (!focusText && input.jingweiEntries) {
+    const focusEntries = input.jingweiEntries.filter(
+      (entry) => entry.category === "current-focus"
+        && entry.lifecycle === "active"
+        && entry.participatesInAi,
+    );
+    if (focusEntries.length > 0) {
+      focusText = focusEntries
+        .map((entry) => `${entry.title}：${(entry.contentMd || entry.summaryL0 || "").trim()}`)
+        .filter(Boolean)
+        .join("\n");
+    }
+  }
+  if (focusText) {
+    cards.push(NarrativeContextCardSchema.parse({
+      id: "hard:author-intent:focus",
+      bookId,
+      sourceType: "jingwei",
+      sourceId: "author-intent:current-focus",
+      channel: "hard",
+      title: "当前阶段方针",
+      content: focusText,
+      brief: focusText.slice(0, 180),
+      tags: ["hard", MUST_HAVE_TAG, "author-intent", "current-focus"],
+      entities: [],
+      priority: 100,
+      importance: 100,
+      accessCount: 0,
+      reason: "作者意图三件套：当前阶段方针（经纬创作罗盘），必带档不可丢弃。",
+      estimatedTokens: Math.max(1, estimateTokens(focusText)),
+    }));
+  }
+
+  const authorIntent = input.authorIntentText?.trim();
+  if (authorIntent) {
+    cards.push(NarrativeContextCardSchema.parse({
+      id: "hard:author-intent:book",
+      bookId,
+      sourceType: "outline",
+      sourceId: "story/author_intent.md",
+      channel: "hard",
+      title: "全书长线意图",
+      content: authorIntent,
+      brief: authorIntent.slice(0, 180),
+      tags: ["hard", MUST_HAVE_TAG, "author-intent", "book-intent"],
+      entities: [],
+      priority: 100,
+      importance: 100,
+      accessCount: 0,
+      reason: "作者意图三件套：全书长线意图（story/author_intent.md），必带档不可丢弃。",
+      estimatedTokens: Math.max(1, estimateTokens(authorIntent)),
+    }));
+  }
+  return cards;
+}
+
+function buildChapterSceneGapsCard(bookId: string, gapsText: string | undefined): NarrativeContextCard | undefined {
+  const trimmed = gapsText?.trim();
+  if (!trimmed) return undefined;
+  return NarrativeContextCardSchema.parse({
+    id: "hard:chapter-scene-gaps",
+    bookId,
+    sourceType: "scene-spec",
+    sourceId: "chapter-scene-gaps",
+    channel: "hard",
+    title: "本章规划留白",
+    content: trimmed,
+    brief: trimmed.slice(0, 180),
+    tags: ["hard", MUST_HAVE_TAG, "scene-gaps"],
+    entities: [],
+    priority: 98,
+    importance: 95,
+    accessCount: 0,
+    reason: "本章规划留白，必带档不可丢弃。",
+    estimatedTokens: Math.max(1, estimateTokens(trimmed)),
+  });
+}
+
+/**
+ * 将空间上下文拆成两档计入同一预算：
+ * - 必带档：本章出场角色的当前位置、命中的舞台卡、空间矛盾告警；
+ * - 候选池：非出场角色的位置、未命中的舞台卡。
+ */
+function buildSpatialContextCards(
+  bookId: string,
+  spatial: PreflightSpatialSummary | undefined,
+  entities: readonly string[],
+  sceneLocations: readonly string[],
+): NarrativeContextCard[] {
+  if (!spatial) return [];
+  const cards: NarrativeContextCard[] = [];
+  const entityLower = entities.map((e) => e.trim().toLowerCase()).filter(Boolean);
+  const locationLower = sceneLocations.map((l) => l.trim().toLowerCase()).filter(Boolean);
+
+  const isAppearingChar = (name: string): boolean => {
+    const n = name.trim().toLowerCase();
+    return entityLower.some((e) => e === n || e.includes(n) || n.includes(e));
+  };
+  const isMatchedLocation = (locName: string): boolean => {
+    const l = locName.trim().toLowerCase();
+    return locationLower.some((s) => s === l || s.includes(l) || l.includes(s))
+      || entityLower.some((e) => e === l || e.includes(l) || l.includes(e));
+  };
+
+  const mustLines: string[] = [];
+  const mustEntities: string[] = [];
+  const otherCharLines: string[] = [];
+  for (const loc of spatial.characterLocations) {
+    const stagePart = loc.stage ? ` · 舞台卡「${loc.stage.name}」（${loc.stage.chapterRangeLabel}）` : "";
+    const line = `${loc.characterName}：当前位于「${loc.locationName}」${loc.regionName ? `（${loc.regionName}）` : ""}${loc.controllingFactionName ? ` · 势力：${loc.controllingFactionName}` : ""}${stagePart}`;
+    if (isAppearingChar(loc.characterName) || isMatchedLocation(loc.locationName)) {
+      mustLines.push(`- [出场位置] ${line}`);
+      mustEntities.push(loc.characterName, loc.locationName);
+    } else {
+      otherCharLines.push(`- ${line}`);
+    }
+  }
+
+  const otherStageLines: string[] = [];
+  for (const mem of spatial.locationMemories ?? []) {
+    const summaryParts = [
+      mem.latestStateSummary,
+      ...mem.openChanges.slice(0, 2),
+    ].filter(Boolean);
+    const line = `「${mem.locationName}」：${summaryParts.join("；") || "无近期变动"}`;
+    if (isMatchedLocation(mem.locationName)) {
+      mustLines.push(`- [命中舞台卡] ${line}`);
+      mustEntities.push(mem.locationName);
+    } else {
+      otherStageLines.push(`- ${line}`);
+    }
+  }
+
+  for (const issue of spatial.issues) {
+    mustLines.push(`- [空间矛盾告警] 「${issue.characterName}」第${issue.fromChapter}章在「${issue.fromLocationName}」，第${issue.toChapter}章出现在「${issue.toLocationName}」：${issue.detail}`);
+  }
+
+  if (mustLines.length > 0) {
+    const content = mustLines.join("\n");
+    cards.push(NarrativeContextCardSchema.parse({
+      id: "spatial:must-have",
+      bookId,
+      sourceType: "runtime-state",
+      sourceId: "spatial:must-have",
+      channel: "state",
+      title: "本章空间位置与告警",
+      content,
+      brief: content.slice(0, 180),
+      tags: [MUST_HAVE_TAG, "spatial"],
+      entities: uniqueStrings(mustEntities),
+      priority: 96,
+      importance: 95,
+      accessCount: 0,
+      reason: "本章出场角色位置、命中舞台卡与空间矛盾告警，计入必带档。",
+      estimatedTokens: Math.max(1, estimateTokens(content)),
+    }));
+  }
+
+  if (otherCharLines.length > 0) {
+    const content = otherCharLines.join("\n");
+    cards.push(NarrativeContextCardSchema.parse({
+      id: "spatial:candidate:other-locations",
+      bookId,
+      sourceType: "runtime-state",
+      sourceId: "spatial:other-locations",
+      channel: "state",
+      title: "其他角色空间位置",
+      content,
+      brief: content.slice(0, 180),
+      tags: ["spatial", "candidate"],
+      entities: [],
+      priority: 40,
+      importance: 45,
+      accessCount: 0,
+      reason: "非本章出场角色的空间位置，进入统一候选池按预算竞争。",
+      estimatedTokens: Math.max(1, estimateTokens(content)),
+    }));
+  }
+
+  if (otherStageLines.length > 0) {
+    const content = otherStageLines.join("\n");
+    cards.push(NarrativeContextCardSchema.parse({
+      id: "spatial:candidate:other-stages",
+      bookId,
+      sourceType: "runtime-state",
+      sourceId: "spatial:other-stages",
+      channel: "state",
+      title: "其他地点舞台卡",
+      content,
+      brief: content.slice(0, 180),
+      tags: ["spatial", "candidate"],
+      entities: [],
+      priority: 35,
+      importance: 40,
+      accessCount: 0,
+      reason: "未命中的地点舞台卡，进入统一候选池按预算竞争。",
+      estimatedTokens: Math.max(1, estimateTokens(content)),
+    }));
+  }
+
+  return cards;
+}
+
+function extractSceneKeywords(sceneText: string | undefined): string[] {
+  if (!sceneText?.trim()) return [];
+  const tokens = sceneText
+    .split(/[\s,，。；;、！？!?：:\n\r()（）【】[\]「」『』""'']+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2 && t.length <= 16);
+  return uniqueStrings(tokens).slice(0, 20);
+}
+
+type WritingTier = "static" | "semiStatic" | "dynamic";
+
+function writingTierFor(
+  card: NarrativeContextCard,
+  staticCardIds: ReadonlySet<string>,
+  entries: ReadonlyMap<string, StoryJingweiEntryRecord>,
+): WritingTier {
+  if (staticCardIds.has(card.id)) return "static";
+  if (card.channel === "state" && card.tags.includes(ENTITY_CANON_TAG)) return "dynamic";
+  const entry = card.sourceType === "jingwei" ? entries.get(card.sourceId) : undefined;
+  const category = entry ? normalizeCategory(entry.category).category : undefined;
+  if (card.tags.includes("current-focus") || category === "outline"
+    || (card.channel === "hooks" && !card.tags.some((tag) => ["due-hook", DORMANT_HOOK_TAG].includes(tag)))) return "semiStatic";
+  return "dynamic";
+}
+
+/** 静态资料先按同一总预算定档；本章动态量变化不再反过来改写静态前缀。
+ * 必带档仍不丢弃：动态资料只能降档，整体越过硬上限时仍由既有告警诚实阻断。
+ */
+function packStableNarrativeContext(
+  cards: readonly NarrativeContextCard[],
+  staticCardIds: ReadonlySet<string>,
+  policy: NarrativeBudgetPolicy,
+): NarrativeBudgetResult {
+  const staticCards = cards.filter((card) => staticCardIds.has(card.id));
+  if (staticCards.length === 0) return packNarrativeContext(cards, policy);
+  const staticBudget = packNarrativeContext(staticCards.map((card) => ({ ...card, score: 0 })), policy);
+  const staticById = new Map(staticBudget.cards.map((item) => [item.card.id, item]));
+  const originalById = new Map(cards.map((card) => [card.id, card]));
+  const packed = packNarrativeContext(cards.map((card) => {
+    const stable = staticById.get(card.id);
+    return stable ? { ...card, content: stable.content, normal: stable.content, summary: stable.content, brief: stable.content } : card;
+  }), policy);
+  return {
+    ...packed,
+    cards: packed.cards.map((item) => {
+      const stable = staticById.get(item.card.id);
+      return stable ? { ...stable, card: originalById.get(item.card.id)! } : item;
+    }),
+    degradedCards: [...staticBudget.degradedCards, ...packed.degradedCards.filter((item) => !staticById.has(item.id))],
+  };
+}
+
+/** 写作注入顺序与原通道视图同源，静态前缀不含当前章目标和检索统计。 */
+function buildWritingContext(
+  cards: readonly PackedNarrativeContextCard[],
+  staticCardIds: ReadonlySet<string>,
+  entries: readonly StoryJingweiEntryRecord[],
+): NonNullable<NarrativeContextPackage["writingContext"]> {
+  const entryById = new Map(entries.map((entry) => [entry.id, entry]));
+  const tiers: Record<WritingTier, PackedNarrativeContextCard[]> = { static: [], semiStatic: [], dynamic: [] };
+  for (const item of cards) tiers[writingTierFor(item.card, staticCardIds, entryById)].push(item);
+  const render = (items: readonly PackedNarrativeContextCard[]): string => {
+    // 排序键与相关度、章号、访问时间无关；静态条目没有跨章变化的统计标题。
+    const ordered = [...items].sort((a, b) => a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0);
+    return Object.values(formatNarrativeSections(ordered))
+      .filter((section) => section.replace(/<\/?[\w-]+>/gu, "").trim().length > 0)
+      .join("\n\n");
+  };
+  return { static: render(tiers.static), semiStatic: render(tiers.semiStatic), dynamic: render(tiers.dynamic) };
+}
+
 export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeInput): Promise<NarrativeContextPackage> {
   const parsed = BuildNarrativeContextInputSchema.parse({
     bookId: input.bookId,
@@ -590,7 +909,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
       ? runChannel(createStyleChannel(), {
         bookId: parsed.bookId,
         styleGuideText: input.styleGuideText,
-        complianceRules: input.complianceRules,
+      complianceRules: input.complianceRules ? [...input.complianceRules].sort() : undefined,
         bookDesignText: input.bookDesignText,
         stylePreset: input.stylePreset,
         ...(input.pinnedSampleIds?.length ? { pinnedSampleIds: input.pinnedSampleIds } : {}),
@@ -603,8 +922,8 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
         ...(input.voiceProfiles?.length ? { voiceProfiles: input.voiceProfiles } : {}),
       }, timeoutMs)
       : disabledChannelResult("style"),
-    // 角色内核通道：config.characterKernel.enabled 且本书 channels["character-kernel"] 未关闭时注入。
-    // 字段集合由 config.characterKernel.fields 决定（空 = 内置默认），预算按 injectBudgetRatio 参与统一分配。
+    // 角色内核通道：config.characterKernel.enabled（唯一的内核开关）且本书 channels["character-kernel"] 未关闭时注入。
+    // 字段集合与截断长度全部是内置固定值（记忆系统零参数化），预算与候选池统一分配。
     // 仅注入经纬已确认角色的内核（作者确认门控）。
     kernelConfig && kernelEnabled
       ? runChannel({
@@ -617,8 +936,8 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
         bookId: parsed.bookId,
         characterIds: entities,
         confirmedCharacterNames,
-        fields: kernelConfig.fields.length > 0 ? kernelConfig.fields : DEFAULT_KERNEL_FIELDS,
-        stateSummaryMaxChars: kernelConfig.stateSummaryMaxChars,
+        fields: DEFAULT_KERNEL_FIELDS,
+        stateSummaryMaxChars: DEFAULT_KERNEL_STATE_SUMMARY_MAX_CHARS,
         ...(currentChapter !== undefined ? { currentChapter } : {}),
       }, timeoutMs)
       : disabledChannelResult("character-kernel"),
@@ -682,14 +1001,37 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
     retiredEntries,
     [parsed.sceneText ?? "", sceneSpec?.title ?? "", ...entities].join("\n"),
   );
-  const merged = mergeNarrativeContextCards([
+  const authorIntentCards = buildAuthorIntentCards(parsed.bookId, {
+    chapterIntent: input.chapterIntent,
+    currentFocusText: input.currentFocusText,
+    authorIntentText: input.authorIntentText,
+    jingweiEntries,
+  });
+  const sceneGapsCard = buildChapterSceneGapsCard(parsed.bookId, input.chapterSceneGapsText);
+  const sceneLocations = uniqueStrings(sceneSpec?.scenes.map((scene) => scene.location) ?? []);
+  const spatialCards = buildSpatialContextCards(parsed.bookId, input.spatialSummary, entities, sceneLocations);
+  const sceneKeywords = extractSceneKeywords(parsed.sceneText);
+
+  // hard 通道里的经纬卡已按全书规则筛过；state 通道里的实体 canon 仍是按章召回。
+  // 静态卡单独去重，避免同名的按章资料改变固定规则的胜出者或渲染理由。
+  const hardCards = channelResults.find((result) => result.channel === "hard")?.cards ?? [];
+  const staticCards = [
+    ...hardCards.filter((card) => card.sourceType === "jingwei" || card.tags.includes("book-rules") || card.tags.includes("compliance")),
+    ...authorIntentCards.filter((card) => card.tags.includes("book-intent")),
+  ];
+  const staticCardIds = new Set(staticCards.map((card) => card.id));
+  const chapterCards = [
+    ...authorIntentCards,
+    ...(sceneGapsCard ? [sceneGapsCard] : []),
+    ...spatialCards,
     ...channelResults.flatMap((result) => result.cards),
     ...rumoredCards,
     ...(retiredCard ? [retiredCard] : []),
-  ], {
-    currentChapter,
-    queryEntities: entities,
-  });
+  ].filter((card) => !staticCardIds.has(card.id));
+  const merged = [
+    ...mergeNarrativeContextCards(staticCards),
+    ...mergeNarrativeContextCards(chapterCards, { currentChapter, queryEntities: entities, sceneKeywords }),
+  ];
   const wave = applyWaveMemory(merged, entities, input.waveConfig, currentChapter);
   let projection = emptyChapterStateProjection();
   try {
@@ -703,9 +1045,9 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
   } catch {
     projection = emptyChapterStateProjection();
   }
-  // 实体型 canon（state 通道按出场相关性召回的设定卡）视同点名：写前七栏的条数上限不裁它们，
-  // 本章出场了谁就保谁的设定；预算紧时只在打包层降档。
-  const entityCanonNames = uniqueStrings(wave.cards.filter((card) => card.tags.includes("entity-canon")).map((card) => card.title));
+  // 实体型 canon（state 通道按出场相关性召回的设定卡）视同点名：写前七栏仅用于诊断展示，
+  // 实际注入由「必带档 + 统一候选池」按预算统一裁决，不再用固定条数上限截断候选池。
+  const entityCanonNames = uniqueStrings(wave.cards.filter((card) => card.tags.includes(ENTITY_CANON_TAG)).map((card) => card.title));
   const writeProfile = buildWriteProfile({
     projection,
     cards: wave.cards,
@@ -714,11 +1056,11 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
     caps: writeProfileCaps,
     ...(input.dormantHooks?.pacingProfile ? { pacingProfile: input.dormantHooks.pacingProfile } : {}),
   });
-  const capped = applyWriteProfileCountCaps(wave.cards, writeProfile);
-  const budget = packNarrativeContext(capped.cards, {
+  const budget = packStableNarrativeContext(wave.cards, staticCardIds, {
     maxTokens: parsed.maxTokens,
     ...(input.budgetPolicy ?? {}),
   });
+  let writingContext = buildWritingContext(budget.cards, staticCardIds, jingweiEntries ?? []);
   const sections = { ...formatNarrativeSections(budget.cards) };
   // 剧情线状态卡（宏观层轻量版）：从当前章有效事实按主体聚合现状，
   // prepend 到 state section，让 Agent 写前看到每条剧情线停在哪。
@@ -730,6 +1072,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
       chapterNumber: currentChapter === undefined ? undefined : Math.max(0, currentChapter - 1),
     });
     if (storylineCard) {
+      writingContext = { ...writingContext, dynamic: [writingContext.dynamic, storylineCard].filter(Boolean).join("\n\n") };
       sections.state = sections.state.trim()
         ? `${storylineCard}\n\n${sections.state}`
         : storylineCard;
@@ -739,10 +1082,9 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
   }
   const trimReasons = [
     ...writeProfile.trimReasons,
-    ...capped.trimReasons,
     ...budget.droppedCards.map((card) => ({
       id: card.id,
-      reason: "token 预算不足，卡片被丢弃。",
+      reason: "token 预算不足，已折入可回查资料目录。",
       channel: card.channel,
       kind: "token-budget" as const,
     })),
@@ -798,6 +1140,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
     purpose: parsed.purpose,
     cards: budget.cards.map((item) => item.card),
     sections,
+    writingContext,
     diagnostics,
     writeProfile,
   });

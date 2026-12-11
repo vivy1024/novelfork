@@ -111,7 +111,8 @@ function readChapterSummaries(storage: StorageDatabase, bookId: string): Map<num
        FROM story_jingwei_entry
        WHERE book_id = ?
          AND category IN (${sqlInPlaceholders(categories)})
-         AND deleted_at IS NULL`,
+         AND deleted_at IS NULL
+         AND COALESCE(lifecycle, 'active') <> 'archived'`,
     ).all(bookId, ...categories);
 
     const picked = new Map<number, { confirmed: boolean; updatedAt: number; text: string }>();

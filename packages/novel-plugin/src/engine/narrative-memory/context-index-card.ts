@@ -102,3 +102,95 @@ export function buildContextIndexCard(storage: StorageDatabase, bookId: string):
   const summary = summarizeContextIndexCard(storage, bookId);
   return summary ? renderContextIndexCard(summary) : null;
 }
+
+export interface CandidateIndexEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly channel: string;
+  readonly sourceType?: string;
+  readonly sourceId?: string;
+  readonly chapter?: number;
+  readonly summary: string;
+  readonly fetchCall: string;
+}
+
+/** 为单条未装入的候选卡片生成推荐的按需取用调用。 */
+export function recommendFetchCall(card: {
+  readonly channel: string;
+  readonly sourceType?: string;
+  readonly sourceId?: string;
+  readonly title: string;
+}): string {
+  if (card.sourceType === "jingwei" && card.sourceId) {
+    return `jingwei.read(id="${card.sourceId}")`;
+  }
+  if (card.channel === "semantic") {
+    return `memory.search(query="${card.title.slice(0, 20)}")`;
+  }
+  return `memory.read(purpose="${RECALL_PURPOSE}", channels=["${card.channel}"])`;
+}
+
+/**
+ * 把统一候选池里没装进去的高价值候选压缩成紧凑目录（标题、章号、一句话摘要、推荐取用调用），
+ * 供写章模型按需调用 memory.read(purpose="audit", ...) / memory.search / jingwei.read 取用。
+ */
+export function buildCandidateIndexEntries(
+  droppedCards: readonly {
+    readonly id: string;
+    readonly title: string;
+    readonly channel: string;
+    readonly sourceType?: string;
+    readonly sourceId?: string;
+    readonly validFromChapter?: number;
+    readonly brief?: string;
+    readonly summary?: string;
+    readonly score?: number;
+  }[],
+  maxItems = 12,
+): CandidateIndexEntry[] {
+  if (droppedCards.length === 0 || maxItems <= 0) return [];
+  const sorted = [...droppedCards].sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.id.localeCompare(b.id));
+  return sorted.slice(0, maxItems).map((card) => {
+    const oneLine = (card.brief || card.summary || card.title).replace(/\s+/g, " ").trim().slice(0, 80);
+    return {
+      id: card.id,
+      title: card.title,
+      channel: card.channel,
+      ...(card.sourceType ? { sourceType: card.sourceType } : {}),
+      ...(card.sourceId ? { sourceId: card.sourceId } : {}),
+      ...(card.validFromChapter !== undefined ? { chapter: card.validFromChapter } : {}),
+      summary: oneLine,
+      fetchCall: recommendFetchCall(card),
+    };
+  });
+}
+
+/** 渲染未装入候选的紧凑索引卡文本。 */
+export function renderCandidateIndexDirectory(
+  droppedCards: readonly {
+    readonly id: string;
+    readonly title: string;
+    readonly channel: string;
+    readonly sourceType?: string;
+    readonly sourceId?: string;
+    readonly validFromChapter?: number;
+    readonly brief?: string;
+    readonly summary?: string;
+    readonly score?: number;
+  }[],
+  maxItems = 12,
+): string {
+  const entries = buildCandidateIndexEntries(droppedCards, maxItems);
+  if (entries.length === 0) return "";
+  const lines = [
+    "【可回查资料目录 · 以下高价值候选因篇幅未直接装入，需要时按需取用】",
+    ...entries.map((entry) => {
+      const chap = entry.chapter !== undefined ? `[第${entry.chapter}章] ` : "";
+      return `- ${chap}${entry.title}：${entry.summary} → ${entry.fetchCall}`;
+    }),
+  ];
+  if (droppedCards.length > entries.length) {
+    lines.push(`（另有 ${droppedCards.length - entries.length} 条未列出，可用 memory.search 或 memory.read(purpose="${RECALL_PURPOSE}") 检索）`);
+  }
+  return lines.join("\n");
+}

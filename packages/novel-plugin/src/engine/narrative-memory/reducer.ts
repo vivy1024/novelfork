@@ -16,11 +16,8 @@ export type ApplyNarrativeEventsResult = Readonly<{
   failedEvents: readonly Readonly<{ id: string; error: string }>[];
 }>;
 
-export type ApplyNarrativeEventsOptions = Readonly<{
-  /** Close open facts that share the same current-state slot before writing the new fact. */
-  closeSupersededFacts?: boolean;
-}>;
-
+// 记忆系统零参数化（2026-10-31）：台账固定行为——被新状态取代的旧状态永远关闭，
+// 不再有 closeSupersededFacts 开关；作者手改过的槽位仍由 slotLockedByManualFact 锁定保护。
 function factCategoryFor(eventType: NarrativeEventType): string {
   switch (eventType) {
     case "character_state_changed":
@@ -120,7 +117,6 @@ function applyOne(
   bookId: string,
   event: NarrativeEvent,
   seenTuples: Set<string>,
-  options: ApplyNarrativeEventsOptions,
 ): { kind: "applied" | "pending" | "rejected" | "skipped"; id: string } {
   if (event.bookId !== bookId) {
     throw new Error(`event bookId ${event.bookId} does not match reducer bookId ${bookId}`);
@@ -150,13 +146,9 @@ function applyOne(
   }
 
   const nextFact = eventToFact(event);
-  if (options.closeSupersededFacts !== false) {
-    closeSupersededNarrativeFacts(storage, nextFact, event.chapterNumber);
-  }
+  closeSupersededNarrativeFacts(storage, nextFact, event.chapterNumber);
   upsertNarrativeFact(storage, nextFact);
-  if (options.closeSupersededFacts !== false) {
-    closeFactIfSupersededByLater(storage, nextFact);
-  }
+  closeFactIfSupersededByLater(storage, nextFact);
   updateNarrativeEventStatus(storage, { id: event.id, status: "applied" });
   seenTuples.add(key);
   return { kind: "applied", id: event.id };
@@ -166,7 +158,6 @@ export function applyNarrativeEvents(
   storage: StorageDatabase,
   bookId: string,
   events: readonly NarrativeEvent[],
-  options: ApplyNarrativeEventsOptions = {},
 ): ApplyNarrativeEventsResult {
   const appliedEventIds: string[] = [];
   const pendingEventIds: string[] = [];
@@ -177,7 +168,7 @@ export function applyNarrativeEvents(
 
   for (const event of events) {
     try {
-      const result = applyOne(storage, bookId, event, seenTuples, options);
+      const result = applyOne(storage, bookId, event, seenTuples);
       if (result.kind === "applied") appliedEventIds.push(result.id);
       else if (result.kind === "pending") pendingEventIds.push(result.id);
       else if (result.kind === "rejected") rejectedEventIds.push(result.id);

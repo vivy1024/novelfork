@@ -218,11 +218,10 @@ describe("knowledge channel 预算与裁剪", () => {
       reason: "test",
       estimatedTokens: tokens,
     });
-    // 通道默认预算 3000（T4.7 新尺）：三张 1200 token 的卫星卡超预算，
-    // 走「先降级再丢卡」策略，注入仍在预算内、至少一张被处理。
-    const budget = packNarrativeContext([fat("k1", 1200), fat("k2", 1200), fat("k3", 1200)]);
-    expect(budget.channelBudgets.knowledge).toBe(3000);
+    // 两档注入新口径：knowledge 属必带档，在 maxTokens=3000 下自动降档装入且不静默丢弃。
+    const budget = packNarrativeContext([fat("k1", 1200), fat("k2", 1200), fat("k3", 1200)], { maxTokens: 3000 });
     expect(budget.injectedTokensByChannel.knowledge).toBeLessThanOrEqual(3000);
-    expect(budget.degradedCards.length + budget.droppedCards.length).toBeGreaterThanOrEqual(1);
+    expect(budget.degradedCards.length).toBeGreaterThanOrEqual(1);
+    expect(budget.droppedCards).toHaveLength(0);
   });
 });

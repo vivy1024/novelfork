@@ -516,7 +516,7 @@ export function selectStyleSamples(input: SelectStyleSamplesInput): StyleSampleS
     explanations.push({
       whatHappened: `文风通道预算不足，裁掉 ${budgetTrimmed.length} 段范文（${budgetTrimmed.map((item) => `第${item.rank}名 ${item.key}`).join("、")}）。`,
       whyItMatters: "被裁的范文不会出现在写作上下文里，本章能参考的写法示范变少。",
-      suggestedAction: "精简文风指南或本书设计，或在叙事记忆配置里调高召回预算。",
+      suggestedAction: "精简文风指南或本书设计释放文风通道预算；召回预算是内置固定值，不能调大。",
     });
   }
 

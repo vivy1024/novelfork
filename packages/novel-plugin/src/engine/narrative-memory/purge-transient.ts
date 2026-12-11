@@ -8,11 +8,13 @@
  * 1. tier = transient 的事件；
  * 2. 没有分档（旧数据）且谓词属于噪声类别（情绪 / 表情 / 神色 / 语气 / 一次性动作等，与抽取提示词「严禁抽取的低价值噪音」同口径）
  *    的人物状态事件。
- * 已被作者否决（rejected）的事件本来就不派生事实，不动。事件搬进回收站（可撤销），派生事实直接删除。
+ * 已被作者否决（rejected）的事件本来就不派生事实，不动。事件搬进回收站（可撤销）；
+ * 派生事实在删除前逐列快照进回收站行的 derived_facts_json，恢复事件时无损写回（见 storage.ts 的 restore），
+ * 「清理 → 撤销」完全可逆；回收站行过期物理清除时快照随之销毁。
  */
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
-import { EVENT_COLUMN_LIST, ensureNarrativeMemorySchema } from "./storage.js";
+import { EVENT_COLUMN_LIST, ensureNarrativeMemorySchema, pruneNarrativeEventTrash, snapshotEventDerivedFactsJson } from "./storage.js";
 
 /** 噪声谓词（与抽取提示词列的噪声同口径）：瞬间情绪、微表情、语气、一次性动作。 */
 export const TRANSIENT_NOISE_PREDICATES: readonly string[] = [
@@ -86,17 +88,22 @@ export function purgeTransientNoise(storage: StorageDatabase, input: PurgeTransi
 
   const deletedAt = (input.now?.() ?? new Date()).toISOString();
   const deleteFacts = storage.sqlite.prepare(`DELETE FROM narrative_fact WHERE book_id = ? AND source_type = 'event' AND source_id = ?`);
+  // 搬表前先把该事件的派生事实逐列快照进回收站行：
+  // facts 的物理删除与快照写回在同一个事务里，恢复事件时按快照无损写回（对称可逆）。
   const toTrash = storage.sqlite.prepare(`
-    INSERT OR REPLACE INTO narrative_event_trash (${EVENT_COLUMN_LIST}, deleted_at, deleted_reason)
-    SELECT ${EVENT_COLUMN_LIST}, ?, ? FROM narrative_event WHERE book_id = ? AND id = ?
+    INSERT OR REPLACE INTO narrative_event_trash (${EVENT_COLUMN_LIST}, deleted_at, deleted_reason, derived_facts_json)
+    SELECT ${EVENT_COLUMN_LIST}, ?, ?, ? FROM narrative_event WHERE book_id = ? AND id = ?
   `);
   const deleteEvent = storage.sqlite.prepare(`DELETE FROM narrative_event WHERE book_id = ? AND id = ?`);
   let facts = 0;
   let events = 0;
   storage.sqlite.transaction(() => {
+    // 回收站写入路径统一顺手清理过期行（快照随过期行一起物理销毁），与 trashPendingNarrativeEvents 一致。
+    pruneNarrativeEventTrash(storage, deletedAt);
     for (const id of eventIds) {
+      const snapshot = snapshotEventDerivedFactsJson(storage, input.bookId, id);
       facts += Number(deleteFacts.run(input.bookId, id).changes);
-      toTrash.run(deletedAt, PURGE_TRANSIENT_TRASH_REASON, input.bookId, id);
+      toTrash.run(deletedAt, PURGE_TRANSIENT_TRASH_REASON, snapshot, input.bookId, id);
       events += Number(deleteEvent.run(input.bookId, id).changes);
     }
   })();

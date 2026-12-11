@@ -1,5 +1,6 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
+import { renderCandidateIndexDirectory } from "./context-index-card.js";
 import type { NarrativeBudgetResult, PackedNarrativeContextCard } from "./budget.js";
 import type { ChannelResult } from "./channels.js";
 import { insertRetrievalLog, type NarrativeRetrievalLogRecord } from "./storage.js";
@@ -174,19 +175,25 @@ function buildDroppedCardRefetchHint(card: { channel: string; sourceType: string
   if (card.channel === "hooks") {
     return `hooks.manage(action="list")`;
   }
-  if (card.channel === "prose-evidence") {
+  if (card.channel === "prose-evidence" || card.channel === "semantic") {
     return `memory.search(mode="text", query="${card.title}")`;
   }
-  return `memory.read(purpose="write", channels=["${card.channel}"])`;
+  return `memory.read(purpose="audit", channels=["${card.channel}"])`;
 }
 
 export function buildNarrativeRetrievalDiagnostics(input: BuildNarrativeRetrievalDiagnosticsInput): NarrativeRetrievalDiagnostics {
   const endedAt = input.endedAt ?? performance.now();
   const channelWarnings = input.channelResults.flatMap((result) => result.warnings);
   const errors = input.channelResults.flatMap((result) => result.error ? [`${result.channel}: ${result.error}`] : []);
+  const candidateIndexCard = renderCandidateIndexDirectory(input.budget.droppedCards);
   const diagnostics = {
     totalMs: normalizeMs(endedAt - input.startedAt),
     totalEstimatedTokens: input.budget.totalEstimatedTokens,
+    mustHaveEstimatedTokens: input.budget.mustHaveEstimatedTokens,
+    poolEstimatedTokens: input.budget.poolEstimatedTokens,
+    mustHaveCardIds: [...input.budget.mustHaveCardIds],
+    poolCardIds: [...input.budget.poolCardIds],
+    ...(candidateIndexCard ? { candidateIndexCard } : {}),
     channelStats: input.channelResults.map((result) => ({
       channel: result.channel,
       status: result.status,
@@ -205,6 +212,8 @@ export function buildNarrativeRetrievalDiagnostics(input: BuildNarrativeRetrieva
       channel: card.channel,
       sourceType: card.sourceType,
       sourceId: card.sourceId,
+      ...(card.validFromChapter !== undefined ? { chapter: card.validFromChapter } : {}),
+      summary: (card.brief || card.summary || card.title).replace(/\s+/g, " ").trim().slice(0, 80),
       refetchHint: buildDroppedCardRefetchHint(card),
     })),
     degradedCards: input.budget.degradedCards,

@@ -1,4 +1,4 @@
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,7 +15,7 @@ import { loadForeshadowStates } from "../engine/narrative-taxonomy/foreshadow-st
 import { upsertLedgerEntry } from "./jingwei-ledger-store.js";
 import { settleConfirmedChapter } from "./chapter-settlement-service.js";
 import { handleChapterDiscardRange } from "./chapter-discard-range.js";
-import { DEFAULT_NARRATIVE_MEMORY_CONFIG } from "../engine/narrative-memory/config.js";
+import { DEFAULT_NARRATIVE_MEMORY_CONFIG, saveNarrativeMemoryConfig } from "../engine/narrative-memory/config.js";
 import { applyNarrativeEvents } from "../engine/narrative-memory/reducer.js";
 import { runConsistencyCheck } from "../engine/narrative-memory/consistency-detect.js";
 import { addConsistencyIgnore, removeConsistencyIgnore } from "../engine/narrative-memory/scene-check.js";
@@ -588,20 +588,20 @@ describe("chapter settlement service", () => {
     }
   });
 
-  it("keeps medium and high risk events pending while applying low risk events", async () => {
-    const storage = await createStorage();
+  it.each([true, false, undefined])("本书高风险待确认 = %s 时，按设置落库且低置信度仍待确认", async (enabled) => {
+    const bookRoot = await mkdtemp(join(tmpdir(), "novelfork-settlement-risk-"));
+    tempDirs.push(bookRoot);
+    const storage = await createSummaryStorage();
     try {
-      const content = "韩立抵达药园。\n韩立亲眼确认灵根可被后天逆转。\n韩立第一次把秘密交给厉飞雨保管。";
-      const result = await settleConfirmedChapter({
-        bookId: "book-1",
-        chapterNumber: 13,
-        content,
-      }, {
+      const configPath = join(bookRoot, "book.json");
+      await writeFile(configPath, JSON.stringify({ id: "book-1", narrativeMemory: { settlement: { highRiskAlwaysPending: enabled } } }));
+      // 走实际配置保存路径，避免旧书的显式选择被更新其他开关抹掉。
+      await saveNarrativeMemoryConfig("book-1", bookRoot, { retrieval: { waveEnabled: true } });
+      const content = "韩立抵达药园。\n韩立亲眼确认灵根可被后天逆转。\n韩立第一次把秘密交给厉飞雨保管。\n墨大夫当场死亡。\n来客似乎认识厉飞雨。";
+      const input = { bookId: "book-1", chapterNumber: 13, content };
+      const options = {
         storage,
-        config: {
-          ...DEFAULT_NARRATIVE_MEMORY_CONFIG,
-          settlement: { ...DEFAULT_NARRATIVE_MEMORY_CONFIG.settlement, highRiskAlwaysPending: true },
-        },
+        bookRoot,
         llmExtractor: async () => [{
           eventType: "location_changed",
           subject: "韩立",
@@ -626,12 +626,75 @@ describe("chapter settlement service", () => {
           evidenceText: "韩立第一次把秘密交给厉飞雨保管。",
           confidence: 0.86,
           source: "settle",
+        }, {
+          eventType: "character_state_changed",
+          subject: "墨大夫",
+          predicate: "状态",
+          object: "死亡",
+          evidenceText: "墨大夫当场死亡。",
+          confidence: 0.93,
+          source: "settle",
+          storyDecision: "death",
+        }, {
+          eventType: "relationship_changed",
+          subject: "来客",
+          predicate: "疑似认识",
+          object: "厉飞雨",
+          evidenceText: "来客似乎认识厉飞雨。",
+          confidence: 0.6,
+          source: "settle",
         }],
-      });
+      };
+      const result = await settleConfirmedChapter(input, options);
 
-      expect(result).toMatchObject({ status: "completed", extracted: 3, autoApplied: 2, pending: 1, highRiskPending: 1 });
-      expect(storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_fact").get()?.count).toBe(2);
-      expect(storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_event WHERE status = 'pending'").get()?.count).toBe(1);
+      expect(result).toMatchObject({
+        status: "completed", extracted: 5,
+        autoApplied: enabled ? 2 : 4, pending: enabled ? 3 : 1, highRiskPending: enabled ? 2 : 0,
+      });
+      const pendingStatus = enabled ? "pending" : "applied";
+      const rows = storage.sqlite.prepare<{
+        id: string; subject: string; object: string; status: string; riskLevel: string; appliedAt: string | null;
+      }>("SELECT id, subject, object, status, risk_level AS riskLevel, applied_at AS appliedAt FROM narrative_event").all();
+      expect(rows).toEqual(expect.arrayContaining([
+        expect.objectContaining({ object: "药园", status: "applied", riskLevel: "low" }),
+        expect.objectContaining({ subject: "韩立", object: "厉飞雨", status: "applied", riskLevel: "medium" }),
+        expect.objectContaining({ subject: "来客", status: "pending", riskLevel: "medium", appliedAt: null }),
+        expect.objectContaining({ object: "灵根可被后天逆转", status: pendingStatus, riskLevel: "high" }),
+        expect.objectContaining({ object: "死亡", status: pendingStatus, riskLevel: "high", appliedAt: enabled ? null : expect.any(String) }),
+      ]));
+      const facts = () => storage.sqlite.prepare<{ object: string }>("SELECT object FROM narrative_fact ORDER BY object").all().map((row) => row.object);
+      expect(facts().sort()).toEqual(["药园", "厉飞雨", ...(enabled ? [] : ["灵根可被后天逆转", "死亡"])].sort());
+      const projected = () => loadChapterStateProjection(storage, "book-1").characters.find((item) => item.characterId === "墨大夫");
+      if (!enabled) {
+        expect(projected()?.currentState).toBe("死亡");
+        return;
+      }
+
+      expect(projected()).toBeUndefined();
+      expect(result.storyDecisionNotices?.some((notice) => notice.subject === "墨大夫")).not.toBe(true);
+      const artifact = storage.sqlite.prepare<{ artifactJson: string }>(
+        "SELECT artifact_json AS artifactJson FROM narrative_settlement_artifact WHERE book_id = ? AND chapter_number = ?",
+      ).get("book-1", 13);
+      expect(JSON.parse(artifact!.artifactJson).drafts).toContainEqual(expect.objectContaining({
+        object: "死亡", riskLevel: "high", outcome: "pending-review", eventStatus: "pending",
+      }));
+
+      // 关闭开关后重算本章，也不能绕过之前已经落库的待确认记录。
+      await writeFile(configPath, JSON.stringify({ id: "book-1", narrativeMemory: { settlement: { highRiskAlwaysPending: false } } }));
+      const repeated = await settleConfirmedChapter({ ...input, force: true }, options);
+      expect(repeated).toMatchObject({ status: "completed", highRiskPending: 2 });
+      expect(projected()).toBeUndefined();
+      expect(facts()).not.toContain("死亡");
+
+      const { handleMemoryEvents } = await import("./lore-memory-boundary-handlers.js");
+      const death = rows.find((row) => row.object === "死亡")!;
+      const pending = await handleMemoryEvents({ bookId: "book-1", action: "list" }, storage);
+      expect(pending).toMatchObject({ ok: true, data: { total: 3, events: expect.arrayContaining([
+        expect.objectContaining({ id: death.id, riskLevel: "high", status: "pending" }),
+      ]) } });
+      const approved = await handleMemoryEvents({ bookId: "book-1", action: "approve", eventId: death.id }, storage);
+      expect(approved.ok).toBe(true);
+      expect(facts()).toContain("死亡");
     } finally {
       storage.close();
     }
@@ -888,17 +951,16 @@ it("即使 manual 事实的 source_id 与旧台账事件碰撞，作废也只针
 
     it("作者批准过的旧事件，改写后其事实仍有效；同章机器自动应用的旧事实照常作废", async () => {
       const storage = await createStorage();
-      const strictHighRiskConfig = {
-        ...DEFAULT_NARRATIVE_MEMORY_CONFIG,
-        settlement: { ...DEFAULT_NARRATIVE_MEMORY_CONFIG.settlement, highRiskAlwaysPending: true },
-      };
+      // 「作者批准」的真实路径（零参数化后）：世界规则事件置信度不足 0.75 时进待审，
+      // 作者在面板批准后它的事实才写进记忆——这与机器自动应用（不经作者手）是两类来源。
+      const lowConfidenceWorldRule = { ...WORLD_RULE_DRAFT, confidence: 0.5 };
       try {
         const first = await settleConfirmedChapter({
           bookId: "book-1",
           chapterNumber: 12,
           content: "韩立抵达药园。\n韩立亲眼确认灵根可被后天逆转。",
           confirmedAt: "2026-07-02T00:00:00.000Z",
-        }, { storage, config: strictHighRiskConfig, llmExtractor: async () => [LOCATION_DRAFT, WORLD_RULE_DRAFT] });
+        }, { storage, llmExtractor: async () => [LOCATION_DRAFT, lowConfidenceWorldRule] });
         expect(first.status).toBe("completed");
 
         // 作者在面板里批准这条高风险待审事件（走真实批准路径），它的事实才写进记忆。
@@ -1237,39 +1299,43 @@ it("即使 manual 事实的 source_id 与旧台账事件碰撞，作废也只针
   it("重复结算不产生重复待审条目", async () => {
     const storage = await createStorage();
     try {
+      // 低置信度（< 0.75）是待审的真实入口：抽取置信不足的事件进 pending 等作者确认。
       const llmExtractor = async () => [{
         eventType: "world_fact_introduced",
         subject: "世界规则",
         predicate: "改变",
         object: "灵根可被后天逆转",
         evidenceText: "韩立亲眼确认灵根可被后天逆转。",
-        confidence: 0.92,
+        confidence: 0.5,
         source: "settle",
       }];
       const content = "【地点】韩立抵达药园\n韩立亲眼确认灵根可被后天逆转。";
 
-      const strictHighRiskConfig = {
-        ...DEFAULT_NARRATIVE_MEMORY_CONFIG,
-        settlement: { ...DEFAULT_NARRATIVE_MEMORY_CONFIG.settlement, highRiskAlwaysPending: true },
-      };
       const first = await settleConfirmedChapter(
         { bookId: "book-1", chapterNumber: 20, content },
-        { storage, config: strictHighRiskConfig, llmExtractor },
+        { storage, llmExtractor },
       );
-      expect(first.highRiskPending).toBe(1);
+      expect(first.pending).toBe(1);
       const pendingAfterFirst = storage.sqlite
         .prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_event WHERE status = 'pending'")
         .get()?.count ?? 0;
       expect(pendingAfterFirst).toBe(1);
 
       // 同内容重复结算（agent 重试 / 管线后又手动补一次）。
-      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content }, { storage, config: strictHighRiskConfig, llmExtractor });
+      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content }, { storage, llmExtractor });
       // force 重结算：抽取真的又跑了一遍，但待审队列不能翻倍。
-      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content, force: true }, { storage, config: strictHighRiskConfig, llmExtractor });
+      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content, force: true }, { storage, llmExtractor });
 
       expect(
         storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_event WHERE status = 'pending'").get()?.count,
       ).toBe(1);
+      // 事件 id 由 tuple 决定：无论怎么重结算，事件行与事实行都不会翻倍。
+      expect(
+        storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_event").get()?.count,
+      ).toBe(1);
+      expect(
+        storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_fact").get()?.count,
+      ).toBe(0);
     } finally {
       storage.close();
     }
@@ -1278,44 +1344,46 @@ it("即使 manual 事实的 source_id 与旧台账事件碰撞，作废也只针
   it("作者已驳回的事件不会被重结算塞回待审", async () => {
     const storage = await createStorage();
     try {
+      // 低置信度（< 0.75）进待审是真实路径；作者驳回（reject）是终态裁决。
       const llmExtractor = async () => [{
         eventType: "world_fact_introduced",
         subject: "世界规则",
         predicate: "改变",
         object: "灵根可被后天逆转",
         evidenceText: "韩立亲眼确认灵根可被后天逆转。",
-        confidence: 0.92,
+        confidence: 0.5,
         source: "settle",
       }];
       const content = "【地点】韩立抵达药园\n韩立亲眼确认灵根可被后天逆转。";
 
-      const strictHighRiskConfig = {
-        ...DEFAULT_NARRATIVE_MEMORY_CONFIG,
-        settlement: { ...DEFAULT_NARRATIVE_MEMORY_CONFIG.settlement, highRiskAlwaysPending: true },
-      };
-      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content }, { storage, config: strictHighRiskConfig, llmExtractor });
+      await settleConfirmedChapter({ bookId: "book-1", chapterNumber: 20, content }, { storage, llmExtractor });
 
-      // 作者驳回这条高风险事件。
+      // 作者驳回这条待审事件（走真实驳回路径）。
       const eventId = storage.sqlite
         .prepare<{ id: string }>("SELECT id FROM narrative_event WHERE status = 'pending' LIMIT 1")
         .get()?.id;
       expect(eventId).toBeTruthy();
-      storage.sqlite.prepare("UPDATE narrative_event SET status = 'rejected' WHERE id = ?").run(eventId);
+      const { handleMemoryEvents } = await import("./lore-memory-boundary-handlers.js");
+      const rejected = await handleMemoryEvents({ bookId: "book-1", action: "reject", eventId: eventId!, reason: "不打算改设定" }, storage);
+      expect(rejected.ok).toBe(true);
 
       // 正文改写后重结算，抽取器又抽出同一条。
       const resettled = await settleConfirmedChapter(
         { bookId: "book-1", chapterNumber: 20, content: `${content}\n韩立随后离开。` },
-        { storage, config: strictHighRiskConfig, llmExtractor },
+        { storage, llmExtractor },
       );
       expect(resettled.status).toBe("completed");
       expect(resettled.idempotency?.authorDecidedPreserved).toBeGreaterThan(0);
 
-      // 驳回是终态：没有回到 pending。
+      // 驳回是终态：没有回到 pending，也没有被重新应用成事实。
       expect(
         storage.sqlite.prepare<{ status: string }>("SELECT status FROM narrative_event WHERE id = ?").get(eventId)?.status,
       ).toBe("rejected");
       expect(
         storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_event WHERE status = 'pending'").get()?.count,
+      ).toBe(0);
+      expect(
+        storage.sqlite.prepare<{ count: number }>("SELECT COUNT(*) AS count FROM narrative_fact WHERE object = ?").get("灵根可被后天逆转")?.count,
       ).toBe(0);
     } finally {
       storage.close();

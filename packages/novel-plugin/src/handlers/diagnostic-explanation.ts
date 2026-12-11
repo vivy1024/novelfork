@@ -132,7 +132,7 @@ const PREFLIGHT_EXPLANATIONS: Record<string, ExplanationTemplate> = {
     kind: "advisory",
     whatHappened: "写前召回包比应有内容薄：有的召回通道超时或出错，或部分关键卡片因预算不足被裁掉。",
     whyItMatters: "缺失的通道内容（人物状态、伏笔、事实或联想检索）不会进入写作上下文，正文可能接不上前文或漏推进伏笔。",
-    suggestedAction: "不阻断写章，但建议先重新做一次写前检查；反复出现时调高召回预算或精简条目内容。",
+    suggestedAction: "不阻断写章，但建议先重新做一次写前检查；召回预算是内置固定值不能调大，反复出现时请精简条目内容。",
   },
 };
 

@@ -429,6 +429,13 @@ export function ensureNarrativeMemorySchema(storage: StorageDatabase): void {
 
     CREATE INDEX IF NOT EXISTS idx_narrative_event_book_chapter ON narrative_event(book_id, chapter_number);
     CREATE INDEX IF NOT EXISTS idx_narrative_event_book_status ON narrative_event(book_id, status);
+    -- 跨章因果回查（loadCausalHistory）专用组合索引：按书 + 生效状态 + 章号范围扫，
+    -- 两个变体分别服务「按章号截断」和「伏笔类事件类型过滤」两种访问路径，
+    -- 避免每章结算对全书事件做无索引扫描。
+    CREATE INDEX IF NOT EXISTS idx_narrative_event_book_status_chapter
+      ON narrative_event(book_id, status, chapter_number);
+    CREATE INDEX IF NOT EXISTS idx_narrative_event_book_status_type_chapter
+      ON narrative_event(book_id, status, event_type, chapter_number);
 
     -- T-28 待确认队列「批量丢弃」的回收站。丢弃不再物理删除，而是把整行搬到这里，
     -- 作者可撤销；保留期见 NARRATIVE_EVENT_TRASH_RETENTION_DAYS，过期在下次写入时清理。
@@ -457,7 +464,11 @@ export function ensureNarrativeMemorySchema(storage: StorageDatabase): void {
       created_at TEXT NOT NULL,
       applied_at TEXT,
       deleted_at TEXT NOT NULL,
-      deleted_reason TEXT NOT NULL
+      deleted_reason TEXT NOT NULL,
+      -- 派生事实快照（JSON 数组，逐列原样）：purge-transient 等会同时删除派生事实的
+      -- 丢弃路径在搬表前把 source_id = 该事件的 narrative_fact 行序列化进来；
+      -- 恢复事件时按快照无损写回，回收站行过期物理清除时快照随之销毁。
+      derived_facts_json TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_narrative_event_trash_book_deleted
@@ -587,6 +598,11 @@ export function ensureNarrativeMemorySchema(storage: StorageDatabase): void {
     for (const column of ["tier", "story_decision"]) {
       if (!columns.has(column)) storage.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
     }
+  }
+  // 回收站派生事实快照列（回收站独有）：旧库已有回收站表时补齐，
+  // 缺失的列意味着快照为空，恢复时按「没有派生事实」处理，与旧行为兼容。
+  if (!existingColumns("narrative_event_trash").has("derived_facts_json")) {
+    storage.sqlite.exec(`ALTER TABLE narrative_event_trash ADD COLUMN derived_facts_json TEXT`);
   }
 
   const factColumns = existingColumns("narrative_fact");
@@ -1180,6 +1196,10 @@ export interface RestoreTrashedNarrativeEventsResult {
   readonly skipped: readonly string[];
   /** 不在本书回收站里的 id。 */
   readonly missing: readonly string[];
+  /** 随事件从回收站快照无损写回的派生事实条数。 */
+  readonly factsRestored: number;
+  /** 因与现存事实冲突而未写回的快照事实条数（同 id 已存在，或槽位已被其他 open 事实占据）。 */
+  readonly factsSkipped: number;
 }
 
 const EVENT_TRASH_SELECT = `
@@ -1207,6 +1227,51 @@ const EVENT_TRASH_SELECT = `
     deleted_reason AS deletedReason
   FROM narrative_event_trash
 `;
+
+/**
+ * 派生事实快照列清单：与 narrative_fact 物理列一一对应（含派生键 slot_key / subject_key / object_key）。
+ * 快照 JSON 的每个元素就是这些列名到原值的映射，恢复时按同一份清单拼回 INSERT，
+ * 列清单与表结构由同一处代码维护，不会因为两处列序不同而错位。
+ */
+const FACT_SNAPSHOT_COLUMNS = [
+  "id",
+  "book_id",
+  "subject",
+  "predicate",
+  "object",
+  "category",
+  "layer",
+  "confidence",
+  "source_type",
+  "source_id",
+  "source_chapter",
+  "evidence_text",
+  "valid_from_chapter",
+  "valid_until_chapter",
+  "subject_entry_id",
+  "object_entry_id",
+  "created_at",
+  "updated_at",
+  "slot_key",
+  "subject_key",
+  "object_key",
+] as const;
+
+/**
+ * 把某事件的派生事实（source_type='event' AND source_id=eventId）逐列序列化成 JSON。
+ * 丢弃路径（如 purge-transient）在删除这些事实之前调用它，把快照随事件一起搬进回收站，
+ * 恢复事件时按快照无损写回，保证「清理 → 撤销」完全可逆。
+ * 必须在删除事实的同事务（或之前）调用，否则快照到的已经是空集。
+ */
+export function snapshotEventDerivedFactsJson(storage: StorageDatabase, bookId: string, eventId: string): string | null {
+  const rows = storage.sqlite.prepare<Record<string, unknown>>(`
+    SELECT ${FACT_SNAPSHOT_COLUMNS.join(", ")}
+    FROM narrative_fact
+    WHERE book_id = ? AND source_type = 'event' AND source_id = ?
+    ORDER BY id
+  `).all(bookId, eventId);
+  return rows.length > 0 ? JSON.stringify(rows) : null;
+}
 
 /**
  * 待确认队列的「丢弃」：把整行搬进回收站，而不是物理删除。
@@ -1289,6 +1354,13 @@ export function listTrashedNarrativeEvents(
  *
  * 目标 id 已经又存在（同章重新结算出同 id 的事件）时不覆盖它，如实报为 skipped 并
  * 把回收站里的那一份留着，作者仍能看见冲突，而不是被静默丢掉。
+ *
+ * 派生事实对称恢复（与 purge-transient 的清理路径配对的 P1 修复）：
+ * 丢弃时随回收站行保留的 derived_facts_json 快照在这里按列无损写回 narrative_fact。
+ * 写回遵守两条护栏，防止把已经被新正文取代的状态复活成矛盾账本：
+ * - 同 id 的事实行已存在（清理期间作者手工补记或重结算产出同 id 事实）→ 不覆盖，计 factsSkipped；
+ * - 快照事实是 open 值，但该槽位现已被其他 open 事实占据（清理期间重新结算写入了新状态）
+ *   → 跳过它而不是制造一槽两开，计 factsSkipped。
  */
 export function restoreTrashedNarrativeEvents(
   storage: StorageDatabase,
@@ -1298,8 +1370,10 @@ export function restoreTrashedNarrativeEvents(
   const restored: string[] = [];
   const skipped: string[] = [];
   const missing: string[] = [];
-  const selectTrash = storage.sqlite.prepare<{ id: string }>(
-    `SELECT id FROM narrative_event_trash WHERE id = ? AND book_id = ?`,
+  let factsRestored = 0;
+  let factsSkipped = 0;
+  const selectTrash = storage.sqlite.prepare<{ id: string; derivedFactsJson: string | null }>(
+    `SELECT id, derived_facts_json AS derivedFactsJson FROM narrative_event_trash WHERE id = ? AND book_id = ?`,
   );
   const selectLive = storage.sqlite.prepare<{ id: string }>(
     `SELECT id FROM narrative_event WHERE id = ? AND book_id = ?`,
@@ -1309,10 +1383,21 @@ export function restoreTrashedNarrativeEvents(
     SELECT ${EVENT_COLUMN_LIST} FROM narrative_event_trash WHERE id = ? AND book_id = ?
   `);
   const deleteTrash = storage.sqlite.prepare(`DELETE FROM narrative_event_trash WHERE id = ? AND book_id = ?`);
+  const factExists = storage.sqlite.prepare<{ id: string }>(
+    `SELECT id FROM narrative_fact WHERE id = ?`,
+  );
+  const slotOccupied = storage.sqlite.prepare<{ id: string }>(
+    `SELECT id FROM narrative_fact WHERE book_id = ? AND slot_key = ? AND valid_until_chapter IS NULL AND id != ? LIMIT 1`,
+  );
+  const insertFact = storage.sqlite.prepare(`
+    INSERT INTO narrative_fact (${FACT_SNAPSHOT_COLUMNS.join(", ")})
+    VALUES (${FACT_SNAPSHOT_COLUMNS.map(() => "?").join(", ")})
+  `);
 
   storage.sqlite.transaction(() => {
     for (const eventId of input.eventIds) {
-      if (!selectTrash.get(eventId, input.bookId)) {
+      const trashRow = selectTrash.get(eventId, input.bookId);
+      if (!trashRow) {
         missing.push(eventId);
         continue;
       }
@@ -1325,12 +1410,43 @@ export function restoreTrashedNarrativeEvents(
         missing.push(eventId);
         continue;
       }
+
+      // 恢复快照里的派生事实：逐行校验冲突后按原列值写回。
+      let snapshotFacts: Array<Record<string, unknown>> = [];
+      if (trashRow.derivedFactsJson) {
+        try {
+          const parsed: unknown = JSON.parse(trashRow.derivedFactsJson);
+          if (Array.isArray(parsed)) {
+            snapshotFacts = parsed.filter((row): row is Record<string, unknown> =>
+              typeof row === "object" && row !== null && typeof (row as { id?: unknown }).id === "string");
+          }
+        } catch {
+          // 快照损坏（手改库）：事件本身已恢复，损坏的快照按没有事实处理，不阻断恢复。
+          snapshotFacts = [];
+        }
+      }
+      for (const fact of snapshotFacts) {
+        const factId = String(fact.id);
+        if (factExists.get(factId)) {
+          factsSkipped += 1;
+          continue;
+        }
+        const slotKey = typeof fact.slot_key === "string" ? fact.slot_key : null;
+        const isOpenFact = fact.valid_until_chapter === null || fact.valid_until_chapter === undefined;
+        if (isOpenFact && slotKey && slotOccupied.get(input.bookId, slotKey, factId)) {
+          factsSkipped += 1;
+          continue;
+        }
+        insertFact.run(...FACT_SNAPSHOT_COLUMNS.map((column) => fact[column] ?? null));
+        factsRestored += 1;
+      }
+
       deleteTrash.run(eventId, input.bookId);
       restored.push(eventId);
     }
   })();
 
-  return { restored, skipped, missing };
+  return { restored, skipped, missing, factsRestored, factsSkipped };
 }
 
 /**

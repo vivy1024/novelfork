@@ -467,6 +467,12 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
       }))
       : { available: false as const, code: "MODEL_NOT_CONFIGURED", message: "当前宿主没有提供服务端模型能力。", suggestedAction: "在叙述者对话里让它结算本章。" };
     if (!generation.available) {
+      const { markChapterSettlementFailed } = await import("../handlers/chapter-writing-state.js");
+      markChapterSettlementFailed(bookId, chapterNumber, {
+        step: "检查可用文本模型",
+        code: generation.code,
+        message: generation.message,
+      });
       return c.json({
         ok: false,
         code: generation.code,
@@ -874,11 +880,10 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
       return invalidQuery(c, "limit 必须是 1 到 500 的整数。");
     }
     try {
-      const config = await loadNarrativeMemoryConfig(bookId, bookRootFor(bookId));
       const ledger = queryCurrentNarrativeLedger(storage(), {
         bookId,
         asOfChapter,
-        limit: limit ?? config.ledger.currentViewLimit,
+        limit: limit ?? 80,
       });
       const items = ledger.items.map((fact) => ({ kind: "fact" as const, ...fact }));
       return c.json({
@@ -1010,7 +1015,7 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
    * 待确认队列批量操作（作者工作台专用）。
    *
    * approve：逐条复用与单条批准完全相同的 handleMemoryEvents 路径（manual 保护、
-   * closeSuperseded 配置、重复跳过语义一致），不会为批量另写一套归约逻辑。
+   * 新状态固定关闭被取代的旧状态、重复跳过语义一致），不会为批量另写一套归约逻辑。
    * delete：把选中的待确认事件搬进回收站（软删除，可撤销），只允许 status=pending
    * 的行；已 applied/rejected 的是裁决历史，不允许从这里抹掉。
    */

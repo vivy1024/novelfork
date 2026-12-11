@@ -419,4 +419,54 @@ describe("scene.spec deterministic contract", () => {
       "｜情绪：刘管事因「认出自己私押的朱砂暗记暴露」→ 茶盏脱手砸碎，脸色瞬间失血",
     );
   });
+
+  it("借骨场次严格超过半数才告警：恰好一半不告警，超过一半告警", async () => {
+    const baseScene = { ...spec(9, "账房", []).scenes[0]!, readerEffect: "读者看见规则压人" };
+    const borrowed = (text: string) => ({ ...baseScene, premiseFit: { source: "borrowed" as const, trace: `借${text}桥段`, borrowedFrom: text } });
+    const premise = (trace: string) => ({ ...baseScene, premiseFit: { source: "premise" as const, trace } });
+    const run = async (scenes: readonly unknown[]) => handleSceneSpec({
+      bookId: "book-1",
+      chapterNumber: 9,
+      userDirectives: "林舟核账",
+      skipContextGate: true,
+      cockpitSnapshot: { bookConfig: { chapterWordCount: 3000 } },
+      sceneSpec: { ...spec(9, "账房", []), scenes },
+    });
+    const codesOf = (result: Awaited<ReturnType<typeof handleSceneSpec>>) =>
+      result.ok ? result.data.craftFindings?.filter((f) => f.code === "borrowed-skeleton-majority").length ?? 0 : -1;
+
+    // 4 场里 2 场借骨：恰好一半，不算多数，不告警
+    const half = await run([borrowed("侦探小说查账"), borrowed("谍战片接头"), premise("折旧规则逼主角对账"), premise("库房禁令逼主角夜里潜入")]);
+    expect(half.ok).toBe(true);
+    expect(codesOf(half)).toBe(0);
+
+    // 3 场里 2 场借骨：超过半数，告警
+    const majority = await run([borrowed("侦探小说查账"), borrowed("谍战片接头"), premise("折旧规则逼主角对账")]);
+    expect(majority.ok).toBe(true);
+    expect(codesOf(majority)).toBe(1);
+    if (majority.ok) {
+      const finding = majority.data.craftFindings?.find((f) => f.code === "borrowed-skeleton-majority");
+      expect(finding?.message).toContain("超过半数");
+      expect(finding?.message).toContain("2");
+    }
+
+    // 2 场里 2 场全借骨：全部借骨当然超过半数，告警
+    const all = await run([borrowed("侦探小说查账"), borrowed("谍战片接头")]);
+    expect(all.ok).toBe(true);
+    expect(codesOf(all)).toBe(1);
+
+    // 2 场都没有戏源标注（既不是 premise 也没有有效借骨）：走「完全没标戏源」告警
+    const unmarked = await run([{ ...baseScene }, { ...baseScene }]);
+    expect(unmarked.ok).toBe(true);
+    expect(codesOf(unmarked)).toBe(1);
+    if (unmarked.ok) {
+      const finding = unmarked.data.craftFindings?.find((f) => f.code === "borrowed-skeleton-majority");
+      expect(finding?.message).toContain("没有任何一场戏标注戏源");
+    }
+
+    // 单场全部借骨：1 * 2 > 1 也超过半数，告警
+    const single = await run([borrowed("侦探小说查账")]);
+    expect(single.ok).toBe(true);
+    expect(codesOf(single)).toBe(1);
+  });
 });

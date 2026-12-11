@@ -8,6 +8,7 @@
  * - 总字数有预算：新增说明前先删掉同义重复，确需扩容时连同理由一起调高预算。
  */
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { BUNDLED_WRITING_SKILLS } from "./engine/writing-skills/bundled-skills.generated.js";
@@ -16,12 +17,18 @@ import { NOVEL_RUNTIME_SYSTEM_PROMPT } from "./runtime-contribution.js";
 import { NOVEL_TOOL_SCHEMAS } from "./tool-schemas.js";
 
 /**
- * 25 工具重构后工具说明预算 3681。
+ * 25 工具重构后工具说明预算 3681；memory.events 新增叙事记忆配置自调动作后调至 3760。
  * 2026-11-24 系统提示升级为「7 本写作典籍融通的职业写手内功总纲 + 精简产品协作协议」，
  * 让主叙述者在不启用任何外部写作技能时依然具备完整一线网文写作功力，系统提示预算调至 6800。
+ * book.import 融合战役 C 精读协议（reading_begin/window/save、lookup_paragraph/search_evidence、
+ * compare、safe_reference 等 9 个新 action，全部收进同一工具不新增顶层工具名）后，
+ * 工具说明需点名全部 action 供模型路由，物理下限约 230 字，预算上调至 3870。
+ * 刻意练笔工坊（practice_open/draft/review/sessions/session/ime_dict 6 个 action）同样收进 book.import
+ * 不新增顶层工具名；action 路由说明须点到双视角看稿协议与「只改一件事」校验这两个行为差异点，
+ * 预算上调至 4030。
  */
 const MAX_SYSTEM_PROMPT_CHARS = 6800;
-const MAX_TOOL_DESCRIPTION_CHARS = 3681;
+const MAX_TOOL_DESCRIPTION_CHARS = 4030;
 const MAX_SINGLE_TOOL_DESCRIPTION_CHARS = 900;
 const MAX_PREFLIGHT_DESCRIPTION_CHARS = 265;
 
@@ -94,6 +101,24 @@ describe("面向模型的文本门禁", () => {
     expect(oversized).toEqual([]);
     const preflight = readyTools.find((tool) => tool.name === "chapter.preflight");
     expect(preflight?.description.length ?? 0).toBeLessThanOrEqual(MAX_PREFLIGHT_DESCRIPTION_CHARS);
+  });
+
+  it("分支推演只留对话候选，选定之前不改正式作品", () => {
+    // 读取维护源，避免并行改技能时依赖尚未统一重建的导出物。
+    const skill = readFileSync(new URL("../builtin-skills/nf-write-chapter/SKILL.md", import.meta.url), "utf8");
+    for (const text of [NOVEL_RUNTIME_SYSTEM_PROMPT, skill]) {
+      expect(text).toContain("分支推演先行（可选）");
+      expect(text).toContain("2–3 张");
+      expect(text).toContain("百字");
+      expect(text).toContain("人物抉择");
+      expect(text).toContain("章末钩子");
+      expect(text).toContain("风险");
+      expect(text).toContain("作者拍板前");
+      expect(text).toContain("正式设定、大纲");
+      expect(text).toContain("正史状态");
+    }
+    expect(NOVEL_RUNTIME_SYSTEM_PROMPT).toContain("不调用 jingwei.write");
+    expect(skill).toContain("不调用 `jingwei_write`");
   });
 
   it("技能口径一致：按描述判断读哪些技能，硬约束在保存时校验，不写成不可跳过的门禁", () => {
@@ -177,5 +202,16 @@ describe("面向模型的文本门禁", () => {
     expect(workflowStepProps).toHaveProperty("runId");
     expect(workflowStepProps).toHaveProperty("offset");
     expect(workflowStepProps).toHaveProperty("limit");
+  });
+
+  it("三处写章契约统一收敛到 writingState，不再机械写死无条件计划审批", () => {
+    const blueprintDesc = readyTools.find((tool) => tool.name === "chapter.blueprint")?.description ?? "";
+    const writeChapterSkill = BUNDLED_WRITING_SKILLS.find((skill) => skill.slug === "nf-write-chapter")?.content ?? "";
+    expect(NOVEL_RUNTIME_SYSTEM_PROMPT).toContain("writingState");
+    expect(NOVEL_RUNTIME_SYSTEM_PROMPT).toContain("requiresConfirmation");
+    expect(blueprintDesc).toContain("writingState.requiresConfirmation=true");
+    expect(blueprintDesc).not.toContain("写正文前必调。返回 planMarkdown 后用 EnterPlanMode");
+    expect(writeChapterSkill).toContain("writingState");
+    expect(writeChapterSkill).toContain("requiresConfirmation");
   });
 });
