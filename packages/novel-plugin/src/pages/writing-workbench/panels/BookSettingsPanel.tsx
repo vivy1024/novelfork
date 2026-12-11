@@ -1,16 +1,15 @@
-import { useState, useEffect, useCallback, useRef, type ReactNode } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ArrowLeft, Loader2, AlertCircle } from "lucide-react";
 import { fetchJson } from "@/hooks/use-api";
-import { NarrativeMemorySettingsSection } from "./NarrativeMemorySettingsPanel";
-import { WritingSkillsPanel } from "../WritingSkillsPanel";
-import { CollaborationVersionPanel } from "../CollaborationVersionPanel";
+import { BookPacingSection } from "./BookPacingSection";
+import { SkillsAndStyleSidebarPanel } from "../ide/SkillsAndStyleSidebarPanel";
+import { clearNewBookGuideCompleted } from "../new-book-guide-state";
 import { DEFAULT_CHAPTER_WORD_COUNT } from "../../../engine/pacing-profile/convert";
 import { dispatchWritingProgress } from "../writing-progress-event";
-import { PacingProfileSection } from "./PacingProfileSection";
 
 /**
  * 每章字数下限：与 core BookConfigSchema 的 chapterWordCount.min(1000) 保持一致（core 未导出该模型给前端，故在此对齐）。
@@ -24,7 +23,7 @@ function checkChapterWordCount(text: string): { ok: true; value: number } | { ok
   if (!Number.isInteger(value) || value < MIN_CHAPTER_WORD_COUNT) {
     return {
       ok: false,
-      explanation: `每章字数要填不少于 ${MIN_CHAPTER_WORD_COUNT.toLocaleString("zh-CN")} 的整数；节奏档案按它把字数规律换算成章数。没改对之前不会保存。`,
+      explanation: `每章字数要填不少于 ${MIN_CHAPTER_WORD_COUNT.toLocaleString("zh-CN")} 的整数；本书节奏的各种提醒按它换算成章数。没改对之前不会保存。`,
     };
   }
   return { ok: true, value };
@@ -107,21 +106,18 @@ function readNotices(value: unknown): LayerNotice[] {
 /** 可被外部直接定位的分区（写作视图一键修用）。 */
 export type BookSettingsSection =
   | "basic"
-  | "pacing-profile"
-  | "writing-skills"
   | "narrative-memory"
   | "writing-layers"
-  | "runtime-project"
+  | "writing-skills"
+  | "style"
+  | "pacing"
   | "version-history";
 
 /** 本面板实际存在的、可被滚动定位的分区。 */
 const KNOWN_SECTIONS: readonly BookSettingsSection[] = [
   "basic",
-  "pacing-profile",
+  "pacing",
   "writing-layers",
-  "writing-skills",
-  "narrative-memory",
-  "runtime-project",
   "version-history",
 ];
 
@@ -131,18 +127,14 @@ export interface BookSettingsPanelProps {
   onBack: () => void;
   /** 打开时滚动定位到指定分区；缺省停在顶部。 */
   initialSection?: BookSettingsSection;
-  /**
-   * 宿主（Studio）注入的 Runtime 项目设置界面（技能、可选工具）。
-   *
-   * 插件不能反向依赖宿主，所以 Runtime 的界面只能从这里进来；缺省（独立运行或本书
-   * 尚未绑定 Runtime 项目）时该分区整块不渲染。Runtime 仍是这些设置的唯一实现方，
-   * 插件只负责给它一个位置。
-   */
-  projectSettingsSlot?: ReactNode;
+  /** 同一分区再次收到定位请求时更新；不重置面板草稿。 */
+  sectionFocusSeq?: number;
   /** 打开创作罗盘（当前聚焦的唯一编辑处）。缺省时只显示去哪里改的说明。 */
   onOpenCompass?: () => void;
   /** 打开设定的「写作规则」分类（本书规则的唯一编辑处）。 */
   onOpenBookRules?: () => void;
+  /** 重新打开开书向导 */
+  onOpenNewBookGuide?: () => void;
   /** 打开「套路 › 工作流」改本书默认工作流。缺省时只显示去哪里改的说明。 */
   onOpenWorkflows?: () => void;
 }
@@ -171,7 +163,7 @@ function useDebounce<T extends (...args: never[]) => unknown>(fn: T, delay: numb
   }, [delay]) as unknown as T;
 }
 
-export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSection, projectSettingsSlot, onOpenCompass, onOpenBookRules, onOpenWorkflows }: BookSettingsPanelProps) {
+export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSection, sectionFocusSeq, onOpenCompass, onOpenBookRules, onOpenNewBookGuide, onOpenWorkflows }: BookSettingsPanelProps) {
   // 本书默认工作流：读取当前默认与本书方案列表，直接在这里切换并保存（book.json 的 defaultWorkflowRecipeId）。
   const [defaultWorkflow, setDefaultWorkflow] = useState<{
     recipeId: string | null;
@@ -229,13 +221,20 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
   const [layersReloadToken, setLayersReloadToken] = useState(0);
   const sectionRefs = useRef<Partial<Record<BookSettingsSection, HTMLElement | null>>>({});
 
-  // 从写作视图「一键修」跳进来时，直接滚到目标分区；
-  // 未知/未注册的分区（如历史上的 "writing-skills"）只定位失败，不报错。
+  const skillsAndStyle = initialSection === "writing-skills" || initialSection === "style";
+  const [activeTab, setActiveTab] = useState<"basic" | "skills">(skillsAndStyle ? "skills" : "basic");
+  const [openedSkills, setOpenedSkills] = useState(skillsAndStyle);
+
   useEffect(() => {
-    if (!initialSection || !KNOWN_SECTIONS.includes(initialSection)) return;
-    const target = sectionRefs.current[initialSection];
-    if (target) target.scrollIntoView({ block: "start" });
-  }, [initialSection]);
+    if (!initialSection) return;
+    if (skillsAndStyle) setOpenedSkills(true);
+    setActiveTab(skillsAndStyle ? "skills" : "basic");
+  }, [initialSection, sectionFocusSeq, skillsAndStyle]);
+
+  useEffect(() => {
+    if (activeTab !== "basic" || !initialSection || !KNOWN_SECTIONS.includes(initialSection)) return;
+    sectionRefs.current[initialSection]?.scrollIntoView?.({ block: "start" });
+  }, [activeTab, initialSection, sectionFocusSeq]);
 
   useEffect(() => {
     let cancelled = false;
@@ -300,7 +299,7 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
       });
       setSaveStatus({ state: "saved" });
       setTimeout(() => setSaveStatus({ state: "idle" }), 1500);
-      // 每章字数 / 目标章数决定节奏档案的章数换算：通知已打开的看板、侧栏与本页节奏档案分区重读。
+      // 每章字数 / 目标章数决定节奏档案的章数换算：通知已打开的看板、侧栏与伏笔中心重读。
       if ("chapterWordCount" in partial || "targetChapters" in partial) {
         dispatchWritingProgress({ reason: "book-settings", bookId });
       }
@@ -404,19 +403,72 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
 
   return (
     <div className="flex h-full flex-col bg-background">
-      <div className="flex items-center gap-3 border-b border-border px-4 py-3">
+      <div className="flex items-center gap-3 border-b border-border px-4 py-2.5">
         <Button variant="ghost" size="sm" aria-label="返回" onClick={onBack} className="shrink-0"><ArrowLeft className="size-4" /></Button>
         <h1 className="text-sm font-semibold text-foreground">书籍设置</h1>
-        {saveStatus.state === "saving" && <span className="ml-auto text-2xs text-muted-foreground">保存中...</span>}
-        {saveStatus.state === "saved" && <span className="ml-auto text-2xs text-success">已保存</span>}
-        {saveStatus.state === "error" && (
-          <span role="alert" data-testid="book-settings-save-error" className="ml-auto text-xs text-destructive" title={saveStatus.message}>
-            保存失败：{saveStatus.message}
-          </span>
-        )}
+        <div role="tablist" aria-label="书籍设置分类" className="ml-2 flex items-center gap-1">
+          {([
+            ["basic", "基础与节奏"],
+            ["skills", "技能与文风"],
+          ] as const).map(([tab, label]) => (
+            <button
+              key={tab}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab}
+              data-testid={`book-settings-tab-${tab}`}
+              onClick={() => {
+                if (tab === "skills") setOpenedSkills(true);
+                setActiveTab(tab);
+              }}
+              className={`min-h-8 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                activeTab === tab
+                  ? "bg-primary/10 text-primary font-semibold"
+                  : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          {saveStatus.state === "saving" && <span className="text-2xs text-muted-foreground">保存中...</span>}
+          {saveStatus.state === "saved" && <span className="text-2xs text-success">已保存</span>}
+          {saveStatus.state === "error" && (
+            <span role="alert" data-testid="book-settings-save-error" className="text-xs text-destructive" title={saveStatus.message}>
+              保存失败：{saveStatus.message}
+            </span>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              clearNewBookGuideCompleted(bookId);
+              if (onOpenNewBookGuide) onOpenNewBookGuide();
+              else onBack();
+            }}
+          >
+            重新打开开书向导
+          </Button>
+        </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto space-y-6 px-4 py-4">
+      {openedSkills && (
+        <div className="min-h-0 flex-1 overflow-y-auto" hidden={activeTab !== "skills"}>
+          <div className="mx-auto flex min-h-full max-w-4xl flex-col">
+            <SkillsAndStyleSidebarPanel
+              bookId={bookId}
+              embedded
+              initialView={initialSection === "style" ? "style" : "writing-skills"}
+              sectionFocusSeq={activeTab === "skills" && skillsAndStyle ? sectionFocusSeq : undefined}
+            />
+          </div>
+        </div>
+      )}
+      {activeTab === "basic" && (
+      <div className="flex-1 overflow-y-auto">
+      <div className="mx-auto max-w-3xl space-y-6 px-6 py-6">
         <section
           className="space-y-3"
           data-settings-section="basic"
@@ -424,20 +476,21 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
         >
           <h2 className="text-sm font-semibold text-foreground">基本信息</h2>
           {configLoading ? <div className="flex justify-center py-6"><Loader2 className="size-4 animate-spin text-muted-foreground" /></div> : configError ? (
-            <div className="flex items-center gap-2 rounded-lg border border-border p-4"><AlertCircle className="size-4 text-destructive" /><span className="text-sm text-muted-foreground">{configError}</span></div>
-          ) : config ? <div className="space-y-3 rounded-lg border border-border p-4">
-            <label className="block space-y-1 text-xs text-muted-foreground">书名<Input value={config.title} onChange={(event) => updateConfig("title", event.target.value)} placeholder="输入书名" /></label>
-            <label className="block space-y-1 text-xs text-muted-foreground">流派<Input value={config.genre} onChange={(event) => updateConfig("genre", event.target.value)} placeholder="如：都市、玄幻、科幻" /></label>
-            <label className="block space-y-1 text-xs text-muted-foreground">平台<Select value={config.platform} onValueChange={(value) => updateConfig("platform", value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{PLATFORM_OPTIONS.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></label>
-            <label className="block space-y-1 text-xs text-muted-foreground">语言<Select value={config.language} onValueChange={(value) => updateConfig("language", value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{LANGUAGE_OPTIONS.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></label>
+            <div className="flex items-center gap-2 rounded-xl border border-border bg-card p-4"><AlertCircle className="size-4 text-destructive" /><span className="text-sm text-muted-foreground">{configError}</span></div>
+          ) : config ? <div className="grid grid-cols-1 gap-4 rounded-xl border border-border bg-card p-5 sm:grid-cols-2">
+            <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">书名<Input value={config.title} onChange={(event) => updateConfig("title", event.target.value)} placeholder="输入书名" /></label>
+            <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">流派<Input value={config.genre} onChange={(event) => updateConfig("genre", event.target.value)} placeholder="如：都市、玄幻、科幻" /></label>
+            <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">平台<Select value={config.platform} onValueChange={(value) => updateConfig("platform", value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{PLATFORM_OPTIONS.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></label>
+            <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">语言<Select value={config.language} onValueChange={(value) => updateConfig("language", value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{LANGUAGE_OPTIONS.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></label>
           </div> : null}
         </section>
 
         <section className="space-y-3">
           <h2 className="text-sm font-semibold text-foreground">写作参数</h2>
-          {config && <div className="space-y-3 rounded-lg border border-border p-4">
-            <label className="block space-y-1 text-xs text-muted-foreground">目标总章数<Input type="number" min={1} value={config.targetChapters ?? ""} onChange={(event) => updateConfig("targetChapters", event.target.value ? Number(event.target.value) : null)} /></label>
-            <label className="block space-y-1 text-xs text-muted-foreground">每章字数<Input
+          {config && <div className="space-y-4 rounded-xl border border-border bg-card p-5">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">目标总章数<Input type="number" min={1} value={config.targetChapters ?? ""} onChange={(event) => updateConfig("targetChapters", event.target.value ? Number(event.target.value) : null)} /></label>
+            <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">每章字数<Input
               type="number"
               min={MIN_CHAPTER_WORD_COUNT}
               step={500}
@@ -447,13 +500,13 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
               data-testid="book-settings-chapter-word-count"
               onChange={(event) => updateChapterWordCount(event.target.value)}
             /></label>
+            </div>
             {!chapterWordCountCheck.ok ? (
               <p id="chapter-word-count-error" className="flex items-start gap-1 text-xs text-destructive" data-testid="book-settings-chapter-word-count-error">
                 <AlertCircle className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
                 <span>{chapterWordCountCheck.explanation}</span>
               </p>
             ) : null}
-            <label className="block space-y-1 text-xs text-muted-foreground">角色弧线追踪<Select value={config.arcTrackingMode} onValueChange={(value) => updateConfig("arcTrackingMode", value)}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{ARC_TRACKING_OPTIONS.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select></label>
             <label className="block space-y-1 text-xs text-muted-foreground">敏感词（每行一个）<Textarea value={config.customSensitiveWords} onChange={(event) => updateConfig("customSensitiveWords", event.target.value)} className="min-h-20" /></label>
             <div className="space-y-1.5 text-xs text-muted-foreground" data-testid="book-settings-default-workflow">
               <div className="flex items-center justify-between gap-2">
@@ -490,15 +543,10 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
         </section>
 
         <section
-          className="space-y-3"
-          data-settings-section="pacing-profile"
-          ref={(node) => { sectionRefs.current["pacing-profile"] = node; }}
+          data-settings-section="pacing"
+          ref={(node) => { sectionRefs.current.pacing = node; }}
         >
-          <div>
-            <h2 className="text-sm font-semibold text-foreground">节奏档案</h2>
-            <p className="text-xs text-muted-foreground">剧情断档、伏笔留意与逾期、高潮间隔等节奏阈值都从这里取值，只对本书生效。</p>
-          </div>
-          <PacingProfileSection key={bookId} bookId={bookId} />
+          <BookPacingSection key={bookId} bookId={bookId} />
         </section>
 
         <section
@@ -506,10 +554,7 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
           data-settings-section="writing-layers"
           ref={(node) => { sectionRefs.current["writing-layers"] = node; }}
         >
-          <div>
-            <h2 className="text-sm font-semibold text-foreground">书籍层与规则层</h2>
-            <p className="text-xs text-muted-foreground">作者意图在这里改；当前聚焦和本书规则各只有一处能改，这里只显示。</p>
-          </div>
+          <h2 className="text-sm font-semibold text-foreground">长期创作意图</h2>
           {layerConflict && (
             <div role="alert" data-testid="writing-layers-conflict" className="flex items-start gap-2 rounded-lg border border-destructive/40 p-3 text-xs">
               <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
@@ -529,120 +574,19 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
               <Button type="button" size="sm" variant="outline" onClick={() => void dismissNotice(notice.field)}>知道了</Button>
             </div>
           ))}
-          <div className="space-y-3 rounded-lg border border-border p-4">
-            <label className="block space-y-1 text-xs text-muted-foreground">
-              <span>作者意图（长期创作方向）</span>
-              <Textarea
-                aria-label="作者意图"
-                value={layers.authorIntent}
-                onChange={(event) => updateLayers("authorIntent", event.target.value)}
-                className="min-h-20"
-                placeholder="本书全书主线、终局追求和不可动摇的核心承诺。"
-              />
-            </label>
-            <div className="space-y-1 text-xs text-muted-foreground" data-testid="current-focus-summary">
-              <div className="flex items-center justify-between gap-2">
-                <span>当前聚焦（近 1-3 章）</span>
-                {onOpenCompass ? (
-                  <Button type="button" size="sm" variant="outline" onClick={onOpenCompass}>去创作罗盘修改</Button>
-                ) : null}
-              </div>
-              <p className="whitespace-pre-wrap rounded-md border border-border bg-muted/40 px-3 py-2 text-foreground">
-                {layers.currentFocus.trim() || "还没写当前聚焦。"}
-              </p>
-              <p>写章只按创作罗盘推进{onOpenCompass ? "。" : "，请到写作视图的创作罗盘里修改。"}</p>
-            </div>
-            <div className="space-y-1 text-xs text-muted-foreground" data-testid="volume-outline-readonly">
-              <span>分卷大纲摘要（只读）</span>
-              <Textarea
-                aria-describedby="volume-outline-hint"
-                aria-label="分卷大纲摘要"
-                value={layers.volumeOutline}
-                readOnly
-                className="min-h-20 bg-muted/40"
-                placeholder="还没有卷纲。"
-              />
-              <p id="volume-outline-hint">
-                要改卷纲，请到设定条目的「卷纲/大纲」分类里编辑，或让叙述者生成。
-              </p>
-            </div>
-            <div className="space-y-1 text-xs text-muted-foreground" data-testid="book-rules-summary">
-              <div className="flex items-center justify-between gap-2">
-                <span>本书规则与禁忌</span>
-                {onOpenBookRules ? (
-                  <Button type="button" size="sm" variant="outline" onClick={onOpenBookRules}>去写作规则修改</Button>
-                ) : null}
-              </div>
-              {layers.bookRules.length > 0 ? (
-                <ul className="space-y-1.5 rounded-md border border-border bg-muted/40 px-3 py-2 text-foreground">
-                  {layers.bookRules.map((rule) => (
-                    <li key={rule.id} className="space-y-0.5">
-                      {rule.title ? <p className="font-medium">{rule.title}</p> : null}
-                      <p className="line-clamp-3 whitespace-pre-wrap">{rule.content}</p>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-foreground">还没有确认过的写作规则。</p>
-              )}
-              <p>写章只遵守设定里已确认的写作规则{onOpenBookRules ? "。" : "，请到「角色与设定」的写作规则里新建或修改。"}</p>
-            </div>
-          </div>
-        </section>
-
-        <section
-          className="space-y-3"
-          data-settings-section="writing-skills"
-          ref={(node) => { sectionRefs.current["writing-skills"] = node; }}
-        >
-          <div>
-            <h2 className="text-sm font-semibold text-foreground">本书写作技能</h2>
-            <p className="text-xs text-muted-foreground">按书启用或停用写作技能与风格规则包。</p>
-          </div>
-          <div className="rounded-lg border border-border p-4">
-            <WritingSkillsPanel bookId={bookId} />
-          </div>
-        </section>
-
-        {projectSettingsSlot ? (
-          <section
-            className="space-y-3"
-            data-settings-section="runtime-project"
-            ref={(node) => { sectionRefs.current["runtime-project"] = node; }}
-          >
-            <div>
-              <h2 className="text-sm font-semibold text-foreground">工具与权限</h2>
-              <p className="text-xs text-muted-foreground">
-                MCP 权限、钩子与规则文件统一在「工具与插件」里配置。
-              </p>
-            </div>
-            {projectSettingsSlot}
-          </section>
-        ) : null}
-
-        <section
-          className="space-y-3"
-          data-settings-section="narrative-memory"
-          ref={(node) => { sectionRefs.current["narrative-memory"] = node; }}
-        >
-          <div><h2 className="text-sm font-semibold text-foreground">章后记忆与结算</h2><p className="text-xs text-muted-foreground">设置章后如何更新设定与事件记忆、写作前自动带入哪些内容。</p></div>
-          <NarrativeMemorySettingsSection bookId={bookId} />
-        </section>
-
-        <section
-          className="space-y-3 pb-6"
-          data-settings-section="version-history"
-          ref={(node) => { sectionRefs.current["version-history"] = node; }}
-        >
-          <div>
-            <h2 className="text-sm font-semibold text-foreground">版本与历史记录</h2>
-            <p className="text-xs text-muted-foreground">查看本书 Git 版本提交与会话变更轨迹。</p>
-          </div>
-          <div className="rounded-lg border border-border p-3">
-            <CollaborationVersionPanel bookId={bookId} {...(repositoryPath ? { repositoryPath } : {})} />
+          <div className="rounded-xl border border-border bg-card p-5">
+            <Textarea
+              aria-label="作者意图"
+              value={layers.authorIntent}
+              onChange={(event) => updateLayers("authorIntent", event.target.value)}
+              className="min-h-24"
+              placeholder="本书全书主线、终局追求和不可动摇的核心承诺。"
+            />
           </div>
         </section>
       </div>
+      </div>
+      )}
     </div>
   );
 }

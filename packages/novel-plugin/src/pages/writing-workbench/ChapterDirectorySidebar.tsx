@@ -6,28 +6,37 @@
  * 2. 正文章节按卷分组展示，显示真实字数与进度条；只有真正审过的章才贴「已审 / 红标」，未审过不乱贴「净」标；
  * 3. 大纲联动待写章节：把细纲/章纲里有、正文尚未建的章挂在目录中段，点击直接进中间全宽「AI 写章筹备台」；
  * 4. 附注（作者说 / 章节说 / 备忘）独立一栏，不混入正文计数与审稿状态，支持一键新建；
- * 5. 底部仅保留单行可折叠「底层工程文件」，需要时展开查看真实仓库文件，不挤占上方导航视野。
+ * 5. 底部仅保留单行可折叠「书籍原始文件」，需要时展开查看这本书在磁盘上的真实文件，不挤占上方导航视野。
  */
 
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   FileCode2,
   FilePlus2,
   FileText,
+  ListTree,
   Loader2,
   NotebookPen,
   Search,
+  Settings2,
   Sparkles,
+  Trash2,
+  Workflow,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { fetchJson } from "@/hooks/use-api";
+import type { TrashedChapter } from "../../engine/chapter-trash/trash-store";
 import { cn } from "@/lib/utils";
 import type { WorkbenchResourceNode } from "./useWorkbenchResources";
 import type { ChapterAuditBadgeInfo } from "./WorkbenchResourceTree";
+import { dispatchWritingProgress } from "./writing-progress-event";
 
 export interface PlannedOutlineChapterItem {
   readonly chapterNumber: number;
@@ -50,6 +59,13 @@ export type ChapterStageStatus = "uncommitted" | "unsettled" | "stale" | "fresh"
 
 export interface ChapterDirectorySidebarProps {
   readonly bookId?: string;
+  readonly bookTitle?: string;
+  readonly onBackToShelf?: () => void;
+  readonly activeStage?: "draft" | "outline" | "lore" | "workflow" | "settings";
+  readonly onOpenOutline?: () => void;
+  readonly onOpenLore?: () => void;
+  readonly onOpenWorkflow?: () => void;
+  readonly onOpenSettings?: () => void;
   readonly chapterNodes: readonly WorkbenchResourceNode[];
   /** 来自 fileTree 的附注/作者说/章节说文件节点，独立分栏，不混入正文。 */
   readonly noteNodes?: readonly WorkbenchResourceNode[];
@@ -73,9 +89,24 @@ export interface ChapterDirectorySidebarProps {
   readonly onOpenPlannedChapter?: (item: PlannedOutlineChapterItem) => void;
   readonly onCreateChapter?: () => void;
   readonly onCreateNote?: () => void;
-  /** 仅保留单行折叠的底层工程文件树（不放功能抽屉）。 */
+  readonly onBeforeChapterDirectoryChange?: (change: ChapterDirectoryMutation) => (() => void) | undefined;
+  readonly onChapterDirectoryChanged?: (change: ChapterDirectoryChange) => void | Promise<void>;
+  /** 仅保留单行折叠的书籍原始文件树（不放功能抽屉）。 */
   readonly rawFilesSlot?: ReactNode;
 }
+
+export type ChapterDirectoryMutation = {
+  chapterNumber?: number;
+  relativePath?: string;
+  action: "trash" | "overwrite";
+};
+
+export type ChapterDirectoryChange = {
+  chapterNumber: number;
+  relativePath: string;
+  action: "trash" | "restore" | "overwrite" | "purge";
+  displacedRelativePath?: string;
+};
 
 interface FlatChapterItem {
   readonly node: WorkbenchResourceNode;
@@ -167,7 +198,31 @@ function flattenChapterNodes(nodes: readonly WorkbenchResourceNode[]): Workbench
   return list;
 }
 
-export function ChapterDirectorySidebar({
+export function normalizeChapterDirectoryPath(path: unknown): string | undefined {
+  if (typeof path !== "string") return undefined;
+  const normalized = path.replaceAll("\\", "/").replace(/^(?:\.\/)+/u, "").replace(/\/{2,}/gu, "/");
+  return normalized.startsWith("chapters/") && !normalized.split("/").includes("..") ? normalized : undefined;
+}
+
+export function chapterNodePath(node: WorkbenchResourceNode): string | undefined {
+  return normalizeChapterDirectoryPath(node.metadata?.filePath)
+    ?? normalizeChapterDirectoryPath(node.metadata?.chapterPath)
+    ?? normalizeChapterDirectoryPath(node.path);
+}
+
+export function ChapterDirectorySidebar(props: ChapterDirectorySidebarProps) {
+  return <ChapterDirectory key={props.bookId ?? "none"} {...props} />;
+}
+
+function ChapterDirectory({
+  bookId,
+  bookTitle,
+  onBackToShelf,
+  activeStage = "draft",
+  onOpenOutline,
+  onOpenLore,
+  onOpenWorkflow,
+  onOpenSettings,
   chapterNodes,
   noteNodes = [],
   volumes = [],
@@ -185,6 +240,8 @@ export function ChapterDirectorySidebar({
   onOpenPlannedChapter,
   onCreateChapter,
   onCreateNote,
+  onBeforeChapterDirectoryChange,
+  onChapterDirectoryChanged,
   rawFilesSlot,
 }: ChapterDirectorySidebarProps) {
   const [filter, setFilter] = useState<"all" | "issues">("all");
@@ -192,6 +249,99 @@ export function ChapterDirectorySidebar({
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [notesExpanded, setNotesExpanded] = useState(true);
   const [rawOpen, setRawOpen] = useState(false);
+  const [trashEntries, setTrashEntries] = useState<TrashedChapter[]>([]);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashLoadAttempt, setTrashLoadAttempt] = useState(0);
+  const [trashLoadError, setTrashLoadError] = useState<string | null>(null);
+  const [trashError, setTrashError] = useState<{ id: string; message: string } | null>(null);
+  const [trashBusy, setTrashBusy] = useState(false);
+  const trashBusyRef = useRef(false);
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const [pendingTrash, setPendingTrash] = useState<string | null>(null);
+  const [trashDecision, setTrashDecision] = useState<{ id: string; mode: "purge" | "conflict" } | null>(null);
+  const [newChapterNumber, setNewChapterNumber] = useState("");
+  const [hiddenChapters, setHiddenChapters] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const trashPath = bookId ? `/api/books/${encodeURIComponent(bookId)}/chapter-trash` : undefined;
+
+  useEffect(() => {
+    if (!trashPath) return;
+    const controller = new AbortController();
+    setTrashLoadError(null);
+    void fetchJson<{ entries: TrashedChapter[] }>(trashPath, { signal: controller.signal }).then((data) => {
+      if (!controller.signal.aborted) setTrashEntries(data.entries);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setTrashLoadError(error instanceof Error ? error.message : "暂时无法读取回收站。");
+    });
+    return () => controller.abort();
+  }, [trashPath, trashLoadAttempt]);
+
+  useEffect(() => {
+    const visibleIds = new Set(flattenChapterNodes(chapterNodes).map((node) => node.id));
+    setHiddenChapters((previous) => {
+      const next = new Map([...previous].filter(([id]) => visibleIds.has(id)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [chapterNodes]);
+
+  async function mutateTrash(action: "trash" | "restore" | "purge", id: string, body?: { chapterNumber?: number | null; relativePath?: string; overwrite?: boolean; newChapterNumber?: number }) {
+    if (!trashPath || trashBusyRef.current) return;
+    trashBusyRef.current = true;
+    setTrashBusy(true);
+    setTrashError(null);
+    const suffix = action === "trash" ? "" : `/${encodeURIComponent(id)}${action === "restore" ? "/restore" : ""}`;
+    let release: (() => void) | undefined;
+    try {
+      if (action === "trash") {
+        release = onBeforeChapterDirectoryChange?.({ action, chapterNumber: body?.chapterNumber ?? undefined, relativePath: body?.relativePath });
+      } else if (action === "restore" && body?.overwrite) {
+        const entry = trashEntries.find((item) => item.trashId === id);
+        if (!entry) return;
+        release = onBeforeChapterDirectoryChange?.({ action: "overwrite", chapterNumber: entry.chapterNumber, relativePath: entry.relativePath });
+      }
+      const { entry } = await fetchJson<{ entry: TrashedChapter & { displacedRelativePath?: string } }>(`${trashPath}${suffix}`, {
+        method: action === "purge" ? "DELETE" : "POST",
+        ...(action === "purge" ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) }),
+      });
+      if (mountedRef.current) {
+        if (action === "trash") {
+          setTrashEntries((previous) => [entry, ...previous.filter((item) => item.trashId !== entry.trashId)]);
+          setHiddenChapters((previous) => new Map(previous).set(id, entry.relativePath));
+        } else {
+          setTrashEntries((previous) => previous.filter((item) => item.trashId !== id));
+          if (action === "restore") {
+            setHiddenChapters((previous) => new Map([...previous].filter(([, path]) => path !== entry.relativePath)));
+            // 覆盖恢复可能额外把重写稿移入回收站；从服务端重新读取实际列表。
+            if (body?.overwrite) setTrashLoadAttempt((attempt) => attempt + 1);
+          }
+        }
+        setPendingTrash(null);
+        setTrashDecision(null);
+        setNewChapterNumber("");
+        setTrashLoadError(null);
+        if (action !== "purge") dispatchWritingProgress({ bookId, reason: "chapter-trash" });
+      }
+      // 布局变化可以重挂目录；成功结果仍要交给所属工作台更新已打开的稿纸。
+      await onChapterDirectoryChanged?.({
+        action: action === "restore" && body?.overwrite ? "overwrite" : action,
+        chapterNumber: entry.chapterNumber, relativePath: entry.relativePath,
+        ...(entry.displacedRelativePath ? { displacedRelativePath: entry.displacedRelativePath } : {}),
+      });
+    } catch (error) {
+      if (!mountedRef.current) return;
+      if (action === "restore" && error && typeof error === "object" && "code" in error && error.code === "CHAPTER_TRASH_RESTORE_CONFLICT") {
+        setTrashDecision({ id, mode: "conflict" });
+      }
+      setTrashError({ id, message: error instanceof Error ? error.message : "操作失败，请稍后重试。" });
+    } finally {
+      release?.();
+      trashBusyRef.current = false;
+      if (mountedRef.current) setTrashBusy(false);
+    }
+  }
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -200,7 +350,7 @@ export function ChapterDirectorySidebar({
     const seen = new Set<string>();
     const unique: FlatChapterItem[] = [];
     for (const node of flat) {
-      if (seen.has(node.id)) continue;
+      if (seen.has(node.id) || hiddenChapters.has(node.id)) continue;
       const chapterNumber = parseChapterNumber(node);
       // 没有有效正整数章号的非正文文档不进正文目录，防把作者说清单当正文。
       if (chapterNumber === null) continue;
@@ -219,7 +369,7 @@ export function ChapterDirectorySidebar({
       }
       return a.node.title.localeCompare(b.node.title, "zh", { numeric: true });
     });
-  }, [chapterNodes, chapterWordCounts, chapterAuditSummary, chapterStageSummary]);
+  }, [chapterNodes, chapterWordCounts, chapterAuditSummary, chapterStageSummary, hiddenChapters]);
 
   const draftedNumbers = useMemo(() => {
     const set = new Set<number>();
@@ -358,14 +508,21 @@ export function ChapterDirectorySidebar({
             : null
       : null;
 
+    const canTrash = trashPath !== undefined
+      && chapterNumber !== null
+      && !node.capabilities.readonly
+      && (node.capabilities.delete || node.capabilities.edit)
+      && !isLiveStreaming;
+    const title = formatChapterCardTitle(node, chapterNumber);
     return (
+      <div key={node.id} className="group/chapter relative">
       <button
-        key={node.id}
         type="button"
         data-testid={`chapter-card-${node.id}`}
         onClick={() => onOpenChapter(node)}
         className={cn(
-          "flex w-full flex-col gap-1 rounded-md border p-2 text-left transition-colors",
+          "flex w-full flex-col gap-1 rounded-md border p-2 text-left transition-colors motion-reduce:transition-none",
+          canTrash && "pr-10",
           active
             ? "border-primary bg-card shadow-2xs"
             : "border-transparent hover:border-border hover:bg-card/70",
@@ -378,7 +535,7 @@ export function ChapterDirectorySidebar({
               active ? "font-bold text-primary" : "font-medium text-foreground",
             )}
           >
-            {formatChapterCardTitle(node, chapterNumber)}
+            {title}
           </span>
           {node.metadata?.liveStreaming === true ? (
             <Badge variant="secondary" className="shrink-0 gap-1">
@@ -437,6 +594,24 @@ export function ChapterDirectorySidebar({
           </div>
         ) : null}
       </button>
+      {canTrash && pendingTrash !== node.id ? (
+        <Button type="button" variant="ghost" size="icon" title="移入回收站" aria-label={`将${title}移入回收站`}
+          className="absolute right-1 top-1 text-muted-foreground motion-reduce:transition-none"
+          disabled={trashBusy} onClick={() => { setPendingTrash(node.id); setTrashError(null); }}>
+          <Trash2 aria-hidden="true" />
+        </Button>
+      ) : null}
+      {canTrash && pendingTrash === node.id ? (
+        <div className="flex flex-wrap items-center gap-1 rounded-md bg-muted/50 px-2 py-1">
+          <span className="text-xs text-muted-foreground">本章可从回收站恢复。</span>
+          <Button type="button" variant="destructive" disabled={trashBusy}
+            onClick={() => void mutateTrash("trash", node.id, { chapterNumber, relativePath: chapterNodePath(node) })}>移入回收站</Button>
+          <Button type="button" variant="ghost" disabled={trashBusy}
+            onClick={() => { setPendingTrash(null); setTrashError(null); }}>取消</Button>
+        </div>
+      ) : null}
+      {trashError?.id === node.id ? <p role="alert" className="px-2 text-xs text-destructive">{trashError.message}</p> : null}
+      </div>
     );
   };
 
@@ -474,7 +649,7 @@ export function ChapterDirectorySidebar({
             细纲：{item.summary}
           </p>
         ) : (
-          <p className="text-2xs text-muted-foreground">点击进入 AI 写章筹备台</p>
+          <p className="text-2xs text-muted-foreground">点击到「大纲与伏笔」看这一章的安排</p>
         )}
       </button>
     );
@@ -482,6 +657,67 @@ export function ChapterDirectorySidebar({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-card/60" data-testid="chapter-directory-sidebar">
+      {/* 极简三栏唯一左栏顶部：← 回书架 + 当前书名 */}
+      {(onBackToShelf || bookTitle) ? (
+        <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-border px-2">
+          {onBackToShelf ? (
+            <button
+              type="button"
+              onClick={onBackToShelf}
+              data-testid="sidebar-back-to-shelf"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              title="返回作品书架"
+            >
+              <ArrowLeft className="size-3.5" strokeWidth={1.75} />
+              <span>书架</span>
+            </button>
+          ) : null}
+          {bookTitle ? (
+            <span className="min-w-0 flex-1 truncate text-xs font-semibold text-foreground" title={bookTitle}>
+              {bookTitle}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 本书核心分区切换：大纲与伏笔 / 角色与设定（在中间主舞台展开，不再挤在右栏） */}
+      {(onOpenOutline || onOpenLore) ? (
+        <div className="grid shrink-0 grid-cols-2 gap-1 border-b border-border/70 px-2 py-1.5" data-testid="sidebar-book-sections">
+          {onOpenOutline ? (
+            <button
+              type="button"
+              onClick={onOpenOutline}
+              data-testid="sidebar-open-outline"
+              className={cn(
+                "flex h-7 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                activeStage === "outline"
+                  ? "bg-primary/10 text-primary font-semibold"
+                  : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+              )}
+            >
+              <ListTree className="size-3.5 shrink-0" strokeWidth={1.7} />
+              <span className="truncate">大纲与伏笔</span>
+            </button>
+          ) : null}
+          {onOpenLore ? (
+            <button
+              type="button"
+              onClick={onOpenLore}
+              data-testid="sidebar-open-lore"
+              className={cn(
+                "flex h-7 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                activeStage === "lore"
+                  ? "bg-primary/10 text-primary font-semibold"
+                  : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+              )}
+            >
+              <BookOpen className="size-3.5 shrink-0" strokeWidth={1.7} />
+              <span className="truncate">角色与设定</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* 顶栏：书稿与章纲目录 + 新章 + 搜索 + 审稿筛选 */}
       <div className="shrink-0 space-y-2 border-b border-border px-2.5 py-2">
         <div className="flex items-center justify-between gap-1">
@@ -567,7 +803,7 @@ export function ChapterDirectorySidebar({
             <FileText className="size-5 text-muted-foreground" strokeWidth={1.5} />
             <p className="text-xs font-medium text-foreground">还没有正文章节</p>
             <p className="text-2xs leading-relaxed text-muted-foreground">
-              点右上角「新章」铺开稿纸直接写，或在中间工作台切到「AI 写章筹备」起草第 1 章。
+              点右上角「新章」铺开稿纸直接写，或在右栏「AI 陪写」让叙述者陪你起草第 1 章。
             </p>
             {onCreateChapter ? (
               <Button
@@ -688,7 +924,109 @@ export function ChapterDirectorySidebar({
         ) : null}
       </div>
 
-      {/* 底部：仅保留单行折叠「底层工程文件」，取消左栏功能抽屉避免挤压截断 */}
+      {/* 底部：漫剧工坊 + 本书设置 + 可折叠书籍原始文件 */}
+      {(onOpenWorkflow || onOpenSettings) ? (
+        <div className="grid shrink-0 grid-cols-2 gap-1 border-t border-border bg-secondary/40 px-2 py-1.5" data-testid="sidebar-book-tools">
+          {onOpenWorkflow ? (
+            <button
+              type="button"
+              onClick={onOpenWorkflow}
+              data-testid="sidebar-open-workflow"
+              className={cn(
+                "flex h-7 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                activeStage === "workflow"
+                  ? "bg-primary/10 text-primary font-semibold"
+                  : "text-muted-foreground hover:bg-card/70 hover:text-foreground",
+              )}
+            >
+              <Workflow className="size-3.5 shrink-0" strokeWidth={1.7} />
+              <span className="truncate">漫剧工坊</span>
+            </button>
+          ) : null}
+          {onOpenSettings ? (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              data-testid="sidebar-open-settings"
+              className={cn(
+                "flex h-7 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                activeStage === "settings"
+                  ? "bg-primary/10 text-primary font-semibold"
+                  : "text-muted-foreground hover:bg-card/70 hover:text-foreground",
+              )}
+            >
+              <Settings2 className="size-3.5 shrink-0" strokeWidth={1.7} />
+              <span className="truncate">本书设置</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {trashPath && (trashEntries.length > 0 || trashLoadError) ? (
+        <div className="shrink-0 bg-secondary/40" data-slot="chapter-trash">
+          <Button type="button" variant="ghost" aria-expanded={trashOpen}
+            onClick={() => setTrashOpen((open) => !open)} className="w-full justify-between text-xs text-muted-foreground">
+            <span className="flex items-center gap-1.5 tabular-nums"><Trash2 aria-hidden="true" />回收站（{trashEntries.length}）</span>
+            {trashOpen ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
+          </Button>
+          {trashLoadError ? (
+            <div className="flex flex-wrap items-center gap-1 px-2">
+              <p role="alert" className="text-xs text-destructive">回收站加载失败：{trashLoadError}</p>
+              <Button variant="ghost" type="button" onClick={() => setTrashLoadAttempt((attempt) => attempt + 1)}>重试</Button>
+            </div>
+          ) : null}
+          {trashOpen ? (
+            <ul className="flex max-h-72 flex-col gap-1 overflow-y-auto px-2 pb-2">
+              {trashEntries.map((entry) => {
+                const decision = trashDecision?.id === entry.trashId ? trashDecision.mode : null;
+                const date = new Date(entry.deletedAt);
+                const dateLabel = Number.isNaN(date.getTime()) ? entry.deletedAt : date.toLocaleString();
+                return (
+                  <li key={entry.trashId} className="rounded-md bg-card/65 px-2 pt-2">
+                    <p className="break-words text-xs font-medium tabular-nums">第 {entry.chapterNumber} 章 · {entry.title}</p>
+                    <p className="text-2xs text-muted-foreground tabular-nums">{entry.wordCount.toLocaleString()} 字 · <time dateTime={entry.deletedAt}>{dateLabel}</time></p>
+                    {trashError?.id === entry.trashId ? <p role="alert" className="text-xs text-destructive">{trashError.message}</p> : null}
+                    {decision === "conflict" ? (
+                      <div className="flex flex-col gap-1 py-1">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Button type="button" variant="outline" disabled={trashBusy}
+                            onClick={() => void mutateTrash("restore", entry.trashId, { overwrite: true })}>覆盖恢复</Button>
+                          <Button type="button" variant="ghost" disabled={trashBusy}
+                            onClick={() => { setTrashDecision(null); setTrashError(null); setNewChapterNumber(""); }}>取消</Button>
+                        </div>
+                        <p className="text-2xs text-muted-foreground">覆盖前会把位置上的现稿移入回收站。</p>
+                        <div className="flex items-center gap-1">
+                          <Input type="number" min={1} max={999999999} step={1} inputMode="numeric" aria-label="另存章号"
+                            className="min-w-0 tabular-nums" placeholder="新章号" value={newChapterNumber} disabled={trashBusy}
+                            onChange={(event) => setNewChapterNumber(event.target.value)} />
+                          <Button type="button" variant="outline" disabled={trashBusy || !/^[1-9]\d{0,8}$/u.test(newChapterNumber)}
+                            onClick={() => void mutateTrash("restore", entry.trashId, { newChapterNumber: Number(newChapterNumber) })}>另存为新章</Button>
+                        </div>
+                      </div>
+                    ) : decision === "purge" ? (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-xs text-muted-foreground">删除后不可恢复。</span>
+                        <Button type="button" variant="destructive" disabled={trashBusy}
+                          onClick={() => void mutateTrash("purge", entry.trashId)}>确认彻底删除</Button>
+                        <Button type="button" variant="ghost" disabled={trashBusy}
+                          onClick={() => { setTrashDecision(null); setTrashError(null); }}>取消</Button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Button type="button" variant="ghost" disabled={trashBusy}
+                          onClick={() => void mutateTrash("restore", entry.trashId)}>恢复</Button>
+                        <Button type="button" variant="ghost" disabled={trashBusy}
+                          onClick={() => { setTrashDecision({ id: entry.trashId, mode: "purge" }); setTrashError(null); }}>彻底删除</Button>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
+
       {rawFilesSlot ? (
         <div className="shrink-0 border-t border-border bg-secondary/40" data-testid="sidebar-raw-files-drawer">
           <button
@@ -697,10 +1035,11 @@ export function ChapterDirectorySidebar({
             onClick={() => setRawOpen((v) => !v)}
             className="flex w-full items-center justify-between px-2.5 py-1.5 text-2xs font-medium text-muted-foreground hover:bg-card/50 hover:text-foreground"
             data-testid="sidebar-raw-files-toggle"
+            title="这本书存在电脑上的原始文件（正文、设定、经纬），平时在上面的目录里写就行"
           >
             <span className="inline-flex items-center gap-1.5">
               <FileCode2 className="size-3" />
-              <span>底层工程文件</span>
+              <span>书籍原始文件</span>
             </span>
             {rawOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           </button>

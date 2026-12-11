@@ -8,12 +8,13 @@ import {
 } from "@vivy1024/novelfork-core/utils/length-metrics";
 
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
 import { Badge } from "@/components/ui/badge";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Save, FileText, AlertCircle, BookOpen, Loader2, GitCompare, ChevronLeft, ChevronRight, ChevronUp } from "lucide-react";
+import { Save, FileText, AlertCircle, BookOpen, Loader2, GitCompare, ChevronUp } from "lucide-react";
 import { fetchJson } from "@/hooks/use-api";
 import { resourceNeedsDetailHydration } from "./ResourceDetailLoader";
-import { useResourceAutosave } from "./use-resource-autosave";
+import { useResourceAutosave, type SaveResource } from "./use-resource-autosave";
 import { ResourceViewer } from "./resource-viewers";
 import type { LiveChapterStreamInfo, SelectionCandidate } from "./resource-viewers/ChapterEditor";
 import { useNarrativeStructure } from "./useNarrativeStructure";
@@ -25,21 +26,7 @@ import { ResourceHistoryPanel, type ResourceHistoryEntry } from "./ResourceHisto
 import { saveEditorState, getEditorState } from "./ide/editor-state-cache";
 
 import { JingweiEntryEditor, type JingweiEntrySavePayload } from "./JingweiEntryEditor";
-import { ChapterContextRail } from "./ChapterContextRail";
-import { ChapterMemoryDiffBoard } from "./ChapterMemoryDiffBoard";
-import { ChapterOutlineBoard } from "./ChapterOutlineBoard";
-import { ChapterQualityRail } from "./ChapterQualityRail";
 import type { ChapterStageStatus } from "./ChapterDirectorySidebar";
-import { InlineWorkflowRunBar } from "./InlineWorkflowRunBar";
-import {
-  CHAPTER_CONTEXT_RAIL_DEFAULT_WIDTH,
-  CHAPTER_CONTEXT_RAIL_MAX_WIDTH,
-  CHAPTER_CONTEXT_RAIL_MIN_WIDTH,
-  clampChapterContextRailWidth,
-  defaultChapterContextRailOpen,
-  loadChapterContextRailState,
-  saveChapterContextRailState,
-} from "./chapter-context-rail-state";
 import { NewBookGuide, type GuidedSetupOutcome } from "./NewBookGuide";
 import { containsChapterNode, markNewBookGuideCompleted, useNewBookGuideCompleted } from "./new-book-guide-state";
 import { StatusBar } from "./StatusBar";
@@ -47,26 +34,14 @@ import { ChapterToolbar } from "./ChapterToolbar";
 import { QualityCenterPanel } from "./panels/QualityCenterPanel";
 import { QualityPanel } from "./panels/QualityPanel";
 import type { ToolPanelId } from "./useWorkbenchResources";
-// 作品基础只看设定类的视图：世界观树与人物关系网；结构类的树归故事推进（见 StoryProgressionCanvas 的 PROGRESSION_TREE_KINDS）。
-const LORE_TREE_KINDS = ["worldview", "relations"] as const;
-
 // Lazy-loaded tool panels
-const StoryProgressionCanvas = lazy(() => import("./StoryProgressionCanvas").then(m => ({ default: m.StoryProgressionCanvas })));
-const CanonicalTreesPanel = lazy(() => import("./CanonicalTreesPanel").then(m => ({ default: m.CanonicalTreesPanel })));
-const NarrativeMemoryPanel = lazy(() => import("./NarrativeMemoryPanel").then(m => ({ default: m.NarrativeMemoryPanel })));
-const TensionCurvePanel = lazy(() => import("./TensionCurvePanel").then(m => ({ default: m.TensionCurvePanel })));
 const ChapterSettlementBanner = lazy(() => import("./ChapterSettlementBanner").then(m => ({ default: m.ChapterSettlementBanner })));
 const CompliancePanel = lazy(() => import("./CompliancePanel").then(m => ({ default: m.CompliancePanel })));
-const WorkflowTimelinePanel = lazy(() => import("./WorkflowTimelinePanel").then(m => ({ default: m.WorkflowTimelinePanel })));
 const CollaborationVersionPanel = lazy(() => import("./CollaborationVersionPanel").then(m => ({ default: m.CollaborationVersionPanel })));
-const CharacterCardPage = lazy(() => import("./CharacterCardPage").then(m => ({ default: m.CharacterCardPage })));
-const UnifiedLoreDetailPage = lazy(() => import("./world-studio/UnifiedLoreDetailPage").then(m => ({ default: m.UnifiedLoreDetailPage })));
 import { VariantsPanel } from "./VariantsPanel";
-import { SceneSpecPanel, type SceneSpec } from "./SceneSpecPanel";
-import { SceneGapsEditor } from "./SceneGapsEditor";
 import { AuthorShareBadge } from "./AuthorShareBadge";
 import type { CanvasContext, OpenResourceTab, WorkspaceResourceRef, WorkspaceResourceViewKind } from "@/shared/agent-native-workspace";
-import { createStoryProgressionNode, type WorkbenchResourceKind, type WorkbenchResourceNode } from "./useWorkbenchResources";
+import { type WorkbenchResourceKind, type WorkbenchResourceNode } from "./useWorkbenchResources";
 import { toWireToolName } from "../../engine/workflows/run-brief";
 import { RESOURCE_TYPE_TONE, toneIconClass } from "./category-tones";
 import { buildTabCompleteRequestBody } from "./tab-complete-request";
@@ -75,6 +50,7 @@ export interface WorkbenchCanvasContext extends CanvasContext {
   activeResourceId: string | null;
   activeKind: WorkbenchResourceKind | null;
   dirty: boolean;
+  readonly saving?: boolean;
   contentPreview: string;
 }
 
@@ -159,8 +135,7 @@ function resolveBookPlatform(nodes: readonly WorkbenchResourceNode[]): string | 
   return typeof book?.platform === "string" ? book.platform : undefined;
 }
 
-function resolveChapterWordTarget(node: WorkbenchResourceNode, nodes: readonly WorkbenchResourceNode[], sceneSpec: SceneSpec | null): number | undefined {
-  if (sceneSpec?.wordTarget) return sceneSpec.wordTarget;
+function resolveChapterWordTarget(node: WorkbenchResourceNode, nodes: readonly WorkbenchResourceNode[]): number | undefined {
   const metadata = node.metadata ?? {};
   const telemetry = asRecord(metadata.lengthTelemetry);
   const book = asRecord(nodes.find((candidate) => candidate.kind === "book")?.metadata?.book);
@@ -170,31 +145,30 @@ function resolveChapterWordTarget(node: WorkbenchResourceNode, nodes: readonly W
     ?? asFinitePositiveNumber(book?.chapterWordCount);
 }
 
+async function sendNarratorRequest(send: (message: string) => Promise<void> | void, message: string) {
+  try { await send(message); }
+  catch (error) { toast(error instanceof Error ? error.message : "未能把请求发给叙述者，请重试。", "error"); }
+}
+
 function ChapterStatusBar({
   chapterNumber,
   content,
   targetWords,
   language,
-  sceneSpec,
   stage,
-  onOpenBlueprint,
   onOpenMemoryTab,
   onSendToNarrator,
   bookId,
-  onOpenStyleVault,
   revision,
 }: {
   chapterNumber?: number;
   content: string;
   targetWords?: number;
   language: LengthLanguage;
-  sceneSpec: SceneSpec | null;
   stage?: ChapterStageStatus;
-  onOpenBlueprint: () => void;
   onOpenMemoryTab?: () => void;
   onSendToNarrator?: (message: string) => Promise<void> | void;
   bookId?: string;
-  onOpenStyleVault?: (chapterNumber: number) => void;
   revision?: string | number;
 }) {
   const wordCount = countEditorWords(content, language);
@@ -229,7 +203,7 @@ function ChapterStatusBar({
             className="font-medium text-primary hover:underline"
             data-testid="chapter-stage-commit-btn"
             onClick={() => {
-              void onSendToNarrator(`第 ${chapterNumber} 章正文已写入磁盘但尚未正式入库，请调用 ${toWireToolName("chapter.commit")} 完成审计校验、正式入库与章后记忆结算。`);
+              sendNarratorRequest(onSendToNarrator, `第 ${chapterNumber} 章正文已写入磁盘但尚未正式入库，请调用 ${toWireToolName("chapter.commit")} 完成审计校验、正式入库与章后记忆结算。`);
             }}
           >
             提交入库
@@ -245,21 +219,10 @@ function ChapterStatusBar({
             处理本章记忆
           </button>
         ) : null}
-        <span>蓝图：</span>
-        {sceneSpec ? (
-          <button type="button" className="font-medium text-primary hover:underline" onClick={onOpenBlueprint}>
-            已生成 · {sceneSpec.scenes.length} 场
-          </button>
-        ) : (
-          <span>未生成</span>
-        )}
-        <button type="button" className="font-medium text-primary hover:underline" onClick={onOpenBlueprint} data-testid="open-scene-gaps">
-          规划留白
-        </button>
         <span>正文 {wordCount.toLocaleString()} / 目标 {targetLabel}</span>
         <Badge variant="outline" className="h-4 px-1.5 text-2xs">{progressLabel}</Badge>
         {bookId && typeof chapterNumber === "number" ? (
-          <AuthorShareBadge bookId={bookId} chapterNumber={chapterNumber} content={content} revision={revision} onOpenStyleVault={onOpenStyleVault} />
+          <AuthorShareBadge bookId={bookId} chapterNumber={chapterNumber} content={content} revision={revision} />
         ) : null}
       </div>
     </div>
@@ -313,8 +276,6 @@ function ToolPanelView({ toolPanel, bookId, bookPlatform, repositoryPath, curren
           />
         </Suspense>
       );
-    case "tension":
-      return <Suspense fallback={<ToolPanelLoading />}><TensionCurvePanel bookId={bookId} onJumpToChapter={onJumpToChapter} /></Suspense>;
     case "compliance":
       return <Suspense fallback={<ToolPanelLoading />}><CompliancePanel bookId={bookId} bookPlatform={bookPlatform} /></Suspense>;
     case "collaboration-version":
@@ -352,7 +313,9 @@ export interface WorkbenchCanvasProps {
   bookId?: string;
   repositoryPath?: string;
   runtimeFetch?: (input: string, init?: RequestInit) => Promise<unknown>;
-  onSave: (node: WorkbenchResourceNode, content: string) => Promise<void> | void;
+  onSave: SaveResource;
+  /** 章节移入回收站或覆盖恢复期间，暂停受影响稿纸的编辑与保存。 */
+  mutationPaused?: boolean;
   onCanvasContextChange?: (context: WorkbenchCanvasContext) => void;
   onGuideComplete?: (outcome?: GuidedSetupOutcome) => void;
   chapterActions?: ChapterActionHandlers;
@@ -362,7 +325,7 @@ export interface WorkbenchCanvasProps {
   /** 当前 canvas 是否为激活状态（多实例模式下控制 portal 行为） */
   isActive?: boolean;
   /** 工具面板跳转到指定章节，由上层打开对应章节 Tab */
-  onJumpToChapter?: (chapterNumber: number) => void;
+  onJumpToChapter?: (chapterNumber: number, quote?: string) => void;
   /** 「去写」入口：由上层切到写作视图（故事推进的下一章焦点用） */
   onOpenWriteView?: () => void;
   /** 关联条目跳转；返回 false 表示目标资源不存在。 */
@@ -391,8 +354,6 @@ export interface WorkbenchCanvasProps {
   liveChapterStream?: LiveChapterStreamInfo | null;
   /** 按章号索引的章节生命周期阶段（未入库 / 未结算 / 记忆过期 / 已闭环）。 */
   chapterStageSummary?: Readonly<Record<number, ChapterStageStatus>>;
-  /** 点作者改动占比徽标时跳到「技能文风 › 文风金库」并展开该章。 */
-  onOpenStyleVault?: (chapterNumber: number) => void;
   /** 从本章质检伴随板打开全书质检与分析大盘。 */
   onOpenQualityDashboard?: () => void;
   /** 从内嵌工作流进度条跳转到完整工作流画布。 */
@@ -409,82 +370,21 @@ export interface WorkbenchCanvasProps {
   onCreateFirstChapter?: () => void;
 }
 
-export type CompanionRailTab = "outline" | "memory" | "quality" | "context";
-
-export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runtimeFetch, onSave, onCanvasContextChange = () => undefined, onGuideComplete, chapterActions, jingweiActions, toolbarSlotRef, isActive = true, onJumpToChapter, onOpenWriteView, onOpenJingweiEntry, onOpenEntityDetail, onOpenEntityDrawer, onPromoteOutline, onSendToNarrator, onOpenResourceNode, narratorId, selectionCandidate, onDismissSelectionCandidate, liveChapterStream, chapterStageSummary, onOpenStyleVault, onOpenQualityDashboard, onOpenWorkflowStudio, onLocateEntryOnWorldMap, worldMapFocusEntryId, loreTreesPreferredKind, studioCleanChrome = false, onCreateFirstChapter }: WorkbenchCanvasProps) {
+export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runtimeFetch, onSave, mutationPaused = false, onCanvasContextChange = () => undefined, onGuideComplete, chapterActions, jingweiActions, toolbarSlotRef, isActive = true, onJumpToChapter, onOpenWriteView, onOpenJingweiEntry, onOpenEntityDetail, onOpenEntityDrawer, onPromoteOutline, onSendToNarrator, onOpenResourceNode, narratorId, selectionCandidate, onDismissSelectionCandidate, liveChapterStream, chapterStageSummary, onOpenQualityDashboard, onOpenWorkflowStudio, onLocateEntryOnWorldMap, worldMapFocusEntryId, loreTreesPreferredKind, studioCleanChrome = false, onCreateFirstChapter }: WorkbenchCanvasProps) {
   const chapterStream = node?.kind === "chapter" && liveChapterStream?.chapterNumber === node.metadata?.chapterNumber ? liveChapterStream : null;
   const isLiveWrite = chapterStream?.toolName === "Write";
-  // 暂停本章的手动保存和待执行的自动保存，不把流式正文送进草稿/保存状态。
-  const saveNode = useMemo(() => node && isLiveWrite
+  // 执笔和章节目录变更期间，不允许编辑器再加入自动保存队列。
+  const writesPaused = isLiveWrite || mutationPaused;
+  const saveNode = useMemo(() => node && writesPaused
     ? { ...node, capabilities: { ...node.capabilities, readonly: true, edit: false } }
-    : node, [node, isLiveWrite]);
-  const { resourceKey, content, dirty, saving, saveError, setContent, save: handleSave, setSaveError } = useResourceAutosave(saveNode, bookId, onSave);
+    : node, [node, writesPaused]);
+  const { resourceKey, content, dirty, saving, saveError, saveConflict, setContent, save: handleSave, setSaveError } = useResourceAutosave(saveNode, bookId, onSave);
   const [historyEntries, setHistoryEntries] = useState<ResourceHistoryEntry[] | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [variantsOpen, setVariantsOpen] = useState(false);
-  const [loreDetailModeOverride, setLoreDetailModeOverride] = useState<Record<string, "unified" | "classic">>({});
-  const [sceneSpecOpen, setSceneSpecOpen] = useState(false);
-  const [sceneSpec, setSceneSpec] = useState<SceneSpec | null>(null);
-  const [sceneSpecLoading, setSceneSpecLoading] = useState(false);
-  // 蓝图生成的可见报错槽（请求失败 / 拿到空蓝图都写这里，不静默）。
-  const [sceneSpecError, setSceneSpecError] = useState<string | null>(null);
   // 本章上下文栏：开合与宽度按书记住（见 chapter-context-rail-state.ts）。没存过时先按展开渲染，
   // 量到编辑区宽度后再按「稿面放不放得下」决定默认开合，作者一旦动过就以作者为准。
-  const storedRail = useMemo(() => (bookId ? loadChapterContextRailState(bookId) : null), [bookId]);
-  const [contextRailOpen, setContextRailOpenState] = useState(storedRail?.open ?? true);
-  const [contextRailTab, setContextRailTab] = useState<CompanionRailTab>(() => {
-    try {
-      const saved = localStorage.getItem("novelfork:chapter-companion-tab");
-      if (saved === "context" || saved === "memory" || saved === "quality" || saved === "outline") return saved;
-      return "outline";
-    } catch {
-      return "outline";
-    }
-  });
-  const switchContextRailTab = useCallback((tab: CompanionRailTab) => {
-    setContextRailTab(tab);
-    try { localStorage.setItem("novelfork:chapter-companion-tab", tab); } catch { /* ignore */ }
-  }, []);
-  const [contextRailWidth, setContextRailWidth] = useState(
-    storedRail?.width ?? (studioCleanChrome ? 215 : CHAPTER_CONTEXT_RAIL_DEFAULT_WIDTH),
-  );
-  const railTouchedRef = useRef(storedRail !== null);
-  const persistRail = useCallback((open: boolean, width: number) => {
-    railTouchedRef.current = true;
-    if (bookId) saveChapterContextRailState(bookId, { open, width });
-  }, [bookId]);
-  const setContextRailOpen = useCallback((open: boolean) => {
-    setContextRailOpenState(open);
-    persistRail(open, contextRailWidth);
-  }, [contextRailWidth, persistRail]);
-  const railDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
-  const handleRailPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    railDragRef.current = { startX: event.clientX, startWidth: contextRailWidth };
-    const onMove = (move: PointerEvent) => {
-      const drag = railDragRef.current;
-      if (!drag) return;
-      // 分隔条在栏的左边：往左拖栏变宽
-      setContextRailWidth(clampChapterContextRailWidth(drag.startWidth + (drag.startX - move.clientX)));
-    };
-    const onUp = (up: PointerEvent) => {
-      const drag = railDragRef.current;
-      railDragRef.current = null;
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      if (drag) persistRail(true, clampChapterContextRailWidth(drag.startWidth + (drag.startX - up.clientX)));
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-  }, [contextRailWidth, persistRail]);
-  const handleRailKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    event.preventDefault();
-    const next = clampChapterContextRailWidth(contextRailWidth + (event.key === "ArrowLeft" ? 16 : -16));
-    setContextRailWidth(next);
-    persistRail(true, next);
-  }, [contextRailWidth, persistRail]);
   // 已启用预设提供写法指南；尚未升级的旧书继续兼容统计摘要。
   const [styleProfileSummary, setStyleProfileSummary] = useState<string | undefined>(undefined);
   const isChapterNode = Boolean(node && isChapterWorkflowNode(node));
@@ -534,10 +434,6 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
   useEffect(() => {
     setHistoryEntries(null);
     setHistoryError(null);
-    setSceneSpec(null);
-    setSceneSpecOpen(false);
-    setSceneSpecError(null);
-    // 本章上下文栏的开合是作者偏好（按书记住），换章节不重置。
   }, [resourceKey]);
 
   useEffect(() => {
@@ -548,9 +444,10 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
       activeResource: node ? toWorkspaceResourceRef(node) : undefined,
       openTabs: node ? [toOpenResourceTab(node, dirty)] : [],
       dirty,
+      saving,
       contentPreview: content.slice(0, 500),
     });
-  }, [content, dirty, node, onCanvasContextChange]);
+  }, [content, dirty, saving, node, onCanvasContextChange]);
 
   // ide:save 自定义事件监听（必须在所有 early return 之前声明，避免 hooks 数量变化）
   useEffect(() => {
@@ -601,18 +498,6 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
     }
     // 注意：不更新 prevIsActiveRef，由上方 useLayoutEffect 统一管理
   }, [isActive, node]);
-
-  // 作者没动过上下文栏时：量一次编辑区宽度，稿面放不下约 36 字再加这条栏，就默认收起。
-  // 必须放在下面各个提前 return 之前，保证每次渲染 hook 数量一致。
-  const railEligible = Boolean(bookId) && Boolean(node && isChapterWorkflowNode(node));
-  useLayoutEffect(() => {
-    if (!railEligible || railTouchedRef.current) return;
-    const width = containerRef.current?.getBoundingClientRect().width ?? 0;
-    const shouldOpen = studioCleanChrome
-      ? width <= 0 || width >= 460
-      : defaultChapterContextRailOpen(width);
-    if (!shouldOpen) setContextRailOpenState(false);
-  }, [railEligible, studioCleanChrome]);
   if (!node) {
     if (bookId) {
       return (
@@ -667,104 +552,27 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
     }
   }
 
-  // 设定图谱 — 作品基础的中央视图：世界观树、人物关系网、世界地图与阵营星云。
-  if (node.metadata?.isLoreTrees && bookId) {
-    const rawMetaKind = node.metadata?.initialKind;
-    const metaKind = rawMetaKind === "world-map" || rawMetaKind === "relations" || rawMetaKind === "worldview"
-      ? rawMetaKind
-      : undefined;
-    const rawMetaFocus = typeof node.metadata?.focusMapEntryId === "string" ? node.metadata.focusMapEntryId : null;
+
+  // 中央只留稿纸：大纲/设定/记忆/流水线视图已迁入右栏与全屏接管层。
+  if (bookId && (node.metadata?.isLoreTrees || node.metadata?.isMemoryCenter || node.metadata?.isWorkflowRun
+    || node.kind === "story-progression" || node.id.startsWith("story-progression:") || node.metadata?.isStoryProgression)) {
     return (
-      <div className="flex h-full min-h-0 flex-col overflow-hidden p-3" data-testid="lore-trees-view">
-        <Suspense fallback={<ToolPanelLoading />}>
-          <CanonicalTreesPanel
-            bookId={bookId}
-            kinds={LORE_TREE_KINDS}
-            initialKind={loreTreesPreferredKind ?? metaKind ?? "worldview"}
-            showSwitcher={!studioCleanChrome}
-            focusMapEntryId={worldMapFocusEntryId ?? rawMetaFocus}
-            onOpenEntry={(entryId: string, label: string) => {
-              // 条目已载入就直接跳经纬卡；否则退回实体详情抽屉，至少让名字有去处。
-              if (onOpenJingweiEntry?.(entryId)) return;
-              onOpenEntityDetail?.(label);
-            }}
-            onOpenEntity={(name: string, entryId?: string) => {
-              if (onOpenEntityDrawer) onOpenEntityDrawer(name, entryId);
-              else onOpenEntityDetail?.(name);
-            }}
-            {...(onJumpToChapter ? { onOpenChapter: onJumpToChapter } : {})}
-            {...(onSendToNarrator ? { onSendToNarrator } : {})}
-          />
-        </Suspense>
+      <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center" data-testid="canvas-migrated-hint">
+        <p className="text-sm font-medium text-foreground">这个视图已搬进右侧陪写抽屉。</p>
+        <p className="text-xs text-muted-foreground">用右栏「大纲与伏笔」「设定与地图」「手机与体检」页签，或底部入口打开漫剧工坊与世界地图。</p>
       </div>
     );
   }
 
-  // 故事推进大屏画布 — 地图/发展历程/双螺旋三视图统一工作台（独立「故事画布」视图入口）
-  if ((node.kind === "story-progression" || node.id.startsWith("story-progression:") || node.metadata?.isStoryProgression) && bookId) {
-    // metadata 是宽松的 record，取出来先收窄成 string；非法值由画布归一化到故事树
-    const rawPreferredView = node.metadata?.preferredView;
-    const preferredView = typeof rawPreferredView === "string" ? rawPreferredView : undefined;
-    // 旧视图名（map/evolution）由画布内部归一化到故事树，这里只需透传偏好值
-    return (
-      <div className="flex h-full min-h-0 flex-col overflow-hidden">
-        <Suspense fallback={<ToolPanelLoading />}>
-          <StoryProgressionCanvas
-            bookId={bookId}
-            initialView={preferredView}
-            currentChapter={resolveCurrentChapter(nodes)}
-            onOpenChapter={onJumpToChapter}
-            {...(onOpenWriteView ? { onOpenWriteView } : {})}
-            onOpenEntityDetail={onOpenEntityDetail}
-            onSendToNarrator={onSendToNarrator}
-          />
-        </Suspense>
-      </div>
-    );
-  }
-
-  // 工作流 — 写作视图的中央标签（入口在写作侧栏）；面板就是原故事画布「执行」页的 WorkflowTimelinePanel。
-  if (node.metadata?.isWorkflowRun && bookId) {
-    const currentChapter = resolveCurrentChapter(nodes);
-    return (
-      <div className="h-full min-h-0 overflow-y-auto p-2" data-testid="workflow-run-view">
-        <Suspense fallback={<ToolPanelLoading />}>
-          <WorkflowTimelinePanel
-            bookId={bookId}
-            {...(currentChapter !== undefined ? { currentChapter } : {})}
-            {...(onSendToNarrator ? { onSendToNarrator } : {})}
-            {...(narratorId ? { narratorId } : {})}
-          />
-        </Suspense>
-      </div>
-    );
-  }
-
-  // 章后事实中央面板 — IA 收敛后的唯一权威入口（侧栏只放轻量摘要卡）。
-  if (node.metadata?.isMemoryCenter && bookId) {
-    return (
-      <div className="flex h-full min-h-0 flex-col overflow-hidden">
-        <Suspense fallback={<ToolPanelLoading />}>
-          <NarrativeMemoryPanel
-            bookId={bookId}
-            currentChapter={resolveCurrentChapter(nodes)}
-            onOpenDevelopmentTimeline={() => onOpenResourceNode?.(createStoryProgressionNode(bookId, "timeline"))}
-            onOpenChapter={onJumpToChapter}
-          />
-        </Suspense>
-      </div>
-    );
-  }
-
-  const readonly = isLiveWrite || node.capabilities.readonly || !node.capabilities.edit || node.capabilities.unsupported;
+  const readonly = writesPaused || node.capabilities.readonly || !node.capabilities.edit || node.capabilities.unsupported;
   const needsHydration = resourceNeedsDetailHydration(node);
   const hydrateError = typeof node.metadata?.detailError === "string" ? node.metadata.detailError : null;
 
   // 工具栏按钮（可 portal 到外部容器，也可本地渲染）
   const toolbarButtons = (
     <div className="flex items-center gap-1.5">
-      {saveError && <span role="alert" className="text-xs text-destructive truncate max-w-48">保存失败：{saveError}</span>}
-      <Button aria-label="保存" title="保存" size="sm" disabled={readonly || needsHydration || !dirty || saving} onClick={handleSave}>
+      {saveError && !saveConflict && <span role="alert" className="text-xs text-destructive truncate max-w-48">保存失败：{saveError}</span>}
+      <Button aria-label="保存" title="保存" size="sm" disabled={readonly || needsHydration || !dirty || saving || saveConflict} onClick={handleSave}>
         {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
       </Button>
       {isChapterWorkflowNode(node) && (
@@ -772,38 +580,10 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
           <GitCompare className="size-3.5" />
         </Button>
       )}
-      {isChapterWorkflowNode(node) && bookId && (
-        <Button size="sm" variant="ghost" className="gap-1" disabled={sceneSpecLoading}
-          onClick={async () => {
-            setSceneSpecLoading(true);
-            setSceneSpecError(null);
-            try {
-              const chapterNumber = typeof node.metadata?.chapterNumber === "number" ? node.metadata.chapterNumber : 1;
-              const data = await fetchJson<{ data?: { sceneSpec?: SceneSpec } }>(
-                `/api/books/${encodeURIComponent(bookId)}/scene-spec`,
-                {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ chapterNumber, userDirectives: content.slice(0, 200) }),
-                },
-              );
-              if (data.data?.sceneSpec) { setSceneSpec(data.data.sceneSpec); setSceneSpecOpen(true); }
-              else setSceneSpecError("这次没生成蓝图");
-            } catch (cause) {
-              setSceneSpecError(`生成蓝图失败：${cause instanceof Error ? cause.message : "未知错误"}`);
-            } finally { setSceneSpecLoading(false); }
-          }}
-          title="生成章节蓝图"
-        >
-          <FileText className="size-3.5" />
-        </Button>
-      )}
-      {sceneSpecError && <span role="alert" data-testid="blueprint-error" className="text-xs text-destructive truncate max-w-48" title={sceneSpecError}>{sceneSpecError}</span>}
     </div>
   );
 
   const contextChapterNumber = typeof node.metadata?.chapterNumber === "number" ? node.metadata.chapterNumber : undefined;
-  const showContextRail = Boolean(bookId) && isChapterWorkflowNode(node);
 
   return (
     <div className="flex h-full flex-col min-h-0">
@@ -891,34 +671,24 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
         <ChapterStatusBar
           chapterNumber={typeof node.metadata?.chapterNumber === "number" ? node.metadata.chapterNumber : undefined}
           content={content}
-          targetWords={resolveChapterWordTarget(node, nodes, sceneSpec)}
+          targetWords={resolveChapterWordTarget(node, nodes)}
           language={resolveBookLanguage(nodes)}
-          sceneSpec={sceneSpec}
           stage={typeof node.metadata?.chapterNumber === "number" ? chapterStageSummary?.[node.metadata.chapterNumber] : undefined}
-          onOpenBlueprint={() => setSceneSpecOpen(true)}
-          onOpenMemoryTab={() => {
-            switchContextRailTab("memory");
-            setContextRailOpen(true);
-          }}
           onSendToNarrator={onSendToNarrator}
           bookId={bookId}
-          onOpenStyleVault={onOpenStyleVault}
           revision={typeof node.metadata?.updatedAt === "string" ? node.metadata.updatedAt : typeof node.metadata?.version === "number" ? node.metadata.version : undefined}
         />
       )}
-      {bookId && isChapterWorkflowNode(node) ? (
-        <InlineWorkflowRunBar
-          bookId={bookId}
-          chapterNumber={typeof node.metadata?.chapterNumber === "number" ? node.metadata.chapterNumber : undefined}
-          {...(narratorId ? { narratorId } : {})}
-          {...(onSendToNarrator ? { onSendToNarrator } : {})}
-          {...(onOpenWorkflowStudio ? { onOpenFullWorkflowStudio: onOpenWorkflowStudio } : {})}
-        />
-      ) : null}
+
+      {saveConflict && (
+        <p role="alert" className="shrink-0 bg-warning/10 px-3 py-2 text-xs text-foreground">
+          {saveError} 未保存的正文仍在稿纸中。请先复制本地改动，再打开最新正文比对。
+        </p>
+      )}
 
       {/* Editor + 本章上下文侧栏 */}
-      <div ref={containerRef} className={`flex-1 min-h-0 ${showContextRail ? "flex overflow-hidden" : "overflow-y-auto"}`}>
-        <div className={showContextRail ? "min-w-0 min-h-0 flex-1 overflow-y-auto" : "h-full"}>
+      <div ref={containerRef} className="flex-1 min-h-0 overflow-y-auto">
+        <div className="h-full">
           {needsHydration ? null : node.kind === "jingwei-entry" && jingweiActions && !node.metadata?.fileName ? (() => {
             // 角色类目 → 酒馆风格大屏角色卡（参考 SillyTavern）
             const entryCategory = typeof node.metadata?.category === "string" ? node.metadata.category : "";
@@ -946,78 +716,13 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
               conflictStatus: (node.metadata?.conflictStatus === "pending" || node.metadata?.conflictStatus === "resolved" ? node.metadata.conflictStatus : "none") as "pending" | "resolved" | "none",
               conflictDetail: typeof node.metadata?.conflictDetail === "string" ? node.metadata.conflictDetail : undefined,
             };
-            const isSpatialLoreCategory = entryCategory === "locations" || entryCategory === "location" || entryCategory === "geography" || entryCategory === "factions" || entryCategory === "faction";
-            const activeDetailMode = loreDetailModeOverride[entryData.id] ?? (isSpatialLoreCategory ? "unified" : "classic");
-            const modeToggleBar = (
-              <div className="flex shrink-0 items-center justify-end gap-1.5 border-b border-border/50 bg-muted/20 px-4 py-1 text-2xs">
-                <span className="text-muted-foreground">视图：</span>
-                <button
-                  type="button"
-                  onClick={() => setLoreDetailModeOverride((prev) => ({ ...prev, [entryData.id]: "unified" }))}
-                  className={`rounded px-2 py-0.5 transition-colors ${activeDetailMode === "unified" ? "bg-background font-medium text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"}`}
-                  data-testid="lore-detail-mode-unified"
-                >
-                  统一设定页
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLoreDetailModeOverride((prev) => ({ ...prev, [entryData.id]: "classic" }))}
-                  className={`rounded px-2 py-0.5 transition-colors ${activeDetailMode === "classic" ? "bg-background font-medium text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"}`}
-                  data-testid="lore-detail-mode-classic"
-                >
-                  经典表单
-                </button>
-              </div>
-            );
-            if (activeDetailMode === "unified") {
-              return (
-                <div className="flex h-full min-h-0 flex-col">
-                  {modeToggleBar}
-                  <div className="min-h-0 flex-1 overflow-y-auto">
-                    <Suspense fallback={<div className="flex items-center justify-center h-full text-muted-foreground">加载设定页...</div>}>
-                      <UnifiedLoreDetailPage
-                        entry={entryData}
-                        bookId={bookId}
-                        saving={false}
-                        onSave={jingweiActions.onSave}
-                        {...(jingweiActions.onReverted ? { onReverted: () => void jingweiActions.onReverted?.() } : {})}
-                        {...(onLocateEntryOnWorldMap ? { onLocateOnMap: onLocateEntryOnWorldMap } : {})}
-                      />
-                    </Suspense>
-                  </div>
-                </div>
-              );
-            }
-            if (entryCategory === "characters") {
-              return (
-                <div className="flex h-full min-h-0 flex-col">
-                  {modeToggleBar}
-                  <div className="min-h-0 flex-1 overflow-y-auto">
-                    <Suspense fallback={<div className="flex items-center justify-center h-full text-muted-foreground">加载角色卡...</div>}>
-                      <CharacterCardPage
-                        entry={entryData}
-                        bookId={bookId}
-                        saving={false}
-                        onSave={async (entryId, payload) => {
-                          await jingweiActions.onSave(entryId, payload as unknown as Parameters<typeof jingweiActions.onSave>[1]);
-                        }}
-                        onNavigateToEntry={(entryId) => {
-                          if (!onOpenJingweiEntry?.(entryId)) setSaveError(`关联条目不存在或尚未载入：${entryId}`);
-                        }}
-                      />
-                    </Suspense>
-                  </div>
-                </div>
-              );
-            }
             return (
               <div className="flex h-full min-h-0 flex-col">
-                {modeToggleBar}
                 <div className="min-h-0 flex-1 overflow-y-auto">
                   <JingweiEntryEditor
                     bookId={bookId}
                     entry={entryData}
-                    sourceLabel={node.metadata?.isNarrativeMemoryEntry ? "大纲与脉络" : "设定与地图资料"}
+                    sourceLabel={node.metadata?.isNarrativeMemoryEntry ? "大纲与脉络" : "设定与地图"}
                     onSave={jingweiActions.onSave}
                     onDelete={jingweiActions.onDelete}
                     onNavigateToEntry={(entryId) => {
@@ -1028,20 +733,11 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
               </div>
             );
           })() : (
-            <ResourceViewer key={resourceKey} node={{ ...node, content }} bookId={bookId} language={resolveBookLanguage(nodes)} onSendToNarrator={onSendToNarrator} styleProfileSummary={styleProfileSummary} mentionEntities={mentionEntities} onOpenEntity={onOpenEntityDetail} onContentChange={setContent}
+            <ResourceViewer key={resourceKey} node={{ ...(saveNode ?? node), content }} bookId={bookId} language={resolveBookLanguage(nodes)} onSendToNarrator={onSendToNarrator} styleProfileSummary={styleProfileSummary} mentionEntities={mentionEntities} onOpenEntity={onOpenEntityDetail} onContentChange={setContent}
               selectionCandidate={typeof node.metadata?.chapterNumber === "number" && selectionCandidate?.chapterNumber === node.metadata.chapterNumber ? selectionCandidate : null}
               onDismissSelectionCandidate={onDismissSelectionCandidate}
               liveChapterStream={chapterStream}
               studioCleanChrome={studioCleanChrome}
-              companionMode={showContextRail ? (contextRailOpen ? contextRailTab : "closed") : undefined}
-              onCompanionModeChange={showContextRail ? (nextMode) => {
-                if (nextMode === "closed") {
-                  setContextRailOpen(false);
-                } else {
-                  setContextRailOpen(true);
-                  switchContextRailTab(nextMode);
-                }
-              } : undefined}
               onTabComplete={bookId && isChapterWorkflowNode(node) ? async (currentContent, cursorPosition) => {
               const chapterNumber = typeof node.metadata?.chapterNumber === "number" ? node.metadata.chapterNumber : undefined;
               try {
@@ -1059,133 +755,6 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
           )}
         </div>
 
-        {showContextRail ? (
-          contextRailOpen ? (
-            <div
-              className="relative flex min-h-0 shrink-0 border-l border-border"
-              style={{ width: `${contextRailWidth}px` }}
-              data-testid="chapter-context-rail-pane"
-            >
-              {/* 分隔条：拖动或方向键调栏宽，松手后按书记住 */}
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="调整本章上下文宽度"
-                aria-valuenow={contextRailWidth}
-                aria-valuemin={CHAPTER_CONTEXT_RAIL_MIN_WIDTH}
-                aria-valuemax={CHAPTER_CONTEXT_RAIL_MAX_WIDTH}
-                tabIndex={0}
-                onPointerDown={handleRailPointerDown}
-                onKeyDown={handleRailKeyDown}
-                className="absolute inset-y-0 left-0 z-10 w-1.5 -translate-x-1/2 cursor-col-resize touch-none hover:bg-primary/30 focus-visible:bg-primary/40 focus-visible:outline-none"
-              />
-              <div className="flex min-w-0 flex-1 flex-col bg-card">
-                <div
-                  className="flex shrink-0 items-center gap-1 border-b border-border bg-muted/20 px-2 py-1"
-                  role="tablist"
-                  aria-label="伴随画板切换"
-                >
-                  {(
-                    [
-                      { id: "outline", label: "大纲与资料" },
-                      { id: "quality", label: "质检与记忆" },
-                    ] as const
-                  ).map((tab) => {
-                    const isSelected = tab.id === "outline"
-                      ? contextRailTab === "outline" || contextRailTab === "context"
-                      : contextRailTab === "quality" || contextRailTab === "memory";
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={isSelected}
-                        data-testid={`companion-tab-${tab.id}`}
-                        onClick={() => switchContextRailTab(tab.id)}
-                        className={`rounded px-2 py-0.5 text-2xs transition-colors ${
-                          isSelected
-                            ? "bg-background font-medium text-foreground shadow-sm"
-                            : "text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="min-h-0 flex-1 overflow-y-auto">
-                  {contextRailTab === "outline" || contextRailTab === "context" ? (
-                    <div className="flex flex-col divide-y divide-border/70">
-                      <ChapterOutlineBoard
-                        bookId={bookId!}
-                        chapterNumber={contextChapterNumber}
-                        sceneSpec={sceneSpec}
-                        onOpenBlueprint={() => setSceneSpecOpen(true)}
-                        onJumpToChapter={onJumpToChapter}
-                        onSendToNarrator={onSendToNarrator}
-                        onOpenStoryCanvas={onOpenResourceNode ? (preferredView) => {
-                          onOpenResourceNode(createStoryProgressionNode(
-                            bookId!,
-                            (preferredView ?? "overview") as Parameters<typeof createStoryProgressionNode>[1],
-                          ));
-                        } : undefined}
-                        className="w-full border-0"
-                      />
-                      <ChapterContextRail
-                        bookId={bookId!}
-                        chapterNumber={contextChapterNumber}
-                        onOpenJingweiEntry={onOpenJingweiEntry}
-                        className="w-full border-0"
-                      />
-                    </div>
-                  ) : (
-                    <div className="flex flex-col divide-y divide-border/70">
-                      <ChapterQualityRail
-                        bookId={bookId!}
-                        chapterNumber={contextChapterNumber}
-                        content={content}
-                        onSendToNarrator={onSendToNarrator}
-                        onOpenQualityDashboard={onOpenQualityDashboard}
-                        className="w-full border-0"
-                      />
-                      <ChapterMemoryDiffBoard
-                        bookId={bookId!}
-                        chapterNumber={contextChapterNumber}
-                        content={content}
-                        dirty={dirty}
-                        onOpenJingweiEntry={onOpenJingweiEntry}
-                        onOpenStyleVault={onOpenStyleVault}
-                        onSendToNarrator={onSendToNarrator}
-                        className="w-full border-0"
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setContextRailOpen(false)}
-                className="absolute left-0 top-2 z-10 -translate-x-1/2 rounded-full border border-border bg-card p-1 text-muted-foreground shadow-sm hover:bg-accent hover:text-foreground"
-                title="收起本章上下文"
-                aria-label="收起本章上下文"
-                data-testid="chapter-context-collapse"
-              >
-                <ChevronLeft className="size-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setContextRailOpen(true)}
-              className="flex w-7 shrink-0 items-start justify-center border-l border-border bg-card pt-2 text-muted-foreground hover:bg-accent hover:text-foreground"
-              title="展开本章上下文"
-              aria-label="展开本章上下文"
-              data-testid="chapter-context-expand"
-            >
-              <ChevronRight className="size-3.5" aria-hidden="true" />
-            </button>
-          )
-        ) : null}
       </div>
 
       {/* 变体面板（右侧抽屉） */}
@@ -1202,24 +771,6 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
         </Sheet>
       )}
 
-      {/* 章节蓝图面板（右侧抽屉）：本次生成的蓝图 + 本章场景的规划留白（作者手编，已落盘） */}
-      {isChapterWorkflowNode(node) && bookId && typeof node.metadata?.chapterNumber === "number" && (
-        <Sheet open={sceneSpecOpen} onOpenChange={setSceneSpecOpen}>
-          <SheetContent side="right" className="w-[400px] sm:w-[480px] overflow-y-auto">
-            <SheetHeader>
-              <SheetTitle>章节蓝图</SheetTitle>
-            </SheetHeader>
-            <div className="space-y-5 p-4">
-              {sceneSpec ? <SceneSpecPanel spec={sceneSpec} /> : null}
-              <div className="space-y-2">
-                <h3 className="text-sm font-semibold">规划留白</h3>
-                {sceneSpecOpen ? <SceneGapsEditor bookId={bookId} chapterNumber={node.metadata.chapterNumber} /> : null}
-              </div>
-            </div>
-          </SheetContent>
-        </Sheet>
-      )}
-
       {/* T4b 改章 stale 横幅：dirty 时防抖比对指纹，提示重结算；没有叙述者通道时不装作能重结算 */}
       {isChapterWorkflowNode(node) && bookId && dirty && typeof node.metadata?.chapterNumber === "number" && content.trim() && (
         <Suspense fallback={null}>
@@ -1228,7 +779,7 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
             chapterNumber={node.metadata.chapterNumber}
             content={content}
             {...(onSendToNarrator
-              ? { onAskResettle: () => { void onSendToNarrator(`请对第 ${node.metadata?.chapterNumber} 章重新执行 ${toWireToolName("memory.settle")}（action=chapter，force=true），正文已修改需要刷新叙事记忆。`); } }
+              ? { onAskResettle: () => { sendNarratorRequest(onSendToNarrator, `请对第 ${node.metadata?.chapterNumber} 章重新执行 ${toWireToolName("memory.settle")}（action=chapter，force=true），正文已修改需要刷新叙事记忆。`); } }
               : {})}
           />
         </Suspense>
@@ -1269,7 +820,7 @@ function DefaultCockpitViewWithGuide({
   nodes?: readonly WorkbenchResourceNode[];
   currentChapter?: number;
   onGuideComplete?: (outcome?: GuidedSetupOutcome) => void;
-  onJumpToChapter?: (chapterNumber: number) => void;
+  onJumpToChapter?: (chapterNumber: number, quote?: string) => void;
   studioCleanChrome?: boolean;
   onCreateFirstChapter?: () => void;
   onSendToNarrator?: (message: string) => Promise<void> | void;
@@ -1291,7 +842,7 @@ function DefaultCockpitViewWithGuide({
   }
 
   if (!studioCleanChrome) {
-    return <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} />;
+    return <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} {...(onSendToNarrator ? { onSendToNarrator } : {})} />;
   }
 
   return (
@@ -1313,7 +864,7 @@ function DefaultCockpitViewWithGuide({
           </div>
           <h2 className="nf-display mt-3 text-xl font-bold text-foreground">《{bookTitle}》已备好笔墨</h2>
           <p className="mt-1.5 text-xs leading-6 text-muted-foreground">
-            左侧已为你就绪纯正文章节目录与本书 6 大创作分区，右侧是专属叙述者助手。选择最顺手的方式起笔：
+            左侧是本书的章节目录，右侧是专属叙述者助手。选择最顺手的方式起笔：
           </p>
 
           <div className="mt-5 flex flex-wrap items-center gap-2.5">
@@ -1337,7 +888,7 @@ function DefaultCockpitViewWithGuide({
                 size="sm"
                 variant="secondary"
                 onClick={() => {
-                  void onSendToNarrator(
+                  sendNarratorRequest(onSendToNarrator,
                     `我刚创建新书《${bookTitle}》，请先结合本书设定帮我推演黄金三章开篇冲突、核心卖点与第 1 章镜头蓝图。`,
                   );
                 }}
@@ -1350,7 +901,7 @@ function DefaultCockpitViewWithGuide({
 
         {expandGuide ? (
           <div className="rounded-lg border border-border bg-card p-4 shadow-xs">
-            <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} />
+            <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} {...(onSendToNarrator ? { onSendToNarrator } : {})} />
           </div>
         ) : null}
       </div>

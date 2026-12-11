@@ -105,7 +105,7 @@ describe("NovelFork Runtime product capability matrix", () => {
 		);
 		expect(routeSource).toContain("RuntimeNarratorPanelMount");
 		expect(workbenchSource).toContain("RuntimeNarratorPanelMount");
-		expect(workbenchSource).toContain("compact");
+		expect(workbenchSource).toContain("hideDockTabs");
 		expect(p0Source).toContain("RuntimeNarratorPanelMount");
 		expect(routeSource).not.toContain("EmbeddedNarratorDockHost");
 		expect(workbenchSource).not.toContain("EmbeddedNarratorDockHost");

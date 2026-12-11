@@ -9,8 +9,6 @@ import { STORYLINE_SUB_TAB_LABELS, STORYLINE_SUB_TABS, type StorylineSubTab } fr
 
 export interface IdeCommandOptions {
   switchView: (view: ViewId) => void;
-  /** 打开写正文分区的写前筹备台（预检、红绿灯、写作指令都在这里）。 */
-  openPrepWorkspace?: () => void;
   toggleSidebar: () => void;
   toggleChat: () => void;
   setShowSettings: (v: boolean) => void;
@@ -63,7 +61,7 @@ export function useIdeCommands(options: IdeCommandOptions): PaletteCommand[] {
         : []),
       {
         id: "view.skills-style",
-        label: "显示: 拆书与文风 › 文风提炼",
+        label: "显示: 养料 · 拆书库",
         category: "视图",
         execute: () => options.switchView("skills-style"),
       },
@@ -140,16 +138,12 @@ export function useIdeCommands(options: IdeCommandOptions): PaletteCommand[] {
         execute: () => options.switchView("resources"),
       },
       {
-        id: "view.write",
-        label: "显示: 写前筹备",
-        category: "视图",
-        execute: () => options.openPrepWorkspace?.(),
-      },
-      {
         id: "chapter.preflight",
         label: "写章预检（就绪度检查）",
         category: "写作",
-        execute: () => options.openPrepWorkspace?.(),
+        execute: () => options.sendToNarrator?.(
+          `请用 ${toWireToolName("chapter.preflight")} 检查下一章的写章就绪度，把红绿灯结论和缺什么养料直接讲给我。`,
+        ),
       },
       {
         id: "write.import",

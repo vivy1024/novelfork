@@ -50,8 +50,6 @@ export interface ResourceViewerRenderOptions {
   liveChapterStream?: LiveChapterStreamInfo | null;
   /** 书房纯净外观：章节正文省去外层工程路径头，并透传伴随画板切换器。 */
   studioCleanChrome?: boolean;
-  companionMode?: "outline" | "memory" | "quality" | "context" | "closed";
-  onCompanionModeChange?: (mode: "outline" | "memory" | "quality" | "context" | "closed") => void;
 }
 
 export interface ResourceViewerDefinition {
@@ -122,8 +120,6 @@ function renderChapterEditor(node: WorkbenchResourceNode, options: ResourceViewe
       selectionCandidate={options.selectionCandidate}
       onDismissSelectionCandidate={options.onDismissSelectionCandidate}
       liveChapterStream={options.liveChapterStream}
-      companionMode={options.companionMode}
-      onCompanionModeChange={options.onCompanionModeChange}
     />
   );
 

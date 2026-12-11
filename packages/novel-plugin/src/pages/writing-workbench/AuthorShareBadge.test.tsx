@@ -77,13 +77,10 @@ describe("AuthorShareBadge 与文风金库面板一致", () => {
     await screen.findByText("作者改动 0%");
   });
 
-  it("没有 AI 原稿显示「无 AI 原稿」；点击跳到文风金库该章", async () => {
+  it("没有 AI 原稿显示「无 AI 原稿」（文风金库面板已下线，徽标只读展示不跳转）", async () => {
     apiData.set(aiDraftPath("book-1", 3), { hasAiDraft: false });
-    const onOpen = vi.fn();
-    render(<AuthorShareBadge bookId="book-1" chapterNumber={3} content="作者自己写的。" onOpenStyleVault={onOpen} />);
+    render(<AuthorShareBadge bookId="book-1" chapterNumber={3} content="作者自己写的。" />);
     const badge = await screen.findByTestId("author-share-badge");
     expect(badge.textContent).toBe("无 AI 原稿");
-    fireEvent.click(badge);
-    expect(onOpen).toHaveBeenCalledWith(3);
   });
 });

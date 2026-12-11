@@ -6,6 +6,7 @@
  * 点击时用章节编辑器(含字数/AI检测等面板)打开,而非纯文本。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import { fetchJson } from "@/hooks/use-api";
 import type { WorkbenchResourceNode, WorkbenchResourceKind } from "../useWorkbenchResources";
 
 interface TreeEntry {
@@ -46,9 +47,9 @@ function isImageFile(name: string): boolean {
 /** 从章节文件名恢复章节号，供章节读取、保存和发布检查共用。 */
 function chapterNumberFromFilePath(path: string): number | undefined {
   const fileName = path.split("/").pop() ?? "";
-  const match = /^(\d+)(?:_|-|\.md$)/iu.exec(fileName);
+  const match = /^(?:第\s*(\d+)\s*章|(\d+)(?:_|-|\s|\.md$))/iu.exec(fileName);
   if (!match) return undefined;
-  const chapterNumber = Number(match[1]);
+  const chapterNumber = Number(match[1] ?? match[2]);
   return Number.isSafeInteger(chapterNumber) && chapterNumber > 0 ? chapterNumber : undefined;
 }
 
@@ -154,6 +155,7 @@ export function useBookFileTree(bookId: string | undefined, enabled: boolean): U
   const [reloadKey, setReloadKey] = useState(0);
   const refreshBookRef = useRef<string | undefined>(undefined);
   const renderedBookRef = useRef<string | undefined>(undefined);
+  const reqSeqRef = useRef(0);
 
   const reload = useCallback(() => {
     refreshBookRef.current = bookId;
@@ -169,6 +171,7 @@ export function useBookFileTree(bookId: string | undefined, enabled: boolean): U
       return;
     }
 
+    const seq = ++reqSeqRef.current;
     const controller = new AbortController();
     let cancelled = false;
     const forceRefresh = refreshBookRef.current === bookId;
@@ -181,17 +184,22 @@ export function useBookFileTree(bookId: string | undefined, enabled: boolean): U
     const requestTree = async (refresh: boolean): Promise<TreeResponse> => {
       const query = new URLSearchParams({ depth: "8" });
       if (refresh) query.set("refresh", "1");
-      const response = await fetch(
+      return await fetchJson<TreeResponse>(
         `/api/books/${encodeURIComponent(bookId)}/files/tree?${query.toString()}`,
         { signal: controller.signal },
       );
-      const data = await response.json() as TreeResponse;
-      if (!response.ok) throw new Error(data.message ?? "无法读取书籍文件树");
-      return data;
     };
 
-    const applyTree = (data: TreeResponse) => {
-      setNodes((data.tree ?? []).map(entry => mapBookFileEntryToNode(entry, bookId)));
+    const applyTree = (data: TreeResponse, isIntermediateStale: boolean) => {
+      if (cancelled || seq !== reqSeqRef.current) return;
+      const mapped = (data.tree ?? []).map(entry => mapBookFileEntryToNode(entry, bookId));
+      setNodes(prev => {
+        // 若后台正在合并重建（refreshing=true）且暂返空树，保留当前非空目录，防止「先闪成 0 章再刷出真实列表」
+        if (isIntermediateStale && mapped.length === 0 && prev.length > 0) {
+          return prev;
+        }
+        return mapped;
+      });
     };
 
     void (async () => {
@@ -199,22 +207,23 @@ export function useBookFileTree(bookId: string | undefined, enabled: boolean): U
       setError(null);
       try {
         const data = await requestTree(forceRefresh);
-        if (cancelled) return;
-        applyTree(data);
+        if (cancelled || seq !== reqSeqRef.current) return;
+        const willRefresh = Boolean(!forceRefresh && data.cache?.refreshing);
+        applyTree(data, willRefresh);
 
         // A stale cache is rendered immediately. Wait on the server's coalesced
         // rebuild and replace it in place instead of making the explorer empty.
-        if (!forceRefresh && data.cache?.refreshing) {
+        if (willRefresh) {
           const refreshed = await requestTree(true);
-          if (cancelled) return;
-          applyTree(refreshed);
+          if (cancelled || seq !== reqSeqRef.current) return;
+          applyTree(refreshed, false);
         }
       } catch (cause) {
-        if (!cancelled && !controller.signal.aborted) {
+        if (!cancelled && seq === reqSeqRef.current && !controller.signal.aborted) {
           setError(cause instanceof Error ? cause.message : String(cause));
         }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && seq === reqSeqRef.current) setLoading(false);
       }
     })();
 

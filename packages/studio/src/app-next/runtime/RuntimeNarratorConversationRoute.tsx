@@ -18,32 +18,27 @@ import {
 export interface RuntimeNarratorConversationRouteProps {
   readonly bookId: string;
   readonly narrator: RuntimeNarratorSummary;
-  readonly compact?: boolean;
 }
 
 export function RuntimeNarratorConversationRoute({
   bookId,
   narrator,
-  compact,
 }: RuntimeNarratorConversationRouteProps) {
-  return <RuntimeNarratorPanelMount bookId={bookId} narrator={narrator} compact={compact} />;
+  return <RuntimeNarratorPanelMount bookId={bookId} narrator={narrator} />;
 }
 
 export interface RuntimeStandaloneNarratorConversationRouteProps {
   readonly narrator: RuntimeNarratorRecord;
-  readonly compact?: boolean;
 }
 
 export function RuntimeStandaloneNarratorConversationRoute({
   narrator,
-  compact,
 }: RuntimeStandaloneNarratorConversationRouteProps) {
-  return <RuntimeStandaloneNarratorPanelMount narrator={narrator} compact={compact} />;
+  return <RuntimeStandaloneNarratorPanelMount narrator={narrator} />;
 }
 
 export interface RuntimeNarratorConversationLoaderProps {
   readonly narratorId: string;
-  readonly compact?: boolean;
   readonly client?: RuntimeProductClient;
   readonly narratorClient?: RuntimeNarratorClient;
   readonly onOpened?: () => void | Promise<void>;
@@ -61,7 +56,6 @@ type ResolvedNarrator =
  */
 export function RuntimeNarratorConversationLoader({
   narratorId,
-  compact,
   client: suppliedClient,
   narratorClient: suppliedNarratorClient,
   onOpened,
@@ -86,12 +80,12 @@ export function RuntimeNarratorConversationLoader({
     setResolved(null);
 
     void (async () => {
-      const bootstrap = await client.getBootstrap().catch(() => null);
+      // 无法确认产品绑定时不要把可能属于某本书的会话当成独立会话打开。
+      const bootstrap = await client.getBootstrap();
       if (!active) return;
-      const bookNarrator = bootstrap?.narrators.find(
-        (candidate) => candidate.id === narratorId && candidate.capabilities.read === true,
-      ) ?? null;
+      const bookNarrator = bootstrap.narrators.find((candidate) => candidate.id === narratorId) ?? null;
       if (bookNarrator) {
+        if (bookNarrator.capabilities.read !== true) throw new Error("这个作品的对话已无法打开");
         await narratorClient.openNarrator({
           id: bookNarrator.id,
           title: bookNarrator.title,
@@ -112,7 +106,8 @@ export function RuntimeNarratorConversationLoader({
 
       const standalone = await narratorClient.getNarrator(narratorId);
       if (!active) return;
-      if (standalone.chapterId !== null || standalone.type !== "primary" || standalone.variant !== "primary") {
+      if (standalone.id !== narratorId || standalone.binding.kind !== "standalone"
+        || standalone.chapterId !== null || standalone.type !== "primary" || standalone.variant !== "primary") {
         throw new Error("这个叙述者属于某部作品，请从作品里打开");
       }
       await narratorClient.openNarrator(standalone);
@@ -144,9 +139,8 @@ export function RuntimeNarratorConversationLoader({
       <RuntimeNarratorConversationRoute
         bookId={resolved.narrator.bookId}
         narrator={resolved.narrator}
-        compact={compact}
       />
     );
   }
-  return <RuntimeStandaloneNarratorConversationRoute narrator={resolved.narrator} compact={compact} />;
+  return <RuntimeStandaloneNarratorConversationRoute narrator={resolved.narrator} />;
 }

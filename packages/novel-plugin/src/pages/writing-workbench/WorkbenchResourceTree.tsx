@@ -71,7 +71,6 @@ const TOOL_ICONS_BY_NAME: Record<ToolIconName, LucideIcon> = {
 };
 
 const TOOL_ICONS_BY_PANEL: Partial<Record<ToolPanelId, LucideIcon>> = {
-  tension: Activity,
   quality: SlidersHorizontal,
   compliance: FileCheck2,
   "collaboration-version": History,

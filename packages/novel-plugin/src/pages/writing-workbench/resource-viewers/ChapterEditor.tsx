@@ -1,4 +1,8 @@
 import { useEditor, EditorContent, BubbleMenu } from "@tiptap/react";
+import { createDocument, Extension } from "@tiptap/core";
+import { closeHistory } from "@tiptap/pm/history";
+import { Slice, type Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { ReplaceStep, type Mappable } from "@tiptap/pm/transform";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import { Markdown } from "tiptap-markdown";
@@ -9,10 +13,17 @@ import {
   resolveLengthCountingMode,
   type LengthLanguage,
 } from "@vivy1024/novelfork-core/utils/length-metrics";
-import { History, Loader2, RotateCcw, ScanSearch, Smartphone, Star, Sparkles } from "lucide-react";
+import { History, Loader2, RotateCcw, ScanSearch, Smartphone, Sparkles } from "lucide-react";
+import { CHINESE_PARAGRAPH_INDENT, formatChineseNovelProse, type ChapterMarkdownParser } from "./chapter-format";
+import { applyParagraphDiffHunks, computeParagraphDiffHunks } from "./paragraph-diff";
 import { fetchJson } from "@/hooks/use-api";
 import { SearchExtension, scrollToCurrentMatch } from "../ide/SearchExtension";
 import { ENTITY_MENTION_REFRESH, EntityMentionExtension, type MentionEntity } from "../ide/EntityMentionExtension";
+import { ANNOTATION_REFRESH, AnnotationExtension } from "../ide/AnnotationExtension";
+import { buildBatchAnnotationNarratorMessage, type ChapterAnnotation } from "../chapter-annotations";
+import { useChapterAnnotations } from "../use-chapter-annotations";
+import { ChapterAnnotationMargin } from "./ChapterAnnotationMargin";
+import { ChapterMentionsBar } from "./ChapterMentionsBar";
 import {
   AUDIT_ISSUE_REFRESH,
   AuditIssueExtension,
@@ -270,9 +281,13 @@ function AIBubbleMenu({ editor, bookId, chapterNumber, disabled = false, onSendT
     }
     const request: SelectionRequest = { requestId: crypto.randomUUID(), bookId, chapterNumber, from: pending.from, to: pending.to, sourceText: pending.sourceText, action: "polish" };
     const customConstraints = await loadCustomConstraints();
-    await onSendToNarrator(buildSelectionInstruction(request, pending.manualFlags, styleProfileSummary, customConstraints), request);
-    setHandedOff("naturalize");
-    setPending(null);
+    try {
+      await onSendToNarrator(buildSelectionInstruction(request, pending.manualFlags, styleProfileSummary, customConstraints), request);
+      setHandedOff("naturalize");
+      setPending(null);
+    } catch (error) {
+      setPendingError(error instanceof Error ? error.message : "未能发送选区润色请求，请重试。");
+    }
   }, [pending, editor, bookId, onSendToNarrator, chapterNumber, styleProfileSummary, loadCustomConstraints]);
 
   return (
@@ -384,21 +399,51 @@ function locateCandidateRange(doc: { descendants: (visit: (node: { isTextblock: 
   return hits.length === 1 ? hits[0]! : "multiple";
 }
 
-function SelectionCandidatePanel({ editor, candidate, chapterNumber, onDismiss }: {
+const ANNOTATION_REQUEST_PREFIX = "annotation-chapter-";
+
+function SelectionCandidatePanel({ editor, candidate, chapterNumber, getChapterMarkdown, onApplyChapter, onDismiss }: {
   editor: Editor;
   candidate: SelectionCandidate;
   chapterNumber?: number;
+  getChapterMarkdown: () => string;
+  onApplyChapter: (markdown: string) => void;
   onDismiss?: () => void;
 }) {
   const [applyError, setApplyError] = useState<string | null>(null);
+  const [choices, setChoices] = useState<Record<string, boolean>>({});
+  const [finished, setFinished] = useState(false);
   const chapterMismatch = typeof chapterNumber === "number" && candidate.chapterNumber !== chapterNumber;
   const byCoordinates = typeof candidate.from === "number" && typeof candidate.to === "number" && candidate.to > candidate.from;
+  const [wholeChapter] = useState(() => candidate.requestId.startsWith(ANNOTATION_REQUEST_PREFIX) || (
+    !byCoordinates && candidate.sourceText.includes("\n") && candidate.sourceText === getChapterMarkdown()
+  ));
+  const source = candidate.action === "continue" ? "" : candidate.sourceText;
+  const hunks = useMemo(() => computeParagraphDiffHunks(source, candidate.candidateText), [source, candidate.candidateText]);
+  const finish = () => {
+    setFinished(true);
+    onDismiss?.();
+  };
 
-  const apply = () => {
-    if (chapterMismatch) return;
+  const apply = (accepts: (id: string) => boolean) => {
+    if (chapterMismatch || !editor.isEditable || finished) return;
+    if (!hunks.some((hunk) => accepts(hunk.id))) {
+      finish();
+      return;
+    }
+    const result = applyParagraphDiffHunks(source, hunks, accepts);
+    if (wholeChapter) {
+      if (getChapterMarkdown() !== candidate.sourceText) {
+        setApplyError("本章正文已变化，候选已过期；请重新按批注生成候选。");
+        return;
+      }
+      onApplyChapter(result);
+      finish();
+      return;
+    }
     let range: { from: number; to: number };
     if (byCoordinates) {
-      if (editor.state.doc.textBetween(candidate.from!, candidate.to!, " ") !== candidate.sourceText) {
+      if (candidate.from! < 1 || candidate.to! > editor.state.doc.content.size ||
+          editor.state.doc.textBetween(candidate.from!, candidate.to!, " ") !== candidate.sourceText) {
         setApplyError("选区原文已变化，候选已过期；请重新划词生成候选。");
         return;
       }
@@ -416,12 +461,22 @@ function SelectionCandidatePanel({ editor, candidate, chapterNumber, onDismiss }
       range = located;
     }
     if (candidate.action === "continue") {
-      editor.chain().focus().insertContentAt(range.to, candidate.candidateText).run();
+      editor.chain().focus().insertContentAt(range.to, result).run();
     } else {
-      editor.chain().focus().deleteRange({ from: range.from, to: range.to }).insertContentAt(range.from, candidate.candidateText).run();
+      const chain = editor.chain().focus().deleteRange(range);
+      if (result) chain.insertContentAt(range.from, result);
+      chain.run();
     }
-    onDismiss?.();
+    finish();
   };
+
+  const choose = (id: string, accept: boolean) => {
+    const next = { ...choices, [id]: accept };
+    setChoices(next);
+    if (hunks.every((hunk) => next[hunk.id] !== undefined)) apply((key) => next[key] === true);
+  };
+
+  if (finished) return null;
 
   return (
     <div className="border-b border-border bg-card/60 px-3 py-2" data-testid="selection-candidate-panel">
@@ -430,49 +485,84 @@ function SelectionCandidatePanel({ editor, candidate, chapterNumber, onDismiss }
           {AI_ACTION_LABELS[candidate.action]}候选 · 第 {candidate.chapterNumber} 章
         </span>
         <span className="text-2xs text-muted-foreground" data-testid="selection-candidate-mode">
-          {byCoordinates ? "确认前不会覆盖正文" : "按原文定位 · 确认前不会覆盖正文"}
+          {wholeChapter ? "整章对照 · 未改段落已折叠" : byCoordinates ? "确认前不会覆盖正文" : "按原文定位 · 确认前不会覆盖正文"}
         </span>
-      </div>
-      <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <div className="min-w-0">
-          <div className="mb-0.5 text-2xs text-muted-foreground">原文</div>
-          <div className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded bg-muted/50 p-2 text-xs" data-testid="selection-candidate-source">
-            {candidate.sourceText}
-          </div>
-        </div>
-        <div className="min-w-0">
-          <div className="mb-0.5 text-2xs text-muted-foreground">
-            候选（{candidate.action === "continue" ? "接在原文之后" : "替换原文"}）
-          </div>
-          <div className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded bg-primary/10 p-2 text-xs" data-testid="selection-candidate-text">
-            {candidate.candidateText}
-          </div>
-        </div>
       </div>
       {chapterMismatch ? (
         <p className="mt-1 text-xs text-warning" data-testid="selection-candidate-mismatch">
           这个候选属于第 {candidate.chapterNumber} 章，当前打开的是第 {chapterNumber ?? "?"} 章；请打开对应章节再应用。
         </p>
       ) : null}
-      {applyError ? <p className="mt-1 text-xs text-destructive" data-testid="selection-candidate-error">{applyError}</p> : null}
-      <div className="mt-1.5 flex justify-end gap-2">
+      {applyError ? <p role="alert" className="mt-1 text-xs text-destructive" data-testid="selection-candidate-error">{applyError}</p> : null}
+      <div className="mt-1 flex flex-wrap items-center justify-end gap-2">
+        <span className="mr-auto text-2xs text-muted-foreground tabular-nums">已选 {Object.keys(choices).length} / {hunks.length} 处</span>
         <button
           type="button"
-          className="rounded border border-border px-2 py-1 text-xs hover:bg-accent"
-          onClick={() => onDismiss?.()}
+          className="min-h-8 rounded px-2 text-xs hover:bg-accent"
+          onClick={finish}
           data-testid="selection-candidate-dismiss"
         >
-          放弃
+          保留原稿
         </button>
         <button
           type="button"
-          className="rounded bg-primary px-2 py-1 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
-          disabled={chapterMismatch}
-          onClick={apply}
+          className="min-h-8 rounded px-2 text-xs hover:bg-accent disabled:opacity-40"
+          disabled={chapterMismatch || Object.keys(choices).length === 0}
+          title="未选择的变更保留原文"
+          onClick={() => apply((id) => choices[id] === true)}
+          data-testid="selection-candidate-apply-selected"
+        >
+          应用已选结果
+        </button>
+        <button
+          type="button"
+          className="min-h-8 rounded bg-primary px-2 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
+          disabled={chapterMismatch || hunks.length === 0}
+          onClick={() => apply(() => true)}
           data-testid="selection-candidate-apply"
         >
-          应用候选
+          全部采纳
         </button>
+      </div>
+      <div className="mt-1 max-h-64 space-y-2 overflow-y-auto" aria-label="段落变更">
+        {hunks.length === 0 ? <p className="text-xs text-muted-foreground">候选与原稿相同。</p> : null}
+        {hunks.map((hunk, index) => (
+          <section key={hunk.id} className="rounded bg-background/60 p-2" data-testid={`selection-candidate-${hunk.id}`}>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-x-2">
+              <span className="text-2xs font-medium text-muted-foreground tabular-nums">第 {index + 1} 处</span>
+              <div className="flex gap-1" role="group" aria-label={`第 ${index + 1} 处变更的选择`}>
+                <button
+                  type="button"
+                  aria-pressed={choices[hunk.id] === true}
+                  data-testid={`accept-${hunk.id}`}
+                  className="min-h-8 rounded px-2 text-xs hover:bg-accent aria-pressed:bg-success/15 aria-pressed:text-success disabled:opacity-40"
+                  disabled={chapterMismatch}
+                  onClick={() => choose(hunk.id, true)}
+                >采纳此处</button>
+                <button
+                  type="button"
+                  aria-pressed={choices[hunk.id] === false}
+                  data-testid={`keep-${hunk.id}`}
+                  className="min-h-8 rounded px-2 text-xs hover:bg-accent aria-pressed:bg-accent disabled:opacity-40"
+                  disabled={chapterMismatch}
+                  onClick={() => choose(hunk.id, false)}
+                >保留原句</button>
+              </div>
+            </div>
+            {hunk.originalLines.length > 0 ? (
+              <div className="rounded bg-destructive/10 px-2 py-1 text-xs text-destructive">
+                <span className="text-2xs">− 原稿</span>
+                <p className="whitespace-pre-wrap break-words" data-testid={index === 0 ? "selection-candidate-source" : undefined}>{hunk.originalLines.join("\n") || "（空行）"}</p>
+              </div>
+            ) : null}
+            {hunk.revisedLines.length > 0 ? (
+              <div className="rounded bg-success/10 px-2 py-1 text-xs text-success">
+                <span className="text-2xs">+ {candidate.action === "continue" ? "接在原文之后" : "改稿"}</span>
+                <p className="whitespace-pre-wrap break-words" data-testid={index === 0 ? "selection-candidate-text" : undefined}>{hunk.revisedLines.join("\n") || "（空行）"}</p>
+              </div>
+            ) : null}
+          </section>
+        ))}
       </div>
     </div>
   );
@@ -482,8 +572,22 @@ function SelectionCandidatePanel({ editor, candidate, chapterNumber, onDismiss }
 // Helpers
 // ---------------------------------------------------------------------------
 
-function cleanWhitespace(str: string): string {
-  return (str || "").replace(/\r\n/g, "\n").trim();
+/**
+ * 新章只有标题行（`# 起笔开篇`）时稿纸上没有可落笔的段落：点稿纸空白处光标会落进标题，
+ * 作者写下的正文全并进标题（字数也记 0）。载入内容后文末是标题就补一个空段落承接正文。
+ * 空段落序列化为空串，不改变 Markdown；补段时标记为外部更新，不触发 onUpdate 写回、不进撤销栈。
+ */
+function ensureTrailingParagraph(editor: Editor, externalUpdate: { current: boolean }): void {
+  if (editor.isDestroyed) return;
+  const { doc, schema } = editor.state;
+  const paragraph = schema.nodes.paragraph;
+  if (!paragraph || doc.lastChild?.type.name !== "heading") return;
+  externalUpdate.current = true;
+  try {
+    editor.view.dispatch(editor.state.tr.insert(doc.content.size, paragraph.create()).setMeta("addToHistory", false));
+  } finally {
+    externalUpdate.current = false;
+  }
 }
 
 export function normalizePaperText(text: string): string {
@@ -525,6 +629,66 @@ function paperStorageSet(key: string, value: number) { try { localStorage.setIte
 function countWords(text: string, language: LengthLanguage): number {
   return countChapterLength(text, resolveLengthCountingMode(language));
 }
+
+function getChapterMarkdownParser(editor: Editor): { md: ChapterMarkdownParser; parse(content: string): string } {
+  return editor.storage.markdown.parser;
+}
+
+// 跟随 ProseMirror 原生撤销/重做，保留文档模型无法逐字还原的 Markdown 源码。
+class ChapterMarkdownReplaceStep extends ReplaceStep {
+  constructor(
+    step: ReplaceStep,
+    private readonly previousMarkdown: string,
+    readonly markdown: string,
+  ) {
+    super(step.from, step.to, step.slice, "structure" in step && step.structure === true);
+  }
+
+  invert(doc: ProseMirrorNode): ChapterMarkdownReplaceStep {
+    return new ChapterMarkdownReplaceStep(super.invert(doc), this.markdown, this.previousMarkdown);
+  }
+
+  map(mapping: Mappable): ChapterMarkdownReplaceStep | null {
+    const step = super.map(mapping);
+    return step && new ChapterMarkdownReplaceStep(step, this.previousMarkdown, this.markdown);
+  }
+
+  merge() {
+    return null;
+  }
+}
+
+// Markdown-it 对段落调用 trim()，会误删全角缩进。只恢复正文段首，保持其他 Markdown 块不变。
+interface MarkdownIndentState {
+  src: string;
+  tokens: { type: string; level: number; map: [number, number] | null; content: string }[];
+}
+
+interface MarkdownIndentParser {
+  core: { ruler: { after: (name: string, newName: string, rule: (state: MarkdownIndentState) => void) => void } };
+}
+
+const indentParsers = new WeakSet<MarkdownIndentParser>();
+const MarkdownParagraphIndent = Extension.create({
+  name: "chineseParagraphIndent",
+  addStorage() {
+    return { markdown: { parse: { setup(parser: MarkdownIndentParser) {
+      if (indentParsers.has(parser)) return;
+      indentParsers.add(parser);
+      parser.core.ruler.after("block", "novelfork_preserve_paragraph_indent", ({ src, tokens }) => {
+        if (!src.includes("　")) return;
+        const lines = src.split("\n");
+        for (const [index, token] of tokens.entries()) {
+          const parent = tokens[index - 1];
+          if (token.type !== "inline" || !token.map || parent?.type !== "paragraph_open" || parent.level !== 0) continue;
+          const firstLine = lines[token.map[0]] ?? "";
+          const indent = firstLine.match(/^[\t ]*(　+)/u)?.[1];
+          if (indent) token.content = indent + token.content;
+        }
+      });
+    } } } };
+  },
+});
 
 // ---------------------------------------------------------------------------
 // ChapterEditor 组件
@@ -570,9 +734,6 @@ interface ChapterEditorProps {
   mentionEntities?: readonly MentionEntity[];
   /** Ctrl / ⌘ + 点击实体提及时打开资料卡。 */
   onOpenEntity?: (name: string) => void;
-  /** 正文右侧伴随栏状态（大纲经纬 | 记忆改动 | 本章质检 | 资料栏 | 关），传入时在码字工具条右侧渲染切换器。 */
-  companionMode?: "outline" | "memory" | "quality" | "context" | "closed";
-  onCompanionModeChange?: (mode: "outline" | "memory" | "quality" | "context" | "closed") => void;
 }
 
 export function ChapterEditor({
@@ -582,7 +743,7 @@ export function ChapterEditor({
   onContentChange,
   placeholder,
   ariaLabel = "章节正文",
-  showMinimap = true,
+  showMinimap = false,
   showPaperBar = true,
   bookId,
   chapterNumber,
@@ -593,8 +754,6 @@ export function ChapterEditor({
   styleProfileSummary,
   mentionEntities,
   onOpenEntity,
-  companionMode,
-  onCompanionModeChange,
 }: ChapterEditorProps) {
   const activeStream = liveChapterStream?.chapterNumber === chapterNumber ? liveChapterStream : null;
   const writePreview = activeStream?.toolName === "Write" ? activeStream.content : null;
@@ -618,6 +777,12 @@ export function ChapterEditor({
   const [liveText, setLiveText] = useState(content);
   const [searchMode, setSearchMode] = useState<"search" | "replace" | null>(null);
   const isExternalUpdate = useRef(false);
+  // 编辑前保留原始 Markdown（如分隔线写法、单换行和代码块），改动后再用文档的新序列化。
+  const markdownSnapshot = useRef<{ doc: Editor["state"]["doc"]; markdown: string } | null>(null);
+  const readChapterMarkdown = useCallback((ed: Editor): string => {
+    const snapshot = markdownSnapshot.current;
+    return snapshot?.doc === ed.state.doc ? snapshot.markdown : ed.storage.markdown.getMarkdown() as string;
+  }, []);
   const languageRef = useRef(language);
   languageRef.current = language;
 
@@ -625,6 +790,7 @@ export function ChapterEditor({
   const [cleaning, setCleaning] = useState(false);
   const [cleanResult, setCleanResult] = useState<ZeroTokenCleanResult | null>(null);
   const [cleanNotice, setCleanNotice] = useState<string | null>(null);
+  const [sendingGentleReview, setSendingGentleReview] = useState(false);
   const [lensOpen, setLensOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -706,6 +872,7 @@ export function ChapterEditor({
       if (typeof data.content === "string") {
         isExternalUpdate.current = true;
         activeEditor.commands.setContent(data.content);
+        markdownSnapshot.current = { doc: activeEditor.state.doc, markdown: data.content };
         isExternalUpdate.current = false;
         onContentChange?.(data.content);
         setCleanNotice(data.summary ?? `已恢复至历史版本 ${data.restoredFromSha ?? sha.slice(0, 7)}（已生成新恢复记录，可随时切回）。`);
@@ -787,6 +954,16 @@ export function ChapterEditor({
   const onOpenEntityRef = useRef(onOpenEntity);
   onOpenEntityRef.current = onOpenEntity;
 
+  // 页边旁批：随书存进 story/annotations/（读写与旧浏览器旁批迁移见 use-chapter-annotations）；
+  // 扩展只读 ref，增删改后由下方「旁批载入或变化后重算锚点装饰」的 effect 刷新装饰
+  const {
+    annotations,
+    persistAnnotations,
+    syncNotice: annotationSyncNotice,
+  } = useChapterAnnotations(bookId, chapterNumber);
+  const annotationsRef = useRef<readonly ChapterAnnotation[]>(annotations);
+  annotationsRef.current = annotations;
+
   // Task B: Minimap 需要的 ref
   const editorRef = useRef<HTMLDivElement>(null);
 
@@ -803,6 +980,7 @@ export function ChapterEditor({
         transformPastedText: true,
         transformCopiedText: true,
       }),
+      MarkdownParagraphIndent,
       SearchExtension,
       EntityMentionExtension.configure({
         getEntities: () => mentionEntitiesRef.current,
@@ -819,27 +997,47 @@ export function ChapterEditor({
           setActiveAuditPopup({ highlight, top, left });
         },
       }),
+      AnnotationExtension.configure({
+        getAnnotations: () => annotationsRef.current,
+      }),
     ],
     content: content || "",
     editable: !readonly && !reading,
+    onCreate: ({ editor: ed }) => {
+      // StrictMode 丢弃的编辑器也会延迟触发 create，不能覆盖当前稿纸的原始 Markdown 快照。
+      if (editorInstanceRef.current !== ed) return;
+      const markdown = readChapterMarkdown(ed);
+      ensureTrailingParagraph(ed, isExternalUpdate);
+      markdownSnapshot.current = { doc: ed.state.doc, markdown };
+    },
     editorProps: {
       attributes: {
         "aria-label": ariaLabel,
       },
+      handleKeyDown(view, event) {
+        if (!view.editable || event.isComposing || event.keyCode === 229 || event.key !== "Tab" ||
+            event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return false;
+        event.preventDefault();
+        view.dispatch(view.state.tr.insertText(CHINESE_PARAGRAPH_INDENT).scrollIntoView());
+        return true;
+      },
     },
-    onUpdate: ({ editor: ed }) => {
+    onUpdate: ({ editor: ed, transaction }) => {
       if (isExternalUpdate.current || isLiveWrite) return;
 
-      // Update word count and surface content changes immediately so the
-      // containing canvas can mark the resource dirty without waiting for an
-      // autosave debounce.
-      const markdown = ed.storage.markdown.getMarkdown() as string;
+      // 整章操作及其撤销沿用原始 Markdown，其余输入照常序列化。
+      const replacement = transaction.steps.find((step) => step instanceof ChapterMarkdownReplaceStep);
+      const markdown = replacement instanceof ChapterMarkdownReplaceStep ? replacement.markdown : readChapterMarkdown(ed);
+      markdownSnapshot.current = { doc: ed.state.doc, markdown };
       const length = countWords(markdown, languageRef.current);
       setWordCount(length);
       setLiveText(ed.getText());
       onContentChange?.(markdown);
     },
   });
+  if (editor && editorInstanceRef.current !== editor) {
+    markdownSnapshot.current = { doc: editor.state.doc, markdown: content };
+  }
   editorInstanceRef.current = editor;
 
   // 名单或审稿意见变化时重算高亮
@@ -854,6 +1052,12 @@ export function ChapterEditor({
     editor.view.dispatch(editor.state.tr.setMeta(AUDIT_ISSUE_REFRESH, true));
   }, [editor, auditIssues, dismissedAuditKeys]);
 
+  // 旁批载入或变化后重算锚点装饰
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    editor.view.dispatch(editor.state.tr.setMeta(ANNOTATION_REFRESH, true));
+  }, [editor, annotations]);
+
   // Sync editable state
   useEffect(() => {
     if (editor) {
@@ -865,8 +1069,8 @@ export function ChapterEditor({
   // Sync external content changes
   useEffect(() => {
     if (!editor) return;
-    const currentMd = editor.storage.markdown.getMarkdown() as string;
-    if (cleanWhitespace(content) !== cleanWhitespace(currentMd)) {
+    const currentMd = readChapterMarkdown(editor);
+    if (content !== currentMd) {
       // If user is editing, do not swallow composition/letters unless it's a huge external change (e.g. Git load)
       if (editor.isFocused && Math.abs((content || "").length - currentMd.length) < 50) {
         return;
@@ -874,10 +1078,12 @@ export function ChapterEditor({
       isExternalUpdate.current = true;
       editor.commands.setContent(content || "");
       isExternalUpdate.current = false;
+      ensureTrailingParagraph(editor, isExternalUpdate);
+      markdownSnapshot.current = { doc: editor.state.doc, markdown: content };
       setWordCount(countWords(content, language));
       setLiveText(editor.getText());
     }
-  }, [editor, content, language]);
+  }, [editor, content, language, readChapterMarkdown]);
 
   // Initial word count and language changes both use the original Markdown source.
   useEffect(() => {
@@ -932,26 +1138,63 @@ export function ChapterEditor({
 
   if (!editor) return null;
 
+  const applyChapterMarkdown = (markdown: string) => {
+    const { state, view } = editor;
+    const current = readChapterMarkdown(editor);
+    if (markdown === current) return;
+    const parsed = createDocument(getChapterMarkdownParser(editor).parse(markdown), state.schema);
+    const step = new ReplaceStep(0, state.doc.content.size, new Slice(parsed.content, 0, 0));
+    // 两侧隔开历史分组，排版只撤自身，不会把前后的作者输入合进同一步。
+    view.dispatch(closeHistory(state.tr).step(new ChapterMarkdownReplaceStep(step, current, markdown)));
+    view.dispatch(closeHistory(view.state.tr));
+  };
+
   const formatChapter = () => {
-    // 单个 transaction，保留段落、节点与 mark，Ctrl+Z 一步撤销。
-    const changes: { from: number; to: number; text: string }[] = [];
-    let previousBlank = false;
-    editor.state.doc.descendants((node, pos, parent, index) => {
-      if (node.type.name === "paragraph" && node.content.size === 0) {
-        if (previousBlank) changes.push({ from: pos, to: pos + node.nodeSize, text: "" });
-        previousBlank = true; return false;
-      }
-      if (node.isTextblock) previousBlank = false;
-      if (!node.isText || parent?.type.name === "codeBlock") return;
-      let next = normalizePaperText(node.text ?? "");
-      if (index !== 0) next = (node.text ?? "").replace(/\.{3,}|…+/g, "……").replace(/--+|—+/g, "——").replace(/"([^"\n]+)"/g, "“$1”");
-      if (next !== node.text) changes.push({ from: pos, to: pos + node.nodeSize, text: next });
-    });
-    const tr = editor.state.tr.setMeta("paper-format", true);
-    for (const change of changes.sort((a, b) => b.from - a.from)) {
-      if (change.text) tr.insertText(change.text, change.from, change.to); else tr.delete(change.from, change.to);
+    if (!editor.isEditable) return;
+    const current = readChapterMarkdown(editor);
+    applyChapterMarkdown(formatChineseNovelProse(current, getChapterMarkdownParser(editor).md));
+  };
+
+  const sendGentleReview = async () => {
+    if (!onSendToNarrator || !chapterNumber || isLiveWrite || sendingGentleReview) return;
+    const current = readChapterMarkdown(editor);
+    if (!current.trim()) return;
+    setSendingGentleReview(true);
+    try {
+      await onSendToNarrator([
+        `请对照第 ${chapterNumber} 章当前正文，最多给出 3 条带原文原句引用的可选改进建议。`,
+        "不打分、不套八股模板；日常或过渡章不要强塞章末悬念或反转。如果已经很顺畅，就直说无需硬改。只给建议，不修改正文。",
+        "【当前正文】",
+        current,
+      ].join("\n"));
+    } catch (error) {
+      setCleanNotice(error instanceof Error ? error.message : "未能将审稿请求发给叙述者，请重试。");
+    } finally {
+      setSendingGentleReview(false);
     }
-    if (tr.docChanged) editor.view.dispatch(tr);
+  };
+
+  const sendBatchAnnotationRevision = (items: readonly ChapterAnnotation[]) => {
+    if (!onSendToNarrator || !chapterNumber) return;
+    const message = buildBatchAnnotationNarratorMessage(chapterNumber, items);
+    const sourceText = readChapterMarkdown(editor);
+    // 现有候选工具限制原文最多 10,000 字符。超长章节仍可在对话里给改稿候选。
+    if (!sourceText.trim() || sourceText.length > 10_000) {
+      return onSendToNarrator(`${message}\n当前稿纸无法承载整章候选；请核对该章原文，在对话中逐处给出改前和改后，不直接写入。`);
+    }
+    const request = {
+      requestId: `${ANNOTATION_REQUEST_PREFIX}${crypto.randomUUID()}`,
+      chapterNumber,
+      from: 1,
+      to: editor.state.doc.content.size - 1,
+      sourceText,
+      action: "rewrite",
+    } as const;
+    return onSendToNarrator([
+      message,
+      `请以以下字段中的 sourceText 为当前全文快照，生成完整修订稿作为 candidateText，并原样带回其他字段调用 ${toWireToolName("chapter.propose_selection")}。等待作者在稿纸上选择采纳，不要直接修改章节。`,
+      JSON.stringify(request),
+    ].join("\n"));
   };
   const runZeroTokenClean = async () => {
     if (!editor || cleaning || readonly || reading) return;
@@ -969,7 +1212,7 @@ export function ChapterEditor({
       const manualFlags = Array.isArray(result?.manualFlags) ? result.manualFlags : [];
       if (cleaned === rawMarkdown && manualFlags.length === 0) {
         setCleanResult(null);
-        setCleanNotice("未发现规则层 AI 味或冗余痕迹（0 Token）。");
+        setCleanNotice("没有发现固定规则能处理的 AI 腔或冗余痕迹。");
       } else {
         setCleanResult({ text: cleaned, editCount, manualFlags });
       }
@@ -982,11 +1225,8 @@ export function ChapterEditor({
 
   const applyZeroTokenClean = () => {
     if (!editor || !cleanResult) return;
-    isExternalUpdate.current = true;
-    editor.commands.setContent(cleanResult.text);
-    isExternalUpdate.current = false;
-    onContentChange?.(cleanResult.text);
-    setCleanNotice(`已按零 Token 规则替换 ${cleanResult.editCount} 处（可 Ctrl+Z 撤销）。`);
+    applyChapterMarkdown(cleanResult.text);
+    setCleanNotice(`已按固定规则替换 ${cleanResult.editCount} 处（可 Ctrl+Z 撤销）。`);
     setCleanResult(null);
   };
 
@@ -999,7 +1239,6 @@ export function ChapterEditor({
     setActiveAuditPopup(null);
   };
 
-  const mentioned = (mentionEntities ?? []).filter((entity) => [entity.name, ...(entity.aliases ?? [])].some((name) => name.length >= 2 && liveText.includes(name)));
   const locateMention = (entity: MentionEntity) => {
     let found = false;
     editor.state.doc.descendants((node, pos) => {
@@ -1008,7 +1247,6 @@ export function ChapterEditor({
       const hit = hits[0]; if (hit) { found = true; editor.chain().focus().setTextSelection({ from: pos + 1 + hit.index, to: pos + 1 + hit.index + hit.name.length }).scrollIntoView().run(); }
       return false;
     });
-    onOpenEntity?.(entity.name);
   };
   return (
     <div
@@ -1023,7 +1261,7 @@ export function ChapterEditor({
       <style>{`.chapter-editor .chapter-editor-wrapper { background-color: var(--background); padding: 14px 16px 28px; }
 .chapter-editor .chapter-editor__content { max-width: 680px; margin: 0 auto; min-height: calc(100% - 8px); border-radius: var(--radius-md, 8px); border: 1px solid color-mix(in srgb, var(--border) 82%, transparent); background-color: var(--nf-paper, var(--card)); box-shadow: var(--shadow-sm); padding: 20px 28px 40px; transition: max-width 0.18s ease, background-color 0.25s ease; }
 .chapter-editor .chapter-editor__content .tiptap { outline: none; min-height: 460px; font-family: var(--font-prose, serif); font-size: var(--prose-size, 16px); line-height: 2rem; }
-.chapter-editor .chapter-editor__content .tiptap p { text-indent: 2em; line-height: 2rem; margin-block: 0; }
+.chapter-editor .chapter-editor__content .tiptap p { line-height: 2rem; margin-block: 0; }
 .chapter-editor[data-paper-mode="lines"] .chapter-editor__content .tiptap { background-image: repeating-linear-gradient(to bottom, transparent 0, transparent calc(2rem - 1px), var(--nf-grid, color-mix(in srgb, var(--border) 60%, transparent)) calc(2rem - 1px), var(--nf-grid, color-mix(in srgb, var(--border) 60%, transparent)) 2rem); background-size: 100% 2rem; }
 .chapter-editor[data-paper-mode="grid"] .chapter-editor__content .tiptap { background-image: linear-gradient(to right, color-mix(in srgb, var(--nf-grid, var(--border)) 72%, transparent) 1px, transparent 1px), repeating-linear-gradient(to bottom, transparent 0, transparent calc(2rem - 1px), var(--nf-grid, color-mix(in srgb, var(--border) 65%, transparent)) calc(2rem - 1px), var(--nf-grid, color-mix(in srgb, var(--border) 65%, transparent)) 2rem); background-size: 1.5rem 2rem, 100% 2rem; }
 .chapter-editor[data-mobile-width="true"] .chapter-editor__content { max-width: 380px; padding-inline: 16px; border-radius: 14px; border-color: var(--primary); }
@@ -1043,20 +1281,34 @@ export function ChapterEditor({
           ) : null}
         </div>
       ) : null}
-      {showPaperBar && <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-card/85 px-3 py-1.5 text-xs text-muted-foreground" role="toolbar" aria-label="码字工具条">
-        <BubbleButton disabled={readonly || reading} onClick={formatChapter}>一键排版</BubbleButton>
-        <BubbleButton disabled={readonly || reading} onClick={() => editor.chain().focus().setHorizontalRule().run()}>插入分隔线</BubbleButton>
+      {showPaperBar && <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border bg-card/85 px-2.5 py-1 text-xs text-muted-foreground" role="toolbar" aria-label="码字工具条">
+        <button
+          type="button"
+          data-testid="chapter-format-btn"
+          className="rounded px-2 text-xs min-h-8 hover:bg-muted disabled:opacity-50"
+          disabled={readonly || reading}
+          onClick={formatChapter}
+          title="统一正文段首缩进、标点与段间空行（纯规则，可撤销）"
+        >一键排版</button>
+        <button
+          type="button"
+          data-testid="chapter-gentle-review-btn"
+          className="rounded px-2 text-xs min-h-8 hover:bg-muted hover:text-foreground disabled:opacity-50"
+          disabled={!onSendToNarrator || !chapterNumber || !liveText.trim() || isLiveWrite || sendingGentleReview}
+          onClick={() => void sendGentleReview()}
+        >看看哪里能更好</button>
+        <BubbleButton disabled={readonly || reading} onClick={() => editor.chain().focus().setHorizontalRule().run()}>分隔线</BubbleButton>
         <BubbleButton onClick={() => setSearchMode("replace")}>查找替换</BubbleButton>
         <button
           type="button"
           disabled={readonly || reading || cleaning}
           data-testid="zero-token-clean-btn"
-          className="inline-flex items-center gap-1 rounded px-2 py-1 hover:bg-muted disabled:opacity-50"
+          className="inline-flex items-center gap-1 rounded px-2 py-0.5 hover:bg-muted disabled:opacity-50"
           onClick={() => void runZeroTokenClean()}
-          title="用本地确定性规则去除常见 AI 腔与空洞连接词（0 LLM Token）"
+          title="不调用 AI，按固定规则去掉常见 AI 腔和空洞连接词；先预览，确认后再应用"
         >
           {cleaning ? <Loader2 className="size-3 animate-spin" /> : <Sparkles className="size-3 text-primary" strokeWidth={1.65} />}
-          <span>零 Token 清理</span>
+          <span>快速清理（不调用 AI）</span>
         </button>
         <button
           type="button"
@@ -1064,7 +1316,7 @@ export function ChapterEditor({
           data-testid="chapter-prose-lens-btn"
           className="inline-flex items-center gap-1 rounded px-2 py-1 hover:bg-muted aria-pressed:bg-primary/12 aria-pressed:font-semibold aria-pressed:text-primary"
           onClick={() => setLensOpen((prev) => !prev)}
-          title="零 Token 扫描本章高频重复词、疲劳动作套话与写作工程穿帮词"
+          title="不调用 AI，扫描本章高频重复词、疲劳动作套话和误写进正文的写作术语"
         >
           <ScanSearch className="size-3" strokeWidth={1.65} />
           <span>词频透镜</span>
@@ -1117,27 +1369,6 @@ export function ChapterEditor({
             <Smartphone className="size-3" strokeWidth={1.65} />
             <span>手机宽</span>
           </button>
-          {companionMode && onCompanionModeChange ? (
-            <div className="inline-flex items-center rounded border border-border/80 bg-background/70 p-0.5" role="group" aria-label="伴随画板模式">
-              {(
-                [
-                  { id: "outline", label: "大纲与资料", match: (m: string) => m === "outline" || m === "context" },
-                  { id: "quality", label: "质检与记忆", match: (m: string) => m === "quality" || m === "memory" },
-                  { id: "closed", label: "关", match: (m: string) => m === "closed" },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  aria-pressed={tab.match(companionMode)}
-                  onClick={() => onCompanionModeChange(tab.id)}
-                  className="rounded px-1.5 py-0.5 text-2xs transition-colors hover:bg-muted aria-pressed:bg-primary/12 aria-pressed:font-semibold aria-pressed:text-primary"
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          ) : null}
           <button type="button" aria-pressed={reading} className="rounded px-2 py-0.5 text-2xs hover:bg-muted aria-pressed:font-semibold aria-pressed:text-primary" onClick={() => setReading(!reading)}>{reading ? "返回码字" : "阅读本章"}</button>
           {bookId && chapterNumber ? (
             <button
@@ -1262,7 +1493,7 @@ export function ChapterEditor({
       {showPaperBar && cleanResult ? (
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/70 px-3 py-1.5 text-xs" data-testid="zero-token-clean-bar">
           <div className="min-w-0 flex-1">
-            <span className="font-medium text-foreground">零 Token 清理预览</span>
+            <span className="font-medium text-foreground">快速清理预览（不调用 AI）</span>
             <span className="ml-2 text-muted-foreground">
               可规则替换 {cleanResult.editCount} 处
               {cleanResult.manualFlags.length > 0 ? ` · 另有 ${cleanResult.manualFlags.length} 处需语义判断` : ""}
@@ -1278,14 +1509,18 @@ export function ChapterEditor({
               <button
                 type="button"
                 className="rounded border border-border px-2 py-0.5 hover:bg-muted"
-                onClick={() => {
+                onClick={async () => {
                   const summary = cleanResult.manualFlags
                     .slice(0, 6)
                     .map((flag, i) => `${i + 1}. 「${flag.excerpt}」— ${flag.reason}（${flag.instruction}）`)
                     .join("\n");
-                  void Promise.resolve(onSendToNarrator(`请针对第 ${chapterNumber} 章以下需语义润色的片段做局部去 AI 味改写，保留情节原意：\n${summary}`));
-                  setCleanResult(null);
-                  setCleanNotice("已将需语义判断的片段交给叙述者处理。");
+                  try {
+                    await onSendToNarrator(`请针对第 ${chapterNumber} 章以下需语义润色的片段做局部去 AI 味改写，保留情节原意：\n${summary}`);
+                    setCleanResult(null);
+                    setCleanNotice("已将需语义判断的片段交给叙述者处理。");
+                  } catch (error) {
+                    setCleanNotice(error instanceof Error ? error.message : "未能发送语义润色请求，请重试。");
+                  }
                 }}
               >
                 送叙述者处理语义项
@@ -1310,7 +1545,7 @@ export function ChapterEditor({
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-medium text-foreground">
-              零 Token 词频与穿帮透镜（点击胶囊可在正文中高亮定位并打开替换栏）
+              词频与穿帮词透镜（点击胶囊可在正文中高亮定位并打开替换栏）
             </span>
             <button
               type="button"
@@ -1395,11 +1630,14 @@ export function ChapterEditor({
       </div>
 
       {/* 叙述者送回的选区改写候选：作者在正文里对照后决定应用或放弃 */}
-      {!readonly && selectionCandidate ? (
+      {!readonly && !reading && selectionCandidate && (!bookId || selectionCandidate.bookId === bookId) ? (
         <SelectionCandidatePanel
+          key={selectionCandidate.id}
           editor={editor}
           candidate={selectionCandidate}
           chapterNumber={chapterNumber}
+          getChapterMarkdown={() => readChapterMarkdown(editor)}
+          onApplyChapter={applyChapterMarkdown}
           onDismiss={onDismissSelectionCandidate}
         />
       ) : null}
@@ -1440,6 +1678,20 @@ export function ChapterEditor({
         {!isLiveWrite && showMinimap && editor && (
           <EditorMinimap editor={editor} scrollContainerRef={editorRef} />
         )}
+
+        {/* 页边细线旁批：宽屏出页边轨，窄屏折为行间徽标 + 悬浮圆片 */}
+        {!isLiveWrite && showPaperBar ? (
+          <ChapterAnnotationMargin
+            key={`${bookId}:${chapterNumber}`}
+            editor={editor}
+            {...(typeof chapterNumber === "number" ? { chapterNumber } : {})}
+            annotations={annotations}
+            onPersistAnnotations={persistAnnotations}
+            syncNotice={annotationSyncNotice}
+            scrollerRef={editorRef}
+            {...(onSendToNarrator ? { onSendToNarrator, onApplyAnnotations: sendBatchAnnotationRevision } : {})}
+          />
+        ) : null}
       </div>
 
       {/* Floating search bar */}
@@ -1512,14 +1764,18 @@ export function ChapterEditor({
                   locateAuditIssueQuote(editor.getText(), activeAuditPopup.highlight.issue),
                 )}
                 className="rounded bg-primary px-2 py-1 text-2xs text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
-                onClick={() => {
+                onClick={async () => {
                   const message = buildAuditFixProposalMessage({
                     chapterNumber,
                     issue: activeAuditPopup.highlight.issue,
                     quote: activeAuditPopup.highlight.quote,
                   });
-                  void Promise.resolve(onSendToNarrator(message));
-                  setAuditPopupStatus("已发送给叙述者生成局部修订候选。");
+                  try {
+                    await onSendToNarrator(message);
+                    setAuditPopupStatus("已发送给叙述者生成局部修订候选。");
+                  } catch (error) {
+                    setAuditPopupStatus(error instanceof Error ? error.message : "未能发送局部修订请求，请重试。");
+                  }
                 }}
               >
                 送叙述者原地修
@@ -1533,20 +1789,12 @@ export function ChapterEditor({
         <footer className="flex shrink-0 items-center gap-3 border-t border-border px-4 py-1.5 text-2xs text-muted-foreground">
           <span className="shrink-0 tabular-nums">{wordCount} {language === "en" ? "words" : "字"}</span>
           <span aria-hidden="true" className="shrink-0 text-border">|</span>
-          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto" aria-label="本章提及">
-            <span className="shrink-0">本章提及</span>
-            {mentioned.length ? mentioned.map((entity) => (
-              <button
-                type="button"
-                key={entity.name}
-                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/5 px-2 py-0.5 text-primary hover:bg-primary/10"
-                onClick={() => locateMention(entity)}
-              >
-                <Star className="size-2.5" strokeWidth={1.65} />
-                {entity.entityType === "location" ? "地点" : entity.entityType === "faction" ? "势力" : "角色"} · {entity.name}
-              </button>
-            )) : <span className="text-muted-foreground">暂无已登记的提及</span>}
-          </div>
+          <ChapterMentionsBar
+            entities={mentionEntities ?? []}
+            content={liveText || content}
+            {...(onOpenEntity ? { onOpenEntity: (entity) => onOpenEntity(entity.name) } : {})}
+            onLocateEntity={locateMention}
+          />
         </footer>
       )}
     </div>

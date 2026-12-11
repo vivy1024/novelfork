@@ -17,10 +17,6 @@ vi.mock("@vivy1024/narrafork-runtime-bridge/frontend/runtime-page", () => ({
   },
 }));
 
-vi.mock("@vivy1024/novelfork-novel-plugin/pages/workflows", () => ({
-  WorkflowsPage: (props: { selectedBookId: string | null }) => <div data-testid="workflows-page-mock" data-book={props.selectedBookId ?? ""} />,
-}));
-
 import { CUSTOM_SUBAGENT_ALLOWED_TOOLS } from "../../../../novel-plugin/src/engine/agents/custom-subagents-shared";
 import { NOVEL_READY_RUNTIME_TOOL_NAMES } from "@vivy1024/novelfork-novel-plugin/handlers";
 import { NOVELFORK_SUBAGENT_TOOLS } from "./novelfork-routines-extension";

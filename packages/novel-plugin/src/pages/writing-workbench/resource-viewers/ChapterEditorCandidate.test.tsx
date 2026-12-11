@@ -2,7 +2,8 @@
  * 选区候选面板：叙述者送回候选后，作者对照并决定应用或放弃。
  * 用真实 TipTap 编辑器验证正文变化；坐标是文档坐标（p 内文本从 1 起算）。
  */
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { proposeSelectionCandidate } from "../../../handlers/selection-candidate-tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ChapterEditor, type SelectionCandidate } from "./ChapterEditor";
@@ -117,6 +118,77 @@ describe("选区候选面板", () => {
     expect(last).toContain("小明合上了药坊的门。");
     expect(last).toContain("夜里又下起雨。");
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  const chapterSource = "开场。\n\n他推开门。\n\n街上传来雨声。\n\n他回头看了一眼。";
+  const chapterRevision = "开场。\n\n他掩上门。\n\n街上传来雨声。\n\n他举起灯。";
+  const chapterCandidate = candidate({
+    id: "annotation-chapter-test",
+    requestId: "annotation-chapter-test",
+    sourceText: chapterSource,
+    candidateText: chapterRevision,
+  });
+
+  it("整章候选逐处拍板，保留上下文，一次性把混合结果写入稿纸", () => {
+    const { onContentChange, onDismiss } = renderEditor(chapterSource, { selectionCandidate: chapterCandidate });
+    expect(screen.getByTestId("selection-candidate-panel").textContent).not.toContain("街上传来雨声");
+    expect(screen.getByTestId("selection-candidate-hunk-1").textContent).toContain("− 原稿");
+    expect(screen.getByTestId("selection-candidate-hunk-2").textContent).toContain("+ 改稿");
+    fireEvent.click(screen.getByTestId("accept-hunk-1"));
+    expect(onContentChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("keep-hunk-2"));
+    const expected = chapterSource.replace("他推开门。", "他掩上门。");
+    expect(onContentChange).toHaveBeenCalledExactlyOnceWith(expected);
+    expect(screen.getByLabelText("章节正文").textContent).toContain("他掩上门。");
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it("提前应用所选时，未拍板的变更保留原稿", () => {
+    const { onContentChange } = renderEditor(chapterSource, { selectionCandidate: chapterCandidate });
+    fireEvent.click(screen.getByTestId("accept-hunk-2"));
+    fireEvent.click(screen.getByTestId("selection-candidate-apply-selected"));
+    expect(onContentChange).toHaveBeenCalledExactlyOnceWith(chapterSource.replace("他回头看了一眼。", "他举起灯。"));
+  });
+
+  it("批注改稿复用真实候选工具契约，未改 Markdown 原样保留", async () => {
+    const original = "# 夜雨\n\n　　他推开门。\n\n***\n\n　　街上传来雨声。";
+    const send = vi.fn();
+    const changed = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      const annotations = init?.method === "PUT" ? JSON.parse(String(init.body)).annotations : [{
+        id: "door", quote: "推开门", text: "换成掩上门。", kind: "instruction",
+        createdAt: "2026-12-10T00:00:00Z", updatedAt: "2026-12-10T00:00:00Z",
+      }];
+      return Response.json({ revision: "r1", annotations });
+    }));
+    try {
+      const props = { content: original, bookId: "book-1", chapterNumber: 1, onSendToNarrator: send, onContentChange: changed };
+      const { rerender } = render(<ChapterEditor {...props} />);
+      fireEvent.click(await screen.findByTestId("annotation-fab"));
+      const batch = await screen.findByTestId("batch-apply-annotations-btn");
+      await act(async () => { fireEvent.click(batch); });
+      const message = send.mock.calls[0]?.[0] as string;
+      expect(message).toContain("chapter_propose_selection");
+      const request = JSON.parse(message.split("\n").at(-1)!);
+      expect(request.sourceText).toBe(original);
+      const revised = original.replace("推开门", "掩上门");
+      const reply = await proposeSelectionCandidate({ ...request, candidateText: revised }, "book-1");
+      expect(reply.ok).toBe(true);
+      rerender(<ChapterEditor {...props} selectionCandidate={(reply.data as { artifact: SelectionCandidate }).artifact} />);
+      fireEvent.click(screen.getByTestId("accept-hunk-1"));
+      await waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(revised));
+    } finally {
+      cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("整章候选过期时不能覆盖作者后改的正文", () => {
+    const { onContentChange, onDismiss } = renderEditor(chapterSource.replace("开场。", "刚写好的开头。"), { selectionCandidate: chapterCandidate });
+    fireEvent.click(screen.getByTestId("selection-candidate-apply"));
+    expect(screen.getByTestId("selection-candidate-error").textContent).toContain("本章正文已变化");
+    expect(onContentChange).not.toHaveBeenCalled();
+    expect(onDismiss).not.toHaveBeenCalled();
   });
 
   it("定位模式：原文找不到或出现多次时拒绝应用并说明", () => {

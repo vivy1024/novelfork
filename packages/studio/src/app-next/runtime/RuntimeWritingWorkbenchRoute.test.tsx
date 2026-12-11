@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeNarratorSummary, RuntimeWorkspaceResource } from "./product-contract";
@@ -9,7 +9,7 @@ import type { WorkbenchResourceNode } from "@vivy1024/novelfork-novel-plugin/pag
 const mocks = vi.hoisted(() => ({
   addListener: vi.fn((_options: unknown, _receive: (frame: unknown) => void) => ({ _id: 1 })),
   removeListener: vi.fn(),
-  mountProps: [] as Array<{ bookId: string; narrator: RuntimeNarratorSummary; compact?: boolean; onOpenArtifact?: (artifact: { kind: string; id: string; [key: string]: unknown }) => void }>,
+  mountProps: [] as Array<{ bookId: string; narrator: RuntimeNarratorSummary; hideDockTabs?: boolean; onOpenArtifact?: (artifact: { kind: string; id: string; [key: string]: unknown }) => void }>,
   workbenchProps: [] as Array<{
     bookId?: string;
     nodes: WorkbenchResourceNode[];
@@ -45,10 +45,16 @@ vi.mock("@vivy1024/novelfork-novel-plugin/pages/writing-workbench/ide", async ()
   parseStorylineViewArtifact: (await import("@vivy1024/novelfork-novel-plugin/pages/writing-workbench/sidebar-tabs-model")).parseStorylineViewArtifact,
   IdeWorkbench: (props: (typeof mocks.workbenchProps)[number]) => {
     mocks.workbenchProps.push(props);
+    const [sendError, setSendError] = useState<string | null>(null);
     return (
       <div data-testid="ide-workbench-mock">
         <button type="button" aria-label="创建书籍会话" onClick={() => props.onCreateSession?.()} />
-        <button type="button" aria-label="发送给叙述者" onClick={() => void props.onSendToNarrator?.("梳理主线")} />
+        <button type="button" aria-label="发送给叙述者" onClick={async () => {
+          setSendError(null);
+          try { await props.onSendToNarrator?.("梳理主线"); }
+          catch (error) { setSendError(error instanceof Error ? error.message : String(error)); }
+        }} />
+        {sendError ? <span data-testid="mock-send-error" role="alert">{sendError}</span> : null}
         {props.chatSlot}
       </div>
     );
@@ -148,15 +154,21 @@ describe("RuntimeWritingWorkbenchRoute", () => {
     const client = {
       getWorkspace: vi.fn(async () => ({ book: { id: "book-1", title: "测试书", capabilities: { read: true } }, resources: [resource], capabilities: { read: true, update: true } })),
       listNarrators: vi.fn(async () => []),
-      saveWorkspaceResource: vi.fn(async (_book: string, _id: string, content: string) => ({ resource: { ...resource, content } })),
+      saveWorkspaceResource: vi.fn(async (_book: string, _id: string, content: string) => ({
+        resource: { ...resource, content, metadata: { chapterContentHash: "next-hash" } },
+      })),
     };
     render(<RuntimeWritingWorkbenchRoute bookId="book-1" onCanvasContextChange={vi.fn()} onNavigateToConversation={vi.fn()} client={client as never} />);
     await screen.findByTestId("ide-workbench-mock");
     const fileNode: WorkbenchResourceNode = { id: `file:${resource.path}`, kind: "chapter", title: "自定义文件.md", path: resource.path,
       metadata: { isFile: true, isChapter: true, filePath: resource.path, chapterNumber: 999 },
       capabilities: { open: true, edit: true, readonly: false, unsupported: false, delete: true, apply: false } };
-    await act(async () => { await mocks.workbenchProps.at(-1)!.onSave!(fileNode, "新正文"); });
-    expect(client.saveWorkspaceResource).toHaveBeenCalledWith("book-1", "chapter:7", "新正文", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    const save = mocks.workbenchProps.at(-1)!.onSave!;
+    await expect(save(fileNode, "缺少基准")).rejects.toThrow("缺少章节的编辑版本");
+    await act(async () => {
+      expect(await save(fileNode, "新正文", { expectedHash: "opened-file-hash" })).toEqual({ contentHash: "next-hash" });
+    });
+    expect(client.saveWorkspaceResource).toHaveBeenCalledWith("book-1", "chapter:7", "新正文", expect.objectContaining({ signal: expect.any(AbortSignal), expectedHash: "opened-file-hash" }));
     await expect(mocks.workbenchProps.at(-1)!.onSave!({ ...fileNode, path: "chapters/未知.md", metadata: { filePath: "chapters/未知.md", isChapter: true } }, "不会误写")).rejects.toThrow("尚未关联");
     expect(client.saveWorkspaceResource).toHaveBeenCalledTimes(1);
   });
@@ -210,7 +222,7 @@ describe("RuntimeWritingWorkbenchRoute", () => {
     });
   });
 
-  it("把工作台聊天槽交给同一 mount，唯一行为差异为 compact", async () => {
+  it("工作台复用同一原生面板，且不重复显示 Dock 标签", async () => {
     const client = {
       getWorkspace: vi.fn(async () => ({
         book: { id: "book-1", title: "测试作品", capabilities: { read: true } },
@@ -233,10 +245,14 @@ describe("RuntimeWritingWorkbenchRoute", () => {
     expect(mocks.mountProps.at(-1)).toEqual({
       bookId: "book-1",
       narrator,
-      compact: true,
+      hideDockTabs: true,
       onOpenArtifact: expect.any(Function),
       // 叙述者面板里点开的章节交给写作台打开。
       onOpenChapter: expect.any(Function),
+      // 画布焦点胶囊：面板实时拿到作者当前画布焦点与暂停状态。
+      activeFocus: null,
+      focusPaused: false,
+      onToggleFocusPaused: expect.any(Function),
     });
     expect(mocks.workbenchProps.at(-1)?.bookId).toBe("book-1");
     expect(mocks.workbenchProps.at(-1)?.nodes).toEqual([
@@ -643,6 +659,84 @@ describe("RuntimeWritingWorkbenchRoute", () => {
       await waitFor(() => expect(mocks.workbenchProps.at(-1)?.focusRequest).toEqual({ bookId: "book-1", tab: "timeline", seq: 1 }));
       expect(screen.queryByTestId("workbench-open-notice")).toBeNull();
       expect(mocks.workbenchProps.at(-1)?.openRequest ?? null).toBeNull();
+    });
+  });
+
+  describe("发送给当前书籍叙述者", () => {
+    const book = { id: "book-1", title: "测试书", capabilities: { read: true } };
+    const workspace = { book, resources: [] as RuntimeWorkspaceResource[], capabilities: { read: true } };
+    const noModelNarrator: RuntimeNarratorSummary = { ...narrator, capabilities: { ...narrator.capabilities, send: false } };
+
+    async function mountWithNarrator(initial: RuntimeNarratorSummary, refreshed = initial) {
+      const client = {
+        getWorkspace: vi.fn(async () => workspace),
+        listNarrators: vi.fn().mockResolvedValueOnce([initial]).mockResolvedValue([refreshed]),
+      };
+      render(<RuntimeWritingWorkbenchRoute bookId={book.id} onCanvasContextChange={vi.fn()} onNavigateToConversation={vi.fn()} client={client as never} />);
+      await screen.findByTestId("runtime-narrator-panel-mount-mock");
+      return client;
+    }
+
+    function stubFetch(status = 201, body = { buffered: false } as Record<string, unknown>) {
+      const fetchMock = vi.fn((_url: string, _init: RequestInit) => Promise.resolve(new Response(JSON.stringify(body), { status })));
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("服务端确认没有可用模型：不发消息，只在发起处提示一次", async () => {
+      const fetchMock = stubFetch();
+      const client = await mountWithNarrator(noModelNarrator);
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "发送给叙述者" }));
+      const alert = await screen.findByRole("alert");
+      expect(alert).toBe(screen.getByTestId("mock-send-error"));
+      expect(alert.textContent).toContain("还没有配置写作模型");
+      expect(alert.textContent).toContain("设置 › 模型");
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(client.listNarrators).toHaveBeenCalledTimes(2);
+    });
+
+    it("直接发送失败只把安全的中文提示返回发起处", async () => {
+      stubFetch(429, { error: "rate_limit: secret-key-123" });
+      await mountWithNarrator(narrator);
+      fireEvent.click(screen.getByRole("button", { name: "发送给叙述者" }));
+      const alert = await screen.findByRole("alert");
+      expect(alert).toBe(screen.getByTestId("mock-send-error"));
+      expect(alert.textContent).toContain("请求太频繁触发服务商限流");
+      expect(alert.textContent).toContain("稍等十几秒再试");
+      expect(screen.getByTestId("runtime-writing-workbench").textContent).not.toContain("secret-key-123");
+    });
+
+    it.each([narrator, noModelNarrator])("当前有模型或重新确认已配置后走书籍会话消息接口", async (initial) => {
+      const fetchMock = stubFetch();
+      const client = await mountWithNarrator(initial, narrator);
+      await act(async () => { await mocks.workbenchProps.at(-1)!.onSendToNarrator!("梳理主线"); });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe("/api/narrators/narrator-1/messages");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(String(init.body))).toEqual({ message: "梳理主线" });
+      expect(client.listNarrators).toHaveBeenCalledTimes(initial === noModelNarrator ? 2 : 1);
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("不使用刷新后不属于本书或无读取权限的叙述者发送", async () => {
+      const fetchMock = stubFetch();
+      await mountWithNarrator(noModelNarrator, { ...narrator, bookId: "other-book" });
+      fireEvent.click(screen.getByRole("button", { name: "发送给叙述者" }));
+      expect(await screen.findByTestId("mock-send-error")).toBeTruthy();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("Studio 不订阅本书的异步 narrator_error，保留章节与领域工具监听", async () => {
+      await mountWithNarrator(narrator);
+      const types = mocks.addListener.mock.calls.flatMap(([options]) => (options as { types?: string[] }).types ?? []);
+      expect(types).toContain("tool_completed");
+      expect(types).not.toContain("narrator_error");
+      expect(screen.queryByRole("alert")).toBeNull();
     });
   });
 });

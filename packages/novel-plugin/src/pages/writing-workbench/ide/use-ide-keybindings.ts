@@ -13,8 +13,14 @@
  *   （旧「切内层侧栏视图」语义已随侧栏下线改为真实可见分区跳转）
  */
 import { useEffect } from "react";
-import { tinykeys } from "tinykeys";
+import { defaultKeybindingsHandlerIgnore, tinykeys } from "tinykeys";
 import type { ViewId } from "./use-panel-manager";
+
+/** 写正文时也要响应的快捷键：Ctrl+S 保存、Ctrl+Shift+Enter 专注模式。 */
+function isWritingShortcut(event: KeyboardEvent): boolean {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return false;
+  return event.code === "KeyS" || (event.shiftKey && event.key === "Enter");
+}
 
 /** Check if the currently focused element is an input/textarea/contenteditable */
 function isEditingContext(): boolean {
@@ -104,6 +110,11 @@ export function useIdeKeybindings(actions: IdeKeybindingActions) {
         e.preventDefault();
         actions.openQuickOpen?.();
       },
+    }, {
+      // tinykeys 4 默认忽略落在输入框 / contenteditable 上的按键，稿纸（Tiptap 是 contenteditable）里按
+      // Ctrl+S 会被整个吞掉、改弹浏览器「另存网页」。写正文时必须可用的两条（保存、专注模式）放行编辑区，
+      // 其余仍按默认忽略，免得 Ctrl+B 加粗时顺带收起侧栏。
+      ignore: (event) => (isWritingShortcut(event) ? event.repeat || event.isComposing : defaultKeybindingsHandlerIgnore(event)),
     });
 
     return unsubscribe;

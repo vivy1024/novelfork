@@ -34,15 +34,10 @@ function scanTsxFiles(dir: string): string[] {
 
 /** 历史遗留直接拉取原始路由的已知债务白名单（只减不增）。 */
 const KNOWN_LEGACY_FETCH_WHITELIST = new Set([
-  "ChapterContextRail.tsx",
-  "CreativeCompassPanel.tsx",
   "IdeWorkbench.tsx",
   "JingweiCanonPanel.tsx",
   "JingweiEntryEditor.tsx",
-  "TensionCurvePanel.tsx",
   "CharactersAndLoreSidebarPanel.tsx",
-  "StorylineAndPlanningSidebarPanel.tsx",
-  "CanonicalTreesPanel.tsx",
   // 独立伏笔中心：读取走 useNarrativeStructure，仅写操作（新建/标记回收）调 jingwei/entries
   "ForeshadowCenterPanel.tsx",
 ]);
@@ -73,11 +68,15 @@ describe("writing-workbench 叙事结构取数守卫", () => {
   });
 
   it("已改造面板成功接入单次叙事结构快照", () => {
-    // 原 StoryProgressBoard 已随旧推进侧栏下线删除；改由章纲板兜底断言取数来源。
-    const outlineBoardSource = readFileSync(join(workbenchDir, "ChapterOutlineBoard.tsx"), "utf8");
-    expect(outlineBoardSource).toContain("narrative-structure");
+    // 章纲板与 CanonicalTreesPanel 已随「中间稿纸常驻 + 右栏陪写」收口删除；
+    // 由收编的大纲总览、右栏陪写与伏笔中心兜底断言取数来源（统一 hook 即单次快照通道）。
+    const outlineOverviewSource = readFileSync(join(workbenchDir, "OutlineOverviewPanel.tsx"), "utf8");
+    expect(outlineOverviewSource).toContain("useNarrativeStructure");
 
-    const canonicalTreesSource = readFileSync(join(workbenchDir, "CanonicalTreesPanel.tsx"), "utf8");
-    expect(canonicalTreesSource).toContain("narrative-structure");
+    const loreCompanionSource = readFileSync(join(workbenchDir, "LoreCompanion.tsx"), "utf8");
+    expect(loreCompanionSource).toContain("useNarrativeStructure");
+
+    const foreshadowCenterSource = readFileSync(join(workbenchDir, "ForeshadowCenterPanel.tsx"), "utf8");
+    expect(foreshadowCenterSource).toContain("useNarrativeStructure");
   });
 });

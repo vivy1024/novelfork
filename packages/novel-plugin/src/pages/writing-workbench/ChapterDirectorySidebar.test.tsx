@@ -1,8 +1,16 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ChapterDirectorySidebar } from "./ChapterDirectorySidebar";
+import { collectChapterTreeNodes } from "./ide/IdeWorkbench";
+import { mapBookFileEntryToNode } from "./ide/use-book-file-tree";
 import type { WorkbenchResourceNode } from "./useWorkbenchResources";
+
+const { fetchTrash } = vi.hoisted(() => ({ fetchTrash: vi.fn() }));
+vi.mock("@/hooks/use-api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/hooks/use-api")>(),
+  fetchJson: (...args: unknown[]) => fetchTrash(...args),
+}));
 
 const makeChapter = (num: number, title: string, wordCount?: number): WorkbenchResourceNode => ({
   id: `file:chapters/${String(num).padStart(4, "0")}_${title}.md`,
@@ -24,6 +32,51 @@ const makeNote = (name: string): WorkbenchResourceNode => ({
   title: name,
   capabilities: { open: true, readonly: false, unsupported: false, edit: true, delete: true, apply: false },
   metadata: { isFile: true, isChapterNote: true, filePath: `chapters/${name}` },
+});
+
+describe("章节回收站", () => {
+  afterEach(() => { cleanup(); fetchTrash.mockReset(); });
+
+  it("行内二次确认才回收；恢复冲突可以另存，并通知目录刷新", async () => {
+    const node = makeChapter(2, "雨夜");
+    const changed = vi.fn();
+    const entry = { trashId: "test-id", chapterNumber: 2, title: "雨夜", wordCount: 35,
+      relativePath: "chapters/0002_雨夜.md", volumeDirectory: null, deletedAt: "2026-01-01T00:00:00Z" };
+    fetchTrash.mockResolvedValueOnce({ entries: [] }).mockResolvedValueOnce({ entry })
+      .mockRejectedValueOnce(Object.assign(new Error("第 2 章已被占用"), { code: "CHAPTER_TRASH_RESTORE_CONFLICT" }))
+      .mockResolvedValueOnce({ entry: { ...entry, chapterNumber: 5, relativePath: "chapters/0005_雨夜.md" } });
+    render(<ChapterDirectorySidebar bookId="book-1" chapterNodes={[node]} onOpenChapter={vi.fn()} onChapterDirectoryChanged={changed} />);
+    expect(screen.queryByRole("button", { name: /回收站（/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "将第2章 雨夜移入回收站" }));
+    expect(fetchTrash).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "移入回收站" }));
+    expect(fetchTrash).toHaveBeenLastCalledWith("/api/books/book-1/chapter-trash", expect.objectContaining({
+      method: "POST", body: JSON.stringify({ chapterNumber: 2, relativePath: "chapters/0002_雨夜.md" }),
+    }));
+    const drawer = await screen.findByRole("button", { name: "回收站（1）" });
+    expect(screen.queryByTestId(`chapter-card-${node.id}`)).toBeNull();
+    fireEvent.click(drawer);
+    fireEvent.click(screen.getByRole("button", { name: "恢复" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("第 2 章已被占用");
+    fireEvent.change(screen.getByRole("spinbutton", { name: "另存章号" }), { target: { value: "5" } });
+    fireEvent.click(screen.getByRole("button", { name: "另存为新章" }));
+    await waitFor(() => expect(changed).toHaveBeenLastCalledWith({ action: "restore", chapterNumber: 5, relativePath: "chapters/0005_雨夜.md" }));
+    expect(screen.queryByRole("button", { name: /回收站（/ })).toBeNull();
+  });
+
+  it("彻底删除须再确认才发送 DELETE", async () => {
+    const entry = { trashId: "test-id", chapterNumber: 1, title: "第一稿", wordCount: 35,
+      relativePath: "chapters/0001_第一稿.md", volumeDirectory: null, deletedAt: "2026-01-01T00:00:00Z" };
+    fetchTrash.mockResolvedValueOnce({ entries: [entry] }).mockResolvedValueOnce({ entry });
+    const changed = vi.fn();
+    render(<ChapterDirectorySidebar bookId="book-1" chapterNodes={[]} onOpenChapter={vi.fn()} onChapterDirectoryChanged={changed} />);
+    fireEvent.click(await screen.findByRole("button", { name: "回收站（1）" }));
+    fireEvent.click(screen.getByRole("button", { name: "彻底删除" }));
+    expect(fetchTrash).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "确认彻底删除" }));
+    expect(fetchTrash).toHaveBeenLastCalledWith("/api/books/book-1/chapter-trash/test-id", { method: "DELETE" });
+    await waitFor(() => expect(changed).toHaveBeenCalledWith({ action: "purge", chapterNumber: 1, relativePath: entry.relativePath }));
+  });
 });
 
 describe("ChapterDirectorySidebar", () => {
@@ -54,7 +107,7 @@ describe("ChapterDirectorySidebar", () => {
     expect(screen.queryByText("净")).toBeNull();
   });
 
-  it("支持「有红标」筛选、大纲待写章跳转、独立附注区与单行底层工程文件", () => {
+  it("支持「有红标」筛选、大纲待写章跳转、独立附注区与单行书籍原始文件", () => {
     const onOpenPlanned = vi.fn();
     const onOpenNote = vi.fn();
 
@@ -89,7 +142,8 @@ describe("ChapterDirectorySidebar", () => {
     fireEvent.click(noteBtn);
     expect(onOpenNote).toHaveBeenCalledTimes(1);
 
-    // 底部底层工程文件默认收起，点击展开
+    // 底部书籍原始文件默认收起，点击展开；入口用作者能懂的叫法
+    expect(screen.getByTestId("sidebar-raw-files-toggle").textContent).toBe("书籍原始文件");
     expect(screen.queryByTestId("mock-raw-files")).toBeNull();
     fireEvent.click(screen.getByTestId("sidebar-raw-files-toggle"));
     expect(screen.getByTestId("mock-raw-files")).toBeTruthy();
@@ -123,5 +177,52 @@ describe("ChapterDirectorySidebar", () => {
     expect(screen.getByTestId("chapter-stage-2").textContent).toBe("未结算");
     expect(screen.getByTestId("chapter-stage-3").textContent).toBe("记忆过期");
     expect(screen.getByTestId("chapter-stage-4").textContent).toBe("草稿未入库");
+  });
+
+  it("工作区资源树的 chapter 节点（无 filePath、父组无 path）与中文第X章文件名均不会误统计为 0 章", () => {
+    const workspaceTree: WorkbenchResourceNode[] = [
+      {
+        id: "group:chapters",
+        kind: "group",
+        title: "正文章节",
+        capabilities: { open: false, readonly: true, unsupported: false, edit: false, delete: false, apply: false },
+        children: [
+          {
+            id: "chapter:1",
+            kind: "chapter",
+            title: "第 1 章 老周头坐化",
+            capabilities: { open: true, readonly: false, unsupported: false, edit: true, delete: true, apply: false },
+            metadata: { chapterNumber: 1, chapterPath: "chapters/0001_老周头坐化.md", wordCount: 2800 },
+          },
+        ],
+      },
+      {
+        id: "group:outline",
+        kind: "group",
+        title: "大纲",
+        capabilities: { open: false, readonly: true, unsupported: false, edit: false, delete: false, apply: false },
+        children: [],
+      },
+    ];
+
+    const collected = collectChapterTreeNodes(workspaceTree);
+    expect(collected).toHaveLength(1);
+
+    render(
+      <ChapterDirectorySidebar
+        chapterNodes={collected}
+        onOpenChapter={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("已写 1 章")).toBeTruthy();
+    expect(screen.getByTestId("chapter-card-chapter:1")).toBeTruthy();
+
+    const zhFileNode = mapBookFileEntryToNode(
+      { name: "第1章_老周头坐化.md", path: "chapters/第1章_老周头坐化.md", type: "file" },
+      "book-1",
+    );
+    expect(zhFileNode.kind).toBe("chapter");
+    expect(zhFileNode.metadata?.chapterNumber).toBe(1);
   });
 });

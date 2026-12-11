@@ -1,256 +1,113 @@
-/**
- * 技能与文风侧栏面板。
- *
- * 核心能力：
- * 1. 【写作技能】：管理本作品启用的 Writing Skills，支持一键导入酒馆（SillyTavern）Chat Completion 预设；
- * 2. 【文风】：编辑本书预设，提供参考样文统计提取与直方图。
- */
-
-import { useState, useEffect, useCallback, useRef } from "react";
-import {
-  Feather,
-  Palette,
-  Wand2,
-  RefreshCw,
-  Upload,
-  CheckCircle2,
-  AlertTriangle,
-  Loader2,
-  FileCode2,
-  BookMarked,
-  X,
-} from "lucide-react";
+/** 本书设置的写作技能与手动文风管理，沿用各自的保存通道。 */
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Feather, FileCode2, Loader2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Field, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { WritingSkillsPanel } from "../WritingSkillsPanel";
 import { SidebarPageHead } from "./SidebarPageHead";
-import { ApiRequestError, fetchJson, putApi } from "@/hooks/use-api";
+import { fetchJson, putApi } from "@/hooks/use-api";
 import { toast } from "@/components/ui/toast";
+import { SENTENCE_LENGTH_BUCKETS, type DistilledStyleProfile } from "../../../engine/tools/import/style-distiller";
+import type { StyleMemoryPreview, StyleMemorySceneType } from "../../../engine/writing-layers/style-memory";
+import type { LoadedStylePreset, StylePresetHistoryEntry } from "../../../engine/writing-layers/style-preset-store";
 import {
   importTavernPreset,
   TavernPresetImportError,
   type TavernPresetImportResult,
 } from "../../../engine/writing-skills/sillytavern-preset";
 
+type SettingsView = "writing-skills" | "style";
+
 export interface SkillsAndStyleSidebarPanelProps {
   bookId?: string;
+  /** 文风管理仅嵌入书籍设置主舞台，不另挂侧栏入口。 */
+  embedded?: boolean;
+  initialView?: SettingsView;
+  sectionFocusSeq?: number;
+  /** 保留旧宿主回调签名；本区不承载待确认聚合或模型蒸馏。 */
+  onOpenJingweiEntry?: (entryId: string) => void;
+  onOpenVoiceReview?: (entryId: string) => void;
+  onOpenDistill?: () => void;
+  onOpenEvents?: () => void;
+  onOpenVault?: () => void;
+  onOpenChapter?: (chapterNumber: number) => void;
 }
 
-type TabKey = "skills" | "style";
-
-interface StyleProfile {
-  readonly avgSentenceLength?: number;
-  readonly sentenceLengthStdDev?: number;
-  readonly sentenceLengthBurstiness?: number;
-  readonly shortSentenceRatio?: number;
-  readonly longSentenceRatio?: number;
-  readonly avgParagraphLength?: number;
-  readonly dialogueRatio?: number;
-  readonly vocabularyDiversity?: number;
-  readonly weakAdverbPer1000?: number;
-  readonly sampleCharCount?: number;
-  readonly sampleSentenceCount?: number;
-  readonly sentenceLengthBuckets?: readonly number[];
-}
-
-const BUCKET_LABELS = ["≤5", "6-10", "11-15", "16-20", "21-30", "31+"] as const;
-
-function percent(value: number | undefined): string {
-  return value === undefined ? "—" : `${Math.round(value * 100)}%`;
-}
-
-function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
-  return (
-    <div className="rounded bg-muted/40 p-1.5" title={hint}>
-      <span className="block text-2xs text-muted-foreground">{label}</span>
-      <span className="text-xs font-semibold">{value}</span>
-    </div>
-  );
-}
-
-function SentenceLengthHistogram({ buckets }: { buckets: readonly number[] }) {
-  const total = buckets.reduce((sum, count) => sum + count, 0);
-  if (total === 0) return null;
-
-  const max = Math.max(...buckets, 1);
-  const barWidth = 26;
-  const gap = 6;
-  const chartHeight = 44;
-  const svgWidth = buckets.length * (barWidth + gap) - gap;
-
-  return (
-    <div className="space-y-1">
-      <p className="text-xs text-muted-foreground">句长分布（共 {total} 句）</p>
-      <svg width={svgWidth} height={chartHeight + 14} className="block" role="img" aria-label="句长分布直方图">
-        {buckets.map((count, index) => {
-          const barHeight = (count / max) * chartHeight;
-          const x = index * (barWidth + gap);
-          return (
-            <g key={BUCKET_LABELS[index] ?? index}>
-              <rect x={x} y={chartHeight - barHeight} width={barWidth} height={barHeight} rx={2} className="fill-primary/60" />
-              <text
-                x={x + barWidth / 2}
-                y={chartHeight + 11}
-                textAnchor="middle"
-                fontSize={8}
-                className="fill-muted-foreground"
-              >
-                {BUCKET_LABELS[index] ?? ""}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
-    </div>
-  );
-}
-
-export function SkillsAndStyleSidebarPanel({ bookId }: SkillsAndStyleSidebarPanelProps) {
-  const [activeTab, setActiveTab] = useState<TabKey>("skills");
+export function SkillsAndStyleSidebarPanel({ bookId, embedded = false, initialView = "writing-skills", sectionFocusSeq }: SkillsAndStyleSidebarPanelProps) {
   if (!bookId) {
     return (
       <div className="flex h-full items-center justify-center p-4 text-center text-xs text-muted-foreground">
-        先打开一本书，再查看技能与文风。
+        先打开一本书，再查看写作技能。
       </div>
     );
   }
+  return embedded
+    ? <BookSkillsAndStyle key={bookId} bookId={bookId} initialView={initialView} sectionFocusSeq={sectionFocusSeq} />
+    : <BookWritingSkillsPanel key={bookId} bookId={bookId} embedded={false} />;
+}
+
+function BookSkillsAndStyle({ bookId, initialView, sectionFocusSeq }: { bookId: string; initialView: SettingsView; sectionFocusSeq?: number }) {
+  const [view, setView] = useState(initialView);
+  const [visited, setVisited] = useState<Partial<Record<SettingsView, true>>>({ [initialView]: true });
+  const viewTabs = useRef<Partial<Record<SettingsView, HTMLButtonElement | null>>>({});
+  const lastFocusSeq = useRef<number | undefined>(undefined);
+  const selectView = useCallback((next: string) => {
+    if (next !== "writing-skills" && next !== "style") return;
+    setView(next);
+    setVisited((current) => current[next] ? current : { ...current, [next]: true });
+  }, []);
+
+  useEffect(() => { selectView(initialView); }, [initialView, selectView]);
+  useEffect(() => {
+    if (sectionFocusSeq === undefined || sectionFocusSeq === lastFocusSeq.current) return;
+    lastFocusSeq.current = sectionFocusSeq;
+    selectView(initialView);
+    const tab = viewTabs.current[initialView];
+    tab?.scrollIntoView?.({ block: "nearest" });
+    tab?.focus({ preventScroll: true });
+  }, [initialView, sectionFocusSeq, selectView]);
+
   return (
-    <BookSkillsAndStyleSidebarPanel
-      key={bookId}
-      bookId={bookId}
-      activeTab={activeTab}
-      setActiveTab={setActiveTab}
-    />
+    <Tabs value={view} onValueChange={selectView} className="min-w-0 gap-0">
+      <TabsList variant="line" aria-label="技能与文风分区" className="mx-6 mt-3">
+        <TabsTrigger value="writing-skills" ref={(node) => { viewTabs.current["writing-skills"] = node; }} className="min-h-8 px-3">写作技能</TabsTrigger>
+        <TabsTrigger value="style" ref={(node) => { viewTabs.current.style = node; }} className="min-h-8 px-3">文风预设</TabsTrigger>
+      </TabsList>
+      <TabsContent value="writing-skills" forceMount hidden={view !== "writing-skills"} data-settings-section="writing-skills">
+        {visited["writing-skills"] && <BookWritingSkillsPanel bookId={bookId} embedded />}
+      </TabsContent>
+      <TabsContent value="style" forceMount hidden={view !== "style"} data-settings-section="style">
+        {visited.style && <StylePresetSection bookId={bookId} />}
+      </TabsContent>
+    </Tabs>
   );
 }
 
-function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab }: {
-  bookId: string;
-  activeTab: TabKey;
-  setActiveTab: (tab: TabKey) => void;
-}) {
-  const [profile, setProfile] = useState<StyleProfile | null>(null);
-  const [profileLoading, setProfileLoading] = useState(false);
-  const [profileError, setProfileError] = useState<string | null>(null);
-  const [sampleText, setSampleText] = useState("");
-  const [distilling, setDistilling] = useState(false);
-  const [distillNotice, setDistillNotice] = useState<string | null>(null);
-  const [distillError, setDistillError] = useState<string | null>(null);
+function BookWritingSkillsPanel({ bookId, embedded }: { bookId: string; embedded: boolean }) {
   const [showTavernImport, setShowTavernImport] = useState(false);
-  const mounted = useRef(false);
-  const profileRequest = useRef(0);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; profileRequest.current += 1; };
-  }, []);
-
-  const loadProfile = useCallback(async () => {
-    const request = ++profileRequest.current;
-    setProfileLoading(true);
-    setProfileError(null);
-    try {
-      const data = await fetchJson<{ profile?: StyleProfile | null }>(
-        `/api/books/${encodeURIComponent(bookId)}/style/profile`,
-      );
-      if (mounted.current && request === profileRequest.current) setProfile(data.profile ?? null);
-    } catch (cause) {
-      if (mounted.current && request === profileRequest.current) {
-        setProfileError(cause instanceof Error ? cause.message : "读取文风基线失败");
-      }
-    } finally {
-      if (mounted.current && request === profileRequest.current) setProfileLoading(false);
-    }
-  }, [bookId]);
-
-  useEffect(() => {
-    if (activeTab === "style") void loadProfile();
-  }, [activeTab, loadProfile]);
-
-  const handleDistill = useCallback(async () => {
-    if (distilling || !sampleText.trim()) return;
-    profileRequest.current += 1;
-    setProfileLoading(false);
-    setDistilling(true);
-    setDistillError(null);
-    setDistillNotice(null);
-    try {
-      const data = await fetchJson<{ profile?: StyleProfile; persisted?: boolean }>(
-        `/api/books/${encodeURIComponent(bookId)}/style/distill`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ samples: [sampleText] }),
-        },
-      );
-      if (data.persisted) {
-        window.dispatchEvent(new CustomEvent("novelfork:style-preset-updated", { detail: { bookId } }));
-      }
-      if (!mounted.current) return;
-      profileRequest.current += 1;
-      setProfileLoading(false);
-      setProfileError(null);
-      if (data.profile) setProfile(data.profile);
-      setDistillNotice(
-        data.persisted
-          ? "已更新统计基线，节奏分析与漂移检测已使用新基线。"
-          : "已提取，但未保存统计基线。",
-      );
-      setSampleText("");
-    } catch (cause) {
-      if (mounted.current) setDistillError(cause instanceof Error ? cause.message : "提取失败");
-    } finally {
-      if (mounted.current) setDistilling(false);
-    }
-  }, [bookId, sampleText, distilling]);
-
   return (
     <div className="flex h-full flex-col overflow-hidden bg-card text-xs">
-      {/* 页头模具（设计板 sd-head）：给叙述者配技能、把这本书的文风基准定下来 */}
-      <SidebarPageHead
-        icon={Feather}
-        title="技能文风"
-        purpose="选叙述者要用的技能，定本书文风基准"
-      />
-      <div className="flex shrink-0 items-center justify-between border-b border-border px-2 py-1.5 bg-muted/20">
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setActiveTab("skills")}
-            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-xs font-medium transition-colors ${
-              activeTab === "skills" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            <Feather className="size-3 shrink-0" strokeWidth={1.65} />
-            写作技能
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("style")}
-            className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1 text-xs font-medium transition-colors ${
-              activeTab === "style" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            <Palette className="size-3 shrink-0" />
-            文风
-          </button>
-        </div>
-
-        {activeTab === "skills" && (
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() => setShowTavernImport((v) => !v)}
-            className="h-6 text-2xs gap-1"
-          >
-            <FileCode2 className="size-3 text-primary" />
-            导入酒馆预设
-          </Button>
-        )}
+      {!embedded ? (
+        <SidebarPageHead icon={Feather} title="写作技能" purpose="选叙述者要用的写作技能" />
+      ) : null}
+      <div className={embedded ? "flex shrink-0 flex-col gap-3 px-6 py-3" : "flex shrink-0 flex-col gap-3 p-3"}>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          常用技能在下方启用；临时调用时，在对话输入 /，从命令菜单选择技能。
+        </p>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setShowTavernImport((value) => !value)}
+          className="min-h-8 self-start"
+        >
+          <FileCode2 data-icon="inline-start" />
+          导入酒馆预设
+        </Button>
       </div>
-
       {showTavernImport && (
         <TavernPresetImportSection
           bookId={bookId}
@@ -261,366 +118,351 @@ function BookSkillsAndStyleSidebarPanel({ bookId, activeTab, setActiveTab }: {
           }}
         />
       )}
-
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {activeTab === "skills" && (
-          <div className="p-3">
-            <WritingSkillsPanel bookId={bookId} />
-          </div>
-        )}
-
-        {activeTab === "style" && (
-          <div className="space-y-3 p-3">
-            <div className="space-y-2 rounded-lg border border-border/80 p-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-medium">
-                  <Wand2 className="size-3.5 text-primary" />
-                  <span>当前统计基线</span>
-                </div>
-                <Button variant="ghost" size="xs" onClick={() => void loadProfile()} disabled={profileLoading || distilling} aria-label="刷新文风基线">
-                  <RefreshCw className={`size-3 ${profileLoading ? "animate-spin" : ""}`} />
-                </Button>
-              </div>
-
-              {profileError && (
-                <p role="alert" className="rounded border border-destructive/30 bg-destructive/5 p-2 text-xs text-destructive">
-                  {profileError}
-                </p>
-              )}
-
-              {profile ? (
-                <div className="grid grid-cols-3 gap-1.5 pt-1">
-                  <Metric label="平均句长" value={profile.avgSentenceLength !== undefined ? `${profile.avgSentenceLength} 字` : "—"} />
-                  <Metric label="句长标准差" value={profile.sentenceLengthStdDev !== undefined ? String(profile.sentenceLengthStdDev) : "—"} />
-                  <Metric
-                    label="爆发度"
-                    value={profile.sentenceLengthBurstiness !== undefined ? String(profile.sentenceLengthBurstiness) : "—"}
-                    hint="越接近 -1 表示句长越均质（AI 特征），大于 0 表示长短错落"
-                  />
-                  <Metric label="短句占比" value={percent(profile.shortSentenceRatio)} />
-                  <Metric label="长句占比" value={percent(profile.longSentenceRatio)} />
-                  <Metric label="对话占比" value={percent(profile.dialogueRatio)} />
-                  <Metric
-                    label="词汇丰富度"
-                    value={profile.vocabularyDiversity !== undefined ? String(profile.vocabularyDiversity) : "—"}
-                    hint="双字搭配去重率；越低越像固定词池循环"
-                  />
-                  <Metric label="段均长度" value={profile.avgParagraphLength !== undefined ? `${profile.avgParagraphLength} 字` : "—"} />
-                  <Metric label="弱副词/千字" value={profile.weakAdverbPer1000 !== undefined ? String(profile.weakAdverbPer1000) : "—"} />
-                </div>
-              ) : profileLoading || profileError ? null : (
-                <p className="text-xs text-muted-foreground">尚未建立基线。用下方样文提取后即生效。</p>
-              )}
-
-              {profile?.sentenceLengthBuckets && profile.sentenceLengthBuckets.length > 0 && (
-                <SentenceLengthHistogram buckets={profile.sentenceLengthBuckets} />
-              )}
-            </div>
-
-            <StyleMemorySection
-              bookId={bookId}
-              disabled={distilling}
-              onWritten={() => {}}
-            />
-
-            <div className="space-y-2 rounded-lg border border-border/80 p-3">
-              <div className="flex items-center gap-1 font-medium">
-                <Upload className="size-3 text-primary" />
-                <span>从参考样文提取统计</span>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                贴入 500–2000 字满意的正文，只提取句长、对话密度等统计，不带走专名和情节。
-              </p>
-              <Textarea
-                value={sampleText}
-                onChange={(event) => setSampleText(event.target.value)}
-                placeholder="在此贴入参考样文…"
-                className="min-h-[100px] resize-y text-xs"
-                aria-label="参考样文"
-              />
-              <Button
-                size="xs"
-                className="w-full gap-1"
-                disabled={distilling || !sampleText.trim()}
-                onClick={() => void handleDistill()}
-              >
-                {distilling ? <Loader2 className="size-3 animate-spin" /> : <Wand2 className="size-3" />}
-                {distilling ? "提取中…" : "提取并设为基线"}
-              </Button>
-
-              {distillNotice && (
-                <div className="flex items-start gap-1 rounded border border-success/20 bg-success/10 p-2 text-2xs text-success">
-                  <CheckCircle2 className="mt-0.5 size-3 shrink-0" />
-                  <span>{distillNotice}</span>
-                </div>
-              )}
-              {distillError && (
-                <div role="alert" className="flex items-start gap-1 rounded border border-destructive/20 bg-destructive/10 p-2 text-xs text-destructive">
-                  <AlertTriangle className="mt-0.5 size-3 shrink-0" />
-                  <span>{distillError}</span>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
+        <div className={embedded ? "p-6" : "p-3"}>
+          <WritingSkillsPanel bookId={bookId} />
+        </div>
       </div>
     </div>
   );
 }
 
-// ─── 写法记忆（T3.5）：作者显式「记住这种写法」的小表单 ──────────────────────
+const SCENE_LABELS: Record<StyleMemorySceneType, string> = {
+  general: "通用", dialogue: "对话", action: "动作", description: "描写", interiority: "心理", transition: "过渡",
+};
+const STYLE_ACTION_CLASS = "min-h-8 self-start tabular-nums";
+const isStyleConflict = (cause: unknown) =>
+  typeof cause === "object" && cause !== null && "code" in cause && cause.code === "STYLE_PRESET_CONFLICT";
+const errorMessage = (cause: unknown, fallback: string) => cause instanceof Error ? cause.message : fallback;
 
-interface MemoryPreviewRule {
-  readonly text: string;
-  readonly evidence: string;
-  readonly origin: "note" | "inferred";
+function postStyle<T>(path: string, body: unknown) {
+  return fetchJson<T>(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 }
 
-interface MemoryPreviewSample {
-  readonly text: string;
-  readonly sceneType: string;
-}
-
-interface MemoryPreview {
-  readonly note: string;
-  readonly rules: readonly MemoryPreviewRule[];
-  readonly samples: readonly MemoryPreviewSample[];
-  readonly sceneTypes: readonly string[];
-  readonly stats: {
-    readonly charCount: number;
-    readonly sentenceCount: number;
-    readonly avgSentenceLength: number;
-    readonly shortSentenceRatio: number;
-    readonly longSentenceRatio: number;
-    readonly dialogueRatio: number;
+function StylePresetSection({ bookId }: { bookId: string }) {
+  const base = `/api/books/${encodeURIComponent(bookId)}/style`;
+  const sampleId = useId();
+  const [read, setRead] = useState<{ data: LoadedStylePreset } | { error: string } | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const [showHistory, setShowHistory] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [sampleText, setSampleText] = useState("");
+  const [baselineNotice, setBaselineNotice] = useState<string | null>(null);
+  const [baselineError, setBaselineError] = useState<string | null>(null);
+  const reload = () => {
+    setRead(null);
+    setRefresh((version) => version + 1);
   };
-  readonly warnings: readonly string[];
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchJson<LoadedStylePreset>(`${base}/preset`, { signal: controller.signal }).then(
+      (data) => { if (!controller.signal.aborted) setRead({ data }); },
+      (cause) => { if (!controller.signal.aborted) setRead({ error: errorMessage(cause, "读取文风预设失败。") }); },
+    );
+    return () => controller.abort();
+  }, [base, refresh]);
+
+  const loaded = read && "data" in read ? read.data : null;
+  const loadError = read && "error" in read ? read.error : null;
+  const didWrite = () => {
+    reload();
+    window.dispatchEvent(new CustomEvent("novelfork:style-preset-updated", { detail: { bookId } }));
+  };
+  const updateBaseline = async () => {
+    if (saving || !loaded || !sampleText.trim()) return;
+    setSaving(true);
+    setBaselineError(null);
+    setBaselineNotice(null);
+    try {
+      const data = await postStyle<{ persisted: boolean }>(`${base}/distill`, { samples: [sampleText] });
+      if (!data.persisted) {
+        setBaselineError("已提取统计，但没有保存为本书基线。");
+        return;
+      }
+      setSampleText("");
+      setBaselineNotice("已更新本书统计基线。原有写法规则和例句不变。");
+      didWrite();
+    } catch (cause) {
+      setBaselineError(errorMessage(cause, "更新统计基线失败。"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section aria-label="本书文风管理" className="flex flex-col gap-6 px-6 py-5 text-sm">
+      <header className="flex flex-col gap-2">
+        <h2 className="text-sm font-semibold">本书文风预设</h2>
+        <p className="text-xs leading-relaxed text-muted-foreground">查看文风、提取统计基线和采纳写法均不调用模型。需要整本提炼时，请在本书对话里交给叙述者。</p>
+        {read === null && <p role="status" className="text-xs text-muted-foreground">正在读取文风预设…</p>}
+        {loadError && (
+          <div className="flex flex-col gap-2">
+            <p role="alert" className="text-xs text-destructive">{loadError}</p>
+            <Button size="sm" variant="outline" className={STYLE_ACTION_CLASS} onClick={reload}>重新载入文风预设</Button>
+          </div>
+        )}
+        {loaded?.source === "legacy" && <p className="text-xs text-muted-foreground">当前使用旧版文风基线（只读）。显式保存后会写入本书当前预设，不改动旧文件。</p>}
+        {loaded?.source === "none" && <p className="text-xs text-muted-foreground">本书尚未保存文风预设。</p>}
+        {loaded?.source === "preset" && loaded.preset && (
+          <details className="rounded-md bg-muted/30 px-3 py-1.5">
+            <summary className="min-h-8 cursor-pointer py-1.5 font-medium">当前预设：{loaded.preset.name}</summary>
+            <div className="flex flex-col gap-2 pb-2 text-xs leading-relaxed">
+              {loaded.guideText && <p className="whitespace-pre-wrap break-words">{loaded.guideText}</p>}
+              {loaded.preset.customConstraints.length > 0 && (
+                <div>
+                  <p className="font-medium">作者硬约束</p>
+                  <ul className="list-inside list-disc">{loaded.preset.customConstraints.map((rule, index) => <li key={index}>{rule}</li>)}</ul>
+                </div>
+              )}
+              {loaded.preset.sources.map((source) => (
+                <details key={source.id} className="rounded-md bg-muted/40 px-2">
+                  <summary className="min-h-8 cursor-pointer py-1.5 tabular-nums">{source.title} · {source.rules.length} 条规则 · {source.samples.length} 条例句</summary>
+                  <ul className="flex flex-col gap-1 pb-2">
+                    {source.rules.map((rule, index) => <li key={`rule-${index}`} className="break-words">规则：{rule.text}{rule.status === "needs-review" ? "（未确认）" : ""}</li>)}
+                    {source.samples.map((sample) => <li key={sample.id} className="break-words">例句（{SCENE_LABELS[sample.sceneType]}）：{sample.text}{sample.status === "needs-review" ? "（未确认）" : ""}</li>)}
+                  </ul>
+                </details>
+              ))}
+              {!loaded.guideText && !loaded.preset.customConstraints.length && !loaded.preset.sources.length && <p className="text-muted-foreground">当前预设没有写法规则或例句。</p>}
+            </div>
+          </details>
+        )}
+        <details className="rounded-md bg-muted/30 px-3 py-1.5" onToggle={(event) => setShowHistory(event.currentTarget.open)}>
+          <summary className="min-h-8 cursor-pointer py-1.5 text-xs font-medium">历史预设版本（只读）</summary>
+          {showHistory && <StylePresetHistory key={refresh} path={`${base}/preset/history`} />}
+        </details>
+      </header>
+
+      <section className="flex flex-col gap-2 rounded-md bg-muted/30 p-3">
+        <h3 className="text-sm font-semibold">当前统计基线</h3>
+        {loaded?.preset?.fingerprint && <StyleFingerprintSummary profile={loaded.preset.fingerprint} />}
+        {loaded && !loaded.preset?.fingerprint && <p className="text-xs text-muted-foreground">尚未建立统计基线。</p>}
+        <details>
+          <summary className="min-h-8 cursor-pointer py-1.5 text-xs font-medium">从参考样文更新统计基线</summary>
+          <FieldGroup className="gap-2 pb-1">
+            <Field>
+              <FieldLabel htmlFor={sampleId}>参考样文</FieldLabel>
+              <Textarea id={sampleId} placeholder="贴入参考正文，仅统计句长、对话密度等" value={sampleText} onChange={(event) => setSampleText(event.target.value)} disabled={saving} />
+            </Field>
+            <Button size="sm" variant="outline" className={STYLE_ACTION_CLASS} disabled={!loaded || saving || !sampleText.trim()} onClick={() => void updateBaseline()}>
+              {saving ? "正在提取…" : "提取并设为基线"}
+            </Button>
+          </FieldGroup>
+        </details>
+        {baselineNotice && <p role="status" className="text-xs text-success">{baselineNotice}</p>}
+        {baselineError && <p role="alert" className="text-xs text-destructive">{baselineError}</p>}
+      </section>
+
+      <StyleMemorySection base={base} revision={loaded?.revision} onWritten={didWrite} reload={reload} />
+    </section>
+  );
 }
 
-const MEMORY_SCENE_OPTIONS = [
-  ["general", "通用"],
-  ["dialogue", "对话"],
-  ["action", "动作"],
-  ["description", "描写"],
-  ["interiority", "心理"],
-  ["transition", "过渡"],
-] as const;
-
-function sceneLabel(value: string): string {
-  return MEMORY_SCENE_OPTIONS.find(([scene]) => scene === value)?.[1] ?? value;
+function StylePresetHistory({ path }: { path: string }) {
+  const [read, setRead] = useState<{ history: StylePresetHistoryEntry[] } | { error: string } | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchJson<{ history: StylePresetHistoryEntry[] }>(path, { signal: controller.signal }).then(
+      (data) => { if (!controller.signal.aborted) setRead(data); },
+      (cause) => { if (!controller.signal.aborted) setRead({ error: errorMessage(cause, "读取历史预设失败。") }); },
+    );
+    return () => controller.abort();
+  }, [path]);
+  if (!read) return <p role="status" className="pb-2 text-xs text-muted-foreground">正在读取历史版本…</p>;
+  if ("error" in read) return <p role="alert" className="pb-2 text-xs text-destructive">{read.error}</p>;
+  if (!read.history.length) return <p className="pb-2 text-xs text-muted-foreground">没有历史版本。</p>;
+  return (
+    <ul className="flex flex-col gap-1 pb-2 text-xs tabular-nums text-muted-foreground">
+      {read.history.map((entry) => (
+        <li key={entry.id} className="flex flex-wrap gap-x-2">
+          {entry.savedAt ? <time dateTime={entry.savedAt}>{new Date(entry.savedAt).toLocaleString("zh-CN")}</time> : null}
+          <span>版本 {entry.revision.slice(0, 8)}</span>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
-/**
- * 「记住这种写法」：文本框 + 一句话注解 → 预览（纯统计推断，不调模型）→ 勾选确认后写入
- * 文风预设的「手动写法记忆」来源。普通聊天不写入，这里只服务作者的显式指令。
- */
-function StyleMemorySection({
-  bookId,
-  disabled,
-  onWritten,
-}: {
-  bookId: string;
-  disabled: boolean;
+function StyleFingerprintSummary({ profile }: { profile: Partial<DistilledStyleProfile> }) {
+  const values = [
+    ["平均句长", profile.avgSentenceLength, " 字"], ["句长标准差", profile.sentenceLengthStdDev],
+    ["句长爆发度", profile.sentenceLengthBurstiness], ["平均段长", profile.avgParagraphLength, " 字"],
+    ["词汇丰富度", profile.vocabularyDiversity], ["弱副词／千字", profile.weakAdverbPer1000],
+    ["短句占比", typeof profile.shortSentenceRatio === "number" ? Math.round(profile.shortSentenceRatio * 100) : undefined, "%"],
+    ["长句占比", typeof profile.longSentenceRatio === "number" ? Math.round(profile.longSentenceRatio * 100) : undefined, "%"],
+    ["对话占比", typeof profile.dialogueRatio === "number" ? Math.round(profile.dialogueRatio * 100) : undefined, "%"],
+  ] as const;
+  const buckets = Array.isArray(profile.sentenceLengthBuckets) ? profile.sentenceLengthBuckets : [];
+  const counts = SENTENCE_LENGTH_BUCKETS.map((_, index) => {
+    const count = buckets[index];
+    return typeof count === "number" && Number.isFinite(count) && count > 0 ? count : 0;
+  });
+  const max = Math.max(...counts);
+  return (
+    <>
+      <dl className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-3">
+        {values.map(([label, value, unit]) => typeof value === "number" && (
+          <div key={label} className="rounded-md bg-muted/50 p-2">
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="mt-1 font-medium">{value}{unit}</dd>
+          </div>
+        ))}
+      </dl>
+      {max > 0 && (
+        <figure className="mt-1 text-xs tabular-nums">
+          <figcaption className="text-muted-foreground">句长分布（共 {counts.reduce((sum, value) => sum + value, 0)} 句）</figcaption>
+          <dl className="mt-2 grid max-w-xs grid-cols-6 gap-1 text-center">
+            {SENTENCE_LENGTH_BUCKETS.map(({ label }, index) => (
+              <div key={label} className="flex min-w-0 flex-col-reverse gap-1">
+                <dt className="text-muted-foreground">{label} 字</dt>
+                <dd className="flex flex-col items-center gap-0.5">
+                  <span>{counts[index]}</span>
+                  <span aria-hidden="true" className="flex h-8 w-full items-end justify-center">
+                    <span className="w-2/3 rounded-t-sm bg-primary/60" style={{ height: `${counts[index]! / max * 100}%` }} />
+                  </span>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </figure>
+      )}
+    </>
+  );
+}
+
+function StyleMemorySection({ base, revision, onWritten, reload }: {
+  base: string;
+  revision: string | null | undefined;
   onWritten: () => void;
+  reload: () => void;
 }) {
-  const [note, setNote] = useState("");
-  const [text, setText] = useState("");
-  const [preview, setPreview] = useState<MemoryPreview | null>(null);
+  const noteId = useId();
+  const textId = useId();
+  const [draft, setDraft] = useState({ note: "", text: "" });
+  const [preview, setPreview] = useState<StyleMemoryPreview | null>(null);
   const [checkedRules, setCheckedRules] = useState<ReadonlySet<number>>(new Set());
   const [checkedSamples, setCheckedSamples] = useState<ReadonlySet<number>>(new Set());
-  const [sampleScenes, setSampleScenes] = useState<Record<number, string>>({});
+  const [scenes, setScenes] = useState<Record<number, StyleMemorySceneType>>({});
   const [busy, setBusy] = useState<"preview" | "confirm" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [conflictedRevision, setConflictedRevision] = useState<string | null>();
   const [notice, setNotice] = useState<string | null>(null);
-
-  const toggle = (set: ReadonlySet<number>, index: number, apply: (next: ReadonlySet<number>) => void) => {
-    const next = new Set(set);
+  const needsReload = conflictedRevision !== undefined && conflictedRevision === revision;
+  const selectedCount = checkedRules.size + checkedSamples.size;
+  const changeDraft = (field: "note" | "text", value: string) => {
+    setDraft((current) => ({ ...current, [field]: value }));
+    setPreview(null);
+    setError(null);
+    setNotice(null);
+  };
+  const toggle = (current: ReadonlySet<number>, index: number) => {
+    const next = new Set(current);
     if (next.has(index)) next.delete(index); else next.add(index);
-    apply(next);
+    return next;
   };
 
-  const handlePreview = async () => {
-    if (busy || disabled || !text.trim()) return;
+  const previewMemory = async () => {
+    if (busy || !draft.text.trim()) return;
     setBusy("preview");
     setError(null);
     setNotice(null);
     try {
-      const data = await fetchJson<MemoryPreview>(`/api/books/${encodeURIComponent(bookId)}/style/memories/preview`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, ...(note.trim() ? { note: note.trim() } : {}) }),
-      });
+      const data = await postStyle<StyleMemoryPreview>(`${base}/memories/preview`, draft);
       setPreview(data);
-      setCheckedRules(new Set(data.rules.map((_, index) => index)));
-      setCheckedSamples(new Set(data.samples.map((_, index) => index)));
-      setSampleScenes(Object.fromEntries(data.samples.map((sample, index) => [index, sample.sceneType])));
+      setCheckedRules(new Set());
+      setCheckedSamples(new Set());
+      setScenes({});
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "预览失败，请重试。");
+      setError(errorMessage(cause, "预览写法失败。"));
     } finally {
       setBusy(null);
     }
   };
 
-  const handleConfirm = async () => {
-    if (busy || disabled || !preview) return;
+  const adoptMemory = async () => {
+    if (!preview || !selectedCount || busy || revision === undefined || needsReload) return;
     setBusy("confirm");
     setError(null);
-    setNotice(null);
+    const rules = preview.rules.flatMap((rule, index) => checkedRules.has(index) ? [{ text: rule.text, evidence: rule.evidence }] : []);
+    const samples = preview.samples.flatMap((sample, index) => checkedSamples.has(index) ? [{ text: sample.text, sceneType: scenes[index] ?? sample.sceneType }] : []);
     try {
-      // 每次确认前读最新版本号；冲突由服务端拒绝，不会静默覆盖别处修改。
-      const preset = await fetchJson<{ revision: string | null }>(`/api/books/${encodeURIComponent(bookId)}/style/preset`);
-      const rules = [...checkedRules].sort((a, b) => a - b)
-        .map((index) => preview.rules[index])
-        .filter((rule): rule is MemoryPreviewRule => Boolean(rule))
-        .map((rule) => ({ text: rule.text, evidence: rule.evidence }));
-      const samples = [...checkedSamples].sort((a, b) => a - b)
-        .map((index) => ({ sample: preview.samples[index], index }))
-        .filter((entry): entry is { sample: MemoryPreviewSample; index: number } => Boolean(entry.sample))
-        .map(({ sample, index }) => ({ text: sample.text, sceneType: sampleScenes[index] ?? sample.sceneType }));
-      await fetchJson(`/api/books/${encodeURIComponent(bookId)}/style/memories/confirm`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ expectedRevision: preset.revision, ...(note.trim() ? { note: note.trim() } : {}), rules, samples }),
-      });
-      setNotice(`已写入「手动写法记忆」来源：${rules.length} 条规则、${samples.length} 条例句。之后写章会按这些写法约束。`);
-      setText("");
-      setNote("");
+      await postStyle(`${base}/memories/confirm`, { expectedRevision: revision, rules, samples });
+      setDraft({ note: "", text: "" });
       setPreview(null);
-      window.dispatchEvent(new CustomEvent("novelfork:style-preset-updated", { detail: { bookId } }));
+      setConflictedRevision(undefined);
+      setNotice(`已采纳 ${rules.length} 条规则、${samples.length} 条例句。`);
       onWritten();
     } catch (cause) {
-      setError(cause instanceof ApiRequestError && cause.code === "STYLE_PRESET_CONFLICT"
-        ? "文风预设在写入期间被别处更新，未写入任何内容；请再点一次「确认写入」。"
-        : cause instanceof Error ? cause.message : "写入失败，请重试。");
+      if (isStyleConflict(cause)) setConflictedRevision(revision);
+      setError(errorMessage(cause, "保存写法失败，未写入文风预设。"));
     } finally {
       setBusy(null);
     }
   };
 
   return (
-    <div className="space-y-2 rounded-lg border border-border/80 p-3">
-      <div className="flex items-center gap-1 font-medium">
-        <BookMarked className="size-3 text-primary" />
-        <span>记住这种写法</span>
-      </div>
-      <p className="text-xs text-muted-foreground">
-        贴入一段你认可的正文并写一句注解，预览确认后存进本书文风预设。
-      </p>
-      <Input
-        value={note}
-        onChange={(event) => setNote(event.target.value)}
-        placeholder="一句话注解：为什么要记住这种写法"
-        className="h-7 text-xs"
-        aria-label="写法注解"
-        disabled={busy !== null || disabled}
-      />
-      <Textarea
-        value={text}
-        onChange={(event) => setText(event.target.value)}
-        placeholder="贴入一段示例正文…"
-        className="min-h-[80px] resize-y text-xs"
-        aria-label="写法示例文本"
-        disabled={busy !== null || disabled}
-      />
-      <Button
-        size="xs"
-        className="w-full gap-1"
-        disabled={busy !== null || disabled || !text.trim()}
-        onClick={() => void handlePreview()}
-      >
-        {busy === "preview" ? <Loader2 className="size-3 animate-spin" /> : <Wand2 className="size-3" />}
-        {busy === "preview" ? "预览中…" : "预览写法"}
-      </Button>
-
+    <section className="flex flex-col gap-3">
+      <h3 className="text-sm font-semibold">记住这种写法</h3>
+      <p className="text-xs leading-relaxed text-muted-foreground">贴入一段你认可的正文，预览候选规则与例句，只保存你选中的条目。</p>
+      <FieldGroup className="gap-3">
+        <Field>
+          <FieldLabel htmlFor={noteId}>写法注解（选填）</FieldLabel>
+          <Input id={noteId} placeholder="为什么要记住这种写法" value={draft.note} disabled={busy !== null} onChange={(event) => changeDraft("note", event.target.value)} />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={textId}>写法示例文本</FieldLabel>
+          <Textarea id={textId} placeholder="贴入一段示例正文" value={draft.text} disabled={busy !== null} onChange={(event) => changeDraft("text", event.target.value)} />
+        </Field>
+      </FieldGroup>
+      {!preview && <Button size="sm" variant="outline" className={STYLE_ACTION_CLASS} disabled={busy !== null || !draft.text.trim()} onClick={() => void previewMemory()}>{busy === "preview" ? "预览中…" : "预览写法"}</Button>}
       {preview && (
-        <div className="space-y-2 rounded-md border border-primary/25 bg-primary/5 p-2" aria-label="写法预览">
-          <p className="text-xs text-muted-foreground">
-            共 {preview.stats.sentenceCount} 句 · 平均句长 {preview.stats.avgSentenceLength} 字 · 对话占比 {Math.round(preview.stats.dialogueRatio * 100)}%；
-            推断适用场景：{preview.sceneTypes.map(sceneLabel).join("、")}
-          </p>
-          {preview.rules.length > 0 ? (
-            <div className="space-y-1.5">
-              <p className="text-xs font-medium">写法规则（勾选后写入）</p>
+        <div className="flex flex-col gap-4 rounded-md bg-muted/30 p-3" aria-label="写法预览">
+          <p className="text-xs tabular-nums text-muted-foreground">共 {preview.stats.sentenceCount} 句 · 平均句长 {preview.stats.avgSentenceLength} 字 · 对话占比 {Math.round(preview.stats.dialogueRatio * 100)}%</p>
+          {preview.rules.length > 0 && (
+            <FieldSet disabled={busy !== null} className="gap-1.5">
+              <FieldLegend variant="label">写法规则</FieldLegend>
               {preview.rules.map((rule, index) => (
-                <label key={`rule-${index}`} className="flex items-start gap-1.5 text-xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    checked={checkedRules.has(index)}
-                    onChange={() => toggle(checkedRules, index, setCheckedRules)}
-                    aria-label={`选中规则 ${index + 1}`}
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="flex flex-wrap items-center gap-1">
-                      <Badge variant={rule.origin === "note" ? "secondary" : "outline"} className="text-2xs">
-                        {rule.origin === "note" ? "注解" : "推断"}
-                      </Badge>
-                      <span className="leading-relaxed">{rule.text}</span>
-                    </span>
+                <label key={index} className="flex min-h-8 cursor-pointer items-start gap-2 py-1 text-xs">
+                  <input className="mt-0.5 accent-primary" type="checkbox" checked={checkedRules.has(index)} aria-label={`选中规则 ${index + 1}：${rule.text}`} onChange={() => setCheckedRules((current) => toggle(current, index))} />
+                  <span className="min-w-0 break-words">
+                    <Badge variant="secondary" className="mr-1">{rule.origin === "note" ? "注解" : "推断"}</Badge>{rule.text}
                     <span className="block text-muted-foreground">{rule.evidence}</span>
                   </span>
                 </label>
               ))}
-            </div>
-          ) : null}
-          {preview.samples.length > 0 ? (
-            <div className="space-y-1.5">
-              <p className="text-xs font-medium">例句（写入为本书范文）</p>
+            </FieldSet>
+          )}
+          {preview.samples.length > 0 && (
+            <FieldSet disabled={busy !== null} className="gap-1.5">
+              <FieldLegend variant="label">例句</FieldLegend>
               {preview.samples.map((sample, index) => (
-                <div key={`sample-${index}`} className="flex items-start gap-1.5 text-2xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    checked={checkedSamples.has(index)}
-                    onChange={() => toggle(checkedSamples, index, setCheckedSamples)}
-                    aria-label={`选中例句 ${index + 1}`}
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="leading-relaxed">{sample.text}</span>
-                    <label className="mt-0.5 flex items-center gap-1 text-muted-foreground">
-                      场景
-                      <select
-                        className="rounded border border-border bg-background px-1 py-0.5 text-2xs"
-                        value={sampleScenes[index] ?? sample.sceneType}
-                        onChange={(event) => setSampleScenes((current) => ({ ...current, [index]: event.target.value }))}
-                        aria-label={`例句 ${index + 1} 的场景类型`}
-                      >
-                        {MEMORY_SCENE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                      </select>
-                    </label>
-                  </span>
+                <div key={index} className="flex flex-wrap items-center gap-x-3">
+                  <label className="flex min-h-8 min-w-0 flex-1 cursor-pointer items-start gap-2 py-1 text-xs">
+                    <input className="mt-0.5 accent-primary" type="checkbox" checked={checkedSamples.has(index)} aria-label={`选中例句 ${index + 1}：${sample.text}`} onChange={() => setCheckedSamples((current) => toggle(current, index))} />
+                    <span className="min-w-0 break-words">{sample.text}</span>
+                  </label>
+                  <select className="min-h-8 rounded-md border border-input bg-background px-2 text-xs" aria-label={`例句 ${index + 1} 的场景类型`} disabled={!checkedSamples.has(index)} value={scenes[index] ?? sample.sceneType} onChange={(event) => setScenes((current) => ({ ...current, [index]: event.target.value as StyleMemorySceneType }))}>
+                    {Object.entries(SCENE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
                 </div>
               ))}
-            </div>
-          ) : null}
-          {preview.warnings.map((warning, index) => (
-            <p key={`warning-${index}`} className="text-xs text-warning">• {warning}</p>
-          ))}
-          <Button
-            size="xs"
-            className="w-full gap-1"
-            disabled={busy !== null || disabled || (checkedRules.size === 0 && checkedSamples.size === 0)}
-            onClick={() => void handleConfirm()}
-          >
-            {busy === "confirm" ? <Loader2 className="size-3 animate-spin" /> : <CheckCircle2 className="size-3" />}
-            {busy === "confirm" ? "写入中…" : `确认写入文风预设（${checkedRules.size + checkedSamples.size} 项）`}
+            </FieldSet>
+          )}
+          {preview.warnings.length > 0 && <ul className="list-inside list-disc text-xs text-warning">{preview.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>}
+          <Button size="sm" className={STYLE_ACTION_CLASS} disabled={busy !== null || !selectedCount || revision === undefined || needsReload} onClick={() => void adoptMemory()}>
+            {busy === "confirm" ? "采纳中…" : `确认采纳（${selectedCount} 项）`}
           </Button>
         </div>
       )}
-
-      {notice && (
-        <div className="flex items-start gap-1 rounded border border-success/20 bg-success/10 p-2 text-2xs text-success">
-          <CheckCircle2 className="mt-0.5 size-3 shrink-0" />
-          <span>{notice}</span>
-        </div>
-      )}
-      {error && (
-        <div role="alert" className="flex items-start gap-1 rounded border border-destructive/20 bg-destructive/10 p-2 text-xs text-destructive">
-          <AlertTriangle className="mt-0.5 size-3 shrink-0" />
-          <span>{error}</span>
-        </div>
-      )}
-    </div>
+      {notice && <p role="status" className="text-xs text-success">{notice}</p>}
+      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+      {needsReload && <Button size="sm" variant="outline" className={STYLE_ACTION_CLASS} onClick={reload}>重新载入文风预设，保留已勾选项</Button>}
+    </section>
   );
 }
 
@@ -666,60 +508,54 @@ function TavernPresetImportSection({
   };
 
   return (
-    <div className="border-b border-border p-3 bg-muted/30 space-y-2.5">
+    <div className="flex flex-col gap-2.5 border-b border-border bg-muted/30 p-3">
       <div className="flex items-center justify-between">
-        <div className="flex items-center gap-1.5 font-semibold text-xs text-foreground">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
           <FileCode2 className="size-3.5 text-primary" />
           <span>导入酒馆预设 (SillyTavern Preset)</span>
         </div>
-        <Button size="xs" variant="ghost" aria-label="关闭" onClick={onClose} className="h-5 w-5 p-0"><X className="size-3" /></Button>
+        <Button size="sm" variant="ghost" aria-label="关闭" onClick={onClose} className="min-h-8 min-w-8 p-0"><X data-icon="inline-start" /></Button>
       </div>
-      <p className="text-xs text-muted-foreground leading-relaxed">
+      <p className="text-xs leading-relaxed text-muted-foreground">
         粘贴酒馆预设内容，会转换成一个写作技能。
       </p>
-
+      {parseError && <p role="alert" className="text-xs text-destructive">{parseError}</p>}
       {!parsedResult ? (
-        <div className="space-y-2">
+        <div className="flex flex-col gap-2">
           <Textarea
             value={jsonText}
             onChange={(e) => setJsonText(e.target.value)}
             placeholder='在此粘贴酒馆预设 JSON 文本（{"prompts": [...], "prompt_order": [...]}）...'
+            aria-label="酒馆预设 JSON"
             className="min-h-[90px] font-mono text-xs"
           />
-          {parseError && (
-            <p role="alert" className="text-xs text-destructive bg-destructive/10 p-2 rounded border border-destructive/20">
-              {parseError}
-            </p>
-          )}
           <div className="flex justify-end gap-1.5">
-            <Button size="xs" variant="ghost" onClick={onClose}>取消</Button>
-            <Button size="xs" onClick={handleParse} disabled={!jsonText.trim()}>解析预设</Button>
+            <Button size="sm" variant="ghost" onClick={onClose}>取消</Button>
+            <Button size="sm" onClick={handleParse} disabled={!jsonText.trim()}>解析预设</Button>
           </div>
         </div>
       ) : (
-        <div className="space-y-2 pt-1">
-          <div className="rounded border border-border bg-card p-2.5 space-y-1.5">
+        <div className="flex flex-col gap-2 pt-1">
+          <div className="flex flex-col gap-1.5 rounded border border-border bg-card p-2.5">
             <div className="flex items-center justify-between text-xs">
               <span className="font-semibold">{parsedResult.skill.name}</span>
               <Badge variant="secondary" className="text-2xs">{parsedResult.skill.slug}</Badge>
             </div>
-            <div className="grid grid-cols-3 gap-1 text-2xs text-muted-foreground pt-1">
+            <div className="grid grid-cols-3 gap-1 pt-1 text-2xs tabular-nums text-muted-foreground">
               <span>有效提示词: {parsedResult.stats.importedPrompts} 条</span>
               <span>跳过标记项: {parsedResult.stats.skippedMarkers} 个</span>
               <span>破限提纯: {parsedResult.stats.jailbreakCount} 处</span>
             </div>
             {parsedResult.warnings.length > 0 && (
-              <div className="space-y-0.5 pt-1 text-xs text-warning">
-                {parsedResult.warnings.map((w, i) => (
-                  <p key={i}>• {w}</p>
-                ))}
+              <div className="flex flex-col gap-0.5 pt-1 text-xs text-warning">
+                {parsedResult.warnings.map((warning, index) => <p key={index}>• {warning}</p>)}
               </div>
             )}
           </div>
           <div className="flex justify-end gap-1.5">
-            <Button size="xs" variant="ghost" onClick={() => setParsedResult(null)}>返回重填</Button>
-            <Button size="xs" onClick={() => void handleConfirmImport()} disabled={saving}>
-              {saving ? <Loader2 className="size-3 animate-spin mr-1 inline" /> : null}
+            <Button size="sm" variant="ghost" onClick={() => setParsedResult(null)}>返回重填</Button>
+            <Button size="sm" onClick={() => void handleConfirmImport()} disabled={saving}>
+              {saving ? <Loader2 data-icon="inline-start" className="animate-spin" /> : null}
               确认导入为技能
             </Button>
           </div>

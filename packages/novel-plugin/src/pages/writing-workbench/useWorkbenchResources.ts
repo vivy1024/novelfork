@@ -111,7 +111,7 @@ export function useWorkbenchResources(nodes: readonly ContractResourceNode[]) {
 // Tool section — 工具分区节点（供资源树使用）
 // ---------------------------------------------------------------------------
 
-export type ToolPanelId = "quality" | "compliance" | "collaboration-version" | "tension";
+export type ToolPanelId = "quality" | "compliance" | "collaboration-version";
 
 /**
  * 分析工具的语义图标名（界面规范只用单色细线 lucide 图标、不用 emoji 或统一小扳手）。
@@ -143,7 +143,6 @@ const TOOL_GROUPS: ToolGroupDef[] = [
     title: "质量与节奏",
     tools: [
       { id: "tool:quality", title: "全书体检", toolPanel: "quality", icon: "sliders-horizontal" },
-      { id: "tool:tension", title: "节奏张力", toolPanel: "tension", icon: "activity" },
     ],
   },
   {
@@ -281,11 +280,10 @@ export function createWorkflowNode(bookId: string): WorkbenchResourceNode {
 }
 
 /**
- * 创建「设定图谱」合成资源节点（作品基础的中央视图）。
+ * 创建「设定图谱」合成资源节点（「设定与地图」分区的视图入口）。
  *
- * 世界观树与人物关系网回答「设定是什么」，属于作品基础；故事推进的正图只保留
- * 章节 / 因果 / 脉络 / 发展历程。两处共用 CanonicalTreesPanel，靠 kinds 分家，
- * 互相看不到对方的树，不构成重复入口。
+ * 世界观树与人物关系网回答「设定是什么」，属于作品基础；中央画布已收敛为纯稿纸，
+ * 该节点由分区工作台/右栏渲染（世界地图子视图走 world-studio 的 WorldMapStudio）。
  */
 export function createLoreTreesNode(
   bookId: string,

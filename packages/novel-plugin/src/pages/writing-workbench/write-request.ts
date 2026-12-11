@@ -1,11 +1,17 @@
 /**
- * 把「生成蓝图 / 直接写章」按钮翻译成给叙述者的明确指令。
+ * 把「生成蓝图 / 写章」按钮翻译成给叙述者的明确指令。
  *
- * 纪律：前端不自己编排工具执行，也不绕过权限确认；
- * 它只把用户已确认的一句话指示 + 章号交给叙述者，工具链仍由 Runtime 的 Agent Loop 跑。
+ * 纪律：
+ * - 当服务端已返回 writingState 时，统一复用 renderNarratorDispatchMessage（与服务端 readyPrompt 同源），
+ *   按 intent（new / continue / revise）与 commitMode（new / revision）派单，绝不把已有成稿硬编码为 mode=new。
+ * - 无 writingState（旧快照或离线回退）时保持兼容的新章派单格式。
  */
 
 import type { BeatBudgetItem } from "../../handlers/beat-budget";
+import {
+  renderNarratorDispatchMessage,
+  type ChapterWritingState,
+} from "../../handlers/writing-state-shared";
 import { toWireToolName } from "../../engine/workflows/run-brief";
 
 export interface WriteRequestPayload {
@@ -13,17 +19,11 @@ export interface WriteRequestPayload {
   readonly chapterNumber: number;
   readonly directive: string;
   readonly acceptFocusDefault: boolean;
-  /**
-   * 作者在写作面板里编辑好的情节点预算。
-   *
-   * 非空时会原样附在消息里，要求叙述者传入 chapter.blueprint 的 sceneSpec.beatBudget。
-   */
+  /** 服务端推导的权威写章状态；传入后自动分流新写 / 续写 / 修订。 */
+  readonly writingState?: ChapterWritingState | null;
   readonly beatBudget?: readonly BeatBudgetItem[];
-  /** 作者显式点选的机制卡 ID 列表（直通 chapter.blueprint 的 pinnedMechanismIds）。 */
   readonly pinnedMechanismIds?: readonly string[];
-  /** 作者显式点选的文风范文 ID 列表（直通 chapter.preflight 的 pinnedSampleIds）。 */
   readonly pinnedSampleIds?: readonly string[];
-  /** 作者指定的信息增量锚点（直通 chapter.blueprint 的 infoAnchors）。 */
   readonly infoAnchors?: readonly string[];
 }
 
@@ -32,7 +32,6 @@ function normalizeStringList(values: readonly string[] | undefined): string[] {
   return [...new Set(values.map((item) => item.trim()).filter(Boolean))];
 }
 
-/** 作者已编辑节拍时追加的指令段；为空则完全不改变原有消息。 */
 function beatBudgetLines(beats: readonly BeatBudgetItem[] | undefined): string[] {
   if (!beats || beats.length === 0) return [];
   return [
@@ -44,7 +43,6 @@ function beatBudgetLines(beats: readonly BeatBudgetItem[] | undefined): string[]
   ];
 }
 
-/** 作者在筹备台点选机制卡 / 范文 / 信息锚点时的结构化直通参数段；均为空时不输出任何额外行。 */
 function structuredPrepLines(payload: WriteRequestPayload): string[] {
   const pinnedMechanismIds = normalizeStringList(payload.pinnedMechanismIds);
   const pinnedSampleIds = normalizeStringList(payload.pinnedSampleIds);
@@ -80,6 +78,18 @@ function structuredPrepLines(payload: WriteRequestPayload): string[] {
 
 /** 生成发给叙述者的消息文本。 */
 export function buildWriteRequestMessage(payload: WriteRequestPayload): string {
+  if (payload.writingState && payload.writingState.chapterNumber === payload.chapterNumber) {
+    return renderNarratorDispatchMessage(payload.writingState, {
+      mode: payload.mode,
+      directive: payload.directive,
+      acceptFocusDefault: payload.acceptFocusDefault,
+      ...(payload.beatBudget ? { beatBudget: payload.beatBudget } : {}),
+      ...(payload.pinnedMechanismIds ? { pinnedMechanismIds: payload.pinnedMechanismIds } : {}),
+      ...(payload.pinnedSampleIds ? { pinnedSampleIds: payload.pinnedSampleIds } : {}),
+      ...(payload.infoAnchors ? { infoAnchors: payload.infoAnchors } : {}),
+    });
+  }
+
   const chapter = payload.chapterNumber > 0 ? `第 ${payload.chapterNumber} 章` : "下一章";
   const directive = payload.directive.trim();
   const accept = payload.acceptFocusDefault ? "（已确认采用当前焦点的默认目标）" : "";

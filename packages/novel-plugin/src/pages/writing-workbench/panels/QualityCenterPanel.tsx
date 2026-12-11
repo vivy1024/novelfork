@@ -20,16 +20,21 @@ import { cn } from "@/lib/utils";
 
 import { QualityPanel } from "./QualityPanel";
 import { BookHealthSummary } from "../BookHealthSummary";
+import { LiteHealthAndFactsPanel } from "../LiteHealthAndFactsPanel";
 import { NarrativeConsistencyPanel } from "../NarrativeConsistencyPanel";
 
 export interface QualityCenterPanelProps {
   readonly bookId: string;
   /** 只体检到这一章为止（透传一致性体检）。 */
   readonly currentChapter?: number;
+  /** 当前章正文（供章后事实与连续性定位联动）。 */
+  readonly chapterContent?: string;
   /** 一致性体检 findings 点击跳章。 */
   readonly onJumpToChapter?: (chapterNumber: number) => void;
   /** 一致性体检条目点击跳经纬卡。 */
   readonly onOpenJingweiEntry?: (entryId: string) => boolean;
+  /** 发送针对性修复指令到右侧叙述者。 */
+  readonly onSendToNarrator?: (prompt: string) => void | Promise<void>;
 }
 
 type QualityTabId = "trend" | "metrics" | "consistency";
@@ -47,7 +52,14 @@ const QUALITY_TABS: readonly QualityTabDef[] = [
   { id: "consistency", label: "一致性体检", description: "设定与记忆的纰漏排查", icon: Stethoscope },
 ];
 
-export function QualityCenterPanel({ bookId, currentChapter, onJumpToChapter, onOpenJingweiEntry }: QualityCenterPanelProps) {
+export function QualityCenterPanel({
+  bookId,
+  currentChapter,
+  chapterContent,
+  onJumpToChapter,
+  onOpenJingweiEntry,
+  onSendToNarrator,
+}: QualityCenterPanelProps) {
   const [activeTab, setActiveTab] = useState<QualityTabId>("trend");
 
   return (
@@ -94,7 +106,14 @@ export function QualityCenterPanel({ bookId, currentChapter, onJumpToChapter, on
           </div>
         )}
         {activeTab === "consistency" && (
-          <div data-testid="quality-center-consistency">
+          <div className="space-y-4" data-testid="quality-center-consistency">
+            <LiteHealthAndFactsPanel
+              bookId={bookId}
+              {...(currentChapter !== undefined ? { currentChapter } : {})}
+              {...(chapterContent !== undefined ? { content: chapterContent } : {})}
+              {...(onJumpToChapter ? { onOpenChapter: onJumpToChapter } : {})}
+              {...(onSendToNarrator ? { onSendToNarrator } : {})}
+            />
             <NarrativeConsistencyPanel
               bookId={bookId}
               currentChapter={currentChapter}

@@ -9,7 +9,6 @@ import type { RuntimeNarratorRecord } from "./runtime-narrator-client";
 const mocks = vi.hoisted(() => ({
   panelProps: [] as Array<{
     narratorId: string;
-    compact?: boolean;
     highlightMessageId?: string;
     toolResultRenderer?: unknown;
   }>,
@@ -23,7 +22,6 @@ vi.mock("../tool-results/actions", () => ({
 vi.mock("@vivy1024/narrafork-runtime-bridge/frontend/narrator-panel", () => ({
   EmbeddedNarratorDockHost: (props: {
     narratorId: string;
-    compact?: boolean;
     highlightMessageId?: string;
     toolResultRenderer?: unknown;
   }) => {
@@ -51,8 +49,8 @@ afterEach(() => {
 
 
 describe("RuntimeNarratorPanelMount", () => {
-  it("统一挂载原生面板、test id、compact 和小说工具结果渲染器", async () => {
-    render(<RuntimeNarratorPanelMount bookId="book-1" narrator={narrator} compact />);
+  it("统一挂载原生面板、test id 和小说工具结果渲染器", async () => {
+    render(<RuntimeNarratorPanelMount bookId="book-1" narrator={narrator} />);
 
     expect(screen.getByTestId("native-runtime-narrator-panel").getAttribute("data-narrator-id")).toBe("narrator-1");
     const panel = await screen.findByTestId("native-narrator-panel-mock");
@@ -60,9 +58,20 @@ describe("RuntimeNarratorPanelMount", () => {
     const props = mocks.panelProps.at(-1);
     expect(props).toMatchObject({
       narratorId: "narrator-1",
-      compact: true,
     });
     expect(typeof props?.toolResultRenderer).toBe("function");
+  });
+
+  it("工具仍按书绑定，只有工作台陪写栏隐藏原生 Dock 标签", async () => {
+    const { rerender } = render(<RuntimeNarratorPanelMount bookId="book-1" narrator={narrator} hideDockTabs />);
+    await screen.findByTestId("native-narrator-panel-mock");
+    const host = screen.getByTestId("native-runtime-narrator-panel");
+    expect(host.getAttribute("data-book-chat-host")).toBe("true");
+    expect(host.getAttribute("data-hide-dock-tabs")).toBe("true");
+
+    rerender(<RuntimeNarratorPanelMount bookId="book-1" narrator={narrator} />);
+    expect(host.getAttribute("data-book-chat-host")).toBe("true");
+    expect(host.hasAttribute("data-hide-dock-tabs")).toBe(false);
   });
 
   it("叙述者面板点开本书章节时交给写作台，其它文件与工具改动对比仍走 Runtime", async () => {
@@ -111,6 +120,7 @@ describe("RuntimeNarratorPanelMount", () => {
   it("只允许 canonical standalone primary narrator 挂载", async () => {
     const standalone: RuntimeNarratorRecord = {
       id: "standalone-1",
+      binding: { kind: "standalone" },
       chapterId: null,
       type: "primary",
       variant: "primary",

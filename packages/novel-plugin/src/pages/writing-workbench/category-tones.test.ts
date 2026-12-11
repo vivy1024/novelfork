@@ -47,7 +47,6 @@ describe("分类 → 设计令牌映射", () => {
       "WorkbenchResourceTree.tsx",
       "ide/EditorTabs.tsx",
       "resource-viewers/index.tsx",
-      "SceneSpecPanel.tsx",
       "JingweiEmptyState.tsx",
       "WorkbenchCanvas.tsx",
     ];

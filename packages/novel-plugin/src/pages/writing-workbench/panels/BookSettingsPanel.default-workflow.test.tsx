@@ -7,16 +7,6 @@ vi.mock("@/hooks/use-api", () => ({
   fetchJson: (...args: unknown[]) => fetchJson(...args),
 }));
 
-vi.mock("./NarrativeMemorySettingsPanel", () => ({
-  NarrativeMemorySettingsSection: () => null,
-}));
-// 写作技能分区有独立单测，本文件只关注默认工作流。
-vi.mock("../WritingSkillsPanel", () => ({
-  WritingSkillsPanel: () => null,
-}));
-vi.mock("./PacingProfileSection", () => ({
-  PacingProfileSection: () => null,
-}));
 
 import { BookSettingsPanel } from "./BookSettingsPanel";
 

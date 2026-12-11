@@ -8,11 +8,15 @@ import {
   type WorkbenchOpenRequest,
 } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench/ide";
 import type {
+  ResourceSaveBaseline,
+  ResourceSaveResult,
   SelectionCandidate,
+  WorkbenchActiveFocus,
   WorkbenchCanvasContext,
   WorkbenchResourceNode,
 } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench";
 import { dispatchWritingProgress, WRITING_PROGRESS_EVENT, writingProgressBookId } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench/writing-progress-event";
+import { resolveWorkbenchDeepLink, type WorkbenchDeepLinkTarget } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench";
 
 import { runtimeJson } from "./auth";
 import {
@@ -23,9 +27,12 @@ import {
 } from "./product-contract";
 import type { ToolResultArtifact } from "../tool-results/types";
 import { RuntimeNarratorPanelMount } from "./RuntimeNarratorPanelMount";
-import { RuntimeProjectSettingsMount } from "./RuntimeProjectSettingsMount";
 import { useWorkbenchNavigationGuard } from "./use-workbench-navigation-guard";
+import { useWorkbenchFocusSync } from "./use-workbench-focus-sync";
 import { useChapterLiveStream, type LiveChapterStreamState } from "./use-chapter-live-stream";
+import type { CompletedDomainToolSyncEvent } from "./domain-tool-sync";
+import { narratorCannotSend, NarratorModelNotConfiguredError } from "./model-availability";
+import { formatHumanReadableModelError } from "./human-model-errors";
 
 const LIVE_CHAPTER_REFRESH_REASON = "narrator-chapter-write";
 
@@ -39,6 +46,9 @@ export interface RuntimeWritingWorkbenchRouteProps {
   readonly client?: RuntimeProductClient;
   /** 本书设置里跳到「工作流画布」。 */
   readonly onOpenWorkflows?: () => void;
+  readonly onBackToShelf?: () => void;
+  readonly dissectMode?: "practice";
+  readonly dissectDocPath?: string;
 }
 
 function toNode(bookId: string, resource: RuntimeWorkspaceResource, title?: string): WorkbenchResourceNode {
@@ -125,7 +135,10 @@ function mapResourcesToFileTree(bookId: string, resources: readonly RuntimeWorks
   };
 
   for (const resource of resources) {
-    const path = resource.path?.replaceAll("\\", "/").replace(/^\/+|\/+$/gu, "");
+    const rawPath = resource.path
+      ?? (typeof resource.metadata?.chapterPath === "string" ? resource.metadata.chapterPath : undefined)
+      ?? (typeof resource.metadata?.filePath === "string" ? resource.metadata.filePath : undefined);
+    const path = rawPath?.replaceAll("\\", "/").replace(/^\/+|\/+$/gu, "");
     if (!path) continue;
     const parts = path.split("/").filter(Boolean);
     if (parts.length === 0) continue;
@@ -308,6 +321,9 @@ export function RuntimeWritingWorkbenchRoute({
   onChanged,
   client: suppliedClient,
   onOpenWorkflows,
+  onBackToShelf,
+  dissectMode,
+  dissectDocPath,
 }: RuntimeWritingWorkbenchRouteProps) {
   const registerBeforeLeave = useWorkbenchNavigationGuard(bookId);
   const defaultClient = useMemo(() => createRuntimeProductClient(), []);
@@ -316,12 +332,13 @@ export function RuntimeWritingWorkbenchRoute({
   const [selectedNode, setSelectedNode] = useState<WorkbenchResourceNode | null>(null);
   const [openRequest, setOpenRequest] = useState<WorkbenchOpenRequest | null>(null);
   const [focusRequest, setFocusRequest] = useState<WorkbenchFocusRequest | null>(null);
+  const [deepLinkRequest, setDeepLinkRequest] = useState<{ bookId: string; target: WorkbenchDeepLinkTarget; seq: number } | null>(null);
   const [selectionCandidate, setSelectionCandidate] = useState<SelectionCandidate | null>(null);
+  const [activeFocus, setActiveFocus] = useState<WorkbenchActiveFocus | null>(null);
+  const [focusPaused, setFocusPaused] = useState(false);
+  useWorkbenchFocusSync({ bookId, focus: activeFocus, paused: focusPaused });
   const [narrators, setNarrators] = useState<Awaited<ReturnType<RuntimeProductClient["listNarrators"]>>>([]);
   const [activeNarratorId, setActiveNarratorId] = useState<string | null>(null);
-  // 本书绑定的 Runtime 项目：写作台 › 本书设置要嵌入 Runtime 自己的项目设置界面（技能、可选工具）。
-  // 没有绑定（建书尚未走完）时为 null，那时不渲染该分区，而不是猜一个项目标识。
-  const [runtimeProjectId, setRuntimeProjectId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [creatingSession, setCreatingSession] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -368,10 +385,9 @@ export function RuntimeWritingWorkbenchRoute({
       ]);
       if (controller.signal.aborted || generation !== reloadGenerationRef.current) return null;
       const nextNodes = mapRuntimeWorkspaceToWorkbenchNodes(bookId, workspace.resources, workspace.book);
-      const readableNarrators = narrators.filter((candidate) => candidate.capabilities.read === true);
+      const readableNarrators = narrators.filter((candidate) => candidate.bookId === bookId && candidate.capabilities.read === true);
       const defaultNarrator = readableNarrators.find((candidate) => candidate.status !== "archived") ?? readableNarrators[0];
       setNodes(nextNodes);
-      setRuntimeProjectId(workspace.book.runtimeProjectId ?? null);
       setNarrators(readableNarrators);
       setActiveNarratorId((current) =>
         current && readableNarrators.some((candidate) => candidate.id === current)
@@ -468,6 +484,13 @@ export function RuntimeWritingWorkbenchRoute({
   // 选区候选额外把候选对象带进工作台，候选章打开的编辑器会出现对照与采用入口。
   const handleOpenArtifact = useCallback(async (artifact: ToolResultArtifact) => {
     const bookAtStart = currentBookIdRef.current;
+    // 统一深链协议（T2.3）：结果卡的 workbench-deep-link artifact 直接派发给工作台定位。
+    const deepLink = resolveWorkbenchDeepLink(artifact);
+    if (deepLink) {
+      setOpenNotice(null);
+      setDeepLinkRequest((previous) => ({ bookId: bookAtStart, target: deepLink.target, seq: (previous?.seq ?? 0) + 1 }));
+      return;
+    }
     // 结果卡「去故事推进看」：不是资源，只是把侧栏切到故事推进的某一页。
     const storylineTab = parseStorylineViewArtifact(artifact);
     if (storylineTab) {
@@ -519,7 +542,7 @@ export function RuntimeWritingWorkbenchRoute({
     setSelectionCandidate(null);
   }, [bookId]);
 
-  const handleSave = useCallback(async (node: WorkbenchResourceNode, content: string) => {
+  const handleSave = useCallback(async (node: WorkbenchResourceNode, content: string, baseline?: ResourceSaveBaseline): Promise<void | ResourceSaveResult> => {
     if (!node.capabilities.edit) throw new Error("这个文件不能编辑");
     const generation = actionGenerationRef.current;
     const controller = new AbortController();
@@ -537,17 +560,27 @@ export function RuntimeWritingWorkbenchRoute({
       if (controller.signal.aborted || generation !== actionGenerationRef.current || currentBookIdRef.current !== bookId) {
         throw new Error("书籍已切换，本次保存未执行。");
       }
-      const result = await client.saveWorkspaceResource(bookId, resourceId, content, { signal: controller.signal });
+      const isChapter = node.kind === "chapter" || node.metadata?.isChapter === true || resourceId.startsWith("chapter:");
+      const expectedHash = baseline?.expectedHash;
+      if (isChapter && !expectedHash) {
+        throw new Error("缺少章节的编辑版本，本次没有写入。请先复制本地改动，再重新打开章节。");
+      }
+      const result = await client.saveWorkspaceResource(bookId, resourceId, content, {
+        signal: controller.signal,
+        ...(expectedHash ? { expectedHash } : {}),
+      });
       if (controller.signal.aborted || generation !== actionGenerationRef.current || currentBookIdRef.current !== bookId) return;
       const saved = toNode(bookId, result.resource);
       setNodes((current) => replaceNode(current, saved));
       setSelectedNode((current) => current?.id === saved.id ? saved : current);
+      const contentHash = saved.metadata?.chapterContentHash;
+      return typeof contentHash === "string" ? { contentHash } : undefined;
     } finally {
       actionControllersRef.current.delete(controller);
     }
   }, [bookId, client, reload]);
 
-  const handleCreateSession = useCallback(async () => {
+  const handleCreateSession = useCallback(async (title = "新建对话") => {
     if (creatingSession) return;
     const generation = actionGenerationRef.current;
     const controller = new AbortController();
@@ -555,7 +588,7 @@ export function RuntimeWritingWorkbenchRoute({
     setCreatingSession(true);
     setError(null);
     try {
-      const created = await client.createNarrator(bookId, { title: "新建对话" }, { signal: controller.signal });
+      const created = await client.createNarrator(bookId, { title }, { signal: controller.signal });
       if (controller.signal.aborted || generation !== actionGenerationRef.current || currentBookIdRef.current !== bookId) return;
       setNarrators((current) => [
         ...current.filter((candidate) => candidate.id !== created.id),
@@ -582,6 +615,23 @@ export function RuntimeWritingWorkbenchRoute({
   const narratorId = boundNarrator?.id;
   const liveStreamRef = useRef<LiveChapterStreamState | null>(null);
   const [finishingWrite, setFinishingWrite] = useState<{ narratorId: string; stream: LiveChapterStreamState } | null>(null);
+  // 叙述者/写手完成写类领域工具（经纬/大纲/伏笔/记忆/文风/拆书等）后：按需静默重拉工作区，
+  // 并按精确业务域派发全局热同步广播，让左中栏对应面板无刷新实时吃到最新状态。
+  const handleDomainToolCompleted = useCallback((event: CompletedDomainToolSyncEvent) => {
+    const publish = () => {
+      dispatchWritingProgress({
+        bookId,
+        reason: `narrator-tool:${event.canonicalToolName}`,
+        scopes: event.scopes,
+        toolName: event.toolName,
+      });
+    };
+    if (event.reloadWorkspace) {
+      void reload({ silent: true }).finally(publish);
+      return;
+    }
+    publish();
+  }, [bookId, reload]);
   const handleChapterWriteCompleted = useCallback((chapterNumber: number) => {
     const previous = liveStreamRef.current;
     // 新章还没出现在工作区快照时，保留当前视图直到刷新完成，避免标签闪回空白画布。
@@ -592,7 +642,7 @@ export function RuntimeWritingWorkbenchRoute({
     void reload({ silent: true }).then((next) => {
       if (next && currentBookIdRef.current === bookId) {
         // reload 在服务端完成章节对账，再通知独立的文件树缓存和伴随面板刷新。
-        dispatchWritingProgress({ bookId, reason: LIVE_CHAPTER_REFRESH_REASON });
+        dispatchWritingProgress({ bookId, reason: LIVE_CHAPTER_REFRESH_REASON, scopes: ["chapter", "memory"] });
       }
     }).finally(() => {
       if (finishing) setFinishingWrite((current) => current === finishing ? null : current);
@@ -603,6 +653,7 @@ export function RuntimeWritingWorkbenchRoute({
     // 工作流领导者等其他本书叙述者的频道也要看:其写手子代理的帧不送绑定频道。
     watchedNarratorIds: narrators.map((candidate) => candidate.id),
     onChapterWriteCompleted: handleChapterWriteCompleted,
+    onDomainToolCompleted: handleDomainToolCompleted,
   });
   liveStreamRef.current = liveStream;
   const liveChapterStream = liveStream ?? (
@@ -634,27 +685,41 @@ export function RuntimeWritingWorkbenchRoute({
    * 消息发送走 Runtime 的 canonical narrator API；bookId 只用于前端绑定校验，工具执行与权限确认仍在 Runtime 侧。
    */
   const handleSendToNarrator = useCallback(async (message: string) => {
-    if (!activeNarrator || activeNarrator.bookId !== bookId) {
+    if (!boundNarrator) {
       throw new Error("当前没有属于此书的可用叙述者会话。");
     }
     const generation = actionGenerationRef.current;
     const controller = new AbortController();
     actionControllersRef.current.add(controller);
+    const stale = () => controller.signal.aborted || generation !== actionGenerationRef.current || currentBookIdRef.current !== bookId;
     try {
-      await runtimeJson(`/api/narrators/${encodeURIComponent(activeNarrator.id)}/messages`, {
+      // 没有可用模型时不发：否则 Runtime 照收（202）后只在「完成后继续」队列里静默排着。
+      if (narratorCannotSend(boundNarrator)) {
+        // 手里的叙述者状态可能过时（作者刚去设置里配好模型）：按服务端最新状态再确认一次。
+        const latest = await client.listNarrators(bookId, { signal: controller.signal })
+          .then((fresh) => fresh.find((candidate) => candidate.id === boundNarrator.id
+            && candidate.bookId === bookId && candidate.capabilities.read === true) ?? null)
+          .catch(() => null);
+        if (stale()) return;
+        if (latest) setNarrators((current) => current.map((candidate) => candidate.id === latest.id ? latest : candidate));
+        if (!latest || narratorCannotSend(latest)) throw new NarratorModelNotConfiguredError();
+      }
+      await runtimeJson(`/api/narrators/${encodeURIComponent(boundNarrator.id)}/messages`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ message }),
         signal: controller.signal,
       });
-      if (controller.signal.aborted || generation !== actionGenerationRef.current || currentBookIdRef.current !== bookId) return;
     } catch (cause) {
-      if (controller.signal.aborted || generation !== actionGenerationRef.current || currentBookIdRef.current !== bookId) return;
-      throw cause;
+      if (stale()) return;
+      // 只有发起该动作的控件提示请求错误；提交成功后的异步错误由 Runtime 面板显示。
+      if (cause instanceof NarratorModelNotConfiguredError) throw cause;
+      const { title, advice } = formatHumanReadableModelError(cause);
+      throw new Error(`${title}。${advice}`);
     } finally {
       actionControllersRef.current.delete(controller);
     }
-  }, [activeNarrator, bookId]);
+  }, [boundNarrator, bookId, client]);
 
   /**
    * 建书十一问完成 → 刷新工作台资源。
@@ -694,32 +759,37 @@ export function RuntimeWritingWorkbenchRoute({
           openRequest={openRequest}
           liveChapterStream={liveChapterStream}
           focusRequest={focusRequest}
+          deepLinkRequest={deepLinkRequest}
           selectionCandidate={selectionCandidate}
           onDismissSelectionCandidate={() => setSelectionCandidate(null)}
           onOpen={setSelectedNode}
           onDeselectNode={() => setSelectedNode(null)}
           onSave={handleSave}
           onCanvasContextChange={onCanvasContextChange}
+          onActiveFocusChange={setActiveFocus}
           onBeforeLeaveChange={registerBeforeLeave}
           runtimeProductMode
           runtimeFetch={handleRuntimeFetch}
-          onResourceCreated={() => void reload({ silent: true })}
+          onResourceCreated={() => reload({ silent: true }).then(() => undefined)}
           {...(onOpenWorkflows ? { onOpenWorkflows } : {})}
-          {...(runtimeProjectId
-            ? { bookSettingsSlot: <RuntimeProjectSettingsMount projectId={runtimeProjectId} /> }
-            : {})}
-          chatSlot={activeNarrator ? (
+          {...(onBackToShelf ? { onBackToShelf } : {})}
+          {...(dissectMode ? { dissectMode } : {})}
+          {...(dissectDocPath ? { dissectDocPath } : {})}
+          chatSlot={boundNarrator ? (
             <RuntimeNarratorPanelMount
-              key={activeNarrator.id}
+              key={boundNarrator.id}
               bookId={bookId}
-              narrator={activeNarrator}
-              compact
+              narrator={boundNarrator}
+              hideDockTabs
+              activeFocus={activeFocus}
+              focusPaused={focusPaused}
+              onToggleFocusPaused={() => setFocusPaused((prev) => !prev)}
               onOpenArtifact={(artifact) => void handleOpenArtifact(artifact)}
               onOpenChapter={(chapterNumber) => void handleOpenArtifact({ kind: "chapter", id: `chapter:${chapterNumber}` })}
             />
           ) : undefined}
-          onSwitchToAgent={activeNarrator ? () => onNavigateToConversation(activeNarrator.id) : undefined}
-          onSendToNarrator={activeNarrator ? handleSendToNarrator : undefined}
+          onSwitchToAgent={boundNarrator ? () => onNavigateToConversation(boundNarrator.id) : undefined}
+          onSendToNarrator={boundNarrator ? handleSendToNarrator : undefined}
           onGuideComplete={handleGuideComplete}
           bookSessions={narrators.map((narrator) => ({
             id: narrator.id,

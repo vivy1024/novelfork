@@ -87,8 +87,9 @@ describe("buildWorkbenchResourceTree", () => {
 
     // 确认按时机划分的各工具节点存在，且各有专属语义图标与干净人话名称
     expect(flat.get("tool:quality")).toMatchObject({ title: "全书体检", metadata: { toolPanel: "quality", icon: "sliders-horizontal" } });
-    expect(flat.get("tool:tension")).toMatchObject({ title: "节奏张力", metadata: { toolPanel: "tension", icon: "activity" } });
     expect(flat.get("tool:compliance")).toMatchObject({ title: "投稿自检", metadata: { toolPanel: "compliance", icon: "file-check-2" } });
+    // 节奏张力面板已随「右栏四合一陪写」收口下线
+    expect(flat.get("tool:tension")).toBeUndefined();
     // 收口后下线：角色弧线、旧全书体检（驾驶舱）、故事状态总览
     expect(flat.get("tool:arcs")).toBeUndefined();
     expect(flat.get("tool:governance")).toBeUndefined();

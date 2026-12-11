@@ -335,15 +335,15 @@ export function WritingSkillsPanel({ bookId }: WritingSkillsPanelProps) {
 
   // 本书已生效：书内副本（含 always 技能）为权威清单。
   const enabledSkills = (bookWritingSkills?.skills ?? []).filter((skill) => isEnabled(skill));
-  // 可启用：catalog 里还没进本书的技能；项目独有技能已经在书里，不在此列。
-  const availableSkills = catalogSkills
+  // 可启用：过滤掉 8 个系统内部入口 SOP（它们属于底座能力，不该让作者手动开关），只保留真正的写作/审校技法。
+  const craftCatalogSkills = catalogSkills.filter((skill) => !skill.entry);
+  const availableSkills = craftCatalogSkills
     .filter((skill) => !isEnabled(skill))
     .filter((skill) => {
       const needle = query.trim().toLowerCase();
       if (!needle) return true;
       return `${skill.name} ${skill.description} ${(skill.tags ?? []).join(" ")}`.toLowerCase().includes(needle);
     });
-  const { entries: entrySkills, others: otherSkills } = splitEntrySkills(availableSkills);
   const othersExpanded = showOthers || query.trim().length > 0;
   const enabledNames = new Set(enabledSkills.map((skill) => skill.slug));
 
@@ -401,11 +401,11 @@ export function WritingSkillsPanel({ bookId }: WritingSkillsPanelProps) {
         </p>
       )}
 
-      <section className="space-y-1.5" data-testid="writing-skills-enabled">
-        <p className="text-xs font-medium text-foreground">本书已启用 {enabledSkills.length}</p>
+      <section className="space-y-2" data-testid="writing-skills-enabled">
+        <p className="text-xs font-semibold text-foreground">本书生效技能（.novelfork/skills/ · {enabledSkills.length}）</p>
         {enabledSkills.length === 0 ? (
-          <p className="text-xs text-muted-foreground py-1" data-testid="writing-skills-enabled-empty">
-            还没有启用写作技能。
+          <p className="rounded-lg border border-dashed border-border bg-muted/20 px-3 py-3 text-xs text-muted-foreground" data-testid="writing-skills-enabled-empty">
+            当前作品还没有自定义或启用的写作技能。可点击右上角「导入酒馆预设」，或在下方「推荐写作技法库」按需启用，也可直接把 SKILL.md 放进本书 .novelfork/skills/ 目录。
           </p>
         ) : (
           <div className="grid grid-cols-1 gap-2">
@@ -424,31 +424,35 @@ export function WritingSkillsPanel({ bookId }: WritingSkillsPanelProps) {
         )}
       </section>
 
-      <section className="space-y-1.5" data-testid="writing-skills-available">
-        <p className="text-xs font-medium text-foreground">可启用 {availableSkills.length}</p>
-        <div className="flex items-center gap-1.5">
+      <section className="space-y-2 pt-2 border-t border-border/60" data-testid="writing-skills-available">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setShowOthers((value) => !value)}
+            aria-expanded={othersExpanded}
+            className="text-xs font-medium text-muted-foreground hover:text-foreground"
+            data-testid="writing-skills-others-toggle"
+          >
+            {othersExpanded ? "收起" : "展开"}推荐写作技法库（{availableSkills.length}）
+          </button>
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder={`搜索 ${catalogSkills.length} 个写作技能…`}
-            className="h-7 flex-1 rounded border border-border bg-background px-2 text-2xs outline-none focus:border-primary"
+            placeholder="搜索写作技法…"
+            className="h-7 w-48 rounded border border-border bg-background px-2 text-2xs outline-none focus:border-primary"
             aria-label="搜索写作技能"
             data-testid="writing-skills-search"
           />
-          <span className="text-2xs text-muted-foreground shrink-0">{availableSkills.length}</span>
         </div>
 
-        {availableSkills.length === 0 && (
-          <p className="text-xs text-muted-foreground py-2" data-testid="writing-skills-no-match">
-            {query.trim() ? "没有匹配的写作技能，换个词再看看。" : "技能库里的技能都已在本作品启用。"}
-          </p>
-        )}
-
-        {entrySkills.length > 0 && (
-          <div className="space-y-1.5" data-testid="writing-skills-entries">
-            <p className="text-xs text-muted-foreground">作者入口 {entrySkills.length}</p>
-            <div className="grid grid-cols-1 gap-2">
-              {entrySkills.map((skill) => (
+        {othersExpanded && (
+          availableSkills.length === 0 ? (
+            <p className="text-xs text-muted-foreground py-2" data-testid="writing-skills-no-match">
+              {query.trim() ? "没有匹配的写作技法，换个词再看看。" : "推荐技法库里的技法都已在本作品启用。"}
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 gap-2" data-testid="writing-skills-others">
+              {availableSkills.map((skill) => (
                 <SkillRow
                   key={skill.slug}
                   skill={skill}
@@ -459,37 +463,7 @@ export function WritingSkillsPanel({ bookId }: WritingSkillsPanelProps) {
                 />
               ))}
             </div>
-          </div>
-        )}
-
-        {otherSkills.length > 0 && (
-          <div className="space-y-1.5" data-testid="writing-skills-others">
-            {entrySkills.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowOthers((value) => !value)}
-                aria-expanded={othersExpanded}
-                className="text-xs text-muted-foreground hover:text-foreground"
-                data-testid="writing-skills-others-toggle"
-              >
-                {othersExpanded ? "收起" : "展开"}其余技能（{otherSkills.length}）· 叙述者会按任务自行调用
-              </button>
-            )}
-            {othersExpanded && (
-              <div className="grid grid-cols-1 gap-2">
-                {otherSkills.map((skill) => (
-                  <SkillRow
-                    key={skill.slug}
-                    skill={skill}
-                    enabled={enabledNames.has(skill.slug)}
-                    busy={busy}
-                    onToggle={(checked) => void handleToggle(skill, checked)}
-                    onView={() => void openSkill(skill)}
-                  />
-                ))}
-              </div>
-            )}
-          </div>
+          )
         )}
       </section>
 

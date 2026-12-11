@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { StrictMode, useEffect, useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ChapterEditor, normalizePaperText } from "./ChapterEditor";
@@ -40,7 +40,7 @@ it("稿纸模式(无/横/方)、手机阅读宽持久化与阅读态，且不渲
   expect(screen.getByRole("button", { name: "方格" }).getAttribute("aria-pressed")).toBe("true");
   expect(screen.getByRole("button", { name: "手机宽" }).getAttribute("aria-pressed")).toBe("true");
 });
-it("零 Token 清理条可预览并应用规则替换", async () => {
+it("快速清理（不调用 AI）条可预览并应用规则替换", async () => {
   const changed = vi.fn();
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
     result: {
@@ -50,12 +50,16 @@ it("零 Token 清理条可预览并应用规则替换", async () => {
     },
   }), { status: 200, headers: { "Content-Type": "application/json" } })));
   render(<ChapterEditor content="他不禁深吸一口气，随后迈步出门。" bookId="paper" chapterNumber={1} onContentChange={changed} showMinimap={false} />);
+  // 工具条按效果命名，不露「零 Token」这类工程说法。
+  expect(screen.getByTestId("zero-token-clean-btn").textContent).toBe("快速清理（不调用 AI）");
+  expect(screen.queryByText(/零 Token/u)).toBeNull();
   fireEvent.click(screen.getByTestId("zero-token-clean-btn"));
   await waitFor(() => expect(screen.getByTestId("zero-token-clean-bar")).not.toBeNull());
+  expect(screen.getByTestId("zero-token-clean-bar").textContent).toContain("快速清理预览（不调用 AI）");
   fireEvent.click(screen.getByRole("button", { name: /应用 1 处清理/ }));
   expect(changed).toHaveBeenCalledWith("他深吸一口气，随后迈步出门。");
 });
-it("BubbleMenu 移出 DOM 后点击词频透镜与零 Token 清理不会触发 insertBefore 崩溃", async () => {
+it("BubbleMenu 移出 DOM 后点击词频透镜与快速清理不会触发 insertBefore 崩溃", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
     result: { text: "他转身离开。", edits: [], manualFlags: [] },
   }), { status: 200, headers: { "Content-Type": "application/json" } })));
@@ -110,13 +114,115 @@ it("正文审稿波浪线点击弹出原地 PopConfirm 建议卡并可送叙述�
 it("本章提及匹配规范名或别名，未出现实体不渲染，点击打开资料", () => {
   const open = vi.fn(); render(<ChapterEditor content="小三转身，长老来了。" bookId="paper" mentionEntities={[{ name: "唐三", aliases: ["小三"], entityType: "character" }, { name: "长老" }, { name: "未出场" }]} onOpenEntity={open} />);
   expect(screen.queryByRole("button", { name: /未出场/ })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: /角色 · 唐三/ })); expect(open).toHaveBeenCalledWith("唐三");
+  fireEvent.click(screen.getByRole("button", { name: "唐三" })); expect(open).toHaveBeenCalledWith("唐三");
 });
 it("格式调整触发正文保存，外部加载同步字数且不误触发保存，查找栏保留", () => {
   const changed = vi.fn(); const { rerender } = render(<ChapterEditor content={'　 唐三说："来..."'} bookId="paper" onContentChange={changed} />);
-  fireEvent.click(screen.getByRole("button", { name: "一键排版" })); expect(changed).toHaveBeenCalled(); expect(changed.mock.calls.at(-1)?.[0]).toContain("“来……”");
+  fireEvent.click(screen.getByTestId("chapter-format-btn"));
+  expect(changed).toHaveBeenCalledExactlyOnceWith("　　唐三说：“来……”");
+  fireEvent.click(screen.getByTestId("chapter-format-btn"));
+  expect(changed).toHaveBeenCalledTimes(1);
   const callCountBeforeExternal = changed.mock.calls.length;
   act(() => rerender(<ChapterEditor content="外部加载的一整篇更长章节，只同步字数不触发保存。" bookId="paper" onContentChange={changed} />));
   expect(changed.mock.calls.length).toBe(callCountBeforeExternal);
   fireEvent.click(screen.getByRole("button", { name: "查找替换" })); expect(screen.getByPlaceholderText("搜索…")).not.toBeNull();
+});
+
+it("稿纸冷启动完成后排版只通知一次，撤销和重做也恢复对应 Markdown 原稿", async () => {
+  const structure = '---\n标题: "设定!"\n---\n\n| 问! | 答? |\n| --- | --- |\n| 甲? | 乙! |\n\n见[设定](./设定.md "路径?")和 `代码!`。';
+  const source = `${structure}\n\n开场说:"来了..."`;
+  const formatted = `${structure}\n\n　　开场说：“来了……”`;
+  const changed = vi.fn();
+  function SavedEditor() {
+    const [content, setContent] = useState(source);
+    return <ChapterEditor content={content} onContentChange={(markdown) => { changed(markdown); setContent(markdown); }} />;
+  }
+  render(<StrictMode><SavedEditor /></StrictMode>);
+  // 等待 TipTap 的延迟 create 回调，包括 StrictMode 丢弃的编辑器实例。
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  expect(changed).not.toHaveBeenCalled();
+  const doc = screen.getByLabelText("章节正文");
+  const format = screen.getByTestId("chapter-format-btn");
+  fireEvent.click(format);
+  expect(changed).toHaveBeenCalledExactlyOnceWith(formatted);
+  expect(doc.textContent).toContain("　　开场说：“来了……”");
+  fireEvent.click(format);
+  expect(changed).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(doc, { key: "z", ctrlKey: true });
+  expect(changed.mock.calls).toEqual([[formatted], [source]]);
+  fireEvent.keyDown(doc, { key: "y", ctrlKey: true });
+  expect(changed.mock.calls).toEqual([[formatted], [source], [formatted]]);
+});
+
+it("空稿纸异步载入章节后，首次排版仍使用服务端 Markdown 原文", async () => {
+  const structure = '---\n标题: "设定!"\n---\n\n见[设定](./设定.md "路径?")和 `代码!`。\n\n| 问! | 答? |\n| --- | --- |\n| 甲? | 乙! |';
+  const changed = vi.fn();
+  const view = (content: string) => <StrictMode><ChapterEditor content={content} onContentChange={changed} /></StrictMode>;
+  const { rerender } = render(view(""));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  rerender(view(`${structure}\n\n后记!`));
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByTestId("chapter-format-btn"));
+  expect(changed).toHaveBeenCalledExactlyOnceWith(`${structure}\n\n　　后记！`);
+});
+
+it("排版只折叠空行、渲染内容不变时，仍可撤销到原始空行", () => {
+  const source = "　　首段。\n\n\n　　末段。";
+  const formatted = "　　首段。\n\n　　末段。";
+  const changed = vi.fn();
+  render(<ChapterEditor content={source} onContentChange={changed} />);
+  fireEvent.click(screen.getByTestId("chapter-format-btn"));
+  fireEvent.keyDown(screen.getByLabelText("章节正文"), { key: "z", ctrlKey: true });
+  expect(changed.mock.calls).toEqual([[formatted], [source]]);
+});
+
+it("撤销排版只撤本次操作，不撤掉紧邻的作者输入", async () => {
+  const changed = vi.fn();
+  render(<ChapterEditor content="初稿。" onContentChange={changed} />);
+  const doc = screen.getByLabelText("章节正文");
+  await act(async () => {
+    doc.replaceChildren(Object.assign(document.createElement("p"), { textContent: "作者刚加了这句!" }));
+    fireEvent.input(doc);
+  });
+  expect(changed).toHaveBeenLastCalledWith("作者刚加了这句!");
+  fireEvent.click(screen.getByTestId("chapter-format-btn"));
+  expect(changed).toHaveBeenLastCalledWith("　　作者刚加了这句！");
+  fireEvent.keyDown(doc, { key: "z", ctrlKey: true });
+  expect(changed).toHaveBeenLastCalledWith("作者刚加了这句!");
+  fireEvent.keyDown(doc, { key: "z", ctrlKey: true });
+  expect(changed).toHaveBeenLastCalledWith("初稿。");
+});
+
+it("Tab 写入两个全角空格；IME、Shift+Tab 与只读态不拦截", () => {
+  const changed = vi.fn();
+  const { rerender } = render(<ChapterEditor content="正文。" onContentChange={changed} />);
+  const doc = screen.getByLabelText("章节正文");
+  expect(fireEvent.keyDown(doc, { key: "Tab", isComposing: true })).toBe(true);
+  expect(fireEvent.keyDown(doc, { key: "Tab", keyCode: 229 })).toBe(true);
+  expect(fireEvent.keyDown(doc, { key: "Tab", shiftKey: true })).toBe(true);
+  expect(changed).not.toHaveBeenCalled();
+  expect(fireEvent.keyDown(doc, { key: "Tab" })).toBe(false);
+  expect(changed).toHaveBeenCalledExactlyOnceWith("　　正文。");
+  rerender(<ChapterEditor content="　　正文。" readonly onContentChange={changed} />);
+  expect(fireEvent.keyDown(doc, { key: "Tab" })).toBe(true);
+  expect(changed).toHaveBeenCalledTimes(1);
+});
+
+it("轻审稿只在作者点击并有正文时发请求，不自动修改正文", async () => {
+  const send = vi.fn();
+  const changed = vi.fn();
+  const { rerender } = render(<ChapterEditor content="" chapterNumber={7} onSendToNarrator={send} onContentChange={changed} />);
+  const button = screen.getByTestId<HTMLButtonElement>("chapter-gentle-review-btn");
+  expect(button.disabled).toBe(true);
+  expect(send).not.toHaveBeenCalled();
+  rerender(<ChapterEditor content="他从街口走到书铺。" chapterNumber={7} onSendToNarrator={send} onContentChange={changed} />);
+  expect(button.disabled).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  await act(async () => fireEvent.click(button));
+  expect(send).toHaveBeenCalledTimes(1);
+  const request = send.mock.calls[0]?.[0];
+  for (const clause of ["第 7 章当前正文", "最多给出 3 条", "原文原句", "不打分", "不套八股", "过渡章", "不要强塞", "无需硬改", "他从街口走到书铺。"]) {
+    expect(request).toContain(clause);
+  }
+  expect(changed).not.toHaveBeenCalled();
 });

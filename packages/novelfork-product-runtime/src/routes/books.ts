@@ -558,7 +558,7 @@ bookWorkspaceRoutes.put("/resources/:resourceId", async (c) => {
 			requiredParam(c, "resourceId"),
 			parsed.data.content,
 			actor(c),
-			{ expectedHash: parsed.data.expectedHash },
+			{ expectedHash: parsed.data.expectedHash, requireChapterHash: true },
 		),
 	);
 });

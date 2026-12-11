@@ -10,10 +10,6 @@ vi.mock("@/hooks/use-api", () => ({
   useApi: () => ({ data: { skills: [], enabledIds: [] }, loading: false, error: null, refetch: vi.fn() }),
 }));
 
-vi.mock("../../../../novel-plugin/src/pages/writing-workbench/panels/NarrativeMemorySettingsPanel", () => ({
-  NarrativeMemorySettingsSection: () => <div data-testid="narrative-memory-section">Mock Narrative Memory</div>,
-}));
-
 describe("BookSettingsPanel book design and rules", () => {
   beforeEach(() => {
     apiFetchMock.mockReset();
@@ -53,11 +49,12 @@ describe("BookSettingsPanel book design and rules", () => {
     expect(await screen.findByDisplayValue("凡人修仙录")).toBeTruthy();
     expect(screen.queryByTestId("author-profile-toggle")).toBeNull();
     expect(await screen.findByDisplayValue("长期写实主线")).toBeTruthy();
-    // 当前聚焦与本书规则只读显示（唯一编辑处在创作罗盘 / 设定的写作规则）。
-    expect(screen.getByTestId("current-focus-summary").textContent).toContain("药园试探");
-    expect(screen.queryByDisplayValue("药园试探")).toBeNull();
-    expect(screen.getByDisplayValue("第一卷：七玄门")).toBeTruthy();
-    expect(screen.getByTestId("book-rules-summary").textContent).toContain("主角必须隐忍");
-    expect(screen.queryByDisplayValue("主角必须隐忍")).toBeNull();
+    // 卷纲、当前聚焦与写作规则已回归各自唯一编辑处（大纲与伏笔 / 角色与设定），设置页不再重复堆砌只读摘要卡片。
+    expect(screen.queryByTestId("current-focus-summary")).toBeNull();
+    expect(screen.queryByDisplayValue("第一卷：七玄门")).toBeNull();
+    expect(screen.queryByTestId("book-rules-summary")).toBeNull();
+    // 设置页顶部收口为「基础与节奏 / 写作技能」两项，不再出现三格空白文风框。
+    expect(screen.getByTestId("book-settings-tab-basic")).toBeTruthy();
+    expect(screen.getByTestId("book-settings-tab-skills")).toBeTruthy();
   });
 });

@@ -132,7 +132,8 @@ export function useStoryTimeline(bookId: string | undefined): { readonly state: 
       return;
     }
     let cancelled = false;
-    setState({ status: "loading" });
+    // 热刷新重拉保留旧数据，避免面板卸载丢失滚动位置；失败也不顶掉已就绪内容。
+    setState((previous) => (previous.status === "ready" ? previous : { status: "loading" }));
     void fetchJson<unknown>(`/api/books/${encodeURIComponent(bookId)}/narrative-memory/story-timeline`)
       .then((raw) => {
         if (cancelled) return;
@@ -140,7 +141,10 @@ export function useStoryTimeline(bookId: string | undefined): { readonly state: 
         setState(data ? { status: "ready", data } : { status: "error", message: "时间轴接口返回的结构不完整" });
       })
       .catch((err: unknown) => {
-        if (!cancelled) setState({ status: "error", message: err instanceof Error && err.message ? err.message : "读取故事时间失败" });
+        if (!cancelled) {
+          const message = err instanceof Error && err.message ? err.message : "读取故事时间失败";
+          setState((previous) => (previous.status === "ready" ? previous : { status: "error", message }));
+        }
       });
     return () => { cancelled = true; };
   }, [bookId, nonce]);

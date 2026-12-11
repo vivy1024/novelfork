@@ -240,10 +240,69 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		}
 
 		const read = await app.request(`/api/books/${bookId}/files/read?path=${encodeURIComponent("chapters/0001_设备故障.md")}`);
-		expect(await read.json()).toEqual({ path: "chapters/0001_设备故障.md", content: "# 第 1 章\n" });
+		expect(await read.json()).toEqual({ path: "chapters/0001_设备故障.md", content: "# 第 1 章\n", chapterContentHash: expect.stringMatching(/^[\da-f]{64}$/u) });
 		expect((await app.request(`/api/books/${bookId}/files/read?path=../outside.txt`)).status).toBe(400);
 		expect((await productApp(outsider).request(`/api/novelfork/books/${bookId}`, { method: "DELETE" })).status).toBe(404);
 		await access(externalBookRoot);
+	});
+
+	test("file tree whitelist hides engineering sources, hidden dirs and noise dirs but keeps book zones and reference texts", async () => {
+		if (!bookId) throw new Error("gateway fixture missing");
+		const app = productApp(owner);
+		// 模拟作者把工程目录当选书目录：源码、依赖、隐藏配置混在作品旁边。
+		await mkdir(join(externalBookRoot, "src", "core"), { recursive: true });
+		await writeFile(join(externalBookRoot, "src", "core", "engine.ts"), "export {}\n", "utf8");
+		await writeFile(join(externalBookRoot, "src", "README.md"), "# 工程说明（markdown 参考文本可见）\n", "utf8");
+		await mkdir(join(externalBookRoot, "node_modules", "some-dep"), { recursive: true });
+		await writeFile(join(externalBookRoot, "node_modules", "some-dep", "index.js"), "x\n", "utf8");
+		await writeFile(join(externalBookRoot, "package.json"), "{}\n", "utf8");
+		await mkdir(join(externalBookRoot, ".idea"), { recursive: true });
+		await writeFile(join(externalBookRoot, ".idea", "workspace.xml"), "<x/>\n", "utf8");
+		await writeFile(join(externalBookRoot, ".env"), "SECRET_KEY=abc\n", "utf8");
+		await mkdir(join(externalBookRoot, ".novelfork", "checkpoints", "c1"), { recursive: true });
+		await writeFile(join(externalBookRoot, ".novelfork", "checkpoints", "c1", "state.json"), "{}\n", "utf8");
+		await mkdir(join(externalBookRoot, ".novelfork", "skills", "demo-skill"), { recursive: true });
+		await writeFile(join(externalBookRoot, ".novelfork", "skills", "demo-skill", "SKILL.md"), "# demo\n", "utf8");
+		// 参考区里嵌套的噪声目录也要收起。
+		await mkdir(join(externalBookRoot, "refs", "node_modules", "dep"), { recursive: true });
+		await writeFile(join(externalBookRoot, "refs", "参考大纲.txt"), "参考文本\n", "utf8");
+		// 受控区（story）里的媒体资产（非文本）仍然可见。
+		await mkdir(join(externalBookRoot, "story", "media-assets"), { recursive: true });
+		await writeFile(join(externalBookRoot, "story", "media-assets", "cover.png"), "png-bytes", "utf8");
+
+		const response = await app.request(`/api/books/${bookId}/files/tree?depth=8&refresh=1`);
+		expect(response.status).toBe(200);
+		const payload = await response.json() as {
+			tree: WorkspaceTreeNode[];
+			hidden: { count: number; samples: string[] };
+		};
+		const paths = flattenTreePaths(payload.tree);
+
+		// 受控区完整：章节、story 媒体资产、.novelfork/skills。
+		expect(paths).toContain("chapters/0001_设备故障.md");
+		expect(paths).toContain("story/media-assets/cover.png");
+		expect(paths).toContain(".novelfork/skills/demo-skill/SKILL.md");
+		// 参考区：.md/.txt 文本可见（含嵌套），目录结构可见。
+		expect(paths).toContain("src/README.md");
+		expect(paths).toContain("refs/参考大纲.txt");
+		// 工程源码、package.json、隐藏敏感条目、噪声目录、.novelfork 内部状态全部不出现。
+		for (const forbidden of [
+			"src/core/engine.ts",
+			"package.json",
+			"node_modules",
+			".idea",
+			".env",
+			".git",
+			".novelfork/checkpoints",
+			"refs/node_modules",
+		]) {
+			expect(paths).not.toContain(forbidden);
+			expect(paths.filter((path) => path.startsWith(`${forbidden}/`))).toEqual([]);
+		}
+		// 收起汇总带计数与样例，供界面提示作者。
+		expect(payload.hidden.count).toBeGreaterThan(0);
+		expect(payload.hidden.samples.length).toBeGreaterThan(0);
+		expect(payload.hidden.samples.length).toBeLessThanOrEqual(12);
 	});
 
 	test("materializes project writing skills without storing selection in book.json", async () => {
@@ -477,10 +536,12 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		await utimes(absolutePath, later, later);
 		const configBefore = JSON.parse(await readFile(join(externalBookRoot, "book.json"), "utf8")) as { updatedAt?: string };
 
-		// 别的入口（加载工作区）先触发了对账：变更进流水，轮询方照样能取回。
-		expect((await app.request(`/api/books/${bookId}/workspace`)).status).toBe(200);
+		// 浏览零隐式写：加载工作区（GET）只在内存里合并出对账后的视图，不落库、不改 book.json 时间戳；
+		// 落库收归显式的对账 POST，轮询方照样能取回这次外部改动。
+		const workspace = await app.request(`/api/books/${bookId}/workspace`);
+		expect(workspace.status).toBe(200);
 		const configAfter = JSON.parse(await readFile(join(externalBookRoot, "book.json"), "utf8")) as { updatedAt?: string };
-		expect(configAfter.updatedAt).not.toBe(configBefore.updatedAt);
+		expect(configAfter.updatedAt).toBe(configBefore.updatedAt);
 
 		const polled = await reconcile(baseline.revision);
 		expect(polled).toEqual({
@@ -518,6 +579,39 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		expect(duplicateOpen.status).toBe(201);
 		const duplicateBody = await duplicateOpen.json() as { chapter: { content: string } };
 		expect(duplicateBody.chapter.content).toContain("手写第一段不可丢失");
+	});
+
+	test("character rename publishes chapter changes and rejects saving a stale workspace draft", async () => {
+		if (!bookId) throw new Error("gateway fixture missing");
+		const app = productApp(owner);
+		const base = `/api/books/${bookId}`;
+		const write = (path: string, method: "POST" | "PUT", payload: object) => app.request(base + path, {
+			method, headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
+		});
+		const created = await write("/chapters", "POST", { title: "版本冲突测试" });
+		expect(created.status).toBe(201);
+		const { chapter } = await created.json();
+		const resourcePath = `/workspace/resources/${encodeURIComponent(chapter.id)}`;
+		const saved = await write(resourcePath, "PUT", { content: "雨生在灯下。", expectedHash: chapter.metadata.chapterContentHash });
+		expect(saved.status).toBe(200);
+		const { resource } = await saved.json();
+		const baseline = await (await app.request(base + "/chapters/reconcile", { method: "POST" })).json();
+		const params = { oldName: "雨生", newName: "江澜", fromChapter: chapter.metadata.chapterNumber };
+		const preview = await write("/jingwei/character-rename/preview", "POST", params);
+		expect(preview.status).toBe(200);
+		const applied = await write("/jingwei/character-rename/apply", "POST", { ...params, expectedRevision: (await preview.json()).revision });
+		expect(applied.status).toBe(200);
+		expect(await applied.json()).toMatchObject({ chapterNumbers: [chapter.metadata.chapterNumber] });
+
+		const feed = await (await app.request(`${base}/chapters/reconcile?since=${baseline.revision}`, { method: "POST" })).json();
+		expect(feed.changes).toEqual([expect.objectContaining({ path: chapter.path, kind: "modified" })]);
+		const stale = await write(resourcePath, "PUT", { content: "雨生在门口。", expectedHash: resource.metadata.chapterContentHash });
+		expect(stale.status).toBe(409);
+		expect(await stale.json()).toMatchObject({ code: "CHAPTER_CONTENT_CONFLICT" });
+		const noBaseline = await write(resourcePath, "PUT", { content: "不带基准的旧稿。" });
+		expect(noBaseline.status).toBe(409);
+		expect(await noBaseline.json()).toMatchObject({ code: "CHAPTER_CONTENT_CONFLICT" });
+		expect(await readFile(join(externalBookRoot, chapter.path), "utf8")).toBe("江澜在灯下。");
 	});
 
 	test("rebinds an existing book to a marked external workspace", async () => {

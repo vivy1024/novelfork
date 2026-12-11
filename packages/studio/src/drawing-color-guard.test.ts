@@ -23,7 +23,6 @@ const DRAWING_FILES = [
   "packages/studio/src/extensions/ghost-text.ts",
   "packages/studio/src/styles/chart-palette.ts",
   "packages/studio/src/styles/canvas-theme.css",
-  "packages/novel-plugin/src/pages/writing-workbench/TidyTreeCanvas.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/WorkflowCanvas.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/WorkflowCanvasNodes.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/workflow-canvas-model.ts",
@@ -32,7 +31,6 @@ const DRAWING_FILES = [
   "packages/novel-plugin/src/pages/writing-workbench/relation-network/relation-network-layout.ts",
   "packages/novel-plugin/src/pages/writing-workbench/resource-viewers/EditorMinimap.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/panels/QualityPanel.tsx",
-  "packages/novel-plugin/src/pages/writing-workbench/ChapterContextRail.tsx",
 ];
 
 /** 含这些特征的源码视为绘图组件，新增的画布 / 图表自动纳入扫描。 */
@@ -150,7 +148,7 @@ describe("绘图组件颜色防回归（drawing-color-guard）", () => {
 
   it("自动识别能抓到画布与图表文件（防止识别规则失效后测试空转）", () => {
     const files = drawingFiles().map((file) => path.relative(workspaceRoot, file).replaceAll("\\", "/"));
-    expect(files).toContain("packages/novel-plugin/src/pages/writing-workbench/TidyTreeCanvas.tsx");
+    expect(files).toContain("packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/WorkflowCanvas.tsx");
     expect(files).toContain("packages/studio/src/app-next/chapter-graph/ChapterGraph.tsx");
     expect(files.length).toBeGreaterThanOrEqual(DRAWING_FILES.length);
   });

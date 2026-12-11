@@ -195,6 +195,39 @@ describe("真实章节编辑器自动保存", () => {
     expect(screen.getByText("已保存")).toBeTruthy();
   });
 
+  it("改名刷新不能替换脏稿基准；冲突保留正文且不自动重试", async () => {
+    const before = { ...chapter(), metadata: { chapterContentHash: "base" } };
+    const after = { ...before, content: "改名后的磁盘正文", metadata: { chapterContentHash: "renamed" } };
+    const conflict = Object.assign(new Error("正文已在别处修改"), { code: "CHAPTER_CONTENT_CONFLICT" });
+    const onSave = vi.fn().mockRejectedValue(conflict);
+    const { rerender } = render(<WorkbenchCanvas node={before} onSave={onSave} />);
+    await edit("旧版本上的未保存修改");
+    rerender(<WorkbenchCanvas node={after} onSave={onSave} />);
+    await advance();
+    expect(onSave).toHaveBeenCalledWith(after, "旧版本上的未保存修改", { expectedHash: "base", previousText: "初始正文" });
+    expect(screen.getByRole("alert").textContent).toContain("未保存的正文仍在稿纸中");
+    await edit("继续修改本地草稿");
+    await advance(6000);
+    await manualSave();
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("章节正文").textContent).toBe("继续修改本地草稿");
+  });
+
+  it("在途的后续保存只使用前一次成功回包带回的基准", async () => {
+    let resolve!: (result: { contentHash: string }) => void;
+    const pending = new Promise<{ contentHash: string }>((done) => { resolve = done; });
+    const node = { ...chapter(), metadata: { chapterContentHash: "base" } };
+    const onSave = vi.fn().mockReturnValueOnce(pending).mockResolvedValue({ contentHash: "v2" });
+    render(<WorkbenchCanvas node={node} onSave={onSave} />);
+    await edit("正文一");
+    await manualSave();
+    await edit("正文二");
+    await advance();
+    expect(onSave).toHaveBeenCalledTimes(1);
+    await act(async () => { resolve({ contentHash: "v1" }); });
+    expect(onSave).toHaveBeenNthCalledWith(2, node, "正文二", { expectedHash: "v1", previousText: "正文一" });
+  });
+
   it("同一章节对象刷新和保存回包均不能覆盖脏草稿，干净时仍接纳外部正文", async () => {
     const request = deferred();
     const onSave = vi.fn().mockReturnValueOnce(request.promise).mockResolvedValue(undefined);

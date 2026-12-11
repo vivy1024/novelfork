@@ -186,7 +186,7 @@ function RelationNetworkInner({ bookId, onOpenEntry, onOpenEntity, onOpenChapter
   const lastClickRef = useRef<{ id: string; at: number } | null>(null);
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
-  useWritingProgressRefresh(bookId, reload);
+  useWritingProgressRefresh(bookId, reload, { scopes: ["jingwei", "chapter", "memory", "outline", "hooks", "world-map"], debounceMs: 150 });
   const rebuild = useRebuildIndex(bookId, reload);
 
   useEffect(() => {

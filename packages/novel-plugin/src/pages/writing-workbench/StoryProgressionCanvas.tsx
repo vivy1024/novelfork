@@ -1,19 +1,18 @@
 /**
  * 故事画布（借鉴文以载道简洁纸面工作台：彻底砍掉自嗨泳道/重复因果画布/空张力占位）
  *
- * 收敛为作者一眼看懂的四个平级页签：
+ * 收敛为作者一眼看懂的两个平级页签：
  * - overview   大纲总览：分卷大纲进度点亮、直达章节与卷纲编辑
  * - clues      伏笔中心：独立待回收/超期/已回收账本，一键新建、标记回收、排入下章、跳转埋设章
- * - timeline   编年史时间线：按章梳理的发展历程与事件进程（不再嵌套「正图 / 因果脉络」重复画布）
- * - facts      章后事实：章后结算产生的事实账本、实体状态与维护入口（原藏在无按钮的窄侧栏里）
+ *
+ * 历史视图（timeline/evolution/chronicle/facts/memory/settlement/narrative-memory…）
+ * 经 normalizeStoryProgressionView 平滑落到两个合法页签，旧深链不崩。
  */
 
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
   BookmarkCheck,
-  Clock,
-  FileCheck2,
   Loader2,
   Maximize2,
   Minimize2,
@@ -26,19 +25,11 @@ import { Button } from "@/components/ui/button";
 
 import { ForeshadowCenterPanel } from "./ForeshadowCenterPanel";
 
-const CanonicalTreesPanel = lazy(() =>
-  import("./CanonicalTreesPanel").then((m) => ({ default: m.CanonicalTreesPanel })),
-);
 const OutlineOverviewPanel = lazy(() =>
   import("./OutlineOverviewPanel").then((m) => ({ default: m.OutlineOverviewPanel })),
 );
-const NarrativeMemoryPanel = lazy(() =>
-  import("./NarrativeMemoryPanel").then((m) => ({ default: m.NarrativeMemoryPanel })),
-);
 
 export type StoryProgressionView = "overview" | "clues" | "timeline" | "facts";
-
-type CanonicalTreeKind = import("../../engine/narrative-taxonomy/canonical-trees").CanonicalTreeKind;
 
 export interface StoryProgressionViewDef {
   readonly id: StoryProgressionView;
@@ -50,13 +41,9 @@ export interface StoryProgressionViewDef {
 export const STORY_PROGRESSION_VIEWS: readonly StoryProgressionViewDef[] = [
   { id: "overview", label: "大纲总览", description: "分卷大纲进度总览，直达章节与卷纲编辑", icon: ScrollText },
   { id: "clues", label: "伏笔中心", description: "管理待回收、超期与已回收伏笔，直达埋设章节", icon: BookmarkCheck },
-  { id: "timeline", label: "编年史时间线", description: "按章节梳理全书发展历程与关键事件", icon: Clock },
-  { id: "facts", label: "章后事实", description: "章后结算产生的事实账本、实体状态与维护入口", icon: FileCheck2 },
-] as const;
+];
 
-const TIMELINE_TREE_KINDS: readonly CanonicalTreeKind[] = ["chronicle"] as const;
-
-export const LEGACY_VIEW_TARGETS: Record<string, { view: StoryProgressionView; treeKind?: CanonicalTreeKind }> = {
+export const LEGACY_VIEW_TARGETS: Record<string, { view: "overview" | "clues" }> = {
   next: { view: "overview" },
   workflow: { view: "overview" },
   overview: { view: "overview" },
@@ -65,31 +52,26 @@ export const LEGACY_VIEW_TARGETS: Record<string, { view: StoryProgressionView; t
   board: { view: "clues" },
   clues: { view: "clues" },
   foreshadow: { view: "clues" },
-  tree: { view: "timeline", treeKind: "chronicle" },
-  timeline: { view: "timeline", treeKind: "chronicle" },
-  evolution: { view: "timeline", treeKind: "chronicle" },
-  chronicle: { view: "timeline", treeKind: "chronicle" },
-  network: { view: "timeline", treeKind: "chronicle" },
-  map: { view: "timeline", treeKind: "chronicle" },
-  facts: { view: "facts" },
-  memory: { view: "facts" },
-  settlement: { view: "facts" },
-  "narrative-memory": { view: "facts" },
+  tree: { view: "overview" },
+  timeline: { view: "overview" },
+  evolution: { view: "overview" },
+  chronicle: { view: "overview" },
+  network: { view: "clues" },
+  map: { view: "overview" },
+  facts: { view: "clues" },
+  memory: { view: "clues" },
+  settlement: { view: "clues" },
+  "narrative-memory": { view: "clues" },
 };
 
 export function isStoryProgressionView(value: unknown): value is StoryProgressionView {
-  return value === "overview" || value === "clues" || value === "timeline" || value === "facts";
+  return value === "overview" || value === "clues";
 }
 
 export function normalizeStoryProgressionView(value: unknown): StoryProgressionView {
-  if (isStoryProgressionView(value)) return value;
   if (typeof value === "string" && LEGACY_VIEW_TARGETS[value]) return LEGACY_VIEW_TARGETS[value].view;
+  if (isStoryProgressionView(value)) return value;
   return "overview";
-}
-
-export function resolveInitialTreeKind(value: unknown): CanonicalTreeKind | undefined {
-  if (typeof value === "string" && LEGACY_VIEW_TARGETS[value]) return LEGACY_VIEW_TARGETS[value].treeKind;
-  return undefined;
 }
 
 export interface StoryProgressionCanvasProps {
@@ -104,6 +86,12 @@ export interface StoryProgressionCanvasProps {
   readonly onOpenWriteView?: () => void;
   readonly onOpenEntityDetail?: (entity: string, entryId?: string) => void;
   readonly onSendToNarrator?: (message: string) => Promise<void> | void;
+  /**
+   * 宿主接管「全屏编排」（如工作台中栏浮层）。传入后全屏按钮改走宿主，
+   * 不再使用组件内 fixed 全屏——内嵌在右栏窄抽屉里时，fixed 全屏会盖掉
+   * 聊天和目录，而用户真正要的是「铺开编排，一键回到稿纸」。
+   */
+  readonly onRequestFullscreen?: () => void;
 }
 
 function initialViewName(initialView: StoryProgressionCanvasProps["initialView"]): unknown {
@@ -117,6 +105,7 @@ export function StoryProgressionCanvas({
   onOpenChapter,
   onOpenEntityDetail,
   onSendToNarrator,
+  onRequestFullscreen,
 }: StoryProgressionCanvasProps) {
   const [view, setView] = useState<StoryProgressionView>(() => normalizeStoryProgressionView(initialViewName(initialView)));
   const [fullscreen, setFullscreen] = useState(false);
@@ -213,7 +202,7 @@ export function StoryProgressionCanvas({
           className="ml-auto h-7 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs"
           title={fullscreen ? "退出全屏（Esc）" : "全屏查看"}
           data-testid="story-progression-fullscreen"
-          onClick={() => setFullscreen((v) => !v)}
+          onClick={() => (onRequestFullscreen ? onRequestFullscreen() : setFullscreen((v) => !v))}
         >
           {fullscreen ? <Minimize2 className="size-3" /> : <Maximize2 className="size-3" />}
           <span>{fullscreen ? "退出全屏" : "全屏"}</span>
@@ -229,7 +218,7 @@ export function StoryProgressionCanvas({
                 {...(currentChapter !== undefined ? { currentChapter } : {})}
                 {...(onOpenChapter ? { onOpenChapter } : {})}
                 onOpenBoardProgress={() => setView("clues")}
-                onOpenStoryTree={() => setView("timeline")}
+                onOpenStoryTree={() => setView("clues")}
                 {...(onSendToNarrator ? { onSendToNarrator } : {})}
               />
             </Suspense>
@@ -244,35 +233,7 @@ export function StoryProgressionCanvas({
               {...(onSendToNarrator ? { onSendToNarrator } : {})}
             />
           </div>
-        ) : view === "facts" ? (
-          <div className="h-full min-h-0 overflow-y-auto" data-testid="story-progression-facts">
-            <Suspense fallback={fallback("正在加载章后事实…")}>
-              <NarrativeMemoryPanel
-                bookId={bookId}
-                {...(currentChapter !== undefined ? { currentChapter } : {})}
-                {...(onOpenChapter ? { onOpenChapter } : {})}
-                {...(onOpenEntityDetail ? { onOpenEntityDetail: openEntityDetail } : {})}
-                onOpenDevelopmentTimeline={() => setView("timeline")}
-              />
-            </Suspense>
-          </div>
-        ) : (
-          <div className="h-full min-h-0" data-testid="story-progression-tree">
-            <Suspense fallback={fallback("正在加载编年史时间线…")}>
-              <CanonicalTreesPanel
-                bookId={bookId}
-                kinds={TIMELINE_TREE_KINDS}
-                initialKind="chronicle"
-                showSwitcher={false}
-                {...(onOpenEntityDetail
-                  ? { onOpenEntry: (entryId: string, label: string) => openEntityDetail(label, entryId) }
-                  : {})}
-                {...(onOpenChapter ? { onOpenChapter } : {})}
-                {...(onSendToNarrator ? { onSendToNarrator } : {})}
-              />
-            </Suspense>
-          </div>
-        )}
+        ) : null}
       </div>
     </section>
   );

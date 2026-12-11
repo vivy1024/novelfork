@@ -5,7 +5,8 @@
  * - 占比用 style-vault-share 的 computeAuthorShare 在前端现算——与文风金库面板（服务端 GET /style/vault）
  *   是同一个函数，编辑器内容与已保存正文一致时两边数字相同；
  * - 输入防抖后再算，长章节不随每次击键重算；
- * - 没有 AI 原稿的章节显示「无 AI 原稿」，点击跳到文风金库该章。
+ * - 没有 AI 原稿的章节显示「无 AI 原稿」。文风金库跑批面板已随表单后台下线，
+ *   徽标只读展示，不再承担跳转。
  */
 import { useEffect, useMemo, useState } from "react";
 
@@ -41,10 +42,9 @@ export interface AuthorShareBadgeProps {
    * 版本一变就重读原稿；只按章号做键的话，重写前后键不变，占比会一直拿旧原稿算。
    */
   readonly revision?: string | number;
-  readonly onOpenStyleVault?: (chapterNumber: number) => void;
 }
 
-export function AuthorShareBadge({ bookId, chapterNumber, content, revision, onOpenStyleVault }: AuthorShareBadgeProps) {
+export function AuthorShareBadge({ bookId, chapterNumber, content, revision }: AuthorShareBadgeProps) {
   const [state, setState] = useState<{ key: string; data?: AiDraftResponse; error?: string } | null>(null);
   const path = aiDraftPath(bookId, chapterNumber);
   // 换章或本章版本变了（叙述者重写会换新原稿）就重读；键里带版本，旧响应与新版本对不上时不显示。
@@ -65,8 +65,6 @@ export function AuthorShareBadge({ bookId, chapterNumber, content, revision, onO
   const share = useMemo(() => (aiText === null ? null : computeAuthorShare(aiText, debounced)), [aiText, debounced]);
 
   if (loading && !data) return null;
-  const open = () => onOpenStyleVault?.(chapterNumber);
-  const clickable = Boolean(onOpenStyleVault);
 
   let label: string;
   let title: string;
@@ -78,20 +76,12 @@ export function AuthorShareBadge({ bookId, chapterNumber, content, revision, onO
     title = "这一章没有 AI 原稿（不是 AI 写的，或写于文风金库启用之前），算不出作者改动占比。";
   } else {
     label = `作者改动 ${formatAuthorRatio(share.authorRatio)}`;
-    title = `逐句比对 AI 原稿：作者改写或新写 ${share.authorChars.toLocaleString()} 字，原样保留 ${share.aiChars.toLocaleString()} 字。只反映你改了多少，不代表任何检测工具的判断。${clickable ? "点击打开文风金库的这一章。" : ""}`;
+    title = `逐句比对 AI 原稿：作者改写或新写 ${share.authorChars.toLocaleString()} 字，原样保留 ${share.aiChars.toLocaleString()} 字。只反映你改了多少，不代表任何检测工具的判断。`;
   }
 
   return (
-    <button
-      type="button"
-      onClick={open}
-      disabled={!clickable}
-      title={title}
-      aria-label={`${label}${clickable ? "，打开文风金库" : ""}`}
-      data-testid="author-share-badge"
-      className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
-    >
+    <span title={title} aria-label={label} data-testid="author-share-badge" className="inline-flex rounded-full">
       <Badge variant={share ? "secondary" : "outline"} className="h-4 px-1.5 text-2xs">{label}</Badge>
-    </button>
+    </span>
   );
 }

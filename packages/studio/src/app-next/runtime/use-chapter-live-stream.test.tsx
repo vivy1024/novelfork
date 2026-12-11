@@ -129,7 +129,7 @@ describe("useChapterLiveStream", () => {
       initialProps: { ...scope, onChapterWriteCompleted: onCompleted },
     });
     expect(addListener).toHaveBeenCalledWith({
-      types: ["tool_use_chunk", "tool_completed", "streaming_reset"],
+      types: ["tool_use_chunk", "tool_started", "tool_completed", "streaming_reset"],
     }, expect.any(Function));
     expect(subscribe).toHaveBeenCalledWith([scope.narratorId]);
     const receive = addListener.mock.calls[0]![1];
@@ -202,5 +202,97 @@ describe("useChapterLiveStream", () => {
     rerender({ narratorId: scope.narratorId });
     expect(result.current).toBeNull();
     expect(onChapterWriteCompleted).not.toHaveBeenCalled();
+  });
+
+  it("严格拦截外书相对路径:未归属本书订阅集的书写频道连流都不开", () => {
+    addListener.mockReturnValue({ _id: 1 });
+    subscribe.mockReturnValue({ _id: 2 });
+    const { result } = renderHook((props) => useChapterLiveStream(props), {
+      initialProps: { ...scope, onChapterWriteCompleted: vi.fn() },
+    });
+    const receive = addListener.mock.calls[0]![1];
+    // 外书叙述者误发同名相对路径帧 → 必须彻底拦截,不开预览,也不让假 subagent 频道路由混淆
+    act(() => receive({ ...start, narratorId: "foreign-narrator", subagentNarratorId: "foreign-writer", extractedFilePath: filePath }));
+    expect(result.current).toBeNull();
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    // 本书订阅集内的频道继续正常开流
+    act(() => receive({ ...start, extractedFilePath: filePath }));
+    expect(result.current).toMatchObject({ chapterNumber: 12, status: "streaming" });
+  });
+
+  it("别的书的叙述者完成写类领域工具：不触发 onDomainToolCompleted（防串书）", () => {
+    addListener.mockReturnValue({ _id: 1 });
+    subscribe.mockReturnValue({ _id: 2 });
+    const onDomainToolCompleted = vi.fn();
+    const onChapterWriteCompleted = vi.fn();
+    const { result } = renderHook((props) => useChapterLiveStream(props), {
+      initialProps: { ...scope, onChapterWriteCompleted, onDomainToolCompleted },
+    });
+    const receive = addListener.mock.calls[0]![1];
+    // 外书频道完成 jingwei_write（用线上下划线名）→ 既不派发域同步，也不开写章预览。
+    act(() => receive({ type: "tool_completed", narratorId: "foreign-narrator", toolUseId: "jw-foreign", toolName: "jingwei_write" }));
+    act(() => receive({ type: "tool_use_chunk", narratorId: "foreign-narrator", toolUseId: "write-foreign", toolName: "Write", extractedFilePath: filePath }));
+    expect(onDomainToolCompleted).not.toHaveBeenCalled();
+    expect(result.current).toBeNull();
+    // 本书频道正常派发。
+    act(() => receive({ type: "tool_completed", narratorId: scope.narratorId, toolUseId: "jw-own", toolName: "jingwei_write" }));
+    expect(onDomainToolCompleted).toHaveBeenCalledTimes(1);
+  });
+
+  it("memory.events 按 tool_started 携带的 input.action 细分派发；只读动作不打扰", () => {
+    addListener.mockReturnValue({ _id: 1 });
+    subscribe.mockReturnValue({ _id: 2 });
+    const onDomainToolCompleted = vi.fn();
+    renderHook((props) => useChapterLiveStream(props), {
+      initialProps: { ...scope, onChapterWriteCompleted: vi.fn(), onDomainToolCompleted },
+    });
+    const receive = addListener.mock.calls[0]![1];
+    const started = (toolUseId: string, action: string) => ({
+      type: "tool_started",
+      narratorId: scope.narratorId,
+      toolUseId,
+      toolName: "memory_events",
+      input: { action },
+    });
+    // 事实写操作 → memory/hooks/jingwei
+    act(() => receive(started("mem-1", "undo_fact")));
+    act(() => receive({ type: "tool_completed", narratorId: scope.narratorId, toolUseId: "mem-1", toolName: "memory_events" }));
+    expect(onDomainToolCompleted).toHaveBeenCalledTimes(1);
+    expect(onDomainToolCompleted.mock.calls[0]![0]).toMatchObject({ scopes: ["memory", "hooks", "jingwei"], action: "undo_fact" });
+    // 配置更新 → 只派发 memory
+    act(() => receive(started("mem-2", "config_update")));
+    act(() => receive({ type: "tool_completed", narratorId: scope.narratorId, toolUseId: "mem-2", toolName: "memory_events" }));
+    expect(onDomainToolCompleted).toHaveBeenCalledTimes(2);
+    expect(onDomainToolCompleted.mock.calls[1]![0]).toMatchObject({ scopes: ["memory"], action: "config_update" });
+    // 只读动作 → 完全不派发
+    act(() => receive(started("mem-3", "list")));
+    act(() => receive({ type: "tool_completed", narratorId: scope.narratorId, toolUseId: "mem-3", toolName: "memory_events" }));
+    expect(onDomainToolCompleted).toHaveBeenCalledTimes(2);
+    // 没有 tool_started（订阅挂上时工具已在执行）→ 保守派发写操作域
+    act(() => receive({ type: "tool_completed", narratorId: scope.narratorId, toolUseId: "mem-4", toolName: "memory_events" }));
+    expect(onDomainToolCompleted).toHaveBeenCalledTimes(3);
+    expect(onDomainToolCompleted.mock.calls[2]![0]).toMatchObject({ scopes: ["memory", "hooks", "jingwei"] });
+    expect(onDomainToolCompleted.mock.calls[2]![0].action).toBeUndefined();
+  });
+
+  it("本书写类领域工具完成时按 toolUseId 去重触发 onDomainToolCompleted", () => {
+    addListener.mockReturnValue({ _id: 1 });
+    subscribe.mockReturnValue({ _id: 2 });
+    const onDomainToolCompleted = vi.fn();
+    renderHook((props) => useChapterLiveStream(props), {
+      initialProps: { ...scope, onChapterWriteCompleted: vi.fn(), onDomainToolCompleted },
+    });
+    const receive = addListener.mock.calls[0]![1];
+    const jingweiComplete = { ...complete, toolUseId: "jw-1", toolName: "jingwei_write" };
+    act(() => receive(jingweiComplete));
+    expect(onDomainToolCompleted).toHaveBeenCalledTimes(1);
+    expect(onDomainToolCompleted.mock.calls[0]![0]).toMatchObject({
+      canonicalToolName: "jingwei.write",
+      scopes: expect.arrayContaining(["jingwei", "world-map", "outline", "hooks"]),
+    });
+    // 同一 toolUseId 的双重广播父副本/自副本只消费一次;只读工具不打扰
+    act(() => receive({ ...jingweiComplete, narratorId: "other-channel" }));
+    act(() => receive({ ...complete, toolUseId: "rd-1", toolName: "memory.read" }));
+    expect(onDomainToolCompleted).toHaveBeenCalledTimes(1);
   });
 });

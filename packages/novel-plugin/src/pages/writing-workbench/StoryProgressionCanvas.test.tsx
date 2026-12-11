@@ -36,52 +36,7 @@ vi.mock("./OutlineOverviewPanel", () => ({
   ),
 }));
 
-vi.mock("./CanonicalTreesPanel", () => ({
-  CanonicalTreesPanel: ({
-    bookId,
-    initialKind,
-    kinds,
-    showSwitcher,
-    onOpenEntry,
-  }: {
-    bookId: string;
-    initialKind?: string;
-    kinds?: readonly string[];
-    showSwitcher?: boolean;
-    onOpenEntry?: (entryId: string, label: string) => void;
-  }) => (
-    <div
-      data-testid="mock-chronicle"
-      data-book={bookId}
-      data-kind={initialKind ?? "chronicle"}
-      data-kinds={kinds?.join(",") ?? ""}
-      data-switcher={showSwitcher === false ? "off" : "on"}
-    >
-      <button type="button" onClick={() => onOpenEntry?.("entry-9", "薛行之")}>打开条目</button>
-    </div>
-  ),
-}));
-
-vi.mock("./NarrativeMemoryPanel", () => ({
-  NarrativeMemoryPanel: ({
-    bookId,
-    currentChapter,
-    onOpenChapter,
-    onOpenDevelopmentTimeline,
-  }: {
-    bookId: string;
-    currentChapter?: number;
-    onOpenChapter?: (chapterNumber: number) => void;
-    onOpenDevelopmentTimeline?: () => void;
-  }) => (
-    <div data-testid="mock-narrative-memory" data-book={bookId} data-chapter={String(currentChapter ?? "")}>
-      <button type="button" onClick={() => onOpenChapter?.(17)}>回看第 17 章</button>
-      <button type="button" onClick={() => onOpenDevelopmentTimeline?.()}>看发展历程</button>
-    </div>
-  ),
-}));
-
-import { StoryProgressionCanvas, normalizeStoryProgressionView, resolveInitialTreeKind } from "./StoryProgressionCanvas";
+import { StoryProgressionCanvas, normalizeStoryProgressionView } from "./StoryProgressionCanvas";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -91,8 +46,8 @@ afterEach(() => {
   cleanup();
 });
 
-describe("StoryProgressionCanvas 大纲与脉络四视图", () => {
-  it("默认打开「大纲总览」，提供大纲总览 / 伏笔中心 / 编年史时间线 / 章后事实四个平级页签", async () => {
+describe("StoryProgressionCanvas 大纲与脉络两分段", () => {
+  it("默认打开「大纲总览」，提供大纲总览 / 伏笔中心两个平级页签", async () => {
     render(<StoryProgressionCanvas bookId="book-1" currentChapter={29} />);
 
     expect(screen.getByTestId("story-progression-canvas")).toBeTruthy();
@@ -103,8 +58,6 @@ describe("StoryProgressionCanvas 大纲与脉络四视图", () => {
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent?.trim())).toEqual([
       "大纲总览",
       "伏笔中心",
-      "编年史时间线",
-      "章后事实",
     ]);
   });
 
@@ -118,36 +71,32 @@ describe("StoryProgressionCanvas 大纲与脉络四视图", () => {
     expect(onOpenChapter).toHaveBeenCalledWith(30);
   });
 
-  it("章后事实页签渲染叙事记忆面板，回跳章节与发展历程都落到正确去向", async () => {
-    const onOpenChapter = vi.fn();
-    render(<StoryProgressionCanvas bookId="book-1" currentChapter={29} onOpenChapter={onOpenChapter} />);
-    fireEvent.click(screen.getByRole("tab", { name: /章后事实/ }));
-    await waitFor(() => expect(screen.getByTestId("mock-narrative-memory")).toBeTruthy());
-    expect(screen.getByTestId("mock-narrative-memory").getAttribute("data-chapter")).toBe("29");
-    fireEvent.click(screen.getByRole("button", { name: "回看第 17 章" }));
-    expect(onOpenChapter).toHaveBeenCalledWith(17);
-    // 面板里的「发展历程」跳转会切回编年史时间线页签，而不是离开本画布。
-    fireEvent.click(screen.getByRole("button", { name: "看发展历程" }));
-    await waitFor(() => expect(screen.getByTestId("mock-chronicle")).toBeTruthy());
+  it("大纲总览里的看板/编年史跳转都平滑落到伏笔中心，不离开画布", async () => {
+    render(<StoryProgressionCanvas bookId="book-1" />);
+    await waitFor(() => expect(screen.getByTestId("mock-outline-overview")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "看伏笔中心" }));
+    await waitFor(() => expect(screen.getByTestId("mock-foreshadow-center")).toBeTruthy());
+    fireEvent.click(screen.getByRole("tab", { name: /大纲总览/ }));
+    await waitFor(() => expect(screen.getByTestId("mock-outline-overview")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "看编年史" }));
+    await waitFor(() => expect(screen.getByTestId("mock-foreshadow-center")).toBeTruthy());
   });
 
-  it("章后事实兼容 facts/memory/settlement/narrative-memory 历史别名", async () => {
-    render(<StoryProgressionCanvas bookId="book-1" initialView="memory" />);
-    await waitFor(() => expect(screen.getByTestId("mock-narrative-memory")).toBeTruthy());
-    expect(normalizeStoryProgressionView("facts")).toBe("facts");
-    expect(normalizeStoryProgressionView("memory")).toBe("facts");
-    expect(normalizeStoryProgressionView("settlement")).toBe("facts");
-    expect(normalizeStoryProgressionView("narrative-memory")).toBe("facts");
-  });
-
-  it("编年史时间线只渲染统一 chronicle 视图，不再嵌套重复正图切换器与因果画布", async () => {
-    const onOpenEntityDetail = vi.fn();
-    render(<StoryProgressionCanvas bookId="book-1" initialView="timeline" onOpenEntityDetail={onOpenEntityDetail} />);
-    await waitFor(() => expect(screen.getByTestId("mock-chronicle")).toBeTruthy());
-    expect(screen.getByTestId("mock-chronicle").getAttribute("data-kinds")).toBe("chronicle");
-    expect(screen.getByTestId("mock-chronicle").getAttribute("data-switcher")).toBe("off");
-    fireEvent.click(screen.getByRole("button", { name: "打开条目" }));
-    expect(onOpenEntityDetail).toHaveBeenCalledWith("薛行之", "entry-9");
+  it("章后事实/记忆相关历史别名落伏笔中心，时间线/编年史落大纲总览，旧深链不崩", async () => {
+    for (const [alias, expected] of [
+      ["facts", "clues"],
+      ["memory", "clues"],
+      ["settlement", "clues"],
+      ["narrative-memory", "clues"],
+      ["timeline", "overview"],
+      ["chronicle", "overview"],
+      ["evolution", "overview"],
+    ] as const) {
+      const { unmount } = render(<StoryProgressionCanvas bookId="book-1" initialView={alias} />);
+      const target = expected === "clues" ? "mock-foreshadow-center" : "mock-outline-overview";
+      await waitFor(() => expect(screen.getByTestId(target)).toBeTruthy());
+      unmount();
+    }
   });
 
   it("全屏模式接管整屏并可通过 Esc 退出", async () => {
@@ -164,15 +113,17 @@ describe("StoryProgressionCanvas 大纲与脉络四视图", () => {
   });
 });
 
-describe("normalizeStoryProgressionView 与 resolveInitialTreeKind", () => {
+describe("normalizeStoryProgressionView", () => {
   it("保留合法主视图取值并兼容历史别名", () => {
     expect(normalizeStoryProgressionView("overview")).toBe("overview");
     expect(normalizeStoryProgressionView("clues")).toBe("clues");
-    expect(normalizeStoryProgressionView("timeline")).toBe("timeline");
+    // timeline / facts 已下线，但旧深链（含持久化 Tab、命令面板）仍平滑落到承接页签
+    expect(normalizeStoryProgressionView("timeline")).toBe("overview");
+    expect(normalizeStoryProgressionView("facts")).toBe("clues");
     expect(normalizeStoryProgressionView("board")).toBe("clues");
-    expect(normalizeStoryProgressionView("tree")).toBe("timeline");
+    expect(normalizeStoryProgressionView("tree")).toBe("overview");
     expect(normalizeStoryProgressionView("next")).toBe("overview");
     expect(normalizeStoryProgressionView("unknown")).toBe("overview");
-    expect(resolveInitialTreeKind("tree")).toBe("chronicle");
+    expect(normalizeStoryProgressionView(undefined)).toBe("overview");
   });
 });

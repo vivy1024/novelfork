@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkbenchCanvasProps } from "../WorkbenchCanvas";
 import type { WorkbenchResourceNode } from "../useWorkbenchResources";
@@ -21,16 +21,25 @@ const saveHarness = vi.hoisted(() => ({
   // true 时 panel-manager mock 返回真实容器，侧栏面板（含被 mock 成探针的面板）才真正渲染。
   renderPanels: false,
   resourceTrees: [] as Array<ComponentProps<typeof import("../WorkbenchResourceTree").WorkbenchResourceTree>>,
-  prep: null as ComponentProps<typeof import("../ChapterPrepWorkspace").ChapterPrepWorkspace> | null,
   fileTreeNodes: [] as WorkbenchResourceNode[],
-  storyline: null as ComponentProps<typeof import("./StorylineAndPlanningSidebarPanel").StorylineAndPlanningSidebarPanel> | null,
   progression: null as ComponentProps<typeof import("../StoryProgressionCanvas").StoryProgressionCanvas> | null,
+  loreCompanion: null as ComponentProps<typeof import("../LoreCompanion").LoreCompanion> | null,
+  health: null as ComponentProps<typeof import("../LiteHealthAndFactsPanel").LiteHealthAndFactsPanel> | null,
+  mobilePreview: null as ComponentProps<typeof import("../MobileReaderPreview").MobileReaderPreview> | null,
+  workflowStudio: null as ComponentProps<typeof import("../BookWorkflowStudio").BookWorkflowStudio> | null,
+  dissect: null as ComponentProps<typeof import("../DissectLibraryPanel").DissectLibraryPanel> | null,
+  practice: null as ComponentProps<typeof import("../practice/PracticeWorkshopPanel").PracticeWorkshopPanel> | null,
+  worldMap: null as ComponentProps<typeof import("../world-studio/WorldMapStudio").WorldMapStudio> | null,
+  bookCreationReminder: null as ComponentProps<typeof import("../book-creation/BookCreationReminderBar").BookCreationReminderBar> | null,
+  chapterDirectory: null as ComponentProps<typeof import("../ChapterDirectorySidebar").ChapterDirectorySidebar> | null,
+  realChapterDirectory: false,
+  directoryContainer: null as HTMLDivElement | null,
 }));
 
 vi.mock("allotment", async () => {
   const React = await import("react");
   const Pane = ({ children, visible = true }: { children?: unknown; visible?: boolean }) => (
-    React.createElement("div", { "data-pane-visible": String(visible) }, visible === false ? null : children)
+    React.createElement("div", { "data-pane-visible": String(visible), hidden: !visible }, children)
   );
   const Allotment = Object.assign(
     ({ children }: { children?: unknown }) => React.createElement("div", { "data-testid": "mock-allotment" }, children),
@@ -59,6 +68,7 @@ vi.mock("./use-panel-manager", async () => {
             el = document.createElement("div");
             containersRef.current.set(view, el);
           }
+          if (view === "resources") saveHarness.directoryContainer = el;
           return el;
         },
         ready: saveHarness.renderPanels,
@@ -99,21 +109,25 @@ vi.mock("./use-book-file-tree", () => ({
 vi.mock("./use-ide-keybindings", () => ({ useIdeKeybindings: (actions: IdeKeybindingActions) => { saveHarness.keybindings = actions; } }));
 vi.mock("./use-ide-commands", () => ({ useIdeCommands: (options: NonNullable<typeof saveHarness.commands>) => { saveHarness.commands = options; return []; } }));
 vi.mock("./command-palette", () => ({ CommandPalette: () => null }));
+vi.mock("../panels/QualityCenterPanel", () => ({ QualityCenterPanel: () => <div data-testid="quality-center-probe" /> }));
 vi.mock("./EditorTabs", () => ({ EditorTabs: (props: ComponentProps<typeof EditorTabs>) => { saveHarness.editorTabs = props; return null; } }));
 vi.mock("../WorkbenchCanvas", async () => {
-  const { useEffect } = await import("react");
+  const { useEffect, useMemo } = await import("react");
   const { useResourceAutosave } = await import("../use-resource-autosave");
   function SavingCanvas(props: WorkbenchCanvasProps) {
-    const save = useResourceAutosave(props.node, props.bookId, props.onSave);
+    const node = useMemo(() => props.node && props.mutationPaused
+      ? { ...props.node, capabilities: { ...props.node.capabilities, readonly: true, edit: false } }
+      : props.node, [props.mutationPaused, props.node]);
+    const save = useResourceAutosave(node, props.bookId, props.onSave);
     useEffect(() => {
       if (props.node) props.onCanvasContextChange?.({
         activeResourceId: props.node.id, activeKind: props.node.kind, activeTabId: props.node.id,
-        dirty: save.dirty, contentPreview: save.content,
+        dirty: save.dirty, saving: save.saving, contentPreview: save.content,
       });
-    }, [props.node, props.onCanvasContextChange, save.dirty, save.content]);
+    }, [props.node, props.onCanvasContextChange, save.dirty, save.saving, save.content]);
     return props.node ? <>
-      <textarea aria-label="测试正文" value={save.content} onChange={event => save.setContent(event.target.value)} />
-      <button onClick={() => { void save.save(); }}>测试保存</button>
+      <textarea aria-label="测试正文" value={save.content} readOnly={props.mutationPaused} onChange={event => save.setContent(event.target.value)} />
+      <button disabled={props.mutationPaused} onClick={() => { void save.save(); }}>测试保存</button>
     </> : null;
   }
   return {
@@ -135,8 +149,78 @@ vi.mock("../WorkbenchResourceTree", () => ({
     return null;
   },
 }));
-vi.mock("../panels/BookSettingsPanel", () => ({ BookSettingsPanel: () => null }));
-vi.mock("../NarrativeMemoryPanel", () => ({ NarrativeMemoryPanel: () => null }));
+vi.mock("../panels/BookSettingsPanel", () => ({
+  BookSettingsPanel: (props: { onOpenNewBookGuide?: () => void }) => (
+    <div data-testid="book-settings-probe">
+      {props.onOpenNewBookGuide ? (
+        <button type="button" data-testid="reopen-new-book-guide-btn" onClick={props.onOpenNewBookGuide}>
+          重新打开开书向导
+        </button>
+      ) : null}
+    </div>
+  ),
+}));
+vi.mock("../NewBookGuide", () => ({
+  NewBookGuide: (props: ComponentProps<typeof import("../NewBookGuide").NewBookGuide>) => (
+    <button type="button" onClick={() => props.onComplete({
+      bookTitle: "测试作品",
+      recommendedWritingSkills: [{ name: "写开头", reason: "匹配题材" }],
+    } as Parameters<typeof props.onComplete>[0])}>
+      完成测试向导
+    </button>
+  ),
+}));
+// 中栏浮层各有独立测试；这里只验证工作台的挂载位置与传参。
+vi.mock("../LoreCompanion", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../LoreCompanion")>();
+  return {
+    ...actual,
+    LoreCompanion: (props: ComponentProps<typeof actual.LoreCompanion>) => {
+      saveHarness.loreCompanion = props;
+      return <div data-testid="lore-companion-probe">{props.onOpenWorldMap && <button onClick={props.onOpenWorldMap}>世界地图</button>}</div>;
+    },
+  };
+});
+vi.mock("../LiteHealthAndFactsPanel", () => ({
+  LiteHealthAndFactsPanel: (props: ComponentProps<typeof import("../LiteHealthAndFactsPanel").LiteHealthAndFactsPanel>) => {
+    saveHarness.health = props;
+    return <div data-testid="health-probe" />;
+  },
+}));
+vi.mock("../MobileReaderPreview", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../MobileReaderPreview")>();
+  return {
+    ...actual,
+    MobileReaderPreview: (props: ComponentProps<typeof actual.MobileReaderPreview>) => {
+      saveHarness.mobilePreview = props;
+      return <div data-testid="mobile-preview-probe" />;
+    },
+  };
+});
+vi.mock("../BookWorkflowStudio", () => ({
+  BookWorkflowStudio: (props: ComponentProps<typeof import("../BookWorkflowStudio").BookWorkflowStudio>) => {
+    saveHarness.workflowStudio = props;
+    return <div data-testid="workflow-studio-probe" />;
+  },
+}));
+vi.mock("../DissectLibraryPanel", () => ({
+  DissectLibraryPanel: (props: ComponentProps<typeof import("../DissectLibraryPanel").DissectLibraryPanel>) => {
+    saveHarness.dissect = props;
+    return <div data-testid="dissect-probe" />;
+  },
+}));
+vi.mock("../practice/PracticeWorkshopPanel", () => ({
+  PracticeWorkshopPanel: (props: ComponentProps<typeof import("../practice/PracticeWorkshopPanel").PracticeWorkshopPanel>) => {
+    saveHarness.practice = props;
+    return <div data-testid="practice-probe" />;
+  },
+}));
+vi.mock("../world-studio/WorldMapStudio", () => ({
+  WorldMapStudio: (props: ComponentProps<typeof import("../world-studio/WorldMapStudio").WorldMapStudio>) => {
+    saveHarness.worldMap = props;
+    return <div data-testid="world-map-probe" />;
+  },
+}));
 vi.mock("../StoryProgressionCanvas", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../StoryProgressionCanvas")>();
   return {
@@ -147,24 +231,24 @@ vi.mock("../StoryProgressionCanvas", async (importOriginal) => {
     },
   };
 });
-vi.mock("./SkillsAndStyleSidebarPanel", () => ({ SkillsAndStyleSidebarPanel: () => null }));
 vi.mock("./CharactersAndLoreSidebarPanel", () => ({ CharactersAndLoreSidebarPanel: () => null }));
-vi.mock("./StorylineAndPlanningSidebarPanel", () => ({
-  StorylineAndPlanningSidebarPanel: (props: ComponentProps<typeof import("./StorylineAndPlanningSidebarPanel").StorylineAndPlanningSidebarPanel>) => {
-    saveHarness.storyline = props;
-    return null;
-  },
-}));
-vi.mock("../EntityDetailDrawer", () => ({ EntityDetailDrawer: () => null }));
 vi.mock("../jingwei/JingweiSidebarToolbar", () => ({ JingweiSidebarToolbar: () => null }));
 // 写正文分区的章节目录：探针只把原始文件树插槽渲染出来，文件树操作经 WorkbenchResourceTree 探针取回。
-vi.mock("../ChapterDirectorySidebar", () => ({
-  ChapterDirectorySidebar: ({ rawFilesSlot }: { rawFilesSlot?: unknown }) => <div data-testid="chapter-directory-probe">{rawFilesSlot as never}</div>,
-}));
-vi.mock("../ChapterPrepWorkspace", () => ({
-  ChapterPrepWorkspace: (props: ComponentProps<typeof import("../ChapterPrepWorkspace").ChapterPrepWorkspace>) => {
-    saveHarness.prep = props;
-    return <div data-testid="prep-probe" />;
+vi.mock("../ChapterDirectorySidebar", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ChapterDirectorySidebar")>();
+  return {
+    ...actual,
+    ChapterDirectorySidebar: (props: ComponentProps<typeof actual.ChapterDirectorySidebar>) => {
+      saveHarness.chapterDirectory = props;
+      return saveHarness.realChapterDirectory ? <actual.ChapterDirectorySidebar {...props} /> : <div data-testid="chapter-directory-probe">{props.rawFilesSlot}</div>;
+    },
+  };
+});
+// 立书五步待对齐提醒条：真实请求与展开交互在组件自身测试覆盖，这里只验证挂载位置与传参。
+vi.mock("../book-creation/BookCreationReminderBar", () => ({
+  BookCreationReminderBar: (props: ComponentProps<typeof import("../book-creation/BookCreationReminderBar").BookCreationReminderBar>) => {
+    saveHarness.bookCreationReminder = props;
+    return <div data-testid="book-creation-reminder-probe" />;
   },
 }));
 vi.mock("./use-workbench-dialogs", () => ({
@@ -197,14 +281,25 @@ vi.mock("../lore-workspace-split", () => ({
   memoryFactLabel: (value: string) => value,
   workspaceForCategory: (value: string) => (["outline", "foreshadowing", "conflicts", "relationships", "timeline", "chapter-summaries"].includes(value) ? "progress" : "settings"),
 }));
-vi.mock("../../../engine/jingwei/unified-categories", () => ({ CATEGORY_META: [], normalizeCategory: (value: string) => value }));
+vi.mock("../../../engine/jingwei/unified-categories", async (importOriginal) => ({
+  // 只替换测试关心的两个导出；其余导出（JINGWEI_CATEGORIES 等）保留真实实现，供间接依赖的模块加载。
+  ...(await importOriginal<typeof import("../../../engine/jingwei/unified-categories")>()),
+  CATEGORY_META: [],
+  normalizeCategory: (value: string) => value,
+}));
 vi.mock("@/components/ui/toast", () => ({ toast: vi.fn() }));
 
 import { IdeWorkbench, buildJingweiEntryBody, loadedFileKey, type IdeWorkbenchProps } from "./IdeWorkbench";
 import { toast } from "@/components/ui/toast";
 
-function jsonResponse(payload: unknown): Response {
-  return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((finish) => { resolve = finish; });
+  return { promise, resolve };
 }
 
 describe("IdeWorkbench 文件缓存", () => {
@@ -269,7 +364,7 @@ describe("IdeWorkbench 窄屏覆盖层", () => {
     expect(workbench.getAttribute("data-sidebar-visible")).toBe("false");
     expect(workbench.getAttribute("data-chat-visible")).toBe("false");
 
-    fireEvent.click(screen.getByRole("button", { name: "叙述者" }));
+    fireEvent.click(screen.getByRole("button", { name: "陪写" }));
     expect(workbench.getAttribute("data-sidebar-visible")).toBe("false");
     expect(workbench.getAttribute("data-chat-visible")).toBe("true");
     expect(screen.getByTestId("ide-chat-overlay")).not.toBeNull();
@@ -298,7 +393,7 @@ describe("IdeWorkbench 窄屏覆盖层", () => {
     expect(screen.queryByTestId("ide-overlay-backdrop")).toBeNull();
     expect(screen.queryByTestId("ide-sidebar-overlay")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "叙述者" }));
+    fireEvent.click(screen.getByRole("button", { name: "陪写" }));
     expect(workbench.getAttribute("data-sidebar-visible")).toBe("true");
     expect(workbench.getAttribute("data-chat-visible")).toBe("true");
     expect(screen.queryByTestId("ide-chat-overlay")).toBeNull();
@@ -313,7 +408,7 @@ describe("IdeWorkbench 宿主打开请求", () => {
     saveHarness.tabs = null;
   });
 
-  it("统一侧栏顶栏：书名、分区标签与写章三态切换（支持左右方向键），不再渲染内层活动栏", async () => {
+  it("统一侧栏顶栏：书名、分区标签与写章两态切换（支持左右方向键），不再渲染内层活动栏", async () => {
     stubHostWidth(1440);
     renderWorkbench();
 
@@ -327,8 +422,9 @@ describe("IdeWorkbench 宿主打开请求", () => {
     const switcher = screen.getByTestId("write-zone-mode-switcher");
     expect(switcher.getAttribute("role")).toBe("tablist");
     const draftTab = screen.getByTestId("write-mode-tab-draft");
-    const prepTab = screen.getByTestId("write-mode-tab-prep");
     const qualityTab = screen.getByTestId("write-mode-tab-quality");
+    // 写前筹备整页已下线：写章只剩正文稿纸与全书质检两态。
+    expect(screen.queryByTestId("write-mode-tab-prep")).toBeNull();
     expect(draftTab.getAttribute("role")).toBe("tab");
     expect(draftTab.getAttribute("aria-selected")).toBe("true");
     expect(draftTab.className).toContain("min-h-8");
@@ -336,15 +432,9 @@ describe("IdeWorkbench 宿主打开请求", () => {
     // 左右方向键切换焦点并激活对应页签
     draftTab.focus();
     fireEvent.keyDown(draftTab, { key: "ArrowRight" });
-    expect(document.activeElement).toBe(prepTab);
-    expect(prepTab.getAttribute("aria-selected")).toBe("true");
-    fireEvent.keyDown(prepTab, { key: "ArrowRight" });
     expect(document.activeElement).toBe(qualityTab);
     expect(qualityTab.getAttribute("aria-selected")).toBe("true");
     fireEvent.keyDown(qualityTab, { key: "ArrowLeft" });
-    expect(document.activeElement).toBe(prepTab);
-    expect(prepTab.getAttribute("aria-selected")).toBe("true");
-    fireEvent.keyDown(prepTab, { key: "ArrowLeft" });
     expect(document.activeElement).toBe(draftTab);
     expect(draftTab.getAttribute("aria-selected")).toBe("true");
 
@@ -370,19 +460,12 @@ describe("IdeWorkbench 宿主打开请求", () => {
     expect(workbench.getAttribute("data-sidebar-visible")).toBe("true");
   });
 
-  it("命令面板的「写前筹备 / 写章预检」跳到写正文分区的筹备台", async () => {
+  it("写前筹备整页已下线：命令面板不再有筹备台入口", async () => {
     stubHostWidth(1440);
-    saveHarness.prep = null;
-    const onZoneChange = vi.fn();
-    render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} onZoneChange={onZoneChange} />);
+    render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} />);
     await screen.findByTestId("ide-workbench");
-    await waitFor(() => expect(saveHarness.commands?.openPrepWorkspace).toBeTypeOf("function"));
-
-    act(() => { saveHarness.commands!.openPrepWorkspace!(); });
-    expect(onZoneChange).toHaveBeenLastCalledWith("write");
-    expect(screen.getByTestId("write-mode-tab-prep").getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByTestId("prep-probe")).toBeTruthy();
-    expect(saveHarness.prep?.bookId).toBe("book-1");
+    expect(saveHarness.commands?.openPrepWorkspace).toBeUndefined();
+    expect(screen.queryByTestId("write-mode-tab-prep")).toBeNull();
   });
 
   it("专注模式：一键收起侧栏与对话，再按恢复进入前的开合；专注中手动开栏即退出专注", async () => {
@@ -403,7 +486,7 @@ describe("IdeWorkbench 宿主打开请求", () => {
 
     // 再进专注，然后作者自己点开对话：按作者当下的操作走，专注随之结束，侧栏不被强行恢复
     fireEvent.click(screen.getByRole("button", { name: "专注" }));
-    fireEvent.click(screen.getByRole("button", { name: "叙述者" }));
+    fireEvent.click(screen.getByRole("button", { name: "陪写" }));
     expect(workbench.getAttribute("data-chat-visible")).toBe("true");
     expect(workbench.getAttribute("data-sidebar-visible")).toBe("false");
     expect(screen.getByRole("button", { name: "专注" }).getAttribute("aria-pressed")).toBe("false");
@@ -489,7 +572,266 @@ describe("IdeWorkbench 保存归属与缓存", () => {
     saveHarness.keybindings = null;
     saveHarness.commands = null;
     saveHarness.realSaving = false;
+    saveHarness.realChapterDirectory = false;
+    saveHarness.renderPanels = false;
+    saveHarness.directoryContainer = null;
+    vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  const livePath = "chapters/卷一/0001_现稿.md";
+  const recycled = {
+    trashId: "old", chapterNumber: 1, title: "旧稿", wordCount: 2,
+    relativePath: "chapters/0001_旧稿.md", volumeDirectory: null, deletedAt: "2026-12-06T00:00:00Z",
+  };
+  function liveChapter(): WorkbenchResourceNode {
+    return { ...chapter("chapter:1"), title: "现稿", path: livePath, content: "磁盘现稿",
+      metadata: { chapterNumber: 1, chapterPath: livePath, chapterContentHash: "live-hash" } };
+  }
+  function renderSavingChapter(onSave: IdeWorkbenchProps["onSave"], split = false) {
+    saveHarness.realSaving = true;
+    const node = liveChapter();
+    const props = { bookId: "trash-guard-test", nodes: [node], selectedNode: null, onOpen: vi.fn(), onSave,
+      openRequest: { bookId: "trash-guard-test", node, seq: 1 } };
+    const view = render(<IdeWorkbench {...props} />);
+    if (split) act(() => { saveHarness.editorTabs!.onSplitRight!(node.id); });
+    return { view, props, node };
+  }
+
+  it("角色与设定中打开世界地图，返回稿纸时不卸载脏稿和对话", async () => {
+    stubHostWidth(1440);
+    const onSave = vi.fn();
+    const { view, props } = renderSavingChapter(onSave);
+    const chat = await screen.findByTestId("ide-chat-pane");
+    const editor = await screen.findByRole("textbox", { name: "测试正文" });
+    fireEvent.change(editor, { target: { value: "未保存的地图场景" } });
+    view.rerender(<IdeWorkbench {...props} activeZone="lore" />);
+    fireEvent.click(await screen.findByRole("button", { name: "世界地图" }));
+    expect((await screen.findByTestId("world-map-probe")).closest("[data-overlay-kind]")?.getAttribute("data-overlay-kind")).toBe("world-map");
+    expect(saveHarness.worldMap).toMatchObject({ bookId: props.bookId, focusEntryId: null });
+    expect(editor.closest("[inert]")).not.toBeNull();
+    expect(screen.getByTestId("ide-chat-pane")).toBe(chat);
+
+    fireEvent.click(screen.getByRole("button", { name: "回到稿纸" }));
+    expect(screen.queryByTestId("world-map-probe")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "测试正文" })).toBe(editor);
+    expect((editor as HTMLTextAreaElement).value).toBe("未保存的地图场景");
+    expect(screen.getByTestId("ide-chat-pane")).toBe(chat);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("地图定位深链传入地点，从地图打开设定卡，切书清除原地图定位", async () => {
+    stubHostWidth(1440);
+    const props = { bookId: "book-1", nodes: [], selectedNode: null, onOpen: vi.fn(), onSave: vi.fn() };
+    const deepLink = (seq: number) => ({ bookId: props.bookId, seq, target: { type: "world-map", entryId: "loc-1" } as const });
+    const { rerender } = render(<IdeWorkbench {...props} activeZone="workflow" deepLinkRequest={deepLink(1)} />);
+    expect(await screen.findByTestId("world-map-probe")).toBeTruthy();
+    expect(saveHarness.worldMap).toMatchObject({ bookId: "book-1", focusEntryId: "loc-1" });
+
+    rerender(<IdeWorkbench {...props} activeZone="write" deepLinkRequest={deepLink(2)} />);
+    expect(await screen.findByTestId("world-map-probe")).toBeTruthy();
+    act(() => { saveHarness.worldMap!.onOpenEntry!("loc-2", "渡口"); });
+    expect((await screen.findByTestId("lore-companion-probe")).closest("[data-overlay-kind]")?.getAttribute("data-overlay-kind")).toBe("lore");
+    expect(saveHarness.loreCompanion?.openCardRequest?.entryId).toBe("loc-2");
+
+    rerender(<IdeWorkbench {...props} deepLinkRequest={deepLink(3)} />);
+    expect(await screen.findByTestId("world-map-probe")).toBeTruthy();
+    rerender(<IdeWorkbench {...props} bookId="book-2" deepLinkRequest={deepLink(3)} />);
+    expect(screen.queryByTestId("world-map-probe")).toBeNull();
+  });
+
+  it("切质检隐藏主稿纸和分屏且不停自动保存，返回仍是原输入", async () => {
+    const onSave = vi.fn().mockResolvedValue({ contentHash: "saved-hash" });
+    renderSavingChapter(onSave, true);
+    const editor = screen.getAllByRole("textbox", { name: "测试正文" })[0]!;
+    fireEvent.change(editor, { target: { value: "立即切质检的输入" } });
+    fireEvent.click(screen.getByRole("tab", { name: "全书质检" }));
+    expect(screen.queryAllByRole("textbox", { name: "测试正文" })).toHaveLength(0);
+    expect(editor).toHaveProperty("isConnected", true);
+    expect(editor.closest("[inert]")).not.toBeNull();
+    const saved = vi.fn();
+    window.addEventListener("ide:save", saved, { once: true });
+    try { saveHarness.keybindings!.save(); expect(saved).not.toHaveBeenCalled(); }
+    finally { window.removeEventListener("ide:save", saved); }
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ id: "chapter:1" }), "立即切质检的输入", {
+      expectedHash: "live-hash", previousText: "磁盘现稿",
+    }), { timeout: 4_000 });
+    fireEvent.click(screen.getByRole("tab", { name: "正文稿纸" }));
+    expect(screen.getAllByRole("textbox", { name: "测试正文" })[0] === editor).toBe(true);
+    expect(editor).toHaveProperty("value", "立即切质检的输入");
+    expect(saveHarness.editorTabs!.tabs[0]?.dirty).toBe(false);
+  });
+
+  it.each(["主稿纸", "分屏"])("回收与覆盖恢复拒绝%s的脏稿和在途保存", async (pane) => {
+    saveHarness.renderPanels = true;
+    saveHarness.realChapterDirectory = true;
+    const waiting = deferred<{ contentHash: string }>();
+    const onSave = vi.fn().mockReturnValue(waiting.promise);
+    const network = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/old/restore")) return jsonResponse({ error: { code: "CHAPTER_TRASH_RESTORE_CONFLICT", message: "原章号已被占用" } }, 409);
+      if (String(input).endsWith("/chapter-trash") && !init?.method) return jsonResponse({ entries: [recycled] });
+      return jsonResponse({ entries: [], facts: [], changes: [], affectedBlueprints: [] });
+    });
+    vi.stubGlobal("fetch", network);
+    renderSavingChapter(onSave, pane === "分屏");
+    const dir = within(saveHarness.directoryContainer!);
+    const editor = screen.getAllByRole("textbox", { name: "测试正文" }).at(-1)!;
+    fireEvent.change(editor, { target: { value: "不能丢掉的稿件" } });
+    fireEvent.click(dir.getByRole("button", { name: /将.*现稿移入回收站/ }));
+    const move = dir.getByRole("button", { name: "移入回收站" });
+    fireEvent.click(move);
+    expect(dir.getByRole("alert").textContent).toMatch(/未保存.*先保存/);
+    await act(async () => { fireEvent.click(screen.getAllByText("测试保存").at(-1)!); });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    fireEvent.click(move);
+    expect(dir.getByRole("alert").textContent).toMatch(/正在保存/);
+    fireEvent.click(await dir.findByRole("button", { name: "回收站（1）" }));
+    fireEvent.click(dir.getByRole("button", { name: "恢复" }));
+    fireEvent.click(await dir.findByRole("button", { name: "覆盖恢复" }));
+    expect(dir.getAllByRole("alert").some(alert => alert.textContent?.includes("正在保存"))).toBe(true);
+    expect(network.mock.calls.filter(([input, init]) => /chapter-trash/u.test(String(input)) && init?.method === "POST")).toHaveLength(1);
+    expect(editor).toHaveProperty("value", "不能丢掉的稿件");
+    await act(async () => { waiting.resolve({ contentHash: "new-hash" }); });
+  });
+
+  it("移入请求期间只暂停目标；网络失败后解锁，彻底删除旧副本不碰活稿", async () => {
+    saveHarness.renderPanels = true;
+    saveHarness.realChapterDirectory = true;
+    const failure = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/chapter-trash")) return init?.method === "POST" ? failure.promise : jsonResponse({ entries: [recycled] });
+      if (String(input).endsWith("/old")) return jsonResponse({ entry: recycled });
+      return jsonResponse({ entries: [], facts: [], changes: [] });
+    }));
+    const onSave = vi.fn();
+    renderSavingChapter(onSave, true);
+    const dir = within(saveHarness.directoryContainer!);
+    fireEvent.click(dir.getByRole("button", { name: /将.*现稿移入回收站/ }));
+    fireEvent.click(dir.getByRole("button", { name: "移入回收站" }));
+    expect(screen.getAllByRole("textbox", { name: "测试正文" }).every(editor => (editor as HTMLTextAreaElement).readOnly)).toBe(true);
+    const side = saveHarness.canvases.get("chapter:1")!;
+    await expect(side.onSave(side.node!, "竞争写入")).rejects.toThrow(/回收站正在处理/);
+    expect(onSave).not.toHaveBeenCalled();
+    await act(async () => { failure.resolve(jsonResponse({ error: { message: "网络失败" } }, 500)); });
+    expect(dir.getByRole("alert").textContent).toContain("网络失败");
+    const editor = screen.getAllByRole("textbox", { name: "测试正文" })[0] as HTMLTextAreaElement;
+    expect(editor.readOnly).toBe(false);
+    fireEvent.change(editor, { target: { value: "清空回收站时的活稿" } });
+    fireEvent.click(await dir.findByRole("button", { name: "回收站（1）" }));
+    fireEvent.click(dir.getByRole("button", { name: "彻底删除" }));
+    fireEvent.click(dir.getByRole("button", { name: "确认彻底删除" }));
+    await waitFor(() => expect(dir.queryByRole("button", { name: "回收站（1）" })).toBeNull());
+    expect(screen.getAllByRole("textbox", { name: "测试正文" })[0] === editor).toBe(true);
+    expect(editor.value).toBe("清空回收站时的活稿");
+    expect(saveHarness.editorTabs!.tabs[0]?.dirty).toBe(true);
+  });
+
+  it("移入成功只关闭实际路径的标签和分屏，同章号异路径的草稿保留", async () => {
+    saveHarness.renderPanels = true;
+    saveHarness.realChapterDirectory = true;
+    saveHarness.realSaving = true;
+    const moved = { ...recycled, relativePath: livePath };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/chapter-trash") && init?.method === "POST"
+        ? jsonResponse({ entry: moved }) : jsonResponse({ entries: [], facts: [], changes: [] })));
+    const target = liveChapter();
+    const other = { ...target, id: "file:chapters/0001_另稿.md", path: "chapters/0001_另稿.md", title: "另稿",
+      metadata: { chapterNumber: 1, chapterContentHash: "other-hash" } };
+    const props = { bookId: "trash-path-test", nodes: [target, other], selectedNode: null, onOpen: vi.fn(), onSave: vi.fn() };
+    const { rerender } = render(<IdeWorkbench {...props} openRequest={{ bookId: props.bookId, node: target, seq: 1 }} />);
+    act(() => { saveHarness.editorTabs!.onSplitRight!(target.id); });
+    rerender(<IdeWorkbench {...props} openRequest={{ bookId: props.bookId, node: other, seq: 2 }} />);
+    const editor = screen.getAllByRole("textbox", { name: "测试正文" })[0] as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: "同章号不同路径的草稿" } });
+    const dir = within(saveHarness.directoryContainer!);
+    fireEvent.click(dir.getByRole("button", { name: /将.*现稿移入回收站/ }));
+    fireEvent.click(dir.getByRole("button", { name: "移入回收站" }));
+    await waitFor(() => expect(saveHarness.editorTabs!.tabs.map(tab => tab.id)).toEqual([other.id]));
+    expect(screen.queryByRole("button", { name: "关闭分屏" })).toBeNull();
+    expect(editor.value).toBe("同章号不同路径的草稿");
+    expect(editor.isConnected).toBe(true);
+  });
+
+  it("覆盖恢复读回实际替换的正文及修订标识后才解除主稿纸和分屏限制", async () => {
+    saveHarness.renderPanels = true;
+    saveHarness.realChapterDirectory = true;
+    const readBack = deferred<Response>();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/chapter-trash")) return jsonResponse({ entries: [recycled] });
+      if (url.endsWith("/old/restore")) return String(init?.body).includes("overwrite")
+        ? jsonResponse({ entry: { ...recycled, displacedRelativePath: livePath } })
+        : jsonResponse({ error: { code: "CHAPTER_TRASH_RESTORE_CONFLICT", message: "原章号已被占用" } }, 409);
+      if (url.includes("/files/read")) return readBack.promise;
+      return jsonResponse({ entries: [], facts: [], changes: [], affectedBlueprints: [] });
+    }));
+    const onSave = vi.fn().mockResolvedValue({ contentHash: "next-hash" });
+    renderSavingChapter(onSave, true);
+    const dir = within(saveHarness.directoryContainer!);
+    fireEvent.click(await dir.findByRole("button", { name: "回收站（1）" }));
+    fireEvent.click(dir.getByRole("button", { name: "恢复" }));
+    fireEvent.click(await dir.findByRole("button", { name: "覆盖恢复" }));
+    expect((screen.getAllByRole("textbox", { name: "测试正文" })[0] as HTMLTextAreaElement).readOnly).toBe(true);
+    await act(async () => { readBack.resolve(jsonResponse({ content: "恢复的旧稿", chapterContentHash: "restored-hash" })); });
+    const editors = screen.getAllByRole("textbox", { name: "测试正文" }) as HTMLTextAreaElement[];
+    expect(editors.map(editor => editor.value)).toEqual(["恢复的旧稿", "恢复的旧稿"]);
+    expect(editors.every(editor => !editor.readOnly)).toBe(true);
+    fireEvent.change(editors[1]!, { target: { value: "恢复后新改稿" } });
+    await act(async () => { fireEvent.click(screen.getAllByText("测试保存")[1]!); });
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ path: recycled.relativePath }), "恢复后新改稿", {
+      expectedHash: "restored-hash", previousText: "恢复的旧稿",
+    });
+  });
+
+  it("只接收最新涟漪回包；空结果清空；切书和旧通知的异步发送不影响新通知", async () => {
+    const previews: Array<ReturnType<typeof deferred<Response>>> = [];
+    const body: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/ripple-preview")) {
+        const call = deferred<Response>();
+        previews.push(call);
+        body.push(JSON.parse(String(init?.body)));
+        return call.promise;
+      }
+      return jsonResponse({ entries: [], facts: [], changes: [] });
+    }));
+    const sent = deferred<void>();
+    const onSendToNarrator = vi.fn().mockReturnValue(sent.promise);
+    const onSave = vi.fn().mockResolvedValue({ contentHash: "saved" });
+    const first = liveChapter();
+    const second = { ...first, id: "chapter:2", path: "chapters/0002_后续.md", metadata: { chapterNumber: 2 } };
+    setupTabs([first, second], first.id);
+    const props = { bookId: "ripple-a", nodes: [first, second], selectedNode: null, onOpen: vi.fn(), onSave, onSendToNarrator };
+    const { rerender } = render(<IdeWorkbench {...props} />);
+    const save = (node: WorkbenchResourceNode, text: string) => act(async () => {
+      expect(await saveHarness.canvases.get(node.id)!.onSave(node, text, { previousText: "实际保存基准", expectedHash: "source" }))
+        .toEqual({ contentHash: "saved" });
+    });
+    const reply = (index: number, impact = true) => act(async () => {
+      previews[index]!.resolve(jsonResponse({ affectedBlueprints: impact ? [{ chapterNumber: 6, title: "未写章纲", sharedEntities: ["线索"] }] : [] }));
+    });
+    const notice = () => screen.queryByRole("complementary", { name: "后续章纲检查" });
+    await save(first, "第一次保存");
+    await save(second, "第二次保存");
+    expect(body[0]).toEqual({ editedChapter: 1, updatedText: "第一次保存", previousText: "实际保存基准" });
+    expect(onSave).toHaveBeenLastCalledWith(second, "第二次保存", { previousText: "实际保存基准", expectedHash: "source" });
+    await reply(1);
+    await reply(0);
+    expect(notice()?.textContent).toContain("第 2 章已修改");
+    fireEvent.click(within(notice()!).getByRole("button", { name: /让 AI 检查/ }));
+    await save(first, "异步发送期间又保存");
+    await reply(2);
+    expect(notice()?.textContent).toContain("第 1 章已修改");
+    await act(async () => { sent.resolve(); });
+    expect(notice()?.textContent).toContain("第 1 章已修改");
+    await save(first, "没有涟漪");
+    await reply(3, false);
+    expect(notice()).toBeNull();
+    await save(first, "切书前保存");
+    rerender(<IdeWorkbench {...props} bookId="ripple-b" />);
+    rerender(<IdeWorkbench {...props} />);
+    await reply(4);
+    expect(notice()).toBeNull();
   });
 
   it("后台章节保存状态只更新自己的标签，不清除当前章节的 dirty 或替换会话上下文", () => {
@@ -600,23 +942,58 @@ describe("IdeWorkbench 保存归属与缓存", () => {
     expect(saveHarness.tabs!.closeTab).not.toHaveBeenCalled();
   });
 
-  it.each(["工作区", "写作设置"])("打开%s前保护即将卸载的未保存画布", async (entry) => {
+  it.each(["工作区", "写作设置"])("打开%s不再弹未保存确认：浮层覆盖稿纸，画布全程保活不卸载", async (entry) => {
     const nodes = [chapter("chapter:1")];
     setupTabs(nodes, "chapter:1");
-    let decide!: (confirmed: boolean) => void;
-    saveHarness.confirm.mockReturnValueOnce(new Promise<boolean>(resolve => { decide = resolve; }));
     render(<IdeWorkbench bookId="book-a" nodes={nodes} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} />);
     act(() => {
       if (entry === "工作区") saveHarness.keybindings!.switchView("characters-lore");
       else saveHarness.commands!.setShowSettings(true);
     });
-    expect(saveHarness.confirm).toHaveBeenCalledTimes(1);
-    expect(saveHarness.editorTabs!.activeView).toBe("resources");
-    await act(async () => { decide(false); });
-    expect(saveHarness.editorTabs!.activeView).toBe("resources");
+    // 中栏浮层（设定/地图/拆书/工坊）只是盖在稿纸上，稿纸从不卸载，所以不再需要切视图前的未保存确认；
+    // 侧栏视图切换也不再被拦截——工作区直接切过去，写作设置浮层则不动侧栏视图。
+    expect(saveHarness.confirm).not.toHaveBeenCalled();
+    expect(saveHarness.editorTabs!.activeView).toBe(entry === "工作区" ? "characters-lore" : "resources");
   });
 
-  it.each(["工作区", "写作设置", "快捷键关闭"])("真实标签在保存中收到新输入，取消%s后保留草稿并可重试失败保存", async (entry) => {
+  it.each(["工作区", "写作设置"])("真实标签在保存中收到新输入：打开%s不弹确认、稿纸不卸载，草稿照常重试失败保存", async (entry) => {
+    saveHarness.realSaving = true;
+    let finish!: () => void;
+    const first = new Promise<void>(resolve => { finish = resolve; });
+    const onSave = vi.fn().mockReturnValueOnce(first).mockRejectedValueOnce(new Error("临时保存失败")).mockResolvedValue(undefined);
+    const node = { ...chapter("chapter:deferred"), metadata: undefined };
+    render(<IdeWorkbench bookId="temporary-guard-book" nodes={[node]} selectedNode={null} onZoneChange={vi.fn()}
+      openRequest={{ bookId: "temporary-guard-book", node, seq: 1 }} onOpen={vi.fn()} onSave={onSave}
+      runtimeFetch={vi.fn(async (input: string) => input.includes("/files/read") ? { content: "原文" } : input.includes("narrative-memory/facts") ? { facts: [] } : { entries: [] })} />);
+    await screen.findByLabelText("测试正文");
+    fireEvent.change(screen.getByLabelText("测试正文"), { target: { value: "已发出的第一版" } });
+    await act(async () => { fireEvent.click(screen.getByText("测试保存")); });
+    fireEvent.change(screen.getByLabelText("测试正文"), { target: { value: "在途新输入" } });
+    act(() => {
+      if (entry === "工作区") saveHarness.keybindings!.switchView("characters-lore");
+      else saveHarness.commands!.setShowSettings(true);
+    });
+    // 浮层不卸载稿纸：无确认弹窗，正文始终在 DOM 里（只是被盖住）。
+    expect(saveHarness.confirm).not.toHaveBeenCalled();
+    await act(async () => { finish(); });
+    expect(screen.getByLabelText("测试正文")).toHaveProperty("value", "在途新输入");
+    expect(saveHarness.editorTabs!.tabs[0].dirty).toBe(true);
+    await act(async () => { fireEvent.click(screen.getByText("测试保存")); });
+    expect(saveHarness.editorTabs!.tabs[0].dirty).toBe(true);
+    expect(screen.getByLabelText("测试正文")).toHaveProperty("value", "在途新输入");
+    await act(async () => { fireEvent.click(screen.getByText("测试保存")); });
+    expect(onSave).toHaveBeenLastCalledWith(node, "在途新输入");
+    expect(saveHarness.editorTabs!.tabs[0].dirty).toBe(false);
+    // 再开浮层：草稿早已保存，纸面依旧保活在场。
+    act(() => {
+      if (entry === "工作区") saveHarness.keybindings!.switchView("characters-lore");
+      else saveHarness.commands!.setShowSettings(true);
+    });
+    expect(saveHarness.confirm).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("测试正文")).toBeTruthy();
+  });
+
+  it("快捷键关闭真实标签在保存中收到新输入：取消后保留草稿并可重试失败保存", async () => {
     saveHarness.realSaving = true;
     let finish!: () => void;
     const first = new Promise<void>(resolve => { finish = resolve; });
@@ -624,17 +1001,14 @@ describe("IdeWorkbench 保存归属与缓存", () => {
     const node = { ...chapter("chapter:deferred"), metadata: undefined };
     let decide!: (confirmed: boolean) => void;
     saveHarness.confirm.mockReturnValueOnce(new Promise<boolean>(resolve => { decide = resolve; }));
-    render(<IdeWorkbench bookId="temporary-guard-book" nodes={[node]} selectedNode={null}
-      openRequest={{ bookId: "temporary-guard-book", node, seq: 1 }} onOpen={vi.fn()} onSave={onSave} />);
+    render(<IdeWorkbench bookId="temporary-guard-book" nodes={[node]} selectedNode={null} onZoneChange={vi.fn()}
+      openRequest={{ bookId: "temporary-guard-book", node, seq: 1 }} onOpen={vi.fn()} onSave={onSave}
+      runtimeFetch={vi.fn(async (input: string) => input.includes("/files/read") ? { content: "原文" } : input.includes("narrative-memory/facts") ? { facts: [] } : { entries: [] })} />);
     await screen.findByLabelText("测试正文");
     fireEvent.change(screen.getByLabelText("测试正文"), { target: { value: "已发出的第一版" } });
     await act(async () => { fireEvent.click(screen.getByText("测试保存")); });
     fireEvent.change(screen.getByLabelText("测试正文"), { target: { value: "在途新输入" } });
-    act(() => {
-      if (entry === "工作区") saveHarness.keybindings!.switchView("characters-lore");
-      else if (entry === "写作设置") saveHarness.commands!.setShowSettings(true);
-      else saveHarness.keybindings!.closeTab();
-    });
+    act(() => { saveHarness.keybindings!.closeTab(); });
     expect(saveHarness.confirm).toHaveBeenCalledTimes(1);
     await act(async () => { finish(); decide(false); });
     expect(screen.getByLabelText("测试正文")).toHaveProperty("value", "在途新输入");
@@ -645,11 +1019,7 @@ describe("IdeWorkbench 保存归属与缓存", () => {
     await act(async () => { fireEvent.click(screen.getByText("测试保存")); });
     expect(onSave).toHaveBeenLastCalledWith(node, "在途新输入");
     expect(saveHarness.editorTabs!.tabs[0].dirty).toBe(false);
-    act(() => {
-      if (entry === "工作区") saveHarness.keybindings!.switchView("characters-lore");
-      else if (entry === "写作设置") saveHarness.commands!.setShowSettings(true);
-      else saveHarness.keybindings!.closeTab();
-    });
+    act(() => { saveHarness.keybindings!.closeTab(); });
     expect(saveHarness.confirm).toHaveBeenCalledTimes(1);
     expect(screen.queryByLabelText("测试正文")).toBeNull();
   });
@@ -783,12 +1153,25 @@ describe("IdeWorkbench 静默交互修复", () => {
     saveHarness.canvases.clear();
     saveHarness.editorTabs = null;
     saveHarness.commands = null;
-    saveHarness.prep = null;
     saveHarness.resourceTrees.length = 0;
     saveHarness.fileTreeNodes = [];
     saveHarness.renderPanels = false;
+    saveHarness.bookCreationReminder = null;
     vi.mocked(toast).mockClear();
     vi.unstubAllGlobals();
+  });
+
+  it("章节目录底部入口上方挂载立书五步待对齐提醒条，并透传叙述者与鉴权取数", async () => {
+    stubHostWidth(1440);
+    saveHarness.renderPanels = true;
+    const onSendToNarrator = vi.fn();
+    const runtimeFetch = vi.fn(async () => ({}));
+    render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} onSendToNarrator={onSendToNarrator} runtimeFetch={runtimeFetch} />);
+    await screen.findByTestId("ide-workbench");
+    await waitFor(() => expect(saveHarness.bookCreationReminder).toBeTruthy());
+    expect(saveHarness.bookCreationReminder?.bookId).toBe("book-1");
+    expect(saveHarness.bookCreationReminder?.onSendToNarrator).toBe(onSendToNarrator);
+    expect(saveHarness.bookCreationReminder?.fetchImpl).toBe(runtimeFetch);
   });
 
   it("「在侧边打开」先读正文写入缓存再分屏，而不是开一片空白", async () => {
@@ -977,7 +1360,7 @@ describe("IdeWorkbench 静默交互修复", () => {
     expect(saveHarness.alert).not.toHaveBeenCalled();
   });
 
-  it("命令面板与宿主 focusRequest 落到大纲与脉络画布的对应页签（旧故事推进侧栏已下线）", async () => {
+  it("命令面板与宿主 focusRequest 落到右栏「大纲与伏笔」的对应页签；章后事实落到「手机与体检」", async () => {
     saveHarness.renderPanels = true;
     saveHarness.progression = null;
     const runtimeFetch = vi.fn(async (input: string) => {
@@ -992,25 +1375,147 @@ describe("IdeWorkbench 静默交互修复", () => {
     const { rerender } = render(<IdeWorkbench {...baseProps} />);
     await screen.findByTestId("ide-workbench");
     await waitFor(() => expect(saveHarness.commands?.openStorylineTab).toBeTypeOf("function"));
-    // 大纲与脉络分区中央直接渲染故事推进画布；命令面板定位页签以 seq 递增的 initialView 驱动。
+    // 极简三栏：outline 分区在中栏浮层展开「大纲与伏笔」，右栏保持纯 AI 对话；命令面板定位以 seq 递增的 initialView 驱动。
     await waitFor(() => expect(saveHarness.progression).toBeTruthy());
+    expect(screen.getByTestId("center-overlay").getAttribute("data-overlay-kind")).toBe("outline-fullscreen");
     onZoneChange.mockClear();
 
     act(() => { saveHarness.commands!.openStorylineTab!("foreshadowing"); });
     await waitFor(() => expect(saveHarness.progression?.initialView).toMatchObject({ view: "clues", seq: 1 }));
     expect(onZoneChange).toHaveBeenCalledWith("outline");
+    expect(screen.getByTestId("center-overlay").getAttribute("data-overlay-kind")).toBe("outline-fullscreen");
 
     act(() => { saveHarness.commands!.openStorylineTab!("timeline"); });
     await waitFor(() => expect(saveHarness.progression?.initialView).toMatchObject({ view: "timeline", seq: 2 }));
 
+    // 章后事实类定位：关闭中栏浮层并切到全书质检/事实视图，画布 seq 不再前进。
     act(() => { saveHarness.commands!.openStorylineTab!("memory"); });
-    await waitFor(() => expect(saveHarness.progression?.initialView).toMatchObject({ view: "facts", seq: 3 }));
+    await waitFor(() => expect(screen.queryByTestId("center-overlay")).toBeNull());
+    expect(onZoneChange).toHaveBeenCalledWith("write");
 
     rerender(<IdeWorkbench {...baseProps} focusRequest={{ bookId: "book-1", tab: "chapter-summaries", seq: 1 }} />);
-    await waitFor(() => expect(saveHarness.progression?.initialView).toMatchObject({ view: "clues", seq: 4 }));
+    await waitFor(() => expect(saveHarness.progression?.initialView).toMatchObject({ view: "clues", seq: 3 }));
     // 别的书的请求不认
     rerender(<IdeWorkbench {...baseProps} focusRequest={{ bookId: "book-2", tab: "timeline", seq: 2 }} />);
-    expect(saveHarness.progression?.initialView).toMatchObject({ view: "clues", seq: 4 });
+    expect(saveHarness.progression?.initialView).toMatchObject({ view: "clues", seq: 3 });
+  });
+
+  it("极简三栏中栏浮层（角色与设定 / 大纲与伏笔）：浮层与主体占满中栏宽高，右栏纯 AI 对话保活，回到稿纸后干净收起", async () => {
+    stubHostWidth(1440);
+    saveHarness.renderPanels = true;
+    saveHarness.loreCompanion = null;
+    const runtimeFetch = vi.fn(async () => ({}));
+    render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} runtimeFetch={runtimeFetch} />);
+    await screen.findByTestId("ide-chat-pane");
+    await waitFor(() => expect(saveHarness.chapterDirectory?.onOpenLore).toBeTypeOf("function"));
+
+    act(() => { saveHarness.chapterDirectory!.onOpenLore!(); });
+    const overlay = await screen.findByTestId("center-overlay");
+    expect(overlay.getAttribute("data-overlay-kind")).toBe("lore");
+    for (const cls of ["absolute", "inset-0", "flex", "flex-col", "min-w-0"]) expect(overlay.classList.contains(cls)).toBe(true);
+    const body = screen.getByTestId("center-overlay-body");
+    expect(body.parentElement).toBe(overlay);
+    for (const cls of ["flex-1", "min-h-0", "min-w-0", "overflow-hidden"]) expect(body.classList.contains(cls)).toBe(true);
+    const probe = await screen.findByTestId("lore-companion-probe");
+    expect(body.contains(probe)).toBe(true);
+    expect(screen.getByTestId("ide-chat-pane")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("center-overlay-back"));
+    await waitFor(() => expect(screen.queryByTestId("center-overlay")).toBeNull());
+    expect(screen.getByTestId("ide-chat-pane")).toBeTruthy();
+  });
+
+  it("开书向导可从本书设置重新作为独立中栏浮层打开，不受已有章节影响，返回后回到稿纸", async () => {
+    const runtimeFetch = vi.fn(async () => ({}));
+    render(
+      <IdeWorkbench
+        bookId="book-1"
+        nodes={[{ id: "chapter:1", title: "第1章", kind: "chapter", content: "已有正文", metadata: { chapterNumber: 1 } }]}
+        selectedNode={null}
+        onOpen={vi.fn()}
+        onSave={vi.fn()}
+        runtimeFetch={runtimeFetch}
+        activeZone="settings"
+      />,
+    );
+    const settingsOverlay = await screen.findByTestId("center-overlay");
+    expect(settingsOverlay.getAttribute("data-overlay-kind")).toBe("settings");
+    const reopenBtn = await screen.findByTestId("reopen-new-book-guide-btn");
+    fireEvent.click(reopenBtn);
+    await waitFor(() => expect(screen.getByTestId("center-overlay").getAttribute("data-overlay-kind")).toBe("new-book-guide"));
+    fireEvent.click(screen.getByTestId("center-overlay-back"));
+    await waitFor(() => expect(screen.queryByTestId("center-overlay")).toBeNull());
+  });
+
+  it("重开向导完成后刷新工作台，并把同一份技能建议交给本书叙述者", async () => {
+    const onGuideComplete = vi.fn();
+    const onSendToNarrator = vi.fn(async () => undefined);
+    render(
+      <IdeWorkbench
+        bookId="book-1"
+        nodes={[]}
+        selectedNode={null}
+        onOpen={vi.fn()}
+        onSave={vi.fn()}
+        onGuideComplete={onGuideComplete}
+        onSendToNarrator={onSendToNarrator}
+        activeZone="settings"
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("reopen-new-book-guide-btn"));
+    fireEvent.click(await screen.findByRole("button", { name: "完成测试向导" }));
+    expect(screen.queryByTestId("center-overlay")).toBeNull();
+    expect(onGuideComplete).toHaveBeenCalledTimes(1);
+    expect(onSendToNarrator).toHaveBeenCalledOnce();
+    expect(onSendToNarrator).toHaveBeenCalledWith(expect.stringContaining("写开头"));
+  });
+
+  it("拆书库全屏浮层内可在「拆书笔记 / 刻意练笔」间切换，练笔工坊拿到同一套取数与叙述者回调", async () => {
+    saveHarness.dissect = null;
+    saveHarness.practice = null;
+    const runtimeFetch = vi.fn(async () => ({}));
+    const onSendToNarrator = vi.fn();
+    render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} runtimeFetch={runtimeFetch} onSendToNarrator={onSendToNarrator} onZoneChange={vi.fn()} activeZone="dissect" />);
+    const overlay = await screen.findByTestId("center-overlay");
+    expect(overlay.getAttribute("data-overlay-kind")).toBe("dissect");
+    expect(await screen.findByTestId("dissect-probe")).toBeTruthy();
+    expect(screen.queryByTestId("practice-probe")).toBeNull();
+    expect(screen.getByTestId("dissect-overlay-mode-dissect").getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(screen.getByTestId("dissect-overlay-mode-practice"));
+    expect(await screen.findByTestId("practice-probe")).toBeTruthy();
+    expect(screen.queryByTestId("dissect-probe")).toBeNull();
+    expect(screen.getByTestId("dissect-overlay-mode-practice").getAttribute("aria-selected")).toBe("true");
+    expect(saveHarness.practice?.bookId).toBe("book-1");
+    expect(saveHarness.practice?.onSendToNarrator).toBe(onSendToNarrator);
+    await saveHarness.practice?.fetchJson?.("/api/books/book-1/practice/sessions");
+    expect(runtimeFetch).toHaveBeenCalledWith("/api/books/book-1/practice/sessions", undefined);
+
+    fireEvent.click(screen.getByTestId("dissect-overlay-mode-dissect"));
+    expect(await screen.findByTestId("dissect-probe")).toBeTruthy();
+  });
+
+  it("全局入口可直接进练笔或指定拆书文档，不依赖浮层先挂载", async () => {
+    const props = { bookId: "book-1", nodes: [], selectedNode: null, onOpen: vi.fn(), onSave: vi.fn(), activeZone: "dissect" as const };
+    const path = "story/dissect/样书/报告.md";
+    const { rerender } = render(<IdeWorkbench {...props} dissectMode="practice" />);
+    expect(await screen.findByTestId("practice-probe")).toBeTruthy();
+    rerender(<IdeWorkbench {...props} dissectDocPath={path} />);
+    expect(await screen.findByTestId("dissect-probe")).toBeTruthy();
+    expect(saveHarness.dissect).toMatchObject({ bookId: "book-1", openDocPath: path });
+  });
+
+  it("拆书笔记未保存时，切换练笔或回稿纸先请求确认", async () => {
+    saveHarness.confirm.mockResolvedValue(false);
+    render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} activeZone="dissect" />);
+    await screen.findByTestId("dissect-probe");
+    act(() => saveHarness.dissect?.onDirtyChange?.("未保存的逐章笔记"));
+    fireEvent.click(screen.getByTestId("dissect-overlay-mode-practice"));
+    await waitFor(() => expect(saveHarness.confirm).toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringContaining("未保存的逐章笔记") })));
+    expect(screen.queryByTestId("practice-probe")).toBeNull();
+    await act(async () => fireEvent.click(screen.getByTestId("center-overlay-back")));
+    expect(saveHarness.confirm).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("dissect-probe")).toBeTruthy();
   });
 });
 

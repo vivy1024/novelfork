@@ -6,6 +6,10 @@ import {
 } from "@vivy1024/narrafork-runtime-bridge/frontend/narrator-ws";
 
 import { chapterNumberFromRuntimeFilePath } from "./chapter-file-open";
+import {
+  resolveCompletedDomainToolSync,
+  type CompletedDomainToolSyncEvent,
+} from "./domain-tool-sync";
 
 export interface LiveChapterStreamState {
   readonly bookId: string;
@@ -146,14 +150,25 @@ interface UseChapterLiveStreamOptions extends ChapterStreamScope {
    */
   readonly watchedNarratorIds?: readonly string[];
   readonly onChapterWriteCompleted: (chapterNumber: number) => void;
+  /** 本书叙述者或子代理完成写类领域工具时触发（按 toolUseId 去重）。 */
+  readonly onDomainToolCompleted?: (event: CompletedDomainToolSyncEvent) => void;
 }
 
-export function useChapterLiveStream({ bookId, narratorId, bookRoot, watchedNarratorIds, onChapterWriteCompleted }: UseChapterLiveStreamOptions): LiveChapterStreamState | null {
+export function useChapterLiveStream({
+  bookId,
+  narratorId,
+  bookRoot,
+  watchedNarratorIds,
+  onChapterWriteCompleted,
+  onDomainToolCompleted,
+}: UseChapterLiveStreamOptions): LiveChapterStreamState | null {
   const scope = useMemo(() => ({ bookId, narratorId, bookRoot }), [bookId, narratorId, bookRoot]);
   const currentScope = useRef(scope);
   currentScope.current = scope;
   const onCompleted = useRef(onChapterWriteCompleted);
   onCompleted.current = onChapterWriteCompleted;
+  const onDomainCompleted = useRef(onDomainToolCompleted);
+  onDomainCompleted.current = onDomainToolCompleted;
   // narratorId 是 nanoid([A-Za-z0-9_-]),不会含 "|"。
   const watchedKey = (watchedNarratorIds ?? []).join("|");
   const [published, setPublished] = useState<{ scope: ChapterStreamScope; stream: LiveChapterStreamState | null } | null>(null);
@@ -167,6 +182,9 @@ export function useChapterLiveStream({ bookId, narratorId, bookRoot, watchedNarr
     let handle: NarratorWsListenerHandle;
     const subscriptions: NarratorWsSubscriptionHandle[] = [];
     const subscribed = new Set<string>();
+    const handledDomainToolIds = new Set<string>();
+    // tool_completed 帧不带入参；流式参数帧的 extractedFields 才带 action（memory.events 等按 action 细分派发）。
+    const toolInputActions = new Map<string, string>();
     const subscribeTo = (id: string | null | undefined) => {
       if (!id || subscribed.has(id) || disposed) return;
       subscribed.add(id);
@@ -184,11 +202,58 @@ export function useChapterLiveStream({ bookId, narratorId, bookRoot, watchedNarr
       for (const id of watchedKey ? watchedKey.split("|") : []) subscribeTo(id);
       subscribeTo(scope.narratorId);
       handle = narratorWSManager.addListener({
-        types: ["tool_use_chunk", "tool_completed", "streaming_reset"],
+        types: ["tool_use_chunk", "tool_started", "tool_completed", "streaming_reset"],
       }, (frame) => {
         if (disposed || currentScope.current !== scope) return;
+        const frameNarratorId = typeof frame.narratorId === "string" ? frame.narratorId : null;
+        const frameToolUseId = typeof frame.toolUseId === "string" ? frame.toolUseId : null;
+        const alreadyTrackedTool = Boolean(
+          frameToolUseId && (state.streams.has(frameToolUseId) || state.pendingWrites.has(frameToolUseId)),
+        );
+        // 严格防串书:全局 WS 单例会收到其他已打开书籍会话的帧;只有发送频道已归属本书订阅集
+        // (或关闭本机已建档的 toolUseId)时才放行,杜绝外书相对路径 chapters/... 自动开错稿纸或跨书误追订阅。
+        if (frameNarratorId && !subscribed.has(frameNarratorId) && !alreadyTrackedTool) {
+          return;
+        }
         const subagentId = frame.subagentNarratorId;
-        if (typeof subagentId === "string") subscribeTo(subagentId);
+        if (typeof subagentId === "string" && (!frameNarratorId || subscribed.has(frameNarratorId))) {
+          subscribeTo(subagentId);
+        }
+        // 记录工具的 action 入参：tool_started 帧携带完整 input；
+        // 流式参数帧的 extractedFields（未来若开放非 file 字段）与块元数据作为后备来源。
+        if (frameToolUseId && (frame.type === "tool_started" || frame.type === "tool_use_chunk")) {
+          const input = frame.input && typeof frame.input === "object" ? frame.input as Record<string, unknown> : undefined;
+          const extracted = frame.extractedFields && typeof frame.extractedFields === "object"
+            ? frame.extractedFields as Record<string, unknown>
+            : undefined;
+          const action = typeof input?.action === "string" && input.action.trim()
+            ? input.action.trim()
+            : typeof extracted?.action === "string" ? extracted.action.trim() : "";
+          if (action) {
+            toolInputActions.set(frameToolUseId, action);
+            if (toolInputActions.size > 512) {
+              const oldest = toolInputActions.keys().next().value;
+              if (oldest) toolInputActions.delete(oldest);
+            }
+          }
+        }
+        if (frame.type === "tool_completed" && (!frameNarratorId || subscribed.has(frameNarratorId))) {
+          const trackedAction = frameToolUseId ? toolInputActions.get(frameToolUseId) : undefined;
+          if (frameToolUseId) toolInputActions.delete(frameToolUseId);
+          const domainEvent = resolveCompletedDomainToolSync(
+            frame.toolName,
+            frameToolUseId,
+            trackedAction ? { input: { action: trackedAction } } : undefined,
+          );
+          if (domainEvent && !handledDomainToolIds.has(domainEvent.toolUseId)) {
+            handledDomainToolIds.add(domainEvent.toolUseId);
+            if (handledDomainToolIds.size > 512) {
+              const oldest = handledDomainToolIds.values().next().value;
+              if (oldest) handledDomainToolIds.delete(oldest);
+            }
+            onDomainCompleted.current?.(domainEvent);
+          }
+        }
         const transition = reduceChapterLiveStreamEvent(state, frame, scope, Date.now());
         state = transition.state;
         const next = visibleStream(state);

@@ -63,7 +63,9 @@ export function useNarrativeStructure(bookId: string | undefined): {
 
     let cancelled = false;
 
-    setState({ status: "loading" });
+    // 热刷新重拉时保留已就绪的数据（旧内容继续显示直到新数据到达），
+    // 避免整树卸载重建导致滚动位置与选中项丢失、界面闪屏；首次加载与出错重试仍显 loading。
+    setState((previous) => (previous.status === "ready" ? previous : { status: "loading" }));
 
     fetchNarrativeStructure(bookId)
       .then((data) => {
@@ -74,7 +76,8 @@ export function useNarrativeStructure(bookId: string | undefined): {
       .catch((err: unknown) => {
         if (!cancelled && activeBookIdRef.current === bookId) {
           const message = err instanceof Error ? err.message : "读取全书叙事结构失败";
-          setState({ status: "error", message });
+          // 已有数据的静默刷新失败不顶掉旧内容：旧数据顶多是稍旧，错误整屏却是全丢。
+          setState((previous) => (previous.status === "ready" ? previous : { status: "error", message }));
         }
       });
 

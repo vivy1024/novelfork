@@ -133,7 +133,8 @@ export function useChapterTimeline(bookId: string | undefined): {
       return;
     }
     let cancelled = false;
-    setState({ status: "loading" });
+    // 热刷新重拉保留旧数据，避免面板卸载丢失滚动位置；失败也不顶掉已就绪内容。
+    setState((previous) => (previous.status === "ready" ? previous : { status: "loading" }));
     void fetchJson<unknown>(`/api/books/${encodeURIComponent(bookId)}/narrative-memory/chapter-timeline`)
       .then((raw) => {
         if (cancelled) return;
@@ -142,7 +143,8 @@ export function useChapterTimeline(bookId: string | undefined): {
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setState({ status: "error", message: err instanceof Error && err.message ? err.message : "读取全书走势失败" });
+          const message = err instanceof Error && err.message ? err.message : "读取全书走势失败";
+          setState((previous) => (previous.status === "ready" ? previous : { status: "error", message }));
         }
       });
     return () => { cancelled = true; };
