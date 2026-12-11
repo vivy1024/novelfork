@@ -484,8 +484,11 @@ export class WorkflowServerDriver {
       return { kind: "released", detail: `异步媒体任务 ${jobId} 已取消，需作者重试本工序` };
     }
 
-    if (job.status === "succeeded" && asset) {
-      const receipt = toToolSafeAssetReceipt(asset, job.bookId);
+    // 交付门禁：仅在资产确已就绪（status === "ready"）且有可用 URI 时才向分镜等下游工序交付候选。
+    // job 成功但资产未就绪/已被替换/无内容地址时，一律按「未产出可用成品」上报阻塞，绝不把空引用交下去。
+    const receipt = asset ? toToolSafeAssetReceipt(asset, job.bookId) : null;
+    const deliverable = job.status === "succeeded" && asset !== null && asset.status === "ready" && typeof receipt?.url === "string" && receipt.url.length > 0;
+    if (deliverable && asset && receipt) {
       const kind = step.expectedOutput ?? "media";
       const payload: Record<string, unknown> = {
         summary: `已生成「${asset.title}」（${asset.mimeType ?? asset.kind}，版本 v${asset.revision}）`,
@@ -550,11 +553,17 @@ export class WorkflowServerDriver {
       runRevision: run.state.revision,
       stepId: step.stepId,
       explanation: job.status === "succeeded"
-        ? {
-            what: `媒体任务「${job.id}」已完成，但成品资产已被删除或被新任务替换`,
-            why: "没有可交给下游的媒体文件",
-            action: "重试本工序重新生成",
-          }
+        ? asset
+          ? {
+              what: `媒体任务「${job.id}」已完成，但资产「${asset.assetId}」尚未就绪（状态：${asset.status}），没有可交付的成品文件`,
+              why: "启动恢复扫描会尝试补收或重排这类断电残留；修复前交付会给下游空引用",
+              action: "稍后让驱动器重试收集；若资产已标记失败，请重试本工序重新生成",
+            }
+          : {
+              what: `媒体任务「${job.id}」已完成，但成品资产已被删除或被新任务替换`,
+              why: "没有可交给下游的媒体文件",
+              action: "重试本工序重新生成",
+            }
         : {
             what: err?.explanation.whatHappened ?? `媒体任务「${job.id}」生成失败：${err?.message ?? "未知错误"}`,
             why: err?.explanation.whyItMatters ?? "未能产出可用的媒体文件",

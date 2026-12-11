@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -35,7 +35,8 @@ async function createTempEnv(): Promise<{ storage: StorageDatabase; bookRoot: st
   const bookRoot = join(dir, "book-1");
   cleanupFns.push(async () => {
     storage.close();
-    await rm(dir, { recursive: true, force: true });
+    // Windows 下在途任务的最后一次索引写入可能与删目录撞车（ENOTEMPTY/EBUSY），带重试删除避免全量跑时偶发失败。
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   return { storage, bookRoot };
 }
@@ -235,7 +236,7 @@ describe("MediaJobManager (Slice 2A)", () => {
     cleanupFns.push(() => manager2.dispose());
 
     const rec = await manager2.recoverPendingJobs();
-    expect(rec).toEqual({ resumed: 1, markedFailed: 1 });
+    expect(rec).toMatchObject({ resumed: 1, markedFailed: 1, salvaged: 0, requeued: 0, lost: 0 });
     expect(manager2.getJob("mj_orphan_2")?.status).toBe("failed");
     expect(manager2.getJob("mj_orphan_2")?.error?.retryable).toBe(true);
 
@@ -473,5 +474,252 @@ describe("MediaJobManager 正确性加固", () => {
       VALUES ('mj_x', 'book-without-row', 'ma_abc_00000000', 'p', 'openai-image', 'text-to-image', 'fp', ?, ?)
     `).run(now, now);
     expect(manager.getJob("mj_x")?.bookId).toBe("book-without-row");
+  });
+
+  it("上游交付的字节未通过魔数校验时任务记为可重试失败（不会先置 succeeded 再回退），且只发一次 settled", async () => {
+    const { storage, bookRoot } = await createTempEnv();
+    const providersStore = createMemoryProvidersStore();
+    const upstream = await startControllableWebhook();
+    upstream.setPoll({ status: "succeeded", resultBase64: Buffer.from("这不是图片").toString("base64") });
+    await registerWebhook(providersStore, upstream.baseUrl);
+    const settled: MediaJobSettledEvent[] = [];
+    const manager = new MediaJobManager({
+      storage, resolveBookRoot: () => bookRoot, providersStore, minPollIntervalMs: 15,
+      onJobSettled: (ev) => { settled.push(ev); },
+    });
+    cleanupFns.push(() => manager.dispose());
+
+    const { job, asset } = await manager.submitJob({ bookId: "book-1", kind: "image", capability: "text-to-image", title: "图", prompt: "p" });
+    const final = await manager.waitForJob(job.id, 3_000);
+
+    expect(final?.status).toBe("failed");
+    expect(final?.error?.code).toBe("UNSUPPORTED_MEDIA_FORMAT");
+    expect(final?.error?.retryable).toBe(false);
+    expect((await getMediaAssetRecord(bookRoot, asset.assetId))?.status).toBe("failed");
+    // 新顺序下失败路径一次性进入终态，settled 事件恰好一次（旧实现会先置 succeeded 再回退发两次）。
+    expect(settled).toHaveLength(1);
+    expect(settled[0]?.job.status).toBe("failed");
+  });
+
+  it("成功任务的 settled 事件发出时资产索引已 ready（顺序不变量）", async () => {
+    const { storage, bookRoot } = await createTempEnv();
+    const providersStore = createMemoryProvidersStore();
+    const upstream = await startControllableWebhook();
+    upstream.setPoll(SUCCEEDED_POLL);
+    await registerWebhook(providersStore, upstream.baseUrl);
+    const assetReadyAtEmit: Array<boolean | null> = [];
+    const manager = new MediaJobManager({
+      storage, resolveBookRoot: () => bookRoot, providersStore, minPollIntervalMs: 15,
+      onJobSettled: (ev) => {
+        void getMediaAssetRecord(bookRoot, ev.job.assetId).then((record) => {
+          assetReadyAtEmit.push(record?.status === "ready" ? true : record ? false : null);
+        });
+      },
+    });
+    cleanupFns.push(() => manager.dispose());
+
+    const { job } = await manager.submitJob({ bookId: "book-1", kind: "image", capability: "text-to-image", title: "图", prompt: "p" });
+    const final = await manager.waitForJob(job.id, 3_000);
+    expect(final?.status).toBe("succeeded");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(assetReadyAtEmit.length).toBeGreaterThan(0);
+    expect(assetReadyAtEmit.every((v) => v === true)).toBe(true);
+  });
+});
+
+/** 向库里手工造一条 succeeded 任务 + 对应资产索引行，模拟旧版本断电残留。 */
+async function seedResidualJob(
+  storage: StorageDatabase,
+  bookRoot: string,
+  input: {
+    jobId: string;
+    assetId: string;
+    externalJobId?: string | null;
+    assetStatus: "queued" | "running" | "ready" | "failed" | "cancelled";
+    assetFileName?: string;
+    assetJobId?: string;
+  },
+): Promise<void> {
+  const now = Date.now();
+  storage.sqlite.prepare(`
+    INSERT INTO "media_jobs" (
+      "id","book_id","asset_id","provider_id","protocol","capability","status","progress_pct",
+      "external_job_id","fingerprint","request_json","source_kind","attempt","created_at","updated_at","finished_at"
+    ) VALUES (?,?,?,?,?,?,'succeeded',100,?,?,?,?,?,?,?,?)
+  `).run(
+    input.jobId, "book-1", input.assetId, "wh_ctl", "webhook-async", "text-to-image",
+    input.externalJobId ?? null, "fp_residual", JSON.stringify({ kind: "image", title: "残留图", prompt: "p" }),
+    "ui-action", 1, now - 1000, now - 1000, now - 1000,
+  );
+  await upsertMediaAssetRecord(bookRoot, {
+    assetId: input.assetId, bookId: "book-1", kind: "image", title: "残留图", status: input.assetStatus, revision: 1,
+    prompt: "p", providerId: "wh_ctl", protocol: "webhook-async", model: "m1", fingerprint: "fp_residual",
+    jobId: input.assetJobId ?? input.jobId,
+    ...(input.assetFileName ? { fileName: input.assetFileName, mimeType: "image/png", byteSize: VALID_PNG.byteLength } : {}),
+    createdAt: now - 1000, updatedAt: now - 1000,
+  });
+}
+
+describe("recoverPendingJobs：succeeded 但资产未就绪的残留扫描", () => {
+  it("二进制已在盘上的残留被补收进索引（salvaged）", async () => {
+    const { storage, bookRoot } = await createTempEnv();
+    const providersStore = createMemoryProvidersStore();
+    const manager = new MediaJobManager({ storage, resolveBookRoot: () => bookRoot, providersStore });
+    cleanupFns.push(() => manager.dispose());
+
+    // 断电发生在「blob 已写、索引未置 ready」的窗口：文件存在但索引还是 running 且无文件名
+    const blobDir = join(bookRoot, "story", "media-assets", "blobs");
+    await mkdir(blobDir, { recursive: true });
+    await writeFile(join(blobDir, "ma_resc01_aabbccdd.png"), VALID_PNG);
+    await seedResidualJob(storage, bookRoot, {
+      jobId: "mj_rescue_1", assetId: "ma_resc01_aabbccdd", assetStatus: "running",
+    });
+
+    const rec = await manager.recoverPendingJobs();
+    expect(rec).toMatchObject({ salvaged: 1, requeued: 0, lost: 0 });
+    const asset = await getMediaAssetRecord(bookRoot, "ma_resc01_aabbccdd");
+    expect(asset?.status).toBe("ready");
+    expect(asset?.fileName).toBe("ma_resc01_aabbccdd.png");
+    expect(asset?.byteSize).toBe(VALID_PNG.byteLength);
+    expect(manager.getJob("mj_rescue_1")?.status).toBe("succeeded");
+  });
+
+  it("二进制缺失但有外部任务号时重排继续收成品（requeued），不重复提交计费", async () => {
+    const { storage, bookRoot } = await createTempEnv();
+    const providersStore = createMemoryProvidersStore();
+    const upstream = await startControllableWebhook();
+    upstream.setPoll(SUCCEEDED_POLL);
+    await registerWebhook(providersStore, upstream.baseUrl);
+    const manager = new MediaJobManager({ storage, resolveBookRoot: () => bookRoot, providersStore, minPollIntervalMs: 15 });
+    cleanupFns.push(() => manager.dispose());
+
+    await seedResidualJob(storage, bookRoot, {
+      jobId: "mj_requeue_1", assetId: "ma_requ01_aabbccdd", externalJobId: "ext-requeue", assetStatus: "running",
+    });
+
+    const rec = await manager.recoverPendingJobs();
+    expect(rec).toMatchObject({ salvaged: 0, requeued: 1, lost: 0 });
+    expect(upstream.submits()).toBe(0); // 绝不重新提交付费生成
+    const final = await manager.waitForJob("mj_requeue_1", 3_000);
+    expect(final?.status).toBe("succeeded");
+    const asset = await getMediaAssetRecord(bookRoot, "ma_requ01_aabbccdd");
+    expect(asset?.status).toBe("ready");
+    expect(asset?.fileName).toBe("ma_requ01_aabbccdd.png");
+  });
+
+  it("二进制与外部任务号都没有时如实标记成品丢失（lost），不静默重复计费，且扫描幂等", async () => {
+    const { storage, bookRoot } = await createTempEnv();
+    const providersStore = createMemoryProvidersStore();
+    const manager = new MediaJobManager({ storage, resolveBookRoot: () => bookRoot, providersStore });
+    cleanupFns.push(() => manager.dispose());
+
+    await seedResidualJob(storage, bookRoot, {
+      jobId: "mj_lost_1", assetId: "ma_lost01_aabbccdd", assetStatus: "running",
+    });
+
+    const rec = await manager.recoverPendingJobs();
+    expect(rec).toMatchObject({ salvaged: 0, requeued: 0, lost: 1 });
+    const job = manager.getJob("mj_lost_1");
+    expect(job?.status).toBe("failed");
+    expect(job?.error?.code).toBe("MEDIA_RESULT_LOST");
+    const asset = await getMediaAssetRecord(bookRoot, "ma_lost01_aabbccdd");
+    expect(asset?.status).toBe("failed");
+    expect(asset?.error?.code).toBe("MEDIA_RESULT_LOST");
+
+    // 幂等：再次扫描不再处理已标记丢失的残留
+    const rec2 = await manager.recoverPendingJobs();
+    expect(rec2).toMatchObject({ salvaged: 0, requeued: 0, lost: 0 });
+  });
+
+  it("已就绪资产、已转交新任务的资产与已删除资产不被误判为残留", async () => {
+    const { storage, bookRoot } = await createTempEnv();
+    const providersStore = createMemoryProvidersStore();
+    const upstream = await startControllableWebhook();
+    await registerWebhook(providersStore, upstream.baseUrl);
+    const manager = new MediaJobManager({ storage, resolveBookRoot: () => bookRoot, providersStore });
+    cleanupFns.push(() => manager.dispose());
+
+    await seedResidualJob(storage, bookRoot, {
+      jobId: "mj_ok_1", assetId: "ma_ok001_aabbccdd", assetStatus: "ready", assetFileName: "ma_ok001_aabbccdd.png",
+    });
+    await seedResidualJob(storage, bookRoot, {
+      jobId: "mj_old_1", assetId: "ma_ownr01_aabbccdd", assetStatus: "running", assetJobId: "mj_newer_owner",
+    });
+    await seedResidualJob(storage, bookRoot, {
+      jobId: "mj_del_1", assetId: "ma_dele01_aabbccdd", assetStatus: "running",
+    });
+    await deleteMediaAsset(bookRoot, "ma_dele01_aabbccdd");
+
+    const rec = await manager.recoverPendingJobs();
+    expect(rec).toMatchObject({ salvaged: 0, requeued: 0, lost: 0 });
+    expect(manager.getJob("mj_ok_1")?.status).toBe("succeeded");
+    expect(manager.getJob("mj_old_1")?.status).toBe("succeeded");
+    expect(manager.getJob("mj_del_1")?.status).toBe("succeeded");
+    expect(upstream.submits()).toBe(0);
+  });
+});
+
+describe("retry/submitJob：同一资产并发重试的防双扣费事务", () => {
+  it("并发 submitJob 复用同一 existingAssetId 时只有一个成功（IMMEDIATE 事务内检查+插入）", async () => {
+    const { storage, bookRoot } = await createTempEnv();
+    const providersStore = createMemoryProvidersStore();
+    const upstream = await startControllableWebhook();
+    upstream.setPoll({ status: "running", progressPct: 10 });
+    await registerWebhook(providersStore, upstream.baseUrl);
+    const manager = new MediaJobManager({ storage, resolveBookRoot: () => bookRoot, providersStore, minPollIntervalMs: 20 });
+    cleanupFns.push(() => manager.dispose());
+
+    const { asset } = await manager.submitJob({ bookId: "book-1", kind: "image", capability: "text-to-image", title: "图", prompt: "p" });
+    const firstJob = manager.listJobs("book-1")[0]!;
+    await manager.cancelJob(firstJob.id);
+    await manager.waitForJob(firstJob.id, 2_000);
+    await new Promise((r) => setTimeout(r, 120));
+    const submitsBefore = upstream.submits();
+
+    // 双击并发：两次 submitJob 同时复用同一资产（绕过 retryAsset 的前置读检查，直接考验事务原子性）
+    const makeInput = () => ({
+      bookId: "book-1", kind: "image" as const, capability: "text-to-image" as const,
+      title: "图", prompt: "p", existingAssetId: asset.assetId, revision: 2, attempt: 2,
+    });
+    const results = await Promise.allSettled([manager.submitJob(makeInput()), manager.submitJob(makeInput())]);
+    const succeeded = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ code: "MEDIA_JOB_IN_PROGRESS" });
+
+    const queued = manager.listJobs("book-1").filter((j) => j.status === "queued" || j.status === "running");
+    expect(queued).toHaveLength(1);
+    // 等异步执行真正打到上游：相对取消前恰好多出一次付费调用，绝无第二次
+    await new Promise((r) => setTimeout(r, 250));
+    expect(upstream.submits() - submitsBefore).toBe(1);
+  });
+
+  it("双击 retryAsset 并发时只有一次放行付费生成", async () => {
+    const { storage, bookRoot } = await createTempEnv();
+    const providersStore = createMemoryProvidersStore();
+    const upstream = await startControllableWebhook();
+    upstream.setPoll({ status: "running", progressPct: 10 });
+    await registerWebhook(providersStore, upstream.baseUrl);
+    const manager = new MediaJobManager({ storage, resolveBookRoot: () => bookRoot, providersStore, minPollIntervalMs: 20 });
+    cleanupFns.push(() => manager.dispose());
+
+    const { job, asset } = await manager.submitJob({ bookId: "book-1", kind: "image", capability: "text-to-image", title: "图", prompt: "p" });
+    await manager.cancelJob(job.id);
+    await manager.waitForJob(job.id, 2_000);
+    await new Promise((r) => setTimeout(r, 120));
+    const submitsBefore = upstream.submits();
+
+    const results = await Promise.allSettled([
+      manager.retryAsset("book-1", asset.assetId),
+      manager.retryAsset("book-1", asset.assetId),
+    ]);
+    const succeeded = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({ code: "MEDIA_JOB_IN_PROGRESS" });
+    await new Promise((r) => setTimeout(r, 250));
+    expect(upstream.submits() - submitsBefore).toBe(1); // 相对取消前恰好一次付费重试
   });
 });

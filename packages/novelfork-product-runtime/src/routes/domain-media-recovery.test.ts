@@ -27,7 +27,7 @@ describe("媒体任务启动恢复", () => {
 			{
 				recoverPendingJobs: async () => {
 					recoverCalls += 1;
-					return { resumed: 1, markedFailed: 2 };
+					return { resumed: 1, markedFailed: 2, salvaged: 0, requeued: 0, lost: 0 };
 				},
 			},
 			{ isStorageReady: () => --readyAfter <= 0, delaysMs: [0, 5, 5, 5, 5], log },
@@ -41,7 +41,7 @@ describe("媒体任务启动恢复", () => {
 		let recoverCalls = 0;
 		const { lines, log } = silentLog();
 		const handle = scheduleMediaJobRecovery(
-			{ recoverPendingJobs: async () => { recoverCalls += 1; return { resumed: 0, markedFailed: 0 }; } },
+			{ recoverPendingJobs: async () => { recoverCalls += 1; return { resumed: 0, markedFailed: 0, salvaged: 0, requeued: 0, lost: 0 }; } },
 			{ isStorageReady: () => false, delaysMs: [0, 5, 5], log },
 		);
 		expect(await handle.done).toBe("gave-up");

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const MEDIA_PROVIDER_PROTOCOLS = ["openai-image", "gemini-image", "comfyui", "webhook-async"] as const;
+export const MEDIA_PROVIDER_PROTOCOLS = ["openai-image", "gemini-image", "comfyui", "webhook-async", "author-upload"] as const;
 export type MediaProviderProtocol = (typeof MEDIA_PROVIDER_PROTOCOLS)[number];
 
 export const MEDIA_ASSET_KINDS = ["image", "video", "audio", "storyboard-frame"] as const;

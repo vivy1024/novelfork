@@ -1,10 +1,14 @@
 import { randomBytes } from "node:crypto";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { getStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core";
 
 import {
   computeMediaFingerprint,
   generateMediaAssetId,
   getMediaAssetRecord,
+  loadMediaAssetsIndex,
+  MEDIA_ASSETS_BLOBS_REL,
   MediaAssetError as AssetStoreError,
   readMediaAssetContent,
   removeMediaAssetBlob,
@@ -503,33 +507,70 @@ export class MediaJobManager {
     };
     // 先写任务行再写资产索引：任务行写入失败（约束/磁盘）时不会留下永远 queued 的孤儿资产；
     // 资产索引写失败则把刚写的任务行标为可重试失败，不留下永远 queued 的孤儿任务。
-    this.db().sqlite
-      .prepare(`
-        INSERT INTO "media_jobs" (
-          "id", "book_id", "asset_id", "provider_id", "protocol", "capability",
-          "status", "progress_pct", "stage_label", "external_job_id", "fingerprint",
-          "request_json", "error_json", "source_kind", "source_run_id", "source_step_id",
-          "actor_user_id", "attempt", "created_at", "updated_at", "finished_at"
-        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL)
-      `)
-      .run(
-        jobId,
-        input.bookId,
-        assetId,
-        provider.id,
-        provider.protocol,
-        input.capability,
-        "已排队",
-        fingerprint,
-        JSON.stringify(storedRequest),
-        input.sourceKind ?? "ui-action",
-        input.sourceRunId ?? null,
-        input.sourceStepId ?? null,
-        input.actorUserId ?? null,
-        attempt,
-        now,
-        now,
-      );
+    const insertJobRow = () => {
+      this.db().sqlite
+        .prepare(`
+          INSERT INTO "media_jobs" (
+            "id", "book_id", "asset_id", "provider_id", "protocol", "capability",
+            "status", "progress_pct", "stage_label", "external_job_id", "fingerprint",
+            "request_json", "error_json", "source_kind", "source_run_id", "source_step_id",
+            "actor_user_id", "attempt", "created_at", "updated_at", "finished_at"
+          ) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL)
+        `)
+        .run(
+          jobId,
+          input.bookId,
+          assetId,
+          provider.id,
+          provider.protocol,
+          input.capability,
+          "已排队",
+          fingerprint,
+          JSON.stringify(storedRequest),
+          input.sourceKind ?? "ui-action",
+          input.sourceRunId ?? null,
+          input.sourceStepId ?? null,
+          input.actorUserId ?? null,
+          attempt,
+          now,
+          now,
+        );
+    };
+
+    if (input.existingAssetId) {
+      // 重试类提交（复用既有资产）：在途检查与任务行插入必须放在同一个 IMMEDIATE 事务里。
+      // 双击/并发重试时，后到的事务要么在 BEGIN IMMEDIATE 处等到前者 COMMIT、读到新任务行被拒，
+      // 要么先抢到写锁完成插入——无论哪种交错，同一资产同时最多只放行一个付费任务。
+      // 注意事务体内严禁 await（本段全是同步 SQLite 调用，毫秒级持锁）。
+      const sqlite = this.db().sqlite;
+      sqlite.exec("BEGIN IMMEDIATE");
+      let committed = false;
+      try {
+        const inFlight = sqlite
+          .prepare(`SELECT "id" FROM "media_jobs" WHERE "book_id" = ? AND "asset_id" = ? AND "status" IN ('queued', 'running') LIMIT 1`)
+          .get(input.bookId, assetId) as { id: string } | undefined;
+        if (inFlight) {
+          throw new AssetStoreError("MEDIA_JOB_IN_PROGRESS", `媒体资产 ${assetId} 仍有进行中的生成任务 ${inFlight.id}，暂不能重试。`, {
+            whatHappened: `该资产的上一个生成任务（${inFlight.id}）还在排队或运行。`,
+            whyItMatters: "此时重试会再发起一次付费生成，旧任务结束时还会覆盖新结果。",
+            suggestedAction: "等当前任务结束后再重试；不想等可以先取消当前任务。",
+          });
+        }
+        insertJobRow();
+        sqlite.exec("COMMIT");
+        committed = true;
+      } finally {
+        if (!committed) {
+          try {
+            sqlite.exec("ROLLBACK");
+          } catch {
+            // 连接上并无活动事务时忽略
+          }
+        }
+      }
+    } else {
+      insertJobRow();
+    }
 
     let asset: MediaAssetRecord;
     try {
@@ -692,9 +733,18 @@ export class MediaJobManager {
   /**
    * 进程重启恢复：
    * - 已有 external_job_id 且适配器支持 poll 的任务继续轮询；
-   * - 尚未拿到外部任务 ID 或同步调用中途断电的任务标为可重试失败，绝不永久停在 running。
+   * - 尚未拿到外部任务 ID 或同步调用中途断电的任务标为可重试失败，绝不永久停在 running；
+   * - 扫描「job 已 succeeded 但对应 asset 未 ready」的历史断电残留：磁盘上已有完整二进制的
+   *   补收进索引；二进制缺失但有外部任务号且可轮询的重排继续收成品；两者皆无的如实标记
+   *   成品丢失（不静默重复计费重新生成），供作者知情后重试。
    */
-  async recoverPendingJobs(): Promise<{ readonly resumed: number; readonly markedFailed: number }> {
+  async recoverPendingJobs(): Promise<{
+    readonly resumed: number;
+    readonly markedFailed: number;
+    readonly salvaged: number;
+    readonly requeued: number;
+    readonly lost: number;
+  }> {
     const rows = this.db().sqlite
       .prepare(`SELECT * FROM "media_jobs" WHERE "status" IN ('queued', 'running')`)
       .all() as MediaJobDbRow[];
@@ -733,7 +783,136 @@ export class MediaJobManager {
       markedFailed += 1;
     }
 
-    return { resumed, markedFailed };
+    // ── 残留扫描：job 已 succeeded 但资产未 ready ──
+    // 新顺序下「succeeded ⇒ 资产 ready」是不变量，这里的命中只可能来自旧版本遗留数据或未知缺陷。
+    // 按书分组，每本书只读一次资产索引与 blobs 目录。
+    const succeededRows = this.db().sqlite
+      .prepare(`SELECT * FROM "media_jobs" WHERE "status" = 'succeeded' ORDER BY "created_at" DESC LIMIT 2000`)
+      .all() as MediaJobDbRow[];
+    const byBook = new Map<string, MediaJobRecord[]>();
+    for (const row of succeededRows) {
+      const job = rowToJob(row);
+      const list = byBook.get(job.bookId) ?? [];
+      list.push(job);
+      byBook.set(job.bookId, list);
+    }
+
+    let salvaged = 0;
+    let requeued = 0;
+    let lost = 0;
+    for (const [bookId, jobs] of byBook) {
+      const bookRoot = this.options.resolveBookRoot(bookId);
+      const index = await loadMediaAssetsIndex(bookRoot).catch(() => null);
+      if (!index) continue;
+      const blobsDir = join(bookRoot, MEDIA_ASSETS_BLOBS_REL);
+      let blobFiles: string[] | null = null;
+      const listBlobs = async (): Promise<string[]> => {
+        if (!blobFiles) {
+          blobFiles = await readdir(blobsDir).catch(() => []);
+        }
+        return blobFiles;
+      };
+
+      for (const job of jobs) {
+        const asset = index.assets.find((item) => item.assetId === job.assetId);
+        if (!asset) continue; // 资产已被作者删除：不是残留，尊重删除
+        if (!assetBelongsToJob(asset, job)) continue; // 已转交给更新的任务：归属新任务，不算残留
+        if (asset.status === "ready" && asset.fileName) continue; // 口径一致，正常
+
+        const lostError: MediaAssetErrorInfo = {
+          code: "MEDIA_RESULT_LOST",
+          message: "该任务的生成成品在落盘前因进程中断丢失，未能保存到媒体库。",
+          retryable: true,
+          explanation: {
+            whatHappened: "任务在上游生成完成后、写入本地文件的过程中进程被中断，成品字节没有保存下来。",
+            whyItMatters: "避免资产卡片一直停在未就绪状态；上游可能已计费，可先到 Provider 侧确认是否已有产出。",
+            suggestedAction: "确认上游状态后点击重试重新生成；重试会重新发起一次付费生成。",
+          },
+        };
+
+        // 路径一（补收）：blobs 目录里已有该资产完整二进制（断电发生在索引写之前）。
+        const blobName = (await listBlobs()).find((name) => name.startsWith(`${job.assetId}.`));
+        if (blobName) {
+          try {
+            const bytes = new Uint8Array(await readFile(join(blobsDir, blobName)));
+            // 复用同一套魔数/大小/类型校验重写落盘，顺带修正扩展名并拿到准确 mime/byteSize。
+            const rewritten = await writeMediaAssetBinary(bookRoot, job.assetId, bytes, job.request.kind);
+            const repaired = await updateMediaAssetRecordIf(bookRoot, job.assetId, (current) =>
+              assetBelongsToJob(current, job)
+                ? {
+                    ...current,
+                    status: "ready",
+                    fileName: rewritten.fileName,
+                    mimeType: rewritten.mimeType,
+                    byteSize: rewritten.byteSize,
+                    error: undefined,
+                    updatedAt: Date.now(),
+                  }
+                : null,
+            );
+            if (repaired) {
+              salvaged += 1;
+              if (blobName !== rewritten.fileName) await removeMediaAssetBlob(bookRoot, blobName);
+              continue;
+            }
+          } catch {
+            // 内容残缺或格式不符：落入后续重排/丢失路径
+          }
+        }
+
+        // 路径二（重排）：还有外部任务号且适配器可轮询，重新排队继续收成品，不重复提交计费。
+        const provider = await getDecryptedMediaProviderById(job.providerId, {
+          storage: this.db(),
+          store: this.options.providersStore,
+        }).catch(() => null);
+        if (provider && job.externalJobId) {
+          const adapter = getMediaGenerationAdapter(provider.protocol);
+          if (adapter.poll && !this.activePromises.has(job.id)) {
+            const requeueNow = Date.now();
+            const moved = this.db().sqlite
+              .prepare(`
+                UPDATE "media_jobs"
+                SET "status" = 'queued', "progress_pct" = 20, "stage_label" = '恢复后继续收取成品',
+                    "updated_at" = ?, "finished_at" = NULL
+                WHERE "id" = ? AND "status" = 'succeeded'
+              `)
+              .run(requeueNow, job.id);
+            if (Number(moved.changes) === 1) {
+              const requeuedJob = this.getJob(job.id);
+              if (requeuedJob) {
+                await updateMediaAssetRecordIf(bookRoot, job.assetId, (current) =>
+                  assetBelongsToJob(current, job) && current.status !== "ready"
+                    ? { ...current, status: "running", updatedAt: Date.now() }
+                    : null,
+                ).catch(() => null);
+                this.launchExecution(requeuedJob, provider, true);
+                requeued += 1;
+                continue;
+              }
+            }
+          }
+        }
+
+        // 路径三：成品字节既不在盘上也无法再向上游收取——如实标记成品丢失，绝不静默重复计费。
+        const markedNow = Date.now();
+        this.db().sqlite
+          .prepare(`
+            UPDATE "media_jobs"
+            SET "status" = 'failed', "stage_label" = '成品丢失', "error_json" = ?,
+                "updated_at" = ?, "finished_at" = ?
+            WHERE "id" = ? AND "status" = 'succeeded'
+          `)
+          .run(JSON.stringify(lostError), markedNow, markedNow, job.id);
+        await updateMediaAssetRecordIf(bookRoot, job.assetId, (current) =>
+          assetBelongsToJob(current, job) && current.status !== "ready"
+            ? { ...current, status: "failed", error: lostError, updatedAt: markedNow }
+            : null,
+        ).catch(() => null);
+        lost += 1;
+      }
+    }
+
+    return { resumed, markedFailed, salvaged, requeued, lost };
   }
 
   /** 当前仍在本进程内执行的任务数（含提交中与轮询中）。 */
@@ -833,8 +1012,11 @@ export class MediaJobManager {
   }
 
   /**
-   * 成功落盘：先做条件状态转移（与取消 / 删除互斥），转移成功才写二进制与资产索引。
-   * 任务已被取消、资产已被删除或已转交给新任务时，丢弃本次结果，绝不把资产重新插回或覆盖新任务。
+   * 成功落盘。顺序铁律：必须先完成二进制下载校验、写入本地媒体文件、把 media_assets
+   * 索引置为 ready，最后一步才把 media_jobs.status 置为 succeeded——
+   * 「succeeded」是「成品已可用」的对外承诺，绝不允许出现 job 已成功但资产未就绪的口径。
+   * 任务已被取消、资产已被删除或已转交给新任务时，丢弃本次结果并回滚已落盘内容，
+   * 绝不把资产重新插回或覆盖新任务。
    */
   private async markSucceeded(
     job: MediaJobRecord,
@@ -852,13 +1034,19 @@ export class MediaJobManager {
       return;
     }
 
-    if (!this.transitionToTerminal(job.id, "succeeded", { stageLabel: "已完成" })) {
-      return; // 已被取消 / 删除 / 其他路径结束：丢弃结果
+    // 第一步：魔数校验 + 原子写二进制。校验/写盘失败时任务直接记为可重试失败（尚未置 succeeded）。
+    let written: { readonly fileName: string; readonly mimeType: string; readonly byteSize: number };
+    try {
+      written = await writeMediaAssetBinary(bookRoot, job.assetId, bytes, job.request.kind);
+    } catch (error) {
+      await this.markFailed(job, normalizeJobError(error));
+      return;
     }
 
+    // 第二步：资产索引置 ready。资产在写盘期间被删除/转交（updater 拒绝）时丢弃结果；
+    // 索引写本身抛错时删掉刚写的文件并把任务记为失败。
     let savedAsset: MediaAssetRecord | null;
     try {
-      const written = await writeMediaAssetBinary(bookRoot, job.assetId, bytes, job.request.kind);
       savedAsset = await updateMediaAssetRecordIf(bookRoot, job.assetId, (current) =>
         assetBelongsToJob(current, job)
           ? {
@@ -873,27 +1061,36 @@ export class MediaJobManager {
             }
           : null,
       );
-      if (!savedAsset) {
-        // 落盘期间资产被删除或被替换：删掉刚写的文件，不重新插回索引。
-        await removeMediaAssetBlob(bookRoot, written.fileName);
-      }
     } catch (error) {
-      // 二进制校验 / 写盘失败：任务已转为 succeeded，这里改回可重试失败，资产同步标失败。
-      const info = normalizeJobError(error);
-      const now = Date.now();
-      this.db().sqlite
-        .prepare(`
-          UPDATE "media_jobs"
-          SET "status" = 'failed', "stage_label" = '生成失败', "error_json" = ?, "progress_pct" = 0,
-              "updated_at" = ?, "finished_at" = ?
-          WHERE "id" = ? AND "status" = 'succeeded'
-        `)
-        .run(JSON.stringify(info), now, now, job.id);
-      const failedAsset = await updateMediaAssetRecordIf(bookRoot, job.assetId, (current) =>
-        assetBelongsToJob(current, job) ? { ...current, status: "failed", error: info, updatedAt: now } : null,
+      await removeMediaAssetBlob(bookRoot, written.fileName);
+      await this.markFailed(job, normalizeJobError(error));
+      return;
+    }
+    if (!savedAsset) {
+      await removeMediaAssetBlob(bookRoot, written.fileName);
+      if (this.transitionToTerminal(job.id, "cancelled", { stageLabel: "资产已删除或已被新任务替换，结果已丢弃" })) {
+        const updated = this.getJob(job.id);
+        if (updated) await this.emitSettled(updated, null);
+      }
+      return;
+    }
+
+    // 第三步：资产已就绪，最后才把任务置为 succeeded。
+    // 若落盘期间作者取消了任务（条件转移失败），回滚资产的就绪状态并删除二进制，兑现取消语义。
+    if (!this.transitionToTerminal(job.id, "succeeded", { stageLabel: "已完成" })) {
+      await updateMediaAssetRecordIf(bookRoot, job.assetId, (current) =>
+        assetBelongsToJob(current, job) && current.status === "ready" && current.fileName === written.fileName
+          ? {
+              ...current,
+              status: "cancelled",
+              fileName: undefined,
+              mimeType: undefined,
+              byteSize: undefined,
+              updatedAt: Date.now(),
+            }
+          : null,
       ).catch(() => null);
-      const failedJob = this.getJob(job.id);
-      if (failedJob) await this.emitSettled(failedJob, failedAsset);
+      await removeMediaAssetBlob(bookRoot, written.fileName);
       return;
     }
 

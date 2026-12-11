@@ -587,6 +587,54 @@ describe("WorkflowServerDriver：异步媒体结果回流", () => {
     expect(getWorkflowRun(second.storage, second.runId)!.state.steps.find((s) => s.stepId === "img")?.status).toBe("running");
     expect(second.dispatches()).toBe(1);
   });
+
+  it("job 成功但资产未就绪（status 非 ready）时不交付候选，上报阻塞", async () => {
+    const { storage, driver, runId, jobs, dispatches } = await startAsyncRun();
+    const event = settledEvent("mj_job_1", runId, "succeeded");
+    const unready: MediaJobSettledEvent = {
+      job: event.job,
+      asset: event.asset ? { ...event.asset, status: "running" as const, fileName: undefined, mimeType: undefined, byteSize: undefined } : null,
+    };
+    jobs.set("mj_job_1", unready);
+    await driver.onMediaJobSettled(unready);
+
+    const run = getWorkflowRun(storage, runId)!;
+    expect(run.state.status).toBe("blocked");
+    // 候选未交付：工序不是 done，运行没有走到终点
+    expect(run.state.steps.find((s) => s.stepId === "img")?.status).not.toBe("done");
+    expect(listWorkflowStepClaims(storage, runId)).toEqual([]);
+    expect(dispatches()).toBe(1);
+  });
+
+  it("资产已 ready 但没有文件名（无可用 URI）时同样不交付，上报阻塞", async () => {
+    const { storage, driver, runId, jobs, dispatches } = await startAsyncRun();
+    const event = settledEvent("mj_job_1", runId, "succeeded");
+    const noUri: MediaJobSettledEvent = {
+      job: event.job,
+      asset: event.asset ? { ...event.asset, status: "ready" as const, fileName: undefined, mimeType: undefined, byteSize: undefined } : null,
+    };
+    jobs.set("mj_job_1", noUri);
+    await driver.onMediaJobSettled(noUri);
+
+    const run = getWorkflowRun(storage, runId)!;
+    expect(run.state.status).toBe("blocked");
+    expect(run.state.steps.find((s) => s.stepId === "img")?.status).not.toBe("done");
+    expect(listWorkflowStepClaims(storage, runId)).toEqual([]);
+    expect(dispatches()).toBe(1);
+  });
+
+  it("资产 ready 且 URI 非空时正常交付候选并推进运行", async () => {
+    const { storage, driver, runId, jobs, dispatches } = await startAsyncRun();
+    const event = settledEvent("mj_job_1", runId, "succeeded");
+    jobs.set("mj_job_1", event);
+    await driver.onMediaJobSettled(event);
+
+    const run = getWorkflowRun(storage, runId)!;
+    expect(run.state.status).toBe("done");
+    expect(run.state.steps.find((s) => s.stepId === "img")?.status).toBe("done");
+    expect(listWorkflowStepClaims(storage, runId)).toEqual([]);
+    expect(dispatches()).toBe(1);
+  });
 });
 
 describe("buildGateScope", () => {
