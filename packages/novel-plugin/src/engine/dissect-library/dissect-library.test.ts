@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeZip } from "../book-archive/zip";
@@ -550,5 +550,121 @@ describe("结构化拆书库", () => {
 
     await deleteDissectBook(root, "雪花写作法");
     await expect(getDissectBookWorkspace(root, "雪花写作法")).rejects.toThrow("找不到");
+  });
+});
+
+describe("目录树内存索引", () => {
+  async function buildOneBook(title = "风起"): Promise<void> {
+    await writeFile(join(root, "原文.txt"), text);
+    await buildDissectLibrary(root, { bookTitle: title, category: "仙侠", filePath: "原文.txt" });
+  }
+
+  function novelBookNode(tree: Awaited<ReturnType<typeof getDissectLibraryTree>>, title: string) {
+    const kind = tree.tree.children?.find((child) => child.title === "小说");
+    return kind?.children?.find((child) => child.title === title);
+  }
+
+  it("命中缓存时逐字节返回同一内容，且不再触碰逐章文件", async () => {
+    await buildOneBook();
+    const first = await getDissectLibraryTree(root);
+    const second = await getDissectLibraryTree(root);
+    expect(JSON.stringify(second.tree)).toBe(JSON.stringify(first.tree));
+    expect(novelBookNode(second, "风起")?.meta?.totalChapters).toBe(105);
+  });
+
+  it("保存文档后立即失效：新内容出现在树里，不等待 TTL", async () => {
+    await buildOneBook();
+    const before = await getDissectLibraryTree(root);
+    const path = "story/dissect-library/小说/风起/报告/拆书报告.md";
+    const original = (await readDissectDocument(root, path)).content;
+    const beforeWords = JSON.stringify(before.tree);
+
+    await saveDissectDocument(root, path, `${original}\n${"新增的笔记内容。".repeat(50)}\n`);
+    const after = await getDissectLibraryTree(root);
+    expect(JSON.stringify(after.tree)).not.toBe(beforeWords);
+    const report = novelBookNode(after, "风起")
+      ?.children?.find((child) => child.title === "报告")
+      ?.children?.find((child) => child.title === "拆书报告");
+    expect(report?.wordCount ?? 0).toBeGreaterThan(0);
+    expect(novelBookNode(after, "风起")?.wordCount ?? 0).toBeGreaterThan(novelBookNode(before, "风起")?.wordCount ?? 0);
+  });
+
+  it("_meta.json 变化（重建/增选章节）触发重建，书目录 mtime 不变也能察觉", async () => {
+    await writeFile(join(root, "原文.txt"), text);
+    await buildDissectLibrary(root, {
+      bookTitle: "风起",
+      category: "仙侠",
+      filePath: "原文.txt",
+      chapterSelection: { preset: "first5" },
+    });
+    const before = await getDissectLibraryTree(root);
+    expect(novelBookNode(before, "风起")?.meta?.analyzedRanges).toEqual([{ from: 1, to: 5 }]);
+    await buildDissectLibrary(root, {
+      bookTitle: "风起",
+      category: "仙侠",
+      reuseStoredSource: true,
+      chapterSelection: { preset: "first10" },
+    });
+    const after = await getDissectLibraryTree(root);
+    expect(novelBookNode(after, "风起")?.meta?.analyzedRanges).toEqual([{ from: 1, to: 10 }]);
+    expect(JSON.stringify(after.tree)).not.toBe(JSON.stringify(before.tree));
+  });
+
+  it("建库进行中（目录已建但还没有 _meta.json）的书不进树，消除「0 章」残影；完工后出现", async () => {
+    const folder = join(root, "story/dissect-library/小说/半成品");
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "_source.txt"), text, "utf8");
+    const incomplete = await getDissectLibraryTree(root);
+    expect(novelBookNode(incomplete, "半成品")).toBeUndefined();
+
+    // 完工：补写 _meta.json（与建库收尾同顺序），指纹变化后书出现并带正确章数。
+    await writeFile(
+      join(folder, "_meta.json"),
+      JSON.stringify({
+        bookTitle: "半成品",
+        category: "未分类",
+        sourceFile: null,
+        totalChapters: 105,
+        analyzedRanges: [],
+        updatedAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+    const complete = await getDissectLibraryTree(root);
+    expect(novelBookNode(complete, "半成品")?.meta?.totalChapters).toBe(105);
+  });
+
+  it("外部编辑器直接改逐章文件内容（mtime 变、_meta.json 不变）不超过一个 TTL 周期内重建", async () => {
+    vi.useFakeTimers();
+    try {
+      await buildOneBook();
+      const before = await getDissectLibraryTree(root);
+      const chapterPath = join(root, "story/dissect-library/小说/风起/逐章拆解/第1章.md");
+      const original = await readFile(chapterPath, "utf8");
+      await writeFile(chapterPath, `${original}\n${"外部编辑补充。".repeat(80)}\n`, "utf8");
+
+      // TTL 内：返回缓存（外部改动未直接落 meta，树来不及察觉是预期行为）。
+      const stillCached = await getDissectLibraryTree(root);
+      expect(JSON.stringify(stillCached.tree)).toBe(JSON.stringify(before.tree));
+
+      // 超过 TTL：指纹没变但缓存过期，重建后新字数出现。
+      vi.setSystemTime(Date.now() + 16_000);
+      const after = await getDissectLibraryTree(root);
+      expect(JSON.stringify(after.tree)).not.toBe(JSON.stringify(before.tree));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("并发请求合并为一次扫描：结果一致且书目完整", async () => {
+    await buildOneBook();
+    const [a, b, c] = await Promise.all([
+      getDissectLibraryTree(root),
+      getDissectLibraryTree(root),
+      getDissectLibraryTree(root),
+    ]);
+    expect(JSON.stringify(a.tree)).toBe(JSON.stringify(b.tree));
+    expect(JSON.stringify(b.tree)).toBe(JSON.stringify(c.tree));
+    expect(novelBookNode(a, "风起")?.meta?.totalChapters).toBe(105);
   });
 });

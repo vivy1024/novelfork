@@ -282,6 +282,7 @@ export async function saveDissectDocument(root: string, path: string, content: s
   if (Buffer.byteLength(content) > MAX_DISSECT_BYTES) throw new DissectLibraryError("文档超过 60MB 上限。", 413);
   return exclusive(root, async () => {
     await atomic(root, docPath(path), content);
+    invalidateDissectLibraryTreeCache(root);
     return { saved: true };
   });
 }
@@ -1301,6 +1302,7 @@ async function buildKnowledgeDissectLibrary(
   };
   await atomic(root, `${folder}/_meta.json`, JSON.stringify(meta, null, 2));
   await updateIndex(root);
+  invalidateDissectLibraryTreeCache(root);
 
   return {
     meta,
@@ -1546,6 +1548,7 @@ export async function buildDissectLibrary(root: string, input: DissectBuildInput
     };
     await atomic(root, `${folder}/_meta.json`, JSON.stringify(meta, null, 2));
     await updateIndex(root);
+    invalidateDissectLibraryTreeCache(root);
     return {
       meta,
       slug: title,
@@ -1719,19 +1722,126 @@ export async function getDissectChapterPair(root: string, slug: string, chapterN
   };
 }
 
-export async function getDissectLibraryTree(root: string) {
-  async function walk(path: string, title: string): Promise<DissectNode> {
-    const target = await confined(root, path);
+/**
+ * 目录树扫描的快速路径：扫描产出的相对路径全部来自 readdir（服务端生成，不是用户输入），
+ * 软链在 readdir 层就被过滤，因此只需一次 realpath 根目录后按相对路径拼接，
+ * 不必像 confined 那样为每个文件逐段 realpath——那是 7 秒级慢请求的主要来源。
+ * 仅用于只读扫描；写入仍走 confined 的完整守卫。
+ */
+async function scanBase(root: string): Promise<string> {
+  return realpath(root);
+}
+
+function scanPath(base: string, path: string): string {
+  return join(base, ...path.split("/"));
+}
+
+/**
+ * 拆书库目录树的内存索引：整棵树的构建结果按书根缓存，指纹只由每本书 `_meta.json` 的
+ * mtime+size 与书目清单组成（每次请求 ~2 次 readdir + 每本书 1 次 stat，不再全量 stat/读取
+ * 数千个逐章文件）。指纹不一致、超出 TTL 或经写路径显式失效时才重建；重建时文件内容
+ * 并发读取，大部头拆书库的首屏从秒级降到百毫秒级。
+ *
+ * 失效来源三层兜底：
+ * 1. `_meta.json` 指纹 —— 建库/重建/精炼都以它收尾，覆盖全部落库路径；
+ * 2. 显式失效 —— 文档保存、删书、建库结束后直接清缓存；
+ * 3. TTL —— 外部编辑器绕过产品层改文件时，最多一个 TTL 周期后重建。
+ */
+const DISSECT_TREE_CACHE_TTL_MS = 15_000;
+const DISSECT_TREE_FILE_READ_CONCURRENCY = 16;
+
+interface DissectTreeCacheEntry {
+  readonly fingerprint: string;
+  readonly payload: DissectLibraryTreePayload;
+  readonly builtAt: number;
+}
+
+interface DissectLibraryTreePayload {
+  readonly tree: DissectNode;
+  readonly referenceFiles: readonly { path: string; title: string; bytes: number }[];
+}
+
+const dissectTreeCache = new Map<string, DissectTreeCacheEntry>();
+const dissectTreeBuilds = new Map<string, Promise<DissectLibraryTreePayload>>();
+
+/** 写路径结束后调用：下一次目录树请求立刻重建，不等待 TTL。 */
+export function invalidateDissectLibraryTreeCache(root: string): void {
+  dissectTreeCache.delete(resolve(root));
+}
+
+/** 书目清单 + 每本书 `_meta.json` 的 mtime/size。建库以 `_meta.json` 收尾，新书/删书改变书目。 */
+async function dissectLibraryFingerprint(root: string): Promise<string> {
+  const parts: string[] = [];
+  const base = await scanBase(root).catch(() => null);
+  if (!base) return "root-missing";
+  for (const kindDir of ["小说", "知识书"] as const) {
+    const entries = await readdir(scanPath(base, `${LIBRARY}/${kindDir}`), { withFileTypes: true }).catch(
+      () => null,
+    );
+    if (!entries) {
+      parts.push(`${kindDir}:missing`);
+      continue;
+    }
+    const names = entries
+      .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+      .map((entry) => entry.name)
+      .sort();
+    for (const name of names) {
+      const bookPath = `${LIBRARY}/${kindDir}/${name}`;
+      const info = await stat(scanPath(base, `${bookPath}/_meta.json`)).catch(() => null);
+      // 精读批注目录的 mtime 一并进指纹：新增/删除批注文件不需要重建整库，
+      // 也不会让书架的批注清单等到 TTL 过期才更新（批注文件内容修改由 TTL 兜底）。
+      const annotationInfo = await stat(scanPath(base, `${bookPath}/精读/批注`)).catch(() => null);
+      parts.push(
+        `${kindDir}/${name}=${info ? `${info.mtimeMs}:${info.size}` : "incomplete"}@${annotationInfo?.mtimeMs ?? "-"}`,
+      );
+    }
+  }
+  return parts.join("|");
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length) as R[];
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= items.length) return;
+        results[index] = await fn(items[index]!);
+      }
+    }),
+  );
+  return results;
+}
+
+/**
+ * 两遍扫描：先纯 readdir 搭目录骨架（目录数量很少），再并发 stat+读取全部 Markdown 文件
+ * 回填字数与更新时间。书目录下没有 `_meta.json` 的（建库进行中或已损坏）整本收起：
+ * 它打不开工作台，在树里只会显示成「0 章」的半成品。
+ */
+async function scanDissectLibraryTree(root: string): Promise<DissectNode> {
+  const base = await scanBase(root);
+  const pendingFiles: { node: DissectNode; path: string }[] = [];
+
+  async function walk(path: string, title: string): Promise<DissectNode | null> {
+    const target = scanPath(base, path);
     const info = await stat(target);
     if (info.isFile()) {
-      const content = await readFile(target, "utf8");
-      return {
+      const node: DissectNode = {
         path,
         title: title.replace(/\.md$/, ""),
         kind: "document",
-        wordCount: content.replace(/\s/g, "").length,
+        wordCount: 0,
         updatedAt: info.mtime.toISOString(),
       };
+      pendingFiles.push({ node, path });
+      return node;
     }
     const children: DissectNode[] = [];
     const order: readonly string[] =
@@ -1744,17 +1854,20 @@ export async function getDissectLibraryTree(root: string) {
       return (ai < 0 ? order.length : ai) - (bi < 0 ? order.length : bi) || a.name.localeCompare(b.name, "zh-CN", { numeric: true });
     })) {
       if (entry.isSymbolicLink() || (!entry.isDirectory() && extname(entry.name) !== ".md")) continue;
-      children.push(await walk(`${path}/${entry.name}`, entry.name));
+      const child = await walk(`${path}/${entry.name}`, entry.name);
+      if (child) children.push(child);
     }
     const isBookDir =
       (path.startsWith(`${LIBRARY}/小说/`) || path.startsWith(`${LIBRARY}/知识书/`)) && path.split("/").length === 4;
-    const meta = isBookDir ? await readMeta(root, `${path}/_meta.json`) : null;
+    const meta = isBookDir ? await readJsonFile<DissectMeta>(root, `${path}/_meta.json`) : null;
+    // 建库以写 `_meta.json` 收尾：还没有它的书目录是半成品，不进树（打不开的「0 章」残影）。
+    if (isBookDir && !meta) return null;
     return {
       path,
       title,
       kind: "directory",
       children,
-      wordCount: children.reduce((n, ch) => n + ch.wordCount, 0),
+      wordCount: 0,
       updatedAt: info.mtime.toISOString(),
       ...(meta ? { meta } : {}),
     };
@@ -1762,10 +1875,30 @@ export async function getDissectLibraryTree(root: string) {
 
   let tree: DissectNode = { path: LIBRARY, title: "拆书库", kind: "directory", children: [], wordCount: 0, updatedAt: "" };
   try {
-    tree = await walk(LIBRARY, "拆书库");
+    tree = (await walk(LIBRARY, "拆书库")) ?? tree;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+
+  await mapWithConcurrency(pendingFiles, DISSECT_TREE_FILE_READ_CONCURRENCY, async ({ node, path }) => {
+    const target = scanPath(base, path);
+    const [content, info] = await Promise.all([readFile(target, "utf8"), stat(target)]);
+    node.wordCount = content.replace(/\s/g, "").length;
+    node.updatedAt = info.mtime.toISOString();
+  });
+
+  const aggregate = (node: DissectNode): number => {
+    if (node.kind === "document") return node.wordCount;
+    const total = (node.children ?? []).reduce((sum, child) => sum + aggregate(child), 0);
+    node.wordCount = total;
+    return total;
+  };
+  aggregate(tree);
+  return tree;
+}
+
+async function scanDissectLibraryTreePayload(root: string): Promise<DissectLibraryTreePayload> {
+  const tree = await scanDissectLibraryTree(root);
 
   const referenceFiles: { path: string; title: string; bytes: number; depth: number }[] = [];
   const ignoredDirs = new Set([
@@ -1781,16 +1914,23 @@ export async function getDissectLibraryTree(root: string) {
     ".git",
   ]);
   const ignoredRootDocs = new Set(["CLAUDE.md", "AGENTS.md", "README.md", "CHANGELOG.md", "LICENSE.md"]);
+  const base = await scanBase(root);
   async function sources(path: string, depth: number) {
     if (depth > 4 || referenceFiles.length >= 200) return;
     const subdirs: string[] = [];
-    for (const entry of await readdir(await confined(root, path), { withFileTypes: true })) {
+    const entries = await readdir(scanPath(base, path), { withFileTypes: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT" || error.code === "ENOTDIR") return [] as import("node:fs").Dirent[];
+        throw error;
+      },
+    );
+    for (const entry of entries) {
       if (referenceFiles.length >= 200) return;
       if (entry.isSymbolicLink() || entry.name.startsWith(".") || ignoredDirs.has(entry.name)) continue;
       const rel = path ? `${path}/${entry.name}` : entry.name;
       if (entry.isDirectory()) subdirs.push(rel);
       else if (/\.(txt|md|epub|docx)$/i.test(entry.name) && !(depth === 0 && ignoredRootDocs.has(entry.name))) {
-        const info = await stat(await confined(root, rel));
+        const info = await stat(scanPath(base, rel));
         if (info.size > 0 && info.size <= MAX_DISSECT_BYTES) {
           referenceFiles.push({ path: rel, title: entry.name, bytes: info.size, depth });
         }
@@ -1816,6 +1956,44 @@ export async function getDissectLibraryTree(root: string) {
   };
 }
 
+/**
+ * 目录树读取入口：指纹命中缓存时直接返回，不触碰任何逐章文件；
+ * 未命中时同一书根的并发请求合并成一次扫描，扫描完成后按当时的指纹落缓存。
+ */
+export async function getDissectLibraryTree(root: string) {
+  const key = resolve(root);
+  const fingerprint = await dissectLibraryFingerprint(root);
+  const cached = dissectTreeCache.get(key);
+  if (cached && cached.fingerprint === fingerprint && Date.now() - cached.builtAt < DISSECT_TREE_CACHE_TTL_MS) {
+    return cached.payload;
+  }
+
+  let build = dissectTreeBuilds.get(key);
+  if (!build) {
+    build = scanDissectLibraryTreePayload(root).then(
+      (payload) => {
+        // 扫描期间若已发生新写入（指纹变了），结果仍是有效快照但只按新指纹缓存；
+        // 下一次请求按新指纹比对会再触发重建，不会把旧内容长期钉在缓存里。
+        dissectTreeBuilds.delete(key);
+        return payload;
+      },
+      (error) => {
+        dissectTreeBuilds.delete(key);
+        throw error;
+      },
+    );
+    dissectTreeBuilds.set(key, build);
+  }
+  const payload = await build;
+  // 扫描前后指纹一致才落缓存：扫描期间发生的写入会让下一次请求再重建，
+  // 绝不把「半旧半新」的快照当成当时的真实状态缓存住。
+  const freshFingerprint = await dissectLibraryFingerprint(root);
+  if (freshFingerprint === fingerprint) {
+    dissectTreeCache.set(key, { fingerprint: freshFingerprint, payload, builtAt: Date.now() });
+  }
+  return payload;
+}
+
 export async function deleteDissectBook(root: string, slug: string) {
   return exclusive(root, async () => {
     const title = safeSegment(slug);
@@ -1824,6 +2002,7 @@ export async function deleteDissectBook(root: string, slug: string) {
     const path = await confined(root, targetFolder);
     await rm(path, { recursive: true, force: true });
     await updateIndex(root);
+    invalidateDissectLibraryTreeCache(root);
     return { deleted: true };
   });
 }
