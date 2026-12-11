@@ -2,11 +2,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { closeStorageDatabase, initializeStorageDatabase, runStorageMigrations } from "@vivy1024/novelfork-core";
-import { afterEach, describe, expect, it } from "vitest";
+import { closeStorageDatabase, initializeStorageDatabase, runStorageMigrations, StateManager } from "@vivy1024/novelfork-core";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { handleChapterAuditV2 } from "../../handlers/chapter-audit-v2.js";
 import { executePipelineWrite } from "../../handlers/pipeline-write-service.js";
+import { executeRuntimeDomainTool } from "../../handlers/runtime-domain-tools.js";
 import { createComplianceRouter } from "../../routes/compliance.js";
 import type { RouterContext } from "../../routes/context.js";
 import { createStylePreset } from "../writing-layers/style-preset.js";
@@ -233,5 +234,68 @@ describe("改造目标 5：语域纯洁度与原著专名防泄漏门禁（Regis
     });
     expect(cleanReport.passed).toBe(true);
     expect(cleanReport.violations).toEqual([]);
+  });
+
+  it("HTTP 投稿检查复用一次词表，在可见报告中返回逐章专名和部分失效提示", async () => {
+    const { root, bookRoot } = await makeWorkspace();
+    const state = new StateManager(root);
+    const book = await state.loadBookConfig("book-guard");
+    await writeFile(join(bookRoot, "book.json"), JSON.stringify({ ...book, platform: "jjwxc", synopsis: "一卷海上旧事。", referenceProperNouns: ["星铃谷"] }), "utf8");
+    await writeFile(join(bookRoot, "chapters", "index.json"), JSON.stringify([
+      { number: 1, title: "石桥", status: "accepted", auditIssues: [] },
+      { number: 2, title: "小舟", status: "accepted", detectionScore: 0.2 },
+    ]), "utf8");
+    await writeFile(join(bookRoot, "chapters", "卷01", "0001-石桥.md"), "她从归雁台一路走到石桥边。", "utf8");
+    await writeFile(join(bookRoot, "chapters", "卷01", "0002-小舟.md"), "小舟逆流驶向星铃谷。舱壁刻着 ABCXYZ。", "utf8");
+    await saveStylePreset(bookRoot, {
+      ...createStylePreset(),
+      sources: [{ id: "source", title: "海上旧事", forbiddenSourceTerms: ["归雁台"], rules: [], samples: [] }],
+    }, null);
+    await writeFile(join(bookRoot, "story", "mechanism_cards.json"), "{损坏机制卡", "utf8");
+    const storage = initializeStorageDatabase({ databasePath: ":memory:" });
+    runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+    const app = createComplianceRouter({ state } as RouterContext);
+    const request = () => app.request("/api/books/book-guard/compliance/publish-readiness", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ platform: "jjwxc", synopsis: "一卷海上旧事。", aiScores: { 2: 0.2 } }),
+    });
+    const prepare = vi.spyOn(storage.sqlite, "prepare");
+    try {
+      const response = await request();
+      expect(response.status).toBe(200);
+      const { report } = await response.json();
+      expect(report.platform).toBe("jjwxc");
+      expect(report.formatCheck.chapterCount).toBe(2);
+      expect(report.formatCheck.issues).not.toEqual(expect.arrayContaining([expect.objectContaining({ type: "missing-synopsis" })]));
+      expect(report.aiTaste.chapters[1].aiTasteScore).toBe(0.2);
+      expect(report.continuity).toMatchObject({ status: "unknown", reason: expect.stringContaining("1/2 章") });
+      expect(report.continuityNote).toContain("未执行全书连续性检查");
+      expect(report.status).toBe("has-warnings");
+      expect(report.totalBlockCount).toBe(0);
+      expect(report.evidence.slice(0, 3)).toMatchObject([
+        { ruleId: "reference:source-unavailable", severity: "medium", message: expect.stringContaining("机制卡读取失败") },
+        { ruleId: "reference:proper-noun-leak", severity: "medium", chapterNumber: 1, chapterTitle: "石桥", matchedText: "归雁台" },
+        { ruleId: "reference:proper-noun-leak", severity: "medium", chapterNumber: 2, chapterTitle: "小舟", matchedText: "星铃谷" },
+      ]);
+      expect(report.totalWarnCount).toBe(report.evidence.filter((item: { severity: string }) => item.severity === "medium").length);
+      expect(report.registerGuardrail).toMatchObject({ passed: false, chapters: [
+        { chapterNumber: 1, sourceTermHits: [{ matched: "归雁台", severity: "hard" }] },
+        { chapterNumber: 2, asciiAndFormulaHits: [{ matched: "ABCXYZ" }] },
+      ] });
+      expect(report.evidence).toContainEqual(expect.objectContaining({ ruleId: "register:ascii_acronym", chapterNumber: 2, severity: "medium", matchedText: "ABCXYZ" }));
+      expect(prepare.mock.calls.filter(([sql]) => sql.includes('FROM "story_jingwei_entry"'))).toHaveLength(1);
+      const runtime = await executeRuntimeDomainTool("chapter.audit", { mode: "publish" }, { bookId: "book-guard", root: bookRoot }, {} as never);
+      expect(runtime?.ok).toBe(true);
+      expect(runtime?.data).toMatchObject({ status: report.status, warnCount: report.totalWarnCount, report });
+    } finally {
+      prepare.mockRestore();
+    }
+    closeStorageDatabase();
+    const withoutStorage = await request();
+    expect(withoutStorage.status).toBe(200);
+    const { report } = await withoutStorage.json();
+    expect(report.evidence[0]).toMatchObject({ ruleId: "reference:source-unavailable", message: expect.stringContaining("经纬专名白名单读取失败") });
+    expect(report.evidence).toEqual(expect.arrayContaining([expect.objectContaining({ matchedText: "归雁台" })]));
   });
 });

@@ -1,7 +1,6 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import { createStoryJingweiEntryRepository } from "../jingwei/repositories/entry-repo.js";
-import type { StoryJingweiEntryRecord } from "../jingwei/types.js";
 import { stripParentheticalSuffix } from "../narrative-memory/entity-dictionary.js";
 import { loadMechanismCards, type MechanismCard } from "../writing-layers/mechanism-cards.js";
 import type { StylePreset } from "../writing-layers/style-preset.js";
@@ -61,10 +60,12 @@ const LATEX_COMMAND_RE = /\\(?:frac|sqrt|alpha|beta|gamma|delta|omega|theta|lamb
 export interface ConfirmedEntryLike {
   readonly title: string;
   readonly aliases?: readonly string[];
+  readonly fields?: Readonly<Record<string, unknown>>;
   readonly contentMd?: string;
   readonly status?: string;
   readonly deletedAt?: Date | string | null;
   readonly lifecycle?: string;
+  readonly layer?: string;
 }
 
 /**
@@ -78,19 +79,24 @@ export function extractConfirmedLoreExemptions(entries: readonly ConfirmedEntryL
 
   for (const entry of entries) {
     if (entry.status !== undefined && entry.status !== "confirmed") continue;
-    if (entry.deletedAt) continue;
+    if (entry.deletedAt || entry.layer === "reference") continue;
     if (entry.lifecycle && entry.lifecycle !== "active") continue;
 
+    const fieldAliases = entry.fields?.aliases;
+    const aliases = [
+      ...(entry.aliases ?? []),
+      ...(Array.isArray(fieldAliases) ? fieldAliases.filter((item): item is string => typeof item === "string") : []),
+    ];
     const baseTitle = stripParentheticalSuffix(entry.title).trim() || entry.title.trim();
     if (baseTitle.length >= 2) ownEntityNames.add(baseTitle);
     if (entry.title.trim().length >= 2) ownEntityNames.add(entry.title.trim());
 
-    for (const alias of entry.aliases ?? []) {
+    for (const alias of aliases) {
       const cleaned = alias.trim();
       if (cleaned.length >= 2) ownEntityNames.add(cleaned);
     }
 
-    const combined = [entry.title, ...(entry.aliases ?? []), entry.contentMd ?? ""].join(" ");
+    const combined = [entry.title, ...aliases, entry.contentMd ?? ""].join(" ");
     for (const match of combined.matchAll(ASCII_CODE_TOKEN_RE)) {
       asciiTokens.add(match[0]!.toUpperCase());
     }
@@ -108,6 +114,7 @@ export function collectBookForbiddenSourceTerms(input: {
   readonly stylePreset?: StylePreset | null;
   readonly mechanismCards?: readonly MechanismCard[];
   readonly ownEntityNames?: ReadonlySet<string>;
+  readonly extraForbiddenTerms?: readonly string[];
 }): ForbiddenTermSourceEntry[] {
   const own = input.ownEntityNames ?? new Set<string>();
   const map = new Map<string, Set<string>>();
@@ -128,7 +135,7 @@ export function collectBookForbiddenSourceTerms(input: {
       addTerm(term, source.title);
     }
   }
-  for (const extra of input.stylePreset?.registerGuardrail?.extraForbiddenTerms ?? []) {
+  for (const extra of [...(input.stylePreset?.registerGuardrail?.extraForbiddenTerms ?? []), ...(input.extraForbiddenTerms ?? [])]) {
     addTerm(extra, "本书文风额外禁用词");
   }
   for (const card of input.mechanismCards ?? []) {
@@ -165,6 +172,16 @@ export interface CheckRegisterGuardrailInput {
 }
 
 export function checkRegisterGuardrail(input: CheckRegisterGuardrailInput): RegisterGuardrailReport {
+  const exemptions = extractConfirmedLoreExemptions(input.confirmedEntries ?? []);
+  const forbiddenTerms = collectBookForbiddenSourceTerms({ ...input, ownEntityNames: exemptions.ownEntityNames });
+  return checkRegisterGuardrailWithVocabulary(input, exemptions, forbiddenTerms);
+}
+
+function checkRegisterGuardrailWithVocabulary(
+  input: Pick<CheckRegisterGuardrailInput, "content" | "stylePreset" | "allowedAsciiAcronyms">,
+  exemptions: ConfirmedLoreExemptions,
+  forbiddenTerms: readonly ForbiddenTermSourceEntry[],
+): RegisterGuardrailReport {
   const guardrailConfig = input.stylePreset?.registerGuardrail;
   if (guardrailConfig?.enabled === false) {
     return {
@@ -176,40 +193,12 @@ export function checkRegisterGuardrail(input: CheckRegisterGuardrailInput): Regi
     };
   }
 
-  const exemptions = extractConfirmedLoreExemptions(input.confirmedEntries ?? []);
   const allowedAcronyms = new Set<string>([
     ...DEFAULT_ALLOWED_ASCII_ACRONYMS,
     ...exemptions.asciiTokens,
     ...(guardrailConfig?.allowedAsciiAcronyms ?? []).map((item) => item.trim().toUpperCase()).filter(Boolean),
     ...(input.allowedAsciiAcronyms ?? []).map((item) => item.trim().toUpperCase()).filter(Boolean),
   ]);
-
-  const effectivePreset: StylePreset | null | undefined = input.extraForbiddenTerms?.length
-    ? ({
-      ...(input.stylePreset ?? {
-        schemaVersion: 1,
-        name: "临时",
-        generalRules: [],
-        sources: [],
-        bookVoice: { tone: "", narrativeVoice: "", principles: [] },
-        customConstraints: [],
-        fingerprint: null,
-      }),
-      registerGuardrail: {
-        ...guardrailConfig,
-        extraForbiddenTerms: [
-          ...(guardrailConfig?.extraForbiddenTerms ?? []),
-          ...input.extraForbiddenTerms,
-        ],
-      },
-    })
-    : input.stylePreset;
-
-  const forbiddenTerms = collectBookForbiddenSourceTerms({
-    stylePreset: effectivePreset,
-    mechanismCards: input.mechanismCards,
-    ownEntityNames: exemptions.ownEntityNames,
-  });
 
   const paragraphs = input.content.split(/\r?\n/u);
   const asciiAndFormulaHits: RegisterGuardrailViolation[] = [];
@@ -309,23 +298,67 @@ export function checkRegisterGuardrail(input: CheckRegisterGuardrailInput): Regi
   };
 }
 
-export async function runBookRegisterGuardrail(input: {
+interface BookRegisterGuardrailBinding {
   readonly bookRoot: string;
   readonly bookId: string;
-  readonly content: string;
   readonly storage?: StorageDatabase | null;
-}): Promise<RegisterGuardrailReport> {
-  const [loadedPreset, loadedMechanisms, entries] = await Promise.all([
-    loadStylePreset(input.bookRoot).catch(() => null),
-    loadMechanismCards(input.bookRoot).catch(() => ({ cards: [] as readonly MechanismCard[], revision: null })),
-    input.storage
-      ? createStoryJingweiEntryRepository(input.storage).listByBook(input.bookId).catch(() => [] as readonly StoryJingweiEntryRecord[])
-      : Promise.resolve([] as readonly StoryJingweiEntryRecord[]),
+}
+
+export interface BookRegisterGuardrailVocabulary {
+  readonly stylePreset: StylePreset | null;
+  readonly exemptions: ConfirmedLoreExemptions;
+  readonly sourceTerms: readonly ForbiddenTermSourceEntry[];
+  readonly unavailableSources: readonly string[];
+}
+
+/** 正式提交与投稿使用同一份书内参考词表；文件缺失表示未配置，损坏或读取失败另行报告。 */
+export async function loadBookRegisterGuardrailVocabulary(
+  input: BookRegisterGuardrailBinding,
+  referenceOnly?: { readonly hasExplicitTerms: boolean },
+): Promise<BookRegisterGuardrailVocabulary> {
+  const [loadedPreset, loadedMechanisms] = await Promise.allSettled([
+    loadStylePreset(input.bookRoot),
+    loadMechanismCards(input.bookRoot),
   ]);
-  return checkRegisterGuardrail({
-    content: input.content,
-    stylePreset: loadedPreset?.preset ?? null,
-    mechanismCards: loadedMechanisms.cards,
-    confirmedEntries: entries,
-  });
+  const unavailableSources: string[] = [];
+  if (loadedPreset.status === "rejected") unavailableSources.push("文风预设");
+  if (loadedMechanisms.status === "rejected") unavailableSources.push("机制卡");
+  const stylePreset = loadedPreset.status === "fulfilled" ? loadedPreset.value.preset : null;
+  const mechanismCards = loadedMechanisms.status === "fulfilled" ? loadedMechanisms.value.cards : [];
+  const sourceTerms = collectBookForbiddenSourceTerms({ stylePreset, mechanismCards });
+
+  let exemptions = extractConfirmedLoreExemptions([]);
+  // 投稿仅扫参考专名：没有可扫描词时无需经纬；正式提交还需要 ASCII 代号豁免。
+  if (!referenceOnly || referenceOnly.hasExplicitTerms || sourceTerms.length > 0) {
+    if (input.storage === null) {
+      // 宿主显式传 null 表示数据库不可用，而非无数据库的独立调用。
+      unavailableSources.push("本书经纬专名白名单");
+    } else if (input.storage) {
+      try {
+        const entries = await createStoryJingweiEntryRepository(input.storage).listByBook(input.bookId);
+        exemptions = extractConfirmedLoreExemptions(entries);
+      } catch {
+        unavailableSources.push("本书经纬专名白名单");
+      }
+    }
+  }
+  return {
+    stylePreset,
+    exemptions,
+    sourceTerms: sourceTerms.filter(({ term }) => !exemptions.ownEntityNames.has(term)),
+    unavailableSources,
+  };
+}
+
+export function checkLoadedBookRegisterGuardrail(
+  content: string,
+  { stylePreset, exemptions, sourceTerms }: BookRegisterGuardrailVocabulary,
+): RegisterGuardrailReport {
+  return checkRegisterGuardrailWithVocabulary({ content, stylePreset }, exemptions, sourceTerms);
+}
+
+export async function runBookRegisterGuardrail(input: BookRegisterGuardrailBinding & {
+  readonly content: string;
+}): Promise<RegisterGuardrailReport> {
+  return checkLoadedBookRegisterGuardrail(input.content, await loadBookRegisterGuardrailVocabulary(input));
 }

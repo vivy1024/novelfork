@@ -5,7 +5,6 @@ import { Hono } from "hono";
 import { getStorageDatabase } from "@vivy1024/novelfork-core";
 import {
   checkFormat,
-  checkPublishReadiness,
   assessBookAiTaste,
   generateAiDisclosure,
   loadDictionary,
@@ -19,19 +18,16 @@ import {
 } from "../engine/index.js";
 
 import type { RouterContext } from "./context.js";
+import { resolvePublishPlatform } from "../engine/platform/platform-profile.js";
 import { listChapterFiles } from "../engine/writing-resource/chapter-layout.js";
+import { assemblePublishReport, normalizePublishChapterMeta, readPublishBookMeta } from "../handlers/publish-check.js";
 
 const SUPPORTED_PLATFORMS = ["qidian", "jjwxc", "fanqie", "qimao", "generic"] as const;
 const SENSITIVE_CATEGORIES = ["political", "sexual", "violence", "religious", "racial", "crime-glorify", "minor-protection", "medical-mislead", "custom"] as const;
 const SENSITIVE_SEVERITIES = ["block", "warn", "suggest"] as const;
 
-interface LoadedChapter {
-  readonly chapterNumber: number;
-  readonly title: string;
-  readonly content: string;
+interface LoadedChapter extends PublishReadinessChapterInput {
   readonly aiTasteScore: number;
-  readonly status?: string;
-  readonly auditIssues?: ReadonlyArray<string>;
 }
 
 function isSupportedPlatform(value: unknown): value is SupportedPlatform {
@@ -73,13 +69,6 @@ function resolveBodyAiScore(body: Record<string, unknown>, chapterNumber: number
   return undefined;
 }
 
-function resolveChapterAiScore(meta: Record<string, unknown>, body: Record<string, unknown>, chapterNumber: number): number {
-  return resolveBodyAiScore(body, chapterNumber)
-    ?? normalizeNumber(meta.detectionScore)
-    ?? normalizeNumber(meta.aiTasteScore)
-    ?? 0;
-}
-
 async function readChapterFile(ctx: RouterContext, bookId: string, chapterNumber: number): Promise<string> {
   const bookRoot = ctx.state.bookDir(bookId);
   const chapterFile = (await listChapterFiles(bookRoot)).find((file) => file.number === chapterNumber);
@@ -90,17 +79,11 @@ async function readChapterFile(ctx: RouterContext, bookId: string, chapterNumber
 async function loadChapters(ctx: RouterContext, bookId: string, body: Record<string, unknown>): Promise<ReadonlyArray<LoadedChapter>> {
   const index = await ctx.state.loadChapterIndex(bookId);
   return Promise.all(index.map(async (meta) => {
-    const record = meta as Record<string, unknown>;
-    const chapterNumber = typeof record.number === "number" ? record.number : 0;
-    const rawStatus = typeof record.status === "string" ? record.status : undefined;
-    const rawAuditIssues = Array.isArray(record.auditIssues) ? record.auditIssues.filter((item): item is string => typeof item === "string") : undefined;
+    const chapter = normalizePublishChapterMeta(meta as Record<string, unknown>);
     return {
-      chapterNumber,
-      title: typeof record.title === "string" ? record.title : `第${chapterNumber}章`,
-      content: await readChapterFile(ctx, bookId, chapterNumber),
-      aiTasteScore: resolveChapterAiScore(record, body, chapterNumber),
-      ...(rawStatus ? { status: rawStatus } : {}),
-      ...(rawAuditIssues ? { auditIssues: rawAuditIssues } : {}),
+      ...chapter,
+      content: await readChapterFile(ctx, bookId, chapter.chapterNumber),
+      aiTasteScore: resolveBodyAiScore(body, chapter.chapterNumber) ?? chapter.aiTasteScore ?? 0,
     };
   }));
 }
@@ -119,17 +102,6 @@ function toAiTasteChapters(chapters: ReadonlyArray<LoadedChapter>): ReadonlyArra
     chapterTitle: chapter.title,
     wordCount: countWords(chapter.content),
     aiTasteScore: chapter.aiTasteScore,
-  }));
-}
-
-function toPublishChapters(chapters: ReadonlyArray<LoadedChapter>): ReadonlyArray<PublishReadinessChapterInput> {
-  return chapters.map((chapter) => ({
-    chapterNumber: chapter.chapterNumber,
-    title: chapter.title,
-    content: chapter.content,
-    aiTasteScore: chapter.aiTasteScore,
-    ...(chapter.status ? { status: chapter.status } : {}),
-    ...(chapter.auditIssues ? { auditIssues: chapter.auditIssues } : {}),
   }));
 }
 
@@ -273,32 +245,22 @@ export function createComplianceRouter(ctx: RouterContext): Hono {
 
   app.post("/api/books/:bookId/compliance/publish-readiness", async (c) => {
     const body = await readJsonBody(c);
-    const platform = parsePlatform(body.platform);
-    if (!platform) return invalidPlatformResponse(c, body.platform);
+    const override = parsePlatform(body.platform);
+    if (!override) return invalidPlatformResponse(c, body.platform);
     const bookId = c.req.param("bookId");
-    const book = await ctx.state.loadBookConfig(bookId) as unknown as Record<string, unknown>;
-    const chapters = await loadChapters(ctx, bookId, body);
     const bookRoot = ctx.state.bookDir(bookId);
+    const { meta, readFailed } = await readPublishBookMeta(bookRoot);
+    const platform = body.platform === undefined || body.platform === null || body.platform === ""
+      ? resolvePublishPlatform(meta)
+      : override;
+    const chapters = await loadChapters(ctx, bookId, body);
     let storage: ReturnType<typeof getStorageDatabase> | null = null;
     try { storage = getStorageDatabase(); } catch { storage = null; }
-    const registerChecks = await Promise.all(chapters.map(async (chapter) => ({
-      chapterNumber: chapter.chapterNumber,
-      ...(await runBookRegisterGuardrail({ bookRoot, bookId, content: chapter.content, storage })),
-    })));
-    const report = checkPublishReadiness(bookId, platform, toPublishChapters(chapters), buildBookFormatConfig(book, body));
-    return c.json({
-      report: {
-        ...report,
-        continuity: report.continuity ?? {
-          status: "unknown",
-          reason: "连续性指标尚未接入发布检查数据源。",
-        },
-        registerGuardrail: {
-          passed: registerChecks.every((item) => item.passed),
-          chapters: registerChecks.filter((item) => item.violations.length > 0),
-        },
-      },
+    const { report } = await assemblePublishReport({
+      bookId, bookRoot, storage, platform, chapters, book: meta, metaReadFailed: readFailed,
+      ...(typeof body.synopsis === "string" ? { synopsis: body.synopsis } : {}),
     });
+    return c.json({ report });
   });
 
   app.post("/api/books/:bookId/compliance/ai-disclosure", async (c) => {

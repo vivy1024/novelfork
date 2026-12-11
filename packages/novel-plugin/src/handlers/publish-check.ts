@@ -11,7 +11,9 @@ import { join } from "node:path";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import { checkPublishReadiness, type PublishReadinessChapterInput } from "../engine/compliance/publish-readiness.js";
-import type { PublishReadinessReport, SupportedPlatform } from "../engine/compliance/types.js";
+import type { ComplianceEvidence, PublishReadinessReport, SupportedPlatform } from "../engine/compliance/types.js";
+import { checkLoadedBookRegisterGuardrail, loadBookRegisterGuardrailVocabulary, type BookRegisterGuardrailVocabulary, type RegisterGuardrailReport } from "../engine/compliance/register-guardrail.js";
+import { detectReferenceProperNounLeaks } from "../engine/reference-guard/proper-noun-leak.js";
 import {
   checkPlatformChapterTarget,
   getPlatformProfile,
@@ -34,6 +36,10 @@ export interface PublishCheckInput {
   /** 直接给正文（单章场景，避免重复读盘） */
   readonly content?: string;
   readonly aiTasteScore?: number;
+  /** 可信拆书绑定提供的原作专名，与 book.json 中的列表合并。 */
+  readonly referenceProperNouns?: readonly string[];
+  /** 宿主提供的本书已确认专名，与书名、经纬确认条目合并。 */
+  readonly bookAllowedNouns?: readonly string[];
   readonly storage?: StorageDatabase;
 }
 
@@ -44,7 +50,7 @@ export interface PublishCheckResult {
   readonly platformLabel: string;
   readonly profile: PlatformProfile;
   readonly chapterTarget: PlatformTargetCheck | null;
-  readonly report: PublishReadinessReport | null;
+  readonly report: AssembledPublishReport | null;
   readonly status: "ready" | "has-warnings" | "needs-review" | "skipped";
   readonly blockCount: number;
   readonly warnCount: number;
@@ -59,37 +65,195 @@ interface BookMeta {
   readonly platform?: unknown;
   readonly publishPlatform?: unknown;
   readonly title?: unknown;
+  readonly synopsis?: unknown;
+  readonly description?: unknown;
   readonly chapterWordCount?: unknown;
+  readonly referenceProperNouns?: unknown;
+  readonly bookAllowedNouns?: unknown;
 }
 
-async function readBookMeta(bookRoot: string): Promise<BookMeta> {
+export interface AssembledPublishReport extends PublishReadinessReport {
+  readonly continuityNote: string;
+  readonly registerGuardrail: {
+    readonly passed: boolean;
+    readonly chapters: ReadonlyArray<RegisterGuardrailReport & { readonly chapterNumber: number }>;
+    readonly unavailableSources: readonly string[];
+  };
+}
+
+export async function readPublishBookMeta(bookRoot: string): Promise<{ meta: BookMeta; readFailed: boolean }> {
   try {
     const raw = await readFile(join(bookRoot, "book.json"), "utf8");
     const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === "object" ? parsed as BookMeta : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? { meta: parsed as BookMeta, readFailed: false }
+      : { meta: {}, readFailed: true };
   } catch {
-    return {};
+    return { meta: {}, readFailed: true };
   }
 }
 
-async function readChapterIndexNumbers(bookRoot: string): Promise<number[]> {
+type SourceChapterMeta = Pick<PublishReadinessChapterInput, "chapterNumber" | "title" | "status" | "auditIssues" | "aiTasteScore">;
+
+export function normalizePublishChapterMeta(meta: Record<string, unknown>): SourceChapterMeta {
+  const chapterNumber = Number(meta.number);
+  const scores = [meta.detectionScore, meta.aiTasteScore];
+  return {
+    chapterNumber,
+    title: typeof meta.title === "string" ? meta.title : `第${chapterNumber}章`,
+    ...(typeof meta.status === "string" ? { status: meta.status } : {}),
+    ...(meta.auditIssues !== undefined ? { auditIssues: meta.auditIssues } : {}),
+    aiTasteScore: scores.find((score): score is number => typeof score === "number" && Number.isFinite(score)),
+  };
+}
+
+async function readChapterIndex(bookRoot: string): Promise<SourceChapterMeta[]> {
   try {
     const raw = await readFile(join(bookRoot, "chapters", "index.json"), "utf8");
     const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed)
       ? parsed
-        .map((entry) => Number((entry as { number?: unknown }).number))
-        .filter((value) => Number.isFinite(value) && value > 0)
-        .sort((left, right) => left - right)
+        .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object")
+        .map(normalizePublishChapterMeta)
+        .filter(({ chapterNumber }) => Number.isSafeInteger(chapterNumber) && chapterNumber > 0)
+        .sort((left, right) => left.chapterNumber - right.chapterNumber)
       : [];
   } catch {
     return [];
   }
 }
 
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string").map((item) => item.trim()).filter(Boolean)
+    : [];
+}
+
+function explicitReferenceTerms(book: BookMeta, extra?: readonly string[]): string[] {
+  return [...stringList(book.referenceProperNouns), ...stringList(extra)]
+    .filter((noun) => Array.from(noun).length >= 2);
+}
+
+/** 复用发布检查预载的词表与正文，补充可定位的专名证据。 */
+function collectPublishReferenceEvidence(
+  chapters: readonly PublishReadinessChapterInput[],
+  { sourceTerms, exemptions }: BookRegisterGuardrailVocabulary,
+  book: BookMeta,
+  input?: Pick<PublishCheckInput, "referenceProperNouns" | "bookAllowedNouns">,
+): ComplianceEvidence[] {
+  const explicitTerms = explicitReferenceTerms(book, input?.referenceProperNouns);
+  const sourceTitles = new Map(sourceTerms.map(({ term, sourceTitles }) => [term, sourceTitles]));
+  const referenceProperNouns = [...new Set([...explicitTerms, ...sourceTitles.keys()])];
+  const allowed = [
+    ...stringList(book.bookAllowedNouns), ...stringList(input?.bookAllowedNouns),
+    ...(typeof book.title === "string" ? [book.title] : []),
+    ...exemptions.ownEntityNames,
+  ];
+  const evidence: ComplianceEvidence[] = [];
+  for (const chapter of referenceProperNouns.length > 0 ? chapters : []) {
+    const leaks = detectReferenceProperNounLeaks({ chapterText: chapter.content, referenceProperNouns, bookAllowedNouns: allowed });
+    for (const leak of leaks) {
+      const titles = sourceTitles.get(leak.noun);
+      evidence.push({
+        ruleId: "reference:proper-noun-leak",
+        source: titles?.length
+          ? `本书已接入参考词表：${titles.join("、")}（本地字面匹配）`
+          : "参考书专名列表与本书已确认专名白名单（本地字面匹配）",
+        severity: "medium",
+        chapterNumber: chapter.chapterNumber,
+        chapterTitle: chapter.title,
+        matchedText: leak.noun,
+        message: `疑似原作专名泄漏：“${leak.noun}”出现 ${leak.count} 次，命中参考书专名且不在本书已确认白名单中；请人工核对，不能据此认定抄袭。`,
+        context: leak.sampleQuotes.join("\n"),
+        suggestion: "请人工核对原句是否误用了原作角色、地点或势力名；确属本书设定时确认经纬条目或补充专名白名单，否则改为本书对应名称。",
+      });
+    }
+  }
+  return evidence;
+}
+
+/** 手工与叙述者共用一次词表读取和同一套风险结论；不执行全书连续性审计。 */
+export async function assemblePublishReport(options: {
+  readonly bookId: string;
+  readonly bookRoot: string;
+  readonly storage?: StorageDatabase | null;
+  readonly platform: SupportedPlatform;
+  readonly chapters: readonly PublishReadinessChapterInput[];
+  readonly book: BookMeta;
+  readonly metaReadFailed: boolean;
+  readonly synopsis?: string;
+  readonly nounOverrides?: Pick<PublishCheckInput, "referenceProperNouns" | "bookAllowedNouns">;
+}): Promise<{ report: AssembledPublishReport; sourceNote?: string }> {
+  const { bookId, bookRoot, storage, platform, chapters, book } = options;
+  const synopsis = options.synopsis ?? (typeof book.synopsis === "string" ? book.synopsis : typeof book.description === "string" ? book.description : undefined);
+  const readiness = checkPublishReadiness(bookId, platform, chapters, {
+    ...(typeof book.title === "string" ? { title: book.title } : {}),
+    ...(synopsis !== undefined ? { synopsis } : {}),
+  });
+  const vocabulary = await loadBookRegisterGuardrailVocabulary({ bookId, bookRoot, storage });
+  const referenceEvidence = collectPublishReferenceEvidence(chapters, vocabulary, book, options.nounOverrides);
+  const registerChecks = chapters.map((chapter) => ({
+    chapterNumber: chapter.chapterNumber,
+    chapterTitle: chapter.title,
+    ...checkLoadedBookRegisterGuardrail(chapter.content, vocabulary),
+  }));
+  // 参考词已经由专名证据统一汇总；不重复计数，也不把正式提交的硬拦改作发布拦截。
+  const registerEvidence = registerChecks.flatMap(({ chapterNumber, chapterTitle, asciiAndFormulaHits }) => (
+    asciiAndFormulaHits.map((hit): ComplianceEvidence => ({
+      ruleId: `register:${hit.kind}`,
+      source: "本书语域规则与经纬白名单（本地扫描）",
+      severity: "medium",
+      chapterNumber,
+      chapterTitle,
+      paragraph: hit.paragraphIndex,
+      matchedText: hit.matched,
+      message: `${hit.explanation.whatHappened}${hit.explanation.whyItMatters}`,
+      context: hit.paragraphExcerpt,
+      suggestion: hit.explanation.suggestedAction,
+    }))
+  ));
+  const failedSources = [...(options.metaReadFailed ? ["书籍配置（book.json）"] : []), ...vocabulary.unavailableSources];
+  const sourceNote = failedSources.length > 0
+    ? `参考专名检查未完成：${failedSources.map((source) => `${source}读取失败`).join("、")}。语域与专名线索仅依据可读取的规则、词表与白名单扫描，可能有漏报或误报；请核对来源后复查。`
+    : undefined;
+  const sourceFailures: ComplianceEvidence[] = sourceNote ? [{
+    ruleId: "reference:source-unavailable",
+    source: "本书参考词表与经纬白名单",
+    severity: "medium",
+    message: sourceNote,
+  }] : [];
+  const totalWarnCount = readiness.totalWarnCount + sourceFailures.length + referenceEvidence.length + registerEvidence.length;
+  const continuity = readiness.continuity;
+  const continuityNote = continuity.status === "unknown"
+    ? `${continuity.reason}本次未执行全书连续性检查。`
+    : `仅汇总本次范围内已有的 ${continuity.checkedChapterCount} 章审计线索；本次未执行全书连续性检查。`;
+  return {
+    report: {
+      ...readiness,
+      // 两个展示都只显示首批证据，覆盖不足与专名/语域线索优先于普通格式提醒。
+      evidence: [
+        ...sourceFailures,
+        ...readiness.evidence.filter((item) => item.severity === "high"),
+        ...referenceEvidence,
+        ...registerEvidence,
+        ...readiness.evidence.filter((item) => item.severity !== "high"),
+      ],
+      totalWarnCount,
+      status: chapters.length === 0 ? "skipped" : readiness.totalBlockCount > 0 ? "needs-review" : totalWarnCount > 0 ? "has-warnings" : "ready",
+      continuityNote,
+      registerGuardrail: {
+        passed: chapters.length > 0 && vocabulary.unavailableSources.length === 0 && registerChecks.every((item) => item.passed),
+        chapters: registerChecks.filter((item) => item.violations.length > 0),
+        unavailableSources: vocabulary.unavailableSources,
+      },
+    },
+    sourceNote,
+  };
+}
+
 export async function handlePublishCheck(input: PublishCheckInput): Promise<PublishCheckResult> {
   const bookId = typeof input.bookId === "string" ? input.bookId.trim() : "";
-  const meta = input.bookRoot ? await readBookMeta(input.bookRoot) : {};
+  const { meta, readFailed } = input.bookRoot ? await readPublishBookMeta(input.bookRoot) : { meta: {} as BookMeta, readFailed: true };
   const platform: SupportedPlatform = isSupportedPlatform(input.platform)
     ? input.platform
     : resolvePublishPlatform(meta);
@@ -101,7 +265,7 @@ export async function handlePublishCheck(input: PublishCheckInput): Promise<Publ
     platformLabel: profile.label,
     profile,
     chapterTarget: null as PlatformTargetCheck | null,
-    report: null as PublishReadinessReport | null,
+    report: null,
     blockCount: 0,
     warnCount: 0,
     suggestCount: 0,
@@ -130,28 +294,25 @@ export async function handlePublishCheck(input: PublishCheckInput): Promise<Publ
       ...(typeof input.aiTasteScore === "number" ? { aiTasteScore: input.aiTasteScore } : {}),
     });
   } else {
-    const all = await readChapterIndexNumbers(input.bookRoot);
-    const single = typeof input.chapterNumber === "number" && input.chapterNumber > 0
-      ? [Math.trunc(input.chapterNumber)]
-      : all;
+    const all = await readChapterIndex(input.bookRoot);
+    const number = typeof input.chapterNumber === "number" && input.chapterNumber > 0 ? Math.trunc(input.chapterNumber) : undefined;
+    const scope = number === undefined
+      ? all
+      : [all.find(({ chapterNumber }) => chapterNumber === number) ?? normalizePublishChapterMeta({ number })];
     const from = typeof input.fromChapter === "number" ? Math.trunc(input.fromChapter) : undefined;
     const to = typeof input.toChapter === "number" ? Math.trunc(input.toChapter) : undefined;
-    const targets = single
-      .filter((number) => (from === undefined || number >= from) && (to === undefined || number <= to))
+    const targets = scope
+      .filter(({ chapterNumber }) => (from === undefined || chapterNumber >= from) && (to === undefined || chapterNumber <= to))
       .slice(0, 300);
 
-    for (const number of targets) {
+    for (const chapter of targets) {
       const read = await handleChapterRead(
-        { bookId, chapterNumber: number },
+        { bookId, chapterNumber: chapter.chapterNumber },
         undefined,
         { bookRoot: input.bookRoot, storage: input.storage },
       );
       if (!read.ok || !read.data?.content?.trim()) continue;
-      chapters.push({
-        chapterNumber: number,
-        title: `第${number}章`,
-        content: read.data.content,
-      });
+      chapters.push({ ...chapter, content: read.data.content });
     }
   }
 
@@ -165,8 +326,9 @@ export async function handlePublishCheck(input: PublishCheckInput): Promise<Publ
     };
   }
 
-  const report = checkPublishReadiness(bookId, platform, chapters, {
-    ...(typeof meta.title === "string" ? { title: meta.title } : {}),
+  const { report, sourceNote } = await assemblePublishReport({
+    bookId, bookRoot: input.bookRoot, storage: input.storage, platform, chapters,
+    book: meta, metaReadFailed: readFailed, nounOverrides: input,
   });
 
   const status = report.status;
@@ -177,6 +339,7 @@ export async function handlePublishCheck(input: PublishCheckInput): Promise<Publ
     `规则来源：${report.rulePack.name}（${report.rulePack.confidence} 可信度）`,
   ];
   if (chapterTarget?.message) summaryParts.push(chapterTarget.message);
+  if (sourceNote) summaryParts.push(sourceNote);
 
   return {
     ok: true,
@@ -191,7 +354,7 @@ export async function handlePublishCheck(input: PublishCheckInput): Promise<Publ
     warnCount: report.totalWarnCount,
     suggestCount: report.totalSuggestCount,
     checkedChapters: chapters.length,
-    notes: profile.notes,
+    notes: [...profile.notes, report.continuityNote, ...(sourceNote ? [sourceNote] : [])],
     summary: summaryParts.join("；"),
   };
 }

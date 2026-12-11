@@ -47,7 +47,8 @@ interface PublishReadinessReport {
     rulePack: RulePackMetadata;
   };
   formatCheck: { blockCount: number; warnCount: number; suggestCount: number };
-  continuity: { status: "passed" | "has-issues" | "unknown"; blockCount?: number; warnCount?: number; reason?: string };
+  continuity: { status: "passed" | "has-issues" | "unknown"; blockCount?: number; warnCount?: number };
+  continuityNote: string;
 }
 
 interface DisclosureResult {
@@ -168,7 +169,7 @@ export function CompliancePanel({ bookId, bookPlatform }: CompliancePanelProps) 
     { label: "敏感词线索", status: statusFromCounts(report.sensitiveScan.totalBlockCount, report.sensitiveScan.totalWarnCount), count: report.sensitiveScan.totalBlockCount + report.sensitiveScan.totalWarnCount },
     { label: "AI 味线索", status: report.aiTaste.overallRiskLevel === "high" ? "needs-review" : report.aiTaste.overallRiskLevel === "medium" ? "warning" : "clear" as RiskStatus, count: report.aiTaste.overallRiskLevel === "low" ? 0 : 1 },
     { label: "正文完整性", status: statusFromCounts(report.formatCheck.blockCount, report.formatCheck.warnCount), count: report.formatCheck.blockCount + report.formatCheck.warnCount },
-    { label: "连续性", status: report.continuity.status === "unknown" ? "unknown" : statusFromCounts(report.continuity.blockCount ?? 0, report.continuity.warnCount ?? 0), count: (report.continuity.blockCount ?? 0) + (report.continuity.warnCount ?? 0) },
+    { label: "已有章审计线索", status: report.continuity.status === "unknown" ? "unknown" : statusFromCounts(report.continuity.blockCount ?? 0, report.continuity.warnCount ?? 0), count: (report.continuity.blockCount ?? 0) + (report.continuity.warnCount ?? 0) },
   ] satisfies Array<{ label: string; status: RiskStatus; count: number }> : [];
 
   return (
@@ -186,7 +187,7 @@ export function CompliancePanel({ bookId, bookPlatform }: CompliancePanelProps) 
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant={report.status === "needs-review" ? "outline" : "secondary"} className="text-2xs">
-              {report.status === "needs-review" ? "需人工复核" : report.status === "has-warnings" ? "有提醒" : "未发现明显线索"}
+              {report.status === "needs-review" ? "需人工复核" : report.status === "has-warnings" ? "有提醒" : report.status === "skipped" ? "未执行检查" : "未发现明显线索"}
             </Badge>
             <span className="text-2xs text-muted-foreground">平台建议：{report.platform}</span>
           </div>
@@ -200,6 +201,7 @@ export function CompliancePanel({ bookId, bookPlatform }: CompliancePanelProps) 
                 {dimension.count > 0 && <span className="text-2xs text-muted-foreground">（{dimension.count} 条）</span>}
               </div>
             ))}
+            <p className="text-2xs text-muted-foreground">{report.continuityNote}</p>
           </div>
 
           <div className="rounded-md bg-muted/50 p-2 text-2xs text-muted-foreground">

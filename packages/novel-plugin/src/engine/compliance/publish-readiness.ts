@@ -147,7 +147,7 @@ function buildContinuityCheck(chapters: ReadonlyArray<PublishReadinessChapterInp
     return { status: "unknown", reason: "审计数据格式不符合预期。" };
   }
 
-  const chaptersWithAudit = chapters.filter((chapter) => Array.isArray(chapter.auditIssues));
+  const chaptersWithAudit = chapters.filter((chapter) => chapter.content.trim() && Array.isArray(chapter.auditIssues));
   if (chaptersWithAudit.length === 0) return { status: "unknown", reason: "缺少审计数据，连续性线索无法计算。" };
 
   const issues: ContinuityIssue[] = [];
@@ -167,6 +167,9 @@ function buildContinuityCheck(chapters: ReadonlyArray<PublishReadinessChapterInp
   }
 
   if (issues.length === 0) {
+    if (chaptersWithAudit.length < chapters.length) {
+      return { status: "unknown", reason: `仅有 ${chaptersWithAudit.length}/${chapters.length} 章可用的既有审计数据。` };
+    }
     return { status: "passed", source: "chapter-audit-issues", checkedChapterCount: chaptersWithAudit.length, issueCount: 0, score: 1 };
   }
 
