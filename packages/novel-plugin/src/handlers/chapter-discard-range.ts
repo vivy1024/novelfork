@@ -277,7 +277,7 @@ function deleteRowsInChapterRangeIfTableExists(
   `).run(bookId, from, to).changes;
 }
 
-function deleteMemoryInRange(
+export function deleteMemoryInRange(
   storage: StorageDatabase,
   bookId: string,
   fromChapter: number,
@@ -347,15 +347,10 @@ function deleteMemoryInRange(
       WHERE book_id = ? AND ${factInDiscardRangeSql("narrative_fact", from, to)}
     `).run(bookId).changes;
 
-    let deletedLogs = 0;
-    try {
-      deletedLogs = storage.sqlite.prepare(`
-        DELETE FROM narrative_retrieval_log
-        WHERE book_id = ? AND chapter_number >= ? AND chapter_number <= ?
-      `).run(bookId, from, to).changes;
-    } catch {
-      deletedLogs = 0;
-    }
+    const deletedLogs = storage.sqlite.prepare(`
+      DELETE FROM narrative_retrieval_log
+      WHERE book_id = ? AND chapter_number >= ? AND chapter_number <= ?
+    `).run(bookId, from, to).changes;
 
     // 3) 场景的剧情线挂载按 scene_id 关联、自身没有章号：必须在删场景之前先删，否则留下孤儿挂载（T-14④）。
     let deletedOrphans = storage.sqlite.prepare(`
@@ -566,7 +561,35 @@ export async function handleChapterDiscardRange(input: ChapterDiscardRangeInput)
   const archiveDir = join(bookRoot, "chapters", "_discarded", now.toISOString().replace(/[:.]/gu, "-"));
   const rangeLabel = fromChapter === toChapter ? `第 ${fromChapter} 章` : `第 ${fromChapter}-${toChapter} 章`;
 
-  // 第一步：记忆（单个 SQLite 事务）。放在动任何文件之前：失败时整体回滚、什么都没动，可原样重试（T-14⑤）。
+  // 第一步：先将范围内正文完整备份/归档（不删除原文件），确保后续记忆清理失败时可无损恢复。
+  const inRange = (chapterNumber: number) => chapterNumber >= fromChapter && chapterNumber <= toChapter;
+  let backupPaths: string[] = [];
+  if (!hardDelete) {
+    try {
+      const before = (await listChapterFiles(bookRoot)).filter((file) => inRange(file.number));
+      for (const file of before) {
+        const archivedPath = join(archiveDir, file.chapterRelativePath);
+        await mkdir(dirname(archivedPath), { recursive: true });
+        await copyFile(join(bookRoot, file.relativePath), archivedPath);
+        backupPaths.push(file.chapterRelativePath);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return fail("backup-failed", `${rangeLabel}的正文备份失败，已整体中止，未做任何清理：${message}`, {
+        bookId,
+        fromChapter,
+        toChapter,
+        details,
+        explanation: {
+          whatHappened: `备份${rangeLabel}的正文时出错（${message}），这次删章已整体中止：记忆、正文、章节索引都保持原样。`,
+          whyItMatters: "删章前必须先留底，否则一旦后续步骤失败正文将无法恢复。",
+          suggestedAction: "检查磁盘空间或文件占用后重试；重试是安全的。",
+        },
+      });
+    }
+  }
+
+  // 第二步：记忆（单个 SQLite 事务）。若失败且已备份，则恢复正文文件，保证原子性。
   let deletedEvents = 0;
   let deletedFacts = 0;
   let deletedLogs = 0;
@@ -582,6 +605,20 @@ export async function handleChapterDiscardRange(input: ChapterDiscardRangeInput)
       deletedOrphans = mem.deletedOrphans;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      // 恢复备份的正文文件
+      if (!hardDelete && backupPaths.length > 0) {
+        try {
+          for (const relPath of backupPaths) {
+            const src = join(archiveDir, relPath);
+            const dest = join(bookRoot, "chapters", relPath);
+            await mkdir(dirname(dest), { recursive: true });
+            await copyFile(src, dest);
+          }
+          details.push("记忆清理失败，已从备份恢复正文文件。");
+        } catch (restoreError) {
+          details.push(`警告：记忆清理失败且恢复正文也失败：${restoreError instanceof Error ? restoreError.message : String(restoreError)}`);
+        }
+      }
       return fail("memory-cleanup-failed", `${rangeLabel}的记忆清理失败，已整体回滚，正文与章节索引都没动：${message}`, {
         bookId,
         fromChapter,
@@ -597,8 +634,7 @@ export async function handleChapterDiscardRange(input: ChapterDiscardRangeInput)
     details.push(`记忆已清理：事件 ${deletedEvents}，事实 ${deletedFacts}，检索日志 ${deletedLogs}，按章派生行 ${deletedOrphans}，恢复旧值 ${reactivatedFacts}`);
   }
 
-  // 第二步：正文文件、写作资源与章节索引（持章节索引锁）。失败时如实列出已做的步骤；
-  // 重试同一范围是安全的：记忆不会被重复清理，已归档的文件不会再被找到。
+  // 第三步：正文文件、写作资源与章节索引（持章节索引锁）。此时记忆已成功清理，文件操作失败不再导致记忆丢失。
   let fileResult: { deletedChapterFiles: number; archivedResources: number };
   try {
     fileResult = await discardChapterFiles({ storage, bookId, bookRoot, fromChapter, toChapter, hardDelete, archiveDir, details });

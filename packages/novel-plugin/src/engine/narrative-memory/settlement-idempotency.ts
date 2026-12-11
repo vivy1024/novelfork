@@ -29,6 +29,31 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import type { NarrativeEventStatus } from "./types.js";
 
+// 只记录进程内尚未结束的尝试；章位清空后，同指纹恢复也不能让正在抽取的旧任务继续写入。
+const activeAttempts = new WeakMap<StorageDatabase, Map<string, Set<AbortController>>>();
+
+export async function withChapterSettlementAttempt<T>(
+  storage: StorageDatabase, bookId: string, chapterNumber: number, run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const key = JSON.stringify([bookId, chapterNumber]);
+  let byChapter = activeAttempts.get(storage);
+  if (!byChapter) activeAttempts.set(storage, byChapter = new Map());
+  let attempts = byChapter.get(key);
+  if (!attempts) byChapter.set(key, attempts = new Set());
+  const attempt = new AbortController();
+  attempts.add(attempt);
+  try {
+    return await run(attempt.signal);
+  } finally {
+    attempts.delete(attempt);
+    if (attempts.size === 0) byChapter.delete(key);
+  }
+}
+
+export function invalidateChapterSettlementAttempts(storage: StorageDatabase, bookId: string, chapterNumber: number): void {
+  for (const attempt of activeAttempts.get(storage)?.get(JSON.stringify([bookId, chapterNumber])) ?? []) attempt.abort();
+}
+
 /** 结算台账表；与 narrative_* 家族一致，走运行时 ensure schema，不进 drizzle 迁移。 */
 export function ensureSettlementLedgerSchema(storage: StorageDatabase): void {
   storage.sqlite.exec(`
