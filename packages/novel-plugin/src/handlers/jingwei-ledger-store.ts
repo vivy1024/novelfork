@@ -203,7 +203,7 @@ function recordLedgerRevision(
   bookId: string,
   entryId: string,
   input: { reason: string; changedBy: string; createdAt: number },
-): void {
+): string | undefined {
   const row = storage.sqlite.prepare(`
     SELECT * FROM story_jingwei_entry
     WHERE id = ? AND book_id = ? AND deleted_at IS NULL

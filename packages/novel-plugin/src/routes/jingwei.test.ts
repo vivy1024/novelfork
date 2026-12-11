@@ -1,13 +1,14 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import { createBookRepository } from "../engine/jingwei/repositories/book-repo.js";
 import { insertDissectionStaging } from "../engine/jingwei/dissection-staging.js";
 import { createJingweiRouter } from "./jingwei.js";
+import { confirmBookCreationStep, readBookCreationState } from "../engine/book-creation/state.js";
 
 let storage: StorageDatabase;
 let tempDir: string;
@@ -34,7 +35,7 @@ afterEach(async () => {
 });
 
 function app() {
-  return createJingweiRouter({ storage });
+  return createJingweiRouter({ storage, resolveBookRoot: () => tempDir });
 }
 
 async function request(path: string, init?: RequestInit): Promise<Response> {
@@ -57,6 +58,107 @@ async function postEntry() {
   expect(response.status).toBe(201);
   return (await response.json() as { entry: { id: string; fields: Record<string, unknown>; category: string } }).entry;
 }
+
+describe("作者保存经纬后记录立书五步实质改动", () => {
+  const json = (path: string, method: string, body: unknown) => request(path, {
+    method,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const put = (entryId: string, body: unknown) => json(`/entries/${entryId}`, "PUT", body);
+  async function create(category: string, id: string, properties: Record<string, unknown> = {}) {
+    const result = await json("/entries", "POST", { category, id, title: id, ...properties });
+    expect(result.status).toBe(201);
+    return result.json();
+  }
+
+  it("故事核保存后只标记已写下游，不把书根、状态或同内容重交当成实质修改", async () => {
+    await confirmBookCreationStep(tempDir, "chapter-scenes", 42);
+    await create("premise", "premise-1", { contentMd: "原故事核", fields: { genre: "悬疑", theme: "寻亲" } });
+    await create("outline", "chapter-notes", { title: "第一章手稿", contentMd: "作者下游手稿" });
+    const before = await readBookCreationState(tempDir);
+    const unchanged = await put("premise-1", { fields: { theme: "寻亲", genre: "悬疑" }, status: "draft", priorityTier: "core", sortOrder: 42 });
+    expect(unchanged.status).toBe(200);
+    expect(await unchanged.json()).not.toHaveProperty("bookCreationEdit");
+    expect(await readBookCreationState(tempDir)).toEqual(before);
+
+    const forgedRoot = join(tempDir, "forged-root");
+    await mkdir(forgedRoot);
+    const saved = await put("premise-1", { bookRoot: forgedRoot, contentMd: "改成回乡寻亲" });
+    expect(await saved.json()).toMatchObject({ bookCreationEdit: { ok: true } });
+    const changed = await readBookCreationState(tempDir);
+    expect(changed.steps["chapter-scenes"]).toMatchObject({ status: "confirmed", updatedAt: 42, stale: { upstreamSteps: ["story-core"] } });
+    expect(changed.steps.protagonist.stale).toBeUndefined();
+    expect((await (await request("/entries/chapter-notes")).json()).entry.contentMd).toBe("作者下游手稿");
+    expect((await readBookCreationState(forgedRoot)).steps["story-core"].status).toBe("empty");
+
+    const repeat = await put("premise-1", { contentMd: "改成回乡寻亲" });
+    expect(await repeat.json()).not.toHaveProperty("bookCreationEdit");
+    const rejected = await put("premise-1", { expectedVersion: 1, contentMd: "不能覆盖" });
+    expect(rejected.status).toBe(409);
+    expect(await readBookCreationState(tempDir)).toEqual(changed);
+  });
+
+  it("只认明确主角；角色定位和主角实质内容改动只影响主角下游", async () => {
+    await confirmBookCreationStep(tempDir, "story-core", 10);
+    await confirmBookCreationStep(tempDir, "relationship-web", 20);
+    expect(await create("characters", "char-1", { fields: { roleType: "主角的同事" }, contentMd: "原目标" })).not.toHaveProperty("bookCreationEdit");
+    expect(await (await put("char-1", { contentMd: "新目标" })).json()).not.toHaveProperty("bookCreationEdit");
+    expect(await (await put("char-1", { fieldsPatch: { roleType: "主角" } })).json()).toMatchObject({ bookCreationEdit: { ok: true } });
+    expect(await (await put("char-1", { fieldsPatch: { goal: "隐藏真实身份" } })).json()).toMatchObject({ bookCreationEdit: { ok: true } });
+    const { steps } = await readBookCreationState(tempDir);
+    expect(steps["story-core"]).toEqual({ status: "confirmed", updatedAt: 10 });
+    expect(steps["relationship-web"].stale?.upstreamSteps).toEqual(["protagonist"]);
+  });
+
+  it("人物关系新增/最后一个相同关系删除才标脏；重复提交和其他条目关系不标脏", async () => {
+    await confirmBookCreationStep(tempDir, "chapter-scenes", 42);
+    await create("characters", "a");
+    await create("characters", "b");
+    await create("locations", "place");
+    const createRel = (targetEntryId: string) => json("/relations", "POST", { sourceEntryId: "a", targetEntryId, relationType: "师徒" });
+    const added = await (await createRel("b")).json();
+    expect(added.bookCreationEdit).toEqual({ ok: true });
+    const before = await readBookCreationState(tempDir);
+    expect(before.steps["chapter-scenes"].stale?.upstreamSteps).toEqual(["relationship-web"]);
+    const again = await (await createRel("b")).json();
+    expect(again.relation.id).toBe(added.relation.id);
+    expect(again).not.toHaveProperty("bookCreationEdit");
+    expect(await (await createRel("place")).json()).not.toHaveProperty("bookCreationEdit");
+    expect(await readBookCreationState(tempDir)).toEqual(before);
+    const path = `/relations/${added.relation.id}`;
+    expect(await (await request(path, { method: "DELETE" })).json()).toMatchObject({ ok: true, bookCreationEdit: { ok: true } });
+    expect((await request(path, { method: "DELETE" })).status).toBe(404);
+  });
+
+  it("普通经纬编辑也只按实际生效的权威卷纲结构及节拍标脏", async () => {
+    await confirmBookCreationStep(tempDir, "chapter-scenes", 42);
+    const volumes = [{ title: "第一卷", chapterRange: { from: 1, to: 30 }, goal: "查清身世" }];
+    expect(await create("outline", "canonical", { title: "卷纲", fields: { volumes } })).toMatchObject({ bookCreationEdit: { ok: true } });
+    const before = await readBookCreationState(tempDir);
+    expect(await create("outline", "shadow", { title: "卷纲", status: "draft", fields: { volumes } })).not.toHaveProperty("bookCreationEdit");
+    expect(await (await put("shadow", { fieldsPatch: { volumes: [{ ...volumes[0], goal: "非权威稿" }] } })).json()).not.toHaveProperty("bookCreationEdit");
+    expect(await (await put("canonical", { contentMd: "仅更改导出的说明", fieldsPatch: { volumes: [{ ...volumes[0], status: "active" }] } })).json()).not.toHaveProperty("bookCreationEdit");
+    expect(await readBookCreationState(tempDir)).toEqual(before);
+    expect(await (await put("canonical", { fieldsPatch: { volumes: [{ ...volumes[0], goal: "救同伴" }] } })).json()).toMatchObject({ bookCreationEdit: { ok: true } });
+    expect((await readBookCreationState(tempDir)).steps["chapter-scenes"].stale?.upstreamSteps).toEqual(["volume-beats"]);
+  });
+
+  it("五步提醒失败仍报告内容已保存，保留损坏书籍配置并记录警告", async () => {
+    const broken = join(tempDir, "book.json");
+    await writeFile(broken, "坏配置", "utf8");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const saved = await create("premise", "saved", { contentMd: "内容确实写入" });
+      expect(saved).toMatchObject({ entry: { id: "saved" }, bookCreationEdit: { ok: false, explanation: expect.stringContaining("内容已保存") } });
+      expect((await (await request("/entries/saved")).json()).entry.contentMd).toBe("内容确实写入");
+      expect(await readFile(broken, "utf8")).toBe("坏配置");
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("更新五步提醒失败"), expect.objectContaining({ bookId: "book-1", steps: ["story-core"] }));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
 
 describe("Jingwei bulk 请求校验", () => {
   const bulk = (body: unknown, book = "book-1") =>
@@ -488,7 +590,7 @@ describe("Jingwei cross-book reference ownership (T-12)", () => {
   });
 
   function crossBookApp() {
-    return createJingweiRouter({ storage: store });
+    return createJingweiRouter({ storage: store, resolveBookRoot: () => crossBookDir });
   }
 
   function postJson(path: string, body: unknown): Promise<Response> {

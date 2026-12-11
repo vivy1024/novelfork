@@ -1,6 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
 import { Hono, type Context } from "hono";
 import { ApiError, getStorageDatabase, isSafeBookId, resolveGlobalConfigDir, type StorageDatabase } from "@vivy1024/novelfork-core";
 import { handleJingweiWrite } from "../handlers/jingwei-write-handler.js";
+import { bookCreationVolumeContent, selectVolumeOutlineEntry } from "../handlers/outline-volume.js";
+import { recordSavedBookCreationEdits, type SavedBookCreationEdit } from "../engine/book-creation/state.js";
+import { normalizeCategory } from "../engine/jingwei/unified-categories.js";
 import {
   entryNotInBookError,
   sectionNotInBookError,
@@ -33,6 +37,13 @@ export interface CreateJingweiRouterOptions {
    * 不传时回退到受控目录 `<projectRoot>/books/<bookId>`，仅兼容旧本地书与单元测试。
    */
   readonly resolveBookRoot?: (bookId: string) => string;
+  /** 正文和角色卡均已更新；通知宿主刷新真正改动的章节。 */
+  readonly onCharacterRename?: (bookId: string, changes: readonly {
+    readonly chapterNumber: number;
+    readonly path: string;
+    readonly kind: "modified";
+    readonly wordCount: number;
+  }[]) => void;
 }
 
 type EngineModule = typeof import("../engine/index.js");
@@ -59,11 +70,36 @@ async function ensureBook(storage: StorageDatabase, bookId: string): Promise<voi
 
 // T-12: 关联、依赖、推进的目标条目必须属于本书。不属于时统一返回 404，不区分"不存在"与"属于其他书"，
 // 避免借状态码探测其他书的条目是否存在。文案与三段式解释由引擎层的 JingweiReferenceError 统一给出。
-function ensureEntryInBook(storage: StorageDatabase, bookId: string, entryId: string): void {
-  const row = storage.sqlite.prepare<{ id: string }>(`
-    SELECT id FROM story_jingwei_entry WHERE id = ? AND book_id = ? AND deleted_at IS NULL
-  `).get(entryId, bookId);
-  if (!row) throw entryNotInBookError(entryId);
+function getBookEntryCategory(storage: StorageDatabase, bookId: string, entryId: string): string | undefined {
+  return storage.sqlite.prepare<{ category: string }>(`
+    SELECT category FROM story_jingwei_entry WHERE id = ? AND book_id = ? AND deleted_at IS NULL
+  `).get(entryId, bookId)?.category;
+}
+
+function ensureEntryInBook(storage: StorageDatabase, bookId: string, entryId: string): string {
+  const category = getBookEntryCategory(storage, bookId, entryId);
+  if (category === undefined) throw entryNotInBookError(entryId);
+  return category;
+}
+
+interface JingweiRelationIdentity {
+  sourceEntryId: string;
+  targetEntryId: string;
+  relationType: string;
+  label: string | null;
+}
+
+function findIdenticalRelation(storage: StorageDatabase, bookId: string, relation: JingweiRelationIdentity) {
+  return storage.sqlite.prepare<{ id: string; label: string | null; metadataJson: string; createdAt: number }>(`
+    SELECT id, label, metadata_json AS metadataJson, created_at AS createdAt
+    FROM jingwei_relations WHERE book_id = ? AND source_entry_id = ? AND target_entry_id = ?
+      AND relation_type = ? AND COALESCE(TRIM(label), '') = ?
+    ORDER BY created_at, id LIMIT 1
+  `).get(bookId, relation.sourceEntryId, relation.targetEntryId, relation.relationType, relation.label?.trim() ?? "");
+}
+
+function isCharacterRelation(sourceCategory: string | undefined, targetCategory: string | undefined): boolean {
+  return [sourceCategory, targetCategory].every((value) => normalizeCategory(value ?? "").category === "characters");
 }
 
 /**
@@ -185,6 +221,62 @@ function normalizeEntryStatus(value: unknown): JingweiEntryStatus | undefined {
 
 function normalizeEntryLifecycle(value: unknown): JingweiEntryLifecycle | undefined {
   return value === "active" || value === "archived" || value === "inactive" || value === "retired" ? value : undefined;
+}
+
+const ENTRY_BOOK_CREATION_STEPS = ["story-core", "protagonist", "relationship-web"] as const;
+
+function entryBookCreationStep(entry: StoryJingweiEntryRecord | null): typeof ENTRY_BOOK_CREATION_STEPS[number] | undefined {
+  if (!entry) return undefined;
+  switch (normalizeCategory(entry.category).category) {
+    case "premise": return "story-core";
+    case "relationships": return "relationship-web";
+    case "characters": {
+      const role = optionalText(entry.fields.roleType).trim().toLowerCase();
+      // 角色定位是自由文本，只匹配明确身份；不从正文、标签或「主角的同事」推断。
+      if (["主角", "男主", "女主", "男主角", "女主角", "第一主角", "第二主角", "protagonist"].includes(role)) return "protagonist";
+    }
+  }
+  return undefined;
+}
+
+/** 只比较作者可编辑的条目内容；例如可见性、确认状态和排序不能触发重新核对。 */
+function entryCreationContent(entry: StoryJingweiEntryRecord | null) {
+  if (!entry) return null;
+  const { category: _category, layer: _layer, status: _status, ...fields } = entry.fields;
+  const text = (value: string | null | undefined) => value?.replace(/\r\n/g, "\n").trim() ?? "";
+  return { title: text(entry.title), content: text(entry.contentMd), summary: text(entry.summaryMd), fields };
+}
+
+function entryBookCreationEdits(before: StoryJingweiEntryRecord | null, after: StoryJingweiEntryRecord | null): SavedBookCreationEdit[] {
+  const beforeStep = entryBookCreationStep(before);
+  const afterStep = entryBookCreationStep(after);
+  if ((!beforeStep && !afterStep) || isDeepStrictEqual(entryCreationContent(before), entryCreationContent(after))) return [];
+  const note = `已${!before ? "新增" : !after ? "删除" : "更新"}经纬条目「${(after ?? before)?.title}」`;
+  return ENTRY_BOOK_CREATION_STEPS.filter((step) => step === beforeStep || step === afterStep).map((step) => ({ step, note }));
+}
+
+function entryVolumeContent(entry: StoryJingweiEntryRecord | null) {
+  return entry && normalizeCategory(entry.category).category === "outline"
+    ? bookCreationVolumeContent(entry.fields)
+    : null;
+}
+
+function canonicalVolumeContent(storage: StorageDatabase, bookId: string) {
+  return bookCreationVolumeContent(selectVolumeOutlineEntry(storage, bookId).entry?.fields);
+}
+
+function addCanonicalVolumeEdit(
+  edits: SavedBookCreationEdit[],
+  storage: StorageDatabase,
+  bookId: string,
+  beforeCanonical: ReturnType<typeof canonicalVolumeContent>,
+  before: StoryJingweiEntryRecord | null,
+  after: StoryJingweiEntryRecord | null,
+): void {
+  if (!isDeepStrictEqual(entryVolumeContent(before), entryVolumeContent(after))
+    && !isDeepStrictEqual(beforeCanonical, canonicalVolumeContent(storage, bookId))) {
+    edits.push({ step: "volume-beats", note: "已更新经纬中的权威卷纲结构或节拍" });
+  }
 }
 
 function serializeEntry(entry: StoryJingweiEntryRecord) {
@@ -310,6 +402,8 @@ function jsonError(error: Error) {
 
 export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): Hono {
   const app = new Hono();
+  const recordCreationEdits = (bookId: string, edits: readonly SavedBookCreationEdit[]) =>
+    recordSavedBookCreationEdits(bookId, () => options.resolveBookRoot?.(bookId), edits);
 
   app.onError((error, c) => {
     if (error instanceof VisibilityRuleValidationError) {
@@ -482,6 +576,7 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
     const visibilityInput = body.visibilityRule
       ?? (typeof body.visibilityRuleJson === "string" ? parseObjectJson(body.visibilityRuleJson) : body.visibilityRuleJson);
     const aliases = Array.isArray(body.aliases) ? stringArray(body.aliases) : parseStringArrayJson(body.aliasesJson);
+    const beforeCanonical = normalizeCategory(category).category === "outline" ? canonicalVolumeContent(storage, bookId) : null;
     const entry = await createStoryJingweiEntryRepository(storage).create({
       id: typeof body.id === "string" ? body.id : crypto.randomUUID(),
       bookId,
@@ -511,7 +606,22 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
       createdAt: timestamp,
       updatedAt: timestamp,
     });
-    return c.json({ entry: serializeEntry(entry) }, 201);
+    const edits = entryBookCreationEdits(null, entry);
+    addCanonicalVolumeEdit(edits, storage, bookId, beforeCanonical, null, entry);
+    const bookCreationEdit = await recordCreationEdits(bookId, edits);
+    return c.json({ entry: serializeEntry(entry), ...(bookCreationEdit ? { bookCreationEdit } : {}) }, 201);
+  });
+
+  app.get("/api/books/:bookId/jingwei/entries/:entryId", async (c) => {
+    const storage = await resolveStorage(options);
+    const bookId = c.req.param("bookId");
+    const entryId = c.req.param("entryId");
+    await ensureBook(storage, bookId);
+    const { createStoryJingweiEntryRepository } = await loadEngine();
+    const entryRepo = createStoryJingweiEntryRepository(storage);
+    const entry = await entryRepo.getById(bookId, entryId);
+    if (!entry) throw new ApiError(404, "JINGWEI_ENTRY_NOT_FOUND", `Jingwei entry not found: ${entryId}`);
+    return c.json({ entry: serializeEntry(entry) });
   });
 
   app.put("/api/books/:bookId/jingwei/entries/:entryId", async (c) => {
@@ -529,6 +639,9 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
     const { createStoryJingweiEntryRepository } = await loadEngine();
     const entryRepo = createStoryJingweiEntryRepository(storage);
     const before = await entryRepo.getById(bookId, c.req.param("entryId"));
+    const requestedCategory = typeof body.category === "string" ? body.category.trim() : legacyCategory;
+    const beforeCanonical = [before?.category, requestedCategory].some((category) => normalizeCategory(category ?? "").category === "outline")
+      ? canonicalVolumeContent(storage, bookId) : null;
     const entry = await entryRepo.update(bookId, c.req.param("entryId"), {
       ...(typeof body.sectionId === "string" ? { sectionId: body.sectionId } : {}),
       ...(typeof body.title === "string" ? { title: body.title.trim() } : {}),
@@ -563,6 +676,8 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
       ...(body.expectedVersion !== undefined ? { expectedVersion: parseExpectedVersion(body.expectedVersion) } : {}),
     });
     if (!entry) throw new ApiError(404, "JINGWEI_ENTRY_NOT_FOUND", `Jingwei entry not found: ${c.req.param("entryId")}`);
+    const edits = entryBookCreationEdits(before, entry);
+    addCanonicalVolumeEdit(edits, storage, bookId, beforeCanonical, before, entry);
     // 条目上的 pending 已在 update 中按 resolveConflict 复位；台账行只在这条写入确实是裁决时删。
     if (body.resolveConflict !== false) {
       const { resolveLedgerConflict } = await import("../engine/jingwei/ledger-conflict-store.js");
@@ -571,7 +686,8 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
     // 人物条目确认（或撤回确认）后，实体字典变了：补挂历史出场与事件身份链并重建实体索引。
     const { entityDictionaryMembershipChanged, linkConfirmedEntityEntries } = await import("../engine/jingwei/entity-confirm-link.js");
     const entityLink = entityDictionaryMembershipChanged(before, entry) ? linkConfirmedEntityEntries(storage, bookId) : undefined;
-    return c.json({ entry: serializeEntry(entry), ...(entityLink ? { entityLink } : {}) });
+    const bookCreationEdit = await recordCreationEdits(bookId, edits);
+    return c.json({ entry: serializeEntry(entry), ...(entityLink ? { entityLink } : {}), ...(bookCreationEdit ? { bookCreationEdit } : {}) });
   });
 
   app.delete("/api/books/:bookId/jingwei/entries/:entryId", async (c) => {
@@ -579,9 +695,15 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
     const bookId = c.req.param("bookId");
     await ensureBook(storage, bookId);
     const { createStoryJingweiEntryRepository } = await loadEngine();
-    const deleted = await createStoryJingweiEntryRepository(storage).softDelete(bookId, c.req.param("entryId"));
+    const repo = createStoryJingweiEntryRepository(storage);
+    const before = await repo.getById(bookId, c.req.param("entryId"));
+    const beforeCanonical = entryVolumeContent(before) ? canonicalVolumeContent(storage, bookId) : null;
+    const deleted = await repo.softDelete(bookId, c.req.param("entryId"));
     if (!deleted) throw new ApiError(404, "JINGWEI_ENTRY_NOT_FOUND", `Jingwei entry not found: ${c.req.param("entryId")}`);
-    return c.json({ ok: true, id: c.req.param("entryId") });
+    const edits = entryBookCreationEdits(before, null);
+    addCanonicalVolumeEdit(edits, storage, bookId, beforeCanonical, before, null);
+    const bookCreationEdit = await recordCreationEdits(bookId, edits);
+    return c.json({ ok: true, id: c.req.param("entryId"), ...(bookCreationEdit ? { bookCreationEdit } : {}) });
   });
 
   app.post("/api/books/:bookId/jingwei/templates/apply", async (c) => {
@@ -746,15 +868,21 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
     const targetEntryId = requireText(body.targetEntryId, "JINGWEI_TARGET_ENTRY_REQUIRED", "targetEntryId is required.");
     const relationType = requireText(body.relationType, "JINGWEI_RELATION_TYPE_REQUIRED", "relationType is required.");
     const label = optionalNullableText(body.label);
-    ensureEntryInBook(storage, bookId, sourceEntryId);
-    ensureEntryInBook(storage, bookId, targetEntryId);
+    const sourceCategory = ensureEntryInBook(storage, bookId, sourceEntryId);
+    const targetCategory = ensureEntryInBook(storage, bookId, targetEntryId);
+    const relation = { bookId, sourceEntryId, targetEntryId, relationType, label };
+    const duplicate = findIdenticalRelation(storage, bookId, relation);
+    if (duplicate) return c.json({ relation: { ...relation, ...duplicate } });
+
     const id = crypto.randomUUID();
     const now = Date.now();
     storage.sqlite.prepare(`
       INSERT INTO "jingwei_relations" ("id", "book_id", "source_entry_id", "target_entry_id", "relation_type", "label", "metadata_json", "created_at")
       VALUES (?, ?, ?, ?, ?, ?, '{}', ?)
     `).run(id, bookId, sourceEntryId, targetEntryId, relationType, label, now);
-    return c.json({ relation: { id, bookId, sourceEntryId, targetEntryId, relationType, label, metadataJson: "{}", createdAt: now } }, 201);
+    const bookCreationEdit = await recordCreationEdits(bookId, isCharacterRelation(sourceCategory, targetCategory)
+      ? [{ step: "relationship-web", note: "已新增一条人物关系" }] : []);
+    return c.json({ relation: { ...relation, id, metadataJson: "{}", createdAt: now }, ...(bookCreationEdit ? { bookCreationEdit } : {}) }, 201);
   });
 
   app.delete("/api/books/:bookId/jingwei/relations/:relationId", async (c) => {
@@ -762,13 +890,19 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
     const bookId = c.req.param("bookId");
     const relationId = c.req.param("relationId");
     await ensureBook(storage, bookId);
-    const result = storage.sqlite.prepare(`
+    const deleted = storage.sqlite.prepare<JingweiRelationIdentity>(`
       DELETE FROM "jingwei_relations" WHERE "id" = ? AND "book_id" = ?
-    `).run(relationId, bookId);
-    if (result.changes === 0) {
+      RETURNING source_entry_id AS sourceEntryId, target_entry_id AS targetEntryId, relation_type AS relationType, label
+    `).get(relationId, bookId);
+    if (!deleted) {
       throw new ApiError(404, "JINGWEI_RELATION_NOT_FOUND", `Relation not found: ${relationId}`);
     }
-    return c.json({ ok: true, id: relationId });
+    const material = isCharacterRelation(
+      getBookEntryCategory(storage, bookId, deleted.sourceEntryId),
+      getBookEntryCategory(storage, bookId, deleted.targetEntryId),
+    ) && !findIdenticalRelation(storage, bookId, deleted);
+    const bookCreationEdit = await recordCreationEdits(bookId, material ? [{ step: "relationship-web", note: "已删除一条人物关系" }] : []);
+    return c.json({ ok: true, id: relationId, ...(bookCreationEdit ? { bookCreationEdit } : {}) });
   });
 
   // --- 从 storyDir md 文件导入经纬条目 ---
@@ -1116,13 +1250,19 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
     const storage = await resolveStorage(options);
     const body = await c.req.json<{ revisionId: string }>();
     const { createStoryJingweiEntryRepository } = await loadEngine();
-    const entry = await createStoryJingweiEntryRepository(storage).revertToRevision(bookId, entryId, body.revisionId, {
+    const repo = createStoryJingweiEntryRepository(storage);
+    const before = await repo.getById(bookId, entryId);
+    const beforeCanonical = canonicalVolumeContent(storage, bookId);
+    const entry = await repo.revertToRevision(bookId, entryId, body.revisionId, {
       changedBy: "user",
       reason: "revert",
       updatedAt: new Date(),
     });
     if (!entry) return c.json({ error: "Revision or entry not found" }, 404);
-    return c.json({ ok: true, entry: serializeEntry(entry) });
+    const edits = entryBookCreationEdits(before, entry);
+    addCanonicalVolumeEdit(edits, storage, bookId, beforeCanonical, before, entry);
+    const bookCreationEdit = await recordCreationEdits(bookId, edits);
+    return c.json({ ok: true, entry: serializeEntry(entry), ...(bookCreationEdit ? { bookCreationEdit } : {}) });
   });
 
   // --- Jingwei v2: Custom categories ---
@@ -1446,6 +1586,44 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
     }
     return c.json({ ok: true, imported });
   });
+
+  for (const action of ["preview", "apply"] as const) {
+    app.post(`/api/books/:bookId/jingwei/character-rename/${action}`, async (c) => {
+      const bookId = c.req.param("bookId");
+      const storage = await resolveStorage(options);
+      await ensureBook(storage, bookId);
+      const body = await readJson(c);
+      const oldName = requireText(body.oldName, "CHARACTER_RENAME_INVALID_NAME", "请输入旧名。");
+      const newName = requireText(body.newName, "CHARACTER_RENAME_INVALID_NAME", "请输入新名。");
+      const entryId = body.entryId === undefined ? undefined : requireText(body.entryId, "CHARACTER_RENAME_INVALID_ENTRY", "角色条目标识无效。");
+      if (entryId) ensureEntryInBook(storage, bookId, entryId);
+      const fromChapter = body.fromChapter;
+      const selectedChapters = body.selectedChapters;
+      if ((fromChapter !== undefined && typeof fromChapter !== "number")
+        || (selectedChapters !== undefined && (!Array.isArray(selectedChapters) || !selectedChapters.every((value) => typeof value === "number")))) {
+        throw new ApiError(400, "CHARACTER_RENAME_INVALID_CHAPTER", "请传入数字章号。");
+      }
+      const { join } = await import("node:path");
+      const bookRoot = options.resolveBookRoot?.(bookId) ?? join(process.env.NOVELFORK_PROJECT_ROOT || resolveGlobalConfigDir(), "books", bookId);
+      const params = { bookId, bookRoot, storage, oldName, newName, entryId, fromChapter };
+      const { previewCharacterRename, applyCharacterRename } = await import("../engine/jingwei/character-rename.js");
+      try {
+        if (action === "preview") return c.json(await previewCharacterRename(params));
+        const expectedRevision = body.expectedRevision === undefined ? undefined
+          : requireText(body.expectedRevision, "CHARACTER_RENAME_INVALID_REVISION", "请重新预览命中。");
+        const { chapterChanges, ...result } = await applyCharacterRename({ ...params, selectedChapters, expectedRevision });
+        if (chapterChanges.length) options.onCharacterRename?.(bookId, chapterChanges);
+        return c.json(result);
+      } catch (error) {
+        if (!(error instanceof ApiError) || !error.code.startsWith("CHARACTER_RENAME_")) throw error;
+        return c.json({ ...jsonError(error), explanation: {
+          whatHappened: error.message,
+          whyItMatters: "使用错误的章节范围、旧版正文或设定可能改错角色。",
+          suggestedAction: "检查角色、新名字与章节范围，修复反馈中提示的问题后重新预览。",
+        } }, error.status as 400 | 403 | 409);
+      }
+    });
+  }
 
   return app;
 }

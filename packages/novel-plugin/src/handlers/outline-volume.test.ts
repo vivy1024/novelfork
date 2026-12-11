@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { confirmBookCreationStep, readBookCreationState } from "../engine/book-creation/state.js";
 
 import { resolvePacingProfile } from "../engine/pacing-profile/profile.js";
 import { MCKEE_THREE_ACT_METHOD } from "../engine/writing-methods/index.js";
@@ -279,6 +281,52 @@ describe("findVolumeRangeIssue", () => {
 });
 
 describe("handleOutlineVolume", () => {
+  it("权威卷纲实质改动只标已有章纲；完成进度、重复提交、读建议和拒绝写入不标脏", async () => {
+    const bookRoot = await createBook();
+    await confirmBookCreationStep(bookRoot, "chapter-scenes", 42);
+    await confirmBookCreationStep(bookRoot, "relationship-web", 43);
+    const base = { bookId: "book-1", bookRoot, storage: activeStorage, action: "set" };
+    const volume = { title: "第一卷", chapterRange: { from: 1, to: 30 }, goal: "找回证人", mainlineBeats: [{ title: "线索断掉" }] };
+    const saved = await handleOutlineVolume({ ...base, volumes: [volume] });
+    expect(saved.bookCreationEdit).toEqual({ ok: true });
+    const before = await readBookCreationState(bookRoot);
+    expect(before.steps["chapter-scenes"]).toMatchObject({ status: "confirmed", updatedAt: 42, stale: { upstreamSteps: ["volume-beats"] } });
+    expect(before.steps["relationship-web"].stale).toBeUndefined();
+
+    const same = await handleOutlineVolume({
+      ...base,
+      now: () => new Date("2027-01-01T00:00:00Z"),
+      volumes: [{ ...volume, title: " 第一卷 ", status: "active", mainlineBeats: [{ title: "线索断掉", status: "done" }] }],
+    });
+    expect(same.ok).toBe(true);
+    expect(same.bookCreationEdit).toBeUndefined();
+    expect((await handleOutlineVolume({ ...base, action: "get" })).bookCreationEdit).toBeUndefined();
+    expect((await handleOutlineVolume({ ...base, action: "suggest" })).bookCreationEdit).toBeUndefined();
+    expect(await handleOutlineVolume({ ...base, volumes: [] })).toMatchObject({ ok: false, error: "invalid-volumes" });
+    expect(await readBookCreationState(bookRoot)).toEqual(before);
+    const revised = await handleOutlineVolume({ ...base, volumes: [{ ...volume, mainlineBeats: [{ title: "找到了第二个证人" }] }] });
+    expect(revised.bookCreationEdit).toEqual({ ok: true });
+  });
+
+  it("五步提醒失败不会否定 canonical outline 保存", async () => {
+    const bookRoot = await createBook();
+    const config = join(bookRoot, "book.json");
+    await writeFile(config, "坏配置", "utf8");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const base = { bookId: "book-1", bookRoot, storage: activeStorage };
+      const result = await handleOutlineVolume({ ...base, action: "set", volumes: [{ title: "第一卷", goal: "找回证人" }] });
+      expect(result.ok).toBe(true);
+      expect(result.bookCreationEdit).toMatchObject({ ok: false, explanation: expect.stringContaining("内容已保存") });
+      expect(result.summary).toContain("待核对提醒未能更新");
+      expect((await handleOutlineVolume({ ...base, action: "get" })).outline?.volumes[0]?.goal).toBe("找回证人");
+      expect(await readFile(config, "utf8")).toBe("坏配置");
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("更新五步提醒失败"), expect.objectContaining({ bookId: "book-1", steps: ["volume-beats"] }));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("reports missing outline on get", async () => {
     const bookRoot = await createBook();
     const result = await handleOutlineVolume({ bookId: "book-1", bookRoot, action: "get", storage: activeStorage });

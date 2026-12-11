@@ -7,6 +7,7 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { getStorageDatabase } from "@vivy1024/novelfork-core";
@@ -24,6 +25,7 @@ import { loadPacingProfile } from "../engine/pacing-profile/resolve.js";
 import type { PacingProfile } from "../engine/pacing-profile/types.js";
 import { volumeStageIndex, volumeStageLayout } from "../engine/writing-methods/pacing.js";
 import { getJingweiCategoryAliases, sqlInPlaceholders } from "../engine/jingwei/category-compat.js";
+import { recordSavedBookCreationEdits, type SavedBookCreationEditResult } from "../engine/book-creation/state.js";
 import {
   recallMechanismCardsForPlanning,
   type PlanningMechanismReference,
@@ -123,6 +125,7 @@ export interface OutlineVolumeResult {
   readonly writtenFiles: readonly string[];
   readonly summary: string;
   readonly error?: string;
+  readonly bookCreationEdit?: SavedBookCreationEditResult;
   /** 透支两问的结果；get/set 都会给，便于写卷纲时立刻看到风险。 */
   readonly overdraft?: OverdraftReport;
   /** 规划期中观机制卡参考（仅供卷纲规划构思，不进正文 style 通道）。 */
@@ -485,6 +488,19 @@ export function selectVolumeOutlineEntry(storage: StorageDatabase, bookId: strin
   return selectAuthoritativeVolumeOutline(listVolumeOutlineCandidates(storage, bookId));
 }
 
+/** 章纲依赖卷纲结构与节拍内容，不依赖 ID、完成进度、时间戳或 Markdown 导出。 */
+export function bookCreationVolumeContent(fields: { readonly volumes?: unknown; readonly endgameReserve?: unknown } | null | undefined) {
+  const volumes = normalizeVolumes(Array.isArray(fields?.volumes) ? fields.volumes : undefined);
+  if (volumes.length === 0) return null;
+  return {
+    volumes: volumes.map(({ id: _id, status: _status, mainlineBeats, ...volume }) => ({
+      ...volume,
+      mainlineBeats: (mainlineBeats ?? []).map(({ id: _beatId, status: _beatStatus, ...beat }) => beat),
+    })),
+    endgameReserve: parseEndgameReserve(fields?.endgameReserve),
+  };
+}
+
 /** 从经纬账本读卷纲（权威源）；有多条「卷纲」时按 selectAuthoritativeVolumeOutline 的规则确定取哪条。 */
 function readOutlineFromLedger(
   storage: StorageDatabase,
@@ -745,8 +761,10 @@ export async function handleOutlineVolume(input: OutlineVolumeInput): Promise<Ou
   }
 
   const updatedAt = now().toISOString();
+  // 旧 JSON 迁移可能等过 I/O；紧邻本次写入重新读取权威内容，避免把并发保存当成这次的修改。
+  const beforeSave = readOutlineFromLedger(storage, bookId);
   // 显式传入的储备优先；未传时保留已有的，避免每次 set 卷纲把储备账清掉。
-  const endgameReserve = parseEndgameReserve(input.endgameReserve) ?? existing?.endgameReserve ?? null;
+  const endgameReserve = parseEndgameReserve(input.endgameReserve) ?? beforeSave?.endgameReserve ?? null;
   const outline: VolumeOutline = { bookId, volumes, updatedAt, endgameReserve };
 
   // 权威写入：经纬 outline 账本条目。
@@ -759,6 +777,11 @@ export async function handleOutlineVolume(input: OutlineVolumeInput): Promise<Ou
     status: "confirmed",
     now,
   });
+  const afterSave = readOutlineFromLedger(storage, bookId);
+  const edits = !isDeepStrictEqual(bookCreationVolumeContent(beforeSave), bookCreationVolumeContent(afterSave))
+    ? [{ step: "volume-beats", note: "已更新经纬中的卷纲结构或节拍" } as const]
+    : [];
+  const bookCreationEdit = await recordSavedBookCreationEdits(bookId, () => bookRoot, edits);
 
   // 导出物：作者可读 md（不再作为读取来源；不写 JSON）。
   const writtenFiles = ["jingwei:outline/卷纲"];
@@ -781,7 +804,8 @@ export async function handleOutlineVolume(input: OutlineVolumeInput): Promise<Ou
     currentVolume,
     writtenFiles,
     overdraft,
-    summary: `已保存 ${volumes.length} 卷卷纲到经纬 outline；当前卷「${currentVolume?.title ?? "未确定"}」。${overdraft.summary}`,
+    ...(bookCreationEdit ? { bookCreationEdit } : {}),
+    summary: `已保存 ${volumes.length} 卷卷纲到经纬 outline；当前卷「${currentVolume?.title ?? "未确定"}」。${overdraft.summary}${bookCreationEdit?.ok === false ? bookCreationEdit.explanation : ""}`,
   };
 }
 

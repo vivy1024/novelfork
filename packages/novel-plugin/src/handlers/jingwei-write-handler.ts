@@ -736,6 +736,14 @@ export async function handleJingweiWrite(
             summary: `Canon 条目「${title}」的 layer 不能被修改。内容错误或过期时用 action=retire + reason 退役（保留历史），不要降级或删除。`,
           };
         }
+        // 强制审计：覆盖正典必须显式提供非默认的 reason，防止 agent 静默篡改世界观。
+        if (!input.reason || input.reason.trim().length < 5) {
+          return {
+            ok: false,
+            error: "canon-reason-required",
+            summary: `修改 Canon 正典条目「${title}」必须显式提供详细的 reason（至少5个字符），说明为什么要覆盖原有设定，以便审计追踪。`,
+          };
+        }
         if (!explicitLayer) layer = "canon";
       }
 

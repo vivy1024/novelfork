@@ -34,6 +34,8 @@ export { createWritingSkillsRouter, type CreateWritingSkillsRouterOptions } from
 export { createWritingLayersRouter, type CreateWritingLayersRouterOptions } from "./writing-layers.js";
 export { createWorkflowsRouter, type CreateWorkflowsRouterOptions } from "./workflows.js";
 export { createChapterLinksRouter } from "./chapter-links.js";
+export { createChapterAnnotationsRouter, type CreateChapterAnnotationsRouterOptions } from "./chapter-annotations.js";
+export { createChapterTrashRouter, type CreateChapterTrashRouterOptions } from "./chapter-trash.js";
 export { createWritingResourceRouter } from "./writing-resource.js";
 export { createWriteReadinessRouter, type CreateWriteReadinessRouterOptions } from "./write-readiness.js";
 export { createOverviewRouter } from "./overview.js";
@@ -69,3 +71,5 @@ export type {
   RuntimeModelStatus,
   SessionLlmOverrides,
 } from "./context.js";
+export { createContinuityRouter, type CreateContinuityRouterOptions } from "./continuity.js";
+export { createPracticeRouter, type CreatePracticeRouterOptions } from "./practice.js";

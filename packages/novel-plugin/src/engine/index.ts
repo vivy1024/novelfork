@@ -226,3 +226,93 @@ export { findHardOverflowWarning, hardOverflowExplanation, HARD_OVERFLOW_WARNING
 export * from "./media-assets/index.js";
 export * from "./media-providers/index.js";
 export * from "./media-jobs/index.js";
+
+// ─── 战役 B：全书级连续性引擎 / 立书五步 / 规律胶囊库 ─────────────────────
+export {
+  checkDeadReturn,
+  checkPrematureFamiliar,
+  checkBilocation,
+  checkRealmContinuity,
+  checkItemOwnership,
+  checkRelationContradiction,
+  checkKnowledgeLeak,
+  checkForeshadowDormant,
+  checkForeshadowOverdue,
+  checkCompletedUnresolved,
+  checkSynonymSlotConflicts,
+  CONTINUITY_CHECKERS,
+} from "./continuity/checks.js";
+export { runContinuityChecks } from "./continuity/run.js";
+export type {
+  ContinuityInput,
+  ContinuityIssue,
+  ContinuityIssueKind,
+  ContinuityReport,
+  ContinuitySeverity,
+  ContinuityStateRecord,
+  ContinuityEventRecord,
+  ContinuitySceneRecord,
+  ContinuityMentionRecord,
+  ContinuityForeshadowRecord,
+  ContinuityRelationRecord,
+  ContinuityEntityFieldRecord,
+  ContinuityExemptionRecord,
+} from "./continuity/types.js";
+export {
+  normalizeStateFieldKey,
+  isStateFieldKey,
+  describeStateFieldKey,
+  adjudicateFieldConflicts,
+  STATE_FIELD_LABEL,
+  STATE_FIELD_USAGE,
+  FIELD_VALUE_SOURCE_LABEL,
+} from "./continuity/state-fields.js";
+export type { StateFieldKey, FieldValueSource, FieldValueCandidate, FieldConflictResolution } from "./continuity/state-fields.js";
+export { continuityFingerprint, stableHash32 } from "./continuity/fingerprint.js";
+export {
+  listContinuityExemptions,
+  addContinuityExemption,
+  removeContinuityExemption,
+  CONTINUITY_EXEMPTIONS_RELATIVE_PATH,
+} from "./continuity/exemptions.js";
+export { loadContinuityInput } from "./continuity/loader.js";
+export {
+  BOOK_CREATION_STEP_ORDER,
+  BOOK_CREATION_STEP_LABEL,
+  downstreamStepsOf,
+  isBookCreationStep,
+  emptyBookCreationState,
+  parseBookCreationState,
+  readBookCreationState,
+  recordBookCreationStepEdit,
+  confirmBookCreationStep,
+  markBookCreationAligned,
+  bookCreationReminders,
+} from "./book-creation/state.js";
+export type {
+  BookCreationState,
+  BookCreationStep,
+  BookCreationStepState,
+  BookCreationReminder,
+} from "./book-creation/state.js";
+export {
+  ALL_CRAFT_CAPSULES,
+  OUTLINE_HEURISTIC_CAPSULES,
+  BOOK_STEP_CAPSULES,
+  QUIET_CHAPTER_CAPSULE,
+  HEURISTIC_IDS,
+  BOOK_STEP_CAPSULE_IDS,
+  capsuleStats,
+  capsulesByStage,
+  findCapsule,
+  CAPSULE_STAGE_LABEL,
+  BOOK_CREATION_STAGES,
+  QUIET_INTENTS,
+  QUIET_INTENT_LABEL,
+  QUIET_CRITERIA,
+  FORBIDDEN_FOR_QUIET,
+  resolveQuietIntent,
+  isQuietChapter,
+  detectQuietChapterViolation,
+} from "./storycraft-capsules/index.js";
+export type { CraftCapsule, CapsuleStage, QuietChapterIntent } from "./storycraft-capsules/index.js";
