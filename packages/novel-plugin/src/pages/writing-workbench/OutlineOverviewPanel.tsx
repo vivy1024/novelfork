@@ -1,17 +1,23 @@
 /**
  * 大纲总览面板（OutlineOverviewPanel）—— 故事推进与分卷大纲的联动视图。
  *
- * 使用 useNarrativeStructure(bookId) 渲染分卷科技树式推进路径：
+ * 使用 useNarrativeStructure(bookId) 渲染分卷推进路径：
  * - 每卷卡片展示起止区间、卷目标、已完成章节比例；
- * - 卷内按章号点亮各章（已落稿章实心点亮，点击直接跳正文；下一章高亮；规划中虚线）；
- * - 右上角可一键跳转到「下一章计划」或「推进网格」。
+ * - 卷内按章号点亮各章（已落稿章实心点亮，点击直接跳正文；待写章点击把写作意图送进叙述者）；
+ * - 卷纲写作规律胶囊挂在卷纲区域上方，默认只露标题，点开看为什么和自查三问。
  */
 
+import { useEffect, useRef } from "react";
 import { BookOpen, CheckCircle2, Circle, FolderTree, Layers, LayoutGrid, Loader2, RefreshCw, Sparkles } from "lucide-react";
+
+import { DEEP_LINK_FOCUS_EVENT, takePendingDeepLinkFocus, scrollAndFlash } from "./deep-link-focus";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
 import { useNarrativeStructure } from "./useNarrativeStructure";
+import { useWritingProgressRefresh } from "./use-writing-progress-refresh";
+import { CraftCapsuleSection } from "./craft/CraftCapsuleRow";
 
 export interface OutlineOverviewPanelProps {
   readonly bookId: string;
@@ -35,6 +41,34 @@ export function OutlineOverviewPanel({
   onSendToNarrator,
 }: OutlineOverviewPanelProps) {
   const { state, reload } = useNarrativeStructure(bookId);
+  // 深链定位（T2.3）：「第 N 卷」结果卡跳来时滚动到对应卷卡片并短暂高亮。
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const focusVolumeRef = useRef<number | null>(null);
+  useEffect(() => {
+    const pending = takePendingDeepLinkFocus("outline-volume");
+    if (pending && typeof pending.volumeIndex === "number") focusVolumeRef.current = pending.volumeIndex;
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ type: string; volumeIndex?: number }>).detail;
+      if (detail?.type === "outline-volume" && typeof detail.volumeIndex === "number") {
+        focusVolumeRef.current = detail.volumeIndex;
+        window.requestAnimationFrame(() => {
+          scrollAndFlash(panelRef.current?.querySelector(`[data-volume-index="${detail.volumeIndex}"]`));
+        });
+      }
+    };
+    window.addEventListener(DEEP_LINK_FOCUS_EVENT, handler);
+    return () => window.removeEventListener(DEEP_LINK_FOCUS_EVENT, handler);
+  }, []);
+  useEffect(() => {
+    if (focusVolumeRef.current === null || state.status !== "ready") return;
+    const volumeIndex = focusVolumeRef.current;
+    focusVolumeRef.current = null;
+    window.requestAnimationFrame(() => {
+      scrollAndFlash(panelRef.current?.querySelector(`[data-volume-index="${volumeIndex}"]`));
+    });
+  }, [state]);
+  // 大纲/伏笔/章节结算落库后自动重拉（150ms 合并防抖），不用作者手动刷新。
+  useWritingProgressRefresh(bookId, reload, { scopes: ["outline", "hooks", "chapter", "memory", "jingwei"], debounceMs: 150 });
 
   if (state.status === "loading") {
     return (
@@ -57,15 +91,33 @@ export function OutlineOverviewPanel({
   const data = state.data;
   const draftedSet = new Set(data.chapters.map((c) => c.number));
   const chapterMap = new Map(data.chapters.map((c) => [c.number, c]));
-  const scenesByChapter = new Map<number, number>();
+  const sceneTitlesByChapter = new Map<number, string[]>();
   for (const scene of data.scenes) {
-    scenesByChapter.set(scene.chapterNumber, (scenesByChapter.get(scene.chapterNumber) ?? 0) + 1);
+    const list = sceneTitlesByChapter.get(scene.chapterNumber) ?? [];
+    if (scene.title) list.push(scene.title);
+    sceneTitlesByChapter.set(scene.chapterNumber, list);
   }
   const focusChapter = currentChapter ?? data.currentChapter ?? 0;
   const nextChapter = focusChapter + 1;
 
+  // 点待写章：把这一章的写作意图送进叙述者（只商量方向与章纲，不直接动稿纸）。
+  // 卷纲原本指向的「写前筹备」整页已下线，这里不再保留任何悬空入口。
+  const sendOutlineRequest = async (message: string) => {
+    try { await onSendToNarrator?.(message); }
+    catch (error) { toast(error instanceof Error ? error.message : "未能把大纲请求发给叙述者，请重试。", "error"); }
+  };
+  const handleOpenUndraftedChapter = (chapterNumber: number, sceneTitles: readonly string[]) => {
+    if (!onSendToNarrator) return;
+    const sceneLine = sceneTitles.length > 0
+      ? `\n这一章在章纲里已经排了这些场景：${sceneTitles.join("、")}。`
+      : "\n这一章还没有排场景。";
+    void sendOutlineRequest(
+      `我想推进第 ${chapterNumber} 章。${sceneLine}\n请陪我先理一理这一章要写什么、怎么开头——先问我、给方向，由我来定稿，不要直接动笔写正文。`,
+    );
+  };
+
   return (
-    <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-3" data-testid="outline-overview-panel">
+    <div ref={panelRef} className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-3" data-testid="outline-overview-panel">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-3">
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
@@ -76,7 +128,7 @@ export function OutlineOverviewPanel({
             </Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            点击已落稿章节可直接打开正文复盘，或切到「伏笔中心」「编年史时间线」核查伏笔与全书历程。
+            点已写好的章节直接打开正文，点还没写的章让叙述者陪你商量怎么写。
           </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -97,6 +149,13 @@ export function OutlineOverviewPanel({
           </Button>
         </div>
       </div>
+
+      {/* 卷纲写作规律胶囊：默认只露一行大白话标题，点开看违反后果与自查三问；没有可挂的输入框时不渲染。 */}
+      <CraftCapsuleSection
+        bookId={bookId}
+        stage="volume-beats"
+        {...(onSendToNarrator ? { onSendToNarrator } : {})}
+      />
 
       {data.volumes.length === 0 ? (
         <div
@@ -120,7 +179,7 @@ export function OutlineOverviewPanel({
                 size="sm"
                 className="h-8 shrink-0 gap-1.5 whitespace-nowrap px-3 text-xs"
                 onClick={() => {
-                  void onSendToNarrator("请根据当前设定与已有正文为我起草第一卷卷纲草案，确认后再写入。");
+                  void sendOutlineRequest("请根据当前设定与已有正文为我起草第一卷卷纲草案，确认后再写入。");
                 }}
               >
                 <Sparkles className="size-3.5" />
@@ -149,7 +208,7 @@ export function OutlineOverviewPanel({
             const pct = Math.min(100, Math.round((draftedInVolume / totalInVolume) * 100));
 
             return (
-              <section key={volume.id || volIdx} className="rounded-lg border border-border bg-card p-3 space-y-2.5">
+              <section key={volume.id || volIdx} data-volume-index={volIdx + 1} className="rounded-lg border border-border bg-card p-3 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Badge variant="secondary" className="text-2xs">第 {volIdx + 1} 卷</Badge>
@@ -172,28 +231,31 @@ export function OutlineOverviewPanel({
                     const drafted = draftedSet.has(ch);
                     const isNext = ch === nextChapter;
                     const chInfo = chapterMap.get(ch);
-                    const sceneCount = scenesByChapter.get(ch) ?? 0;
+                    const sceneTitles = sceneTitlesByChapter.get(ch) ?? [];
+                    const sceneCount = sceneTitles.length;
+                    const canSend = Boolean(onSendToNarrator);
                     return (
                       <button
                         key={ch}
                         type="button"
-                        disabled={!drafted}
+                        disabled={!drafted && !canSend}
                         title={
                           drafted
-                            ? `第 ${ch} 章 ${chInfo?.title ?? ""}（${chInfo?.wordCount ?? 0} 字${sceneCount > 0 ? ` · ${sceneCount} 场` : ""}）`
-                            : isNext
-                              ? `第 ${ch} 章（下一待写章，请到写作台筹备与起草）`
-                              : `第 ${ch} 章（未写${sceneCount > 0 ? ` · 已规划 ${sceneCount} 场` : ""}）`
+                            ? `第 ${ch} 章 ${chInfo?.title ?? ""}（${chInfo?.wordCount ?? 0} 字${sceneCount > 0 ? ` · ${sceneCount} 场` : ""}），点击打开正文`
+                            : sceneCount > 0
+                              ? `第 ${ch} 章（还没写 · 章纲已排 ${sceneCount} 场），点击让叙述者陪你商量怎么写`
+                              : `第 ${ch} 章（还没写），点击让叙述者陪你商量怎么写`
                         }
                         onClick={() => {
                           if (drafted) onOpenChapter?.(ch);
+                          else handleOpenUndraftedChapter(ch, sceneTitles);
                         }}
                         className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-2xs transition-colors ${
                           drafted
                             ? "border-primary/30 bg-primary/10 text-primary hover:bg-primary/15"
                             : isNext
-                              ? "border-warning/50 bg-warning/10 text-warning"
-                              : "border-dashed border-border text-muted-foreground opacity-75"
+                              ? "border-warning/50 bg-warning/10 text-warning hover:bg-warning/15"
+                              : "border-dashed border-border text-muted-foreground hover:border-primary/40 hover:text-foreground"
                         }`}
                       >
                         {drafted ? (

@@ -71,6 +71,21 @@ const KIND_STYLE: Record<StoryTreeNode["kind"], string> = {
   entry: "text-2xs",
 };
 
+/** 详情面板徽标：节点层级与条目状态用作者看得懂的中文，不露 entry / needs-review 这类内部标识。 */
+const KIND_LABEL: Record<StoryTreeNode["kind"], string> = {
+  root: "全书",
+  dimension: "维度",
+  feature: "要素",
+  category: "分类",
+  entry: "条目",
+};
+
+const ENTRY_STATUS_LABEL: Readonly<Record<string, string>> = {
+  confirmed: "已确认",
+  draft: "未确认",
+  "needs-review": "待确认",
+};
+
 const KIND_ICON: Record<StoryTreeNode["kind"], typeof Layers | null> = {
   root: FolderTree,
   dimension: Layers,
@@ -178,11 +193,13 @@ function NodeInspector({ node }: { node: StoryTreeNode | null }) {
         {node.subtitle ? <p className="mt-0.5 text-xs text-muted-foreground">{node.subtitle}</p> : null}
       </div>
       <div className="flex flex-wrap gap-1">
-        <Badge variant="outline" className="h-4 px-1 text-2xs">{node.kind}</Badge>
+        <Badge variant="outline" className="h-4 px-1 text-2xs">{KIND_LABEL[node.kind]}</Badge>
         {node.kind !== "entry" ? (
           <Badge variant="outline" className="h-4 px-1 text-2xs">{node.count} 条</Badge>
         ) : null}
-        {node.status ? <Badge variant="secondary" className="h-4 px-1 text-2xs">{node.status}</Badge> : null}
+        {node.status && ENTRY_STATUS_LABEL[node.status] ? (
+          <Badge variant="secondary" className="h-4 px-1 text-2xs">{ENTRY_STATUS_LABEL[node.status]}</Badge>
+        ) : null}
       </div>
       {node.detail ? (
         <p className="max-h-52 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">

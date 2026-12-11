@@ -8,7 +8,8 @@
  * - 零大段说教废话、零 3px 粗彩边、零上下重复。
  */
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DEEP_LINK_FOCUS_EVENT, takePendingDeepLinkFocus, scrollAndFlash } from "./deep-link-focus";
 import {
   AlertCircle,
   Check,
@@ -23,6 +24,7 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/components/ui/toast";
 import { Input } from "@/components/ui/input";
 import { fetchJson } from "@/hooks/use-api";
 import { useNarrativeStructure } from "./useNarrativeStructure";
@@ -36,10 +38,10 @@ export interface ForeshadowCenterPanelProps {
   readonly onSendToNarrator?: (message: string) => Promise<void> | void;
 }
 
-type StatusFilter = "all" | "open" | "urgent" | "paid";
+type StatusFilter = "all" | "open" | "overdue" | "watch" | "paid";
 
 const URGENCY_META: Record<string, { readonly label: string; readonly tone: string }> = {
-  overdue: { label: "已超期", tone: "border-destructive/40 bg-destructive/10 text-destructive" },
+  overdue: { label: "已逾期", tone: "border-destructive/40 bg-destructive/10 text-destructive" },
   watch: { label: "临近回收", tone: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300" },
   ok: { label: "待回收", tone: "border-border bg-muted/50 text-muted-foreground" },
   paid_off: { label: "已回收", tone: "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" },
@@ -53,7 +55,25 @@ export function ForeshadowCenterPanel({
   onSendToNarrator,
 }: ForeshadowCenterPanelProps) {
   const { state, reload } = useNarrativeStructure(bookId);
-  useWritingProgressRefresh(bookId, reload);
+  useWritingProgressRefresh(bookId, reload, { scopes: ["hooks", "chapter", "memory", "outline", "jingwei"], debounceMs: 150 });
+  // 深链定位（T2.3）：「去看伏笔」结果卡跳来时滚动到目标行并短暂高亮。
+  const focusEntryRef = useRef<string | null>(null);
+  const [, forceFocusRender] = useState(0);
+  useEffect(() => {
+    const applyFocus = (entryId?: string) => {
+      if (!entryId) return;
+      focusEntryRef.current = entryId;
+      forceFocusRender((n) => n + 1);
+    };
+    const pending = takePendingDeepLinkFocus("foreshadow");
+    if (pending) applyFocus(pending.entryId);
+    const handler = (event: Event) => {
+      const detail = (event as CustomEvent<{ type: string; entryId?: string }>).detail;
+      if (detail?.type === "foreshadow") applyFocus(detail.entryId);
+    };
+    window.addEventListener(DEEP_LINK_FOCUS_EVENT, handler);
+    return () => window.removeEventListener(DEEP_LINK_FOCUS_EVENT, handler);
+  }, []);
 
   const [filter, setFilter] = useState<StatusFilter>("open");
   const [query, setQuery] = useState("");
@@ -76,13 +96,15 @@ export function ForeshadowCenterPanel({
   );
   const effectiveChapter = currentChapter ?? (state.status === "ready" ? state.data.currentChapter : 1);
 
+  // 口径与引擎对齐（engine/narrative-taxonomy/foreshadow-debts.ts）：「已逾期」只数真正越过
+  // 约定回收章终点 / 节奏档案逾期线的，「临近回收（留意期）」单独计数——留意期还没到回收窗口，
+  // 混进超期红字会把警报打肿，让真正要救的伏笔淹没在里面。
   const stats = useMemo(() => {
     const paid = debts.filter((d) => d.status === "paid_off").length;
     const open = debts.length - paid;
-    const urgent = debts.filter(
-      (d) => d.status !== "paid_off" && (d.urgency === "overdue" || d.urgency === "watch"),
-    ).length;
-    return { total: debts.length, open, paid, urgent };
+    const overdue = debts.filter((d) => d.status !== "paid_off" && d.urgency === "overdue").length;
+    const watch = debts.filter((d) => d.status !== "paid_off" && d.urgency === "watch").length;
+    return { total: debts.length, open, paid, overdue, watch };
   }, [debts]);
 
   const filtered = useMemo(() => {
@@ -92,9 +114,8 @@ export function ForeshadowCenterPanel({
         const isPaid = item.status === "paid_off";
         if (filter === "open" && isPaid) return false;
         if (filter === "paid" && !isPaid) return false;
-        if (filter === "urgent" && (isPaid || (item.urgency !== "overdue" && item.urgency !== "watch"))) {
-          return false;
-        }
+        if (filter === "overdue" && (isPaid || item.urgency !== "overdue")) return false;
+        if (filter === "watch" && (isPaid || item.urgency !== "watch")) return false;
         if (q && !item.title.toLowerCase().includes(q) && !(item.reason ?? "").toLowerCase().includes(q)) {
           return false;
         }
@@ -175,6 +196,16 @@ export function ForeshadowCenterPanel({
     [base, effectiveChapter, flash, reload],
   );
 
+  useEffect(() => {
+    if (focusEntryRef.current === null || state.status !== "ready") return;
+    const entryId = focusEntryRef.current;
+    if (!filtered.some((item) => item.entryId === entryId)) return;
+    focusEntryRef.current = null;
+    window.requestAnimationFrame(() => {
+      scrollAndFlash(document.querySelector(`[data-testid="foreshadow-row-${entryId}"]`));
+    });
+  }, [state, filtered]);
+
   if (state.status === "loading") {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-xs text-muted-foreground" data-testid="foreshadow-center-loading">
@@ -204,7 +235,8 @@ export function ForeshadowCenterPanel({
           {(
             [
               ["open", `待回收 ${stats.open}`],
-              ["urgent", `超期 ${stats.urgent}`],
+              ["overdue", `已逾期 ${stats.overdue}`],
+              ["watch", `临近回收 ${stats.watch}`],
               ["paid", `已回收 ${stats.paid}`],
               ["all", `全部 ${stats.total}`],
             ] as const
@@ -316,9 +348,10 @@ export function ForeshadowCenterPanel({
                 size="xs"
                 variant="outline"
                 className="gap-1"
-                onClick={() =>
-                  void onSendToNarrator("请从已写正文中梳理已经埋下但尚未回收的关键伏笔，整理成待确认清单。")
-                }
+                onClick={async () => {
+                  try { await onSendToNarrator("请从已写正文中梳理已经埋下但尚未回收的关键伏笔，整理成待确认清单。"); }
+                  catch (error) { toast(error instanceof Error ? error.message : "未能发送伏笔梳理请求，请重试。", "error"); }
+                }}
               >
                 <Sparkles className="size-3" /> 让助手从正文梳理伏笔
               </Button>

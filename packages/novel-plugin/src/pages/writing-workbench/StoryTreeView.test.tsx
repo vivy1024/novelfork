@@ -70,6 +70,9 @@ describe("StoryTreeView 故事树", () => {
     const inspector = screen.getByTestId("story-tree-inspector");
     expect(inspector.textContent).toContain("薛行之");
     expect(inspector.textContent).toContain("灵科院外包数据岗");
+    // 层级徽标是中文名，不露 entry 这类内部标识
+    expect(inspector.textContent).toContain("条目");
+    expect(inspector.textContent).not.toContain("entry");
   });
 
   it("选中节点回调宿主，可联动关系网", () => {
