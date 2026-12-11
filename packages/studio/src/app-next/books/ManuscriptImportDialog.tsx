@@ -356,7 +356,7 @@ export function ManuscriptImportDialog({ open, resume, client, createBook, onClo
                   explanation={view.job.settlement.explanation}
                 />
               ) : null}
-              {running ? <p className="text-sm text-muted-foreground">逐章事实进行中，大部分变化直接生效，只有置信度低的留待确认。</p> : null}
+              {running ? <p className="text-sm text-muted-foreground">逐章事实进行中，大部分变化直接生效，AI 拿不准的会先留在待确认里，等你点头。</p> : null}
               {running && pollFailures >= 3 ? (
                 <p role="status" className="text-sm text-destructive">
                   连续 {pollFailures} 次没刷新到进度（可能断网或服务重启）。后台仍在跑的话进度不会丢；关掉导入页再从书架重新打开即可看到最新状态。

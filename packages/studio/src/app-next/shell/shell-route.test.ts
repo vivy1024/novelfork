@@ -37,6 +37,26 @@ describe("Agent Shell route parsing", () => {
     expect(toShellPath({ kind: "book", bookId: "book-1", zone: "write" })).toBe("/next/books/book-1");
   });
 
+  it("全局拆书入口及单书拆书、练笔和文档深链往返不丢", () => {
+    const doc = "story/dissect-library/小说/样书/报告 #1.md";
+    const encodedDoc = encodeURIComponent(doc);
+    expect(parseShellRoute("/next/dissect")).toEqual({ kind: "dissect" });
+    expect(toShellPath(parseShellRoute(`/next/dissect?doc=${encodedDoc}#top`))).toBe(`/next/dissect?doc=${encodedDoc}`);
+    const workbench = "/next/books/book-1?zone=dissect";
+    expect(parseShellRoute(`${workbench}&doc=${encodedDoc}`)).toEqual({ kind: "book", bookId: "book-1", zone: "dissect", dissectDocPath: doc });
+    expect(toShellPath(parseShellRoute(`${workbench}&doc=${encodedDoc}`))).toBe(`${workbench}&doc=${encodedDoc}`);
+    expect(toShellPath(parseShellRoute(`${workbench}&mode=practice&doc=${encodedDoc}`))).toBe(`${workbench}&mode=practice`);
+    expect(parseShellRoute(`/next/books/book-1?zone=outline&mode=practice&doc=${encodedDoc}`)).toEqual({ kind: "book", bookId: "book-1", zone: "outline" });
+  });
+
+  it("书架可带「直接打开新建作品」的一次性请求，来回不丢", () => {
+    expect(toShellPath({ kind: "books", create: true })).toBe("/next/books?create=1");
+    expect(parseShellRoute("/next/books?create=1")).toEqual({ kind: "books", create: true });
+    expect(parseShellRoute("/next/books?create=0")).toEqual({ kind: "books" });
+    expect(parseShellRoute("/next/books")).toEqual({ kind: "books" });
+    expect(toShellPath({ kind: "books" })).toBe("/next/books");
+  });
+
   it("嵌入的 Runtime 原页保留入口内的子路径与查询串，原样来回", () => {
     expect(parseShellRoute("/next/knowledge/entry-1?tab=links#v2")).toEqual({ kind: "knowledge", path: "/knowledge/entry-1?tab=links#v2" });
     expect(parseShellRoute("/next/search?type=all&sort=time")).toEqual({ kind: "search", path: "/search?type=all&sort=time" });

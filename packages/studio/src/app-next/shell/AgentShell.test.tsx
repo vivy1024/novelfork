@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AgentShell } from "./AgentShell";
 import type { ShellRoute } from "./shell-route";
@@ -8,8 +8,23 @@ const books = [{ id: "b1", title: "第一本书", platform: "qidian", chapterWor
 const sessions = [{ id: "s1", title: "主叙述者", status: "active" as const, projectId: "b1", projectName: "第一本书" }];
 const standaloneSessions = [{ id: "s2", title: "独立叙述者", status: "active" as const }];
 
+// 本仓库 jsdom 的 localStorage 是缺方法的最小实现，与 use-local-preferences.test.ts 同一套路
+// 用 Map 替身；「系统工具」折叠状态的记忆正是写在这里，替身还能隔离用例间状态。
+let localStore: Map<string, string>;
+
+beforeEach(() => {
+  localStore = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => localStore.get(key) ?? null,
+    setItem: (key: string, value: string) => void localStore.set(key, value),
+    removeItem: (key: string) => void localStore.delete(key),
+    clear: () => localStore.clear(),
+  });
+});
+
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -19,8 +34,8 @@ function visibleText(element: HTMLElement): string {
   return clone.textContent ?? "";
 }
 
-describe("AgentShell (v6 unified book study sidebar)", () => {
-  it("opens the writing workbench with the single expanded study sidebar (no double rail)", () => {
+describe("AgentShell (author-first top navigation)", () => {
+  it("hides the global outer sidebar on single-book routes so the writing workbench stays strictly <= 3 columns", () => {
     const onNavigate = vi.fn<(route: ShellRoute) => void>();
     render(
       <AgentShell
@@ -33,70 +48,93 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
       </AgentShell>,
     );
 
-    const sidebar = screen.getByTestId("shell-sidebar");
     expect(screen.getByTestId("agent-shell")).toBeTruthy();
-    expect(sidebar.getAttribute("data-collapsed")).toBe("false");
-    expect(sidebar.className).toContain("w-[212px]");
-    expect(screen.getByRole("button", { name: "第一本书" }).getAttribute("aria-current")).toBe("page");
-    expect(screen.getByTestId("book-zone-write").getAttribute("aria-current")).toBe("page");
+    expect(screen.queryByTestId("shell-sidebar")).toBeNull();
     expect(screen.getByText("画布挂载点")).toBeTruthy();
-
-    // 创作五步顺序：立书 → 谋篇 → 写章 → 流水线 → 养料，独立辅助区放本书设置
-    const stepsContainer = screen.getByTestId("book-creation-steps");
-    const stepTestIds = within(stepsContainer)
-      .getAllByRole("button")
-      .map((button) => button.getAttribute("data-testid"));
-    expect(stepTestIds).toEqual([
-      "book-zone-lore",
-      "book-zone-outline",
-      "book-zone-write",
-      "book-zone-workflow",
-      "book-zone-dissect",
-    ]);
-    expect(stepsContainer.textContent).toContain("01");
-    expect(stepsContainer.textContent).toContain("立书");
-    expect(stepsContainer.textContent).toContain("设定与地图");
-    expect(stepsContainer.textContent).toContain("02");
-    expect(stepsContainer.textContent).toContain("谋篇");
-    expect(stepsContainer.textContent).toContain("03");
-    expect(stepsContainer.textContent).toContain("写章");
-    expect(stepsContainer.textContent).toContain("04");
-    expect(stepsContainer.textContent).toContain("流水线");
-    expect(stepsContainer.textContent).toContain("05");
-    expect(stepsContainer.textContent).toContain("养料");
-
-    const auxContainer = screen.getByTestId("book-zone-auxiliary");
-    expect(within(auxContainer).getByTestId("book-zone-settings").textContent).toBe("本书设置");
-
-    // Navigating the 6 book zones routes through ?zone=...
-    fireEvent.click(screen.getByTestId("book-zone-lore"));
-    expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "lore" });
-
-    fireEvent.click(screen.getByTestId("book-zone-workflow"));
-    expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "workflow" });
-
-    fireEvent.click(screen.getByTestId("book-zone-outline"));
-    expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "outline" });
-
-    fireEvent.click(screen.getByTestId("book-zone-dissect"));
-    expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "dissect" });
-
-    fireEvent.click(screen.getByTestId("book-zone-settings"));
-    expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1", zone: "settings" });
   });
 
-  it("supports manual collapse to rail and labels every collapsed rail entry with visible text", () => {
+  it("侧栏「+ 新建作品」跳到书架并要求直接打开新建对话框", () => {
+    const onNavigate = vi.fn<(route: ShellRoute) => void>();
+    render(
+      <AgentShell route={{ kind: "home" }} books={books} sessions={sessions} onNavigate={onNavigate}>
+        <div>首页挂载点</div>
+      </AgentShell>,
+    );
+    fireEvent.click(screen.getByTestId("sidebar-create-book"));
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith({ kind: "books", create: true });
+  });
+
+  it("全局侧栏列出书架作品，点击进入对应书籍工作台（不在全局栏重复堆砌单书内部分区）", () => {
+    const onNavigate = vi.fn<(route: ShellRoute) => void>();
+    render(
+      <AgentShell
+        route={{ kind: "books" }}
+        books={books}
+        sessions={sessions}
+        onNavigate={onNavigate}
+      >
+        <div>书架挂载点</div>
+      </AgentShell>,
+    );
+
+    expect(screen.queryByTestId("book-zone-lore")).toBeNull();
+    expect(screen.queryByTestId("book-zone-outline")).toBeNull();
+    expect(screen.queryByTestId("book-zone-write")).toBeNull();
+    expect(screen.queryByTestId("book-zone-dissect")).toBeNull();
+    expect(screen.queryByText("立书")).toBeNull();
+    expect(screen.queryByText("谋篇")).toBeNull();
+    expect(screen.queryByText("创作五步")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "第一本书" }));
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "book", bookId: "b1" });
+  });
+
+  it("exposes 市场风向与拆书与练笔为全局一级独立页面入口（不依赖是否已建书）", () => {
+    const onNavigate = vi.fn<(route: ShellRoute) => void>();
+    render(
+      <AgentShell
+        route={{ kind: "home" }}
+        books={[...books, { id: "b2", title: "第二本书" }]}
+        sessions={sessions}
+        onNavigate={onNavigate}
+      >
+        <div>首页</div>
+      </AgentShell>,
+    );
+
+    fireEvent.click(screen.getByTestId("sidebar-market"));
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "market" });
+
+    fireEvent.click(screen.getByTestId("sidebar-dissect-library"));
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "dissect" });
+  });
+
+  it("书架为空时拆书与练笔全局入口依然可直接进入独立拆书页", () => {
+    const onNavigate = vi.fn<(route: ShellRoute) => void>();
+    render(
+      <AgentShell route={{ kind: "home" }} books={[]} sessions={sessions} onNavigate={onNavigate}>
+        <div>首页</div>
+      </AgentShell>,
+    );
+
+    const dissectBtn = screen.getByTestId("sidebar-dissect-library");
+    expect(dissectBtn.textContent).toContain("拆书与练笔");
+    fireEvent.click(dissectBtn);
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "dissect" });
+  });
+
+  it("supports manual collapse to rail on global routes and labels every collapsed rail entry with visible text", () => {
     const onNavigate = vi.fn<(route: ShellRoute) => void>();
     const onLogout = vi.fn();
     render(
       <AgentShell
-        route={{ kind: "book", bookId: "b1" }}
+        route={{ kind: "home" }}
         books={books}
         sessions={[...sessions, ...standaloneSessions]}
         onNavigate={onNavigate}
         onLogout={onLogout}
       >
-        <div>画布挂载点</div>
+        <div>首页挂载点</div>
       </AgentShell>,
     );
 
@@ -109,17 +147,14 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
     for (const button of railButtons) {
       expect(visibleText(button)).toBe(button.getAttribute("aria-label"));
     }
-    expect(within(sidebar).getByRole("button", { name: "第一本书" }).getAttribute("aria-current")).toBe("page");
-    expect(within(sidebar).getByRole("button", { name: "写章" }).getAttribute("aria-current")).toBe("page");
-    expect(within(sidebar).getByRole("button", { name: "立书" })).toBeTruthy();
-    expect(within(sidebar).getByRole("button", { name: "谋篇" })).toBeTruthy();
-    expect(within(sidebar).getByRole("button", { name: "流水线" })).toBeTruthy();
-    expect(within(sidebar).getByRole("button", { name: "养料" })).toBeTruthy();
-    expect(within(sidebar).getByRole("button", { name: "本书设置" })).toBeTruthy();
 
     fireEvent.click(within(sidebar).getByRole("button", { name: "作品书架" }));
     expect(onNavigate).toHaveBeenCalledWith({ kind: "books" });
-    fireEvent.click(within(sidebar).getByRole("button", { name: "全局区" }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: "市场风向" }));
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "market" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: "拆书与练笔" }));
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "dissect" });
+    fireEvent.click(within(sidebar).getByRole("button", { name: "系统工具" }));
     fireEvent.click(within(sidebar).getByRole("button", { name: "知识库" }));
     expect(onNavigate).toHaveBeenCalledWith({ kind: "knowledge" });
     fireEvent.click(within(sidebar).getByRole("button", { name: "退出登录" }));
@@ -130,8 +165,8 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
 
   it("keeps the collapse/expand toggle working and restores the full study sidebar", () => {
     render(
-      <AgentShell route={{ kind: "book", bookId: "b1" }} books={books} sessions={sessions} onNavigate={vi.fn()}>
-        <div>画布挂载点</div>
+      <AgentShell route={{ kind: "home" }} books={books} sessions={sessions} onNavigate={vi.fn()}>
+        <div>首页挂载点</div>
       </AgentShell>,
     );
 
@@ -146,30 +181,80 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
     expect(sidebar.textContent).toContain("作品书架");
   });
 
-  it("folds NarraFork global tools and standalone narrators by default on book routes, expanding on click", () => {
+  it("folds system tools and standalone narrators by default on non-system routes, expanding on click", () => {
     const onNavigate = vi.fn<(route: ShellRoute) => void>();
     render(
-      <AgentShell route={{ kind: "book", bookId: "b1" }} books={books} sessions={[...sessions, ...standaloneSessions]} onNavigate={onNavigate}>
+      <AgentShell route={{ kind: "home" }} books={books} sessions={[...sessions, ...standaloneSessions]} onNavigate={onNavigate}>
         <div>占位</div>
       </AgentShell>,
     );
 
-    const toggle = screen.getByTestId("narrafork-global-fold-toggle");
+    const toggle = screen.getByTestId("system-tools-fold-toggle");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toContain("系统工具");
+    // 折叠时学习中心等系统入口不可见
+    expect(screen.queryByRole("button", { name: "学习" })).toBeNull();
 
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
 
-    // Only standalone sessions appear in the narrator list inside global fold
+    // Only standalone sessions appear in the narrator list inside system tools fold
     fireEvent.click(screen.getByRole("button", { name: "独立叙述者" }));
     expect(onNavigate).toHaveBeenCalledWith({ kind: "narrator", sessionId: "s2" });
     expect(screen.queryByRole("button", { name: "主叙述者" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "搜索" }));
     expect(onNavigate).toHaveBeenCalledWith({ kind: "search" });
+    // 学习中心收进系统工具组
+    fireEvent.click(screen.getByRole("button", { name: "学习" }));
+    expect(onNavigate).toHaveBeenCalledWith({ kind: "learn" });
   });
 
-  it("keeps the narrator list focused on recent sessions and links to the full session center when global fold is opened", () => {
+  it("remembers the system tools fold state across remounts", () => {
+    const onNavigate = vi.fn<(route: ShellRoute) => void>();
+    const { unmount } = render(
+      <AgentShell route={{ kind: "home" }} books={books} sessions={sessions} onNavigate={onNavigate}>
+        <div>占位</div>
+      </AgentShell>,
+    );
+
+    fireEvent.click(screen.getByTestId("system-tools-fold-toggle"));
+    expect(screen.getByTestId("system-tools-fold-toggle").getAttribute("aria-expanded")).toBe("true");
+    unmount();
+
+    render(
+      <AgentShell route={{ kind: "books" }} books={books} sessions={sessions} onNavigate={onNavigate}>
+        <div>占位</div>
+      </AgentShell>,
+    );
+    expect(screen.getByTestId("system-tools-fold-toggle").getAttribute("aria-expanded")).toBe("true");
+
+    // 手动收起同样被记住
+    fireEvent.click(screen.getByTestId("system-tools-fold-toggle"));
+    expect(screen.getByTestId("system-tools-fold-toggle").getAttribute("aria-expanded")).toBe("false");
+    unmount();
+    cleanup();
+
+    render(
+      <AgentShell route={{ kind: "search" }} books={books} sessions={sessions} onNavigate={onNavigate}>
+        <div>占位</div>
+      </AgentShell>,
+    );
+    // 即使是系统页路由，作者手动收起的选择也优先
+    expect(screen.getByTestId("system-tools-fold-toggle").getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("auto-expands system tools on system routes when the author has not chosen", () => {
+    render(
+      <AgentShell route={{ kind: "knowledge" }} books={books} sessions={sessions} onNavigate={vi.fn()}>
+        <div>占位</div>
+      </AgentShell>,
+    );
+    expect(screen.getByTestId("system-tools-fold-toggle").getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByTestId("system-tools-fold-body")).toBeTruthy();
+  });
+
+  it("keeps the narrator list focused on recent sessions and links to the full session center when system tools fold is opened", () => {
     const onNavigate = vi.fn<(route: ShellRoute) => void>();
     const manySessions = Array.from({ length: 8 }, (_, index) => ({
       id: `session-${index + 1}`,
@@ -184,7 +269,7 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
       </AgentShell>,
     );
 
-    fireEvent.click(screen.getByTestId("narrafork-global-fold-toggle"));
+    fireEvent.click(screen.getByTestId("system-tools-fold-toggle"));
     const sidebar = screen.getByTestId("shell-sidebar");
     expect(sidebar.textContent).toContain("最近会话 1");
     expect(sidebar.textContent).toContain("最近会话 5");
@@ -216,7 +301,7 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
       </AgentShell>,
     );
 
-    // route.kind === "narrator" auto-opens the global fold
+    // route.kind === "narrator" auto-opens the system tools fold
     expect(screen.getByTestId("shell-sidebar").textContent).toContain("独立叙述者");
     expect(screen.getByTestId("shell-sidebar").textContent).toContain("书籍主叙述者");
     fireEvent.click(screen.getAllByRole("button", { name: "打开对话列表" })[0]);
@@ -259,7 +344,7 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
       </AgentShell>,
     );
 
-    fireEvent.click(screen.getByTestId("narrafork-global-fold-toggle"));
+    fireEvent.click(screen.getByTestId("system-tools-fold-toggle"));
     fireEvent.click(screen.getByRole("button", { name: "置顶最近项 独立叙述者" }));
     expect(onPinRecentTab).toHaveBeenCalledWith(recentTabs[0], true);
 
@@ -327,7 +412,7 @@ describe("AgentShell (v6 unified book study sidebar)", () => {
 
     const sheet = screen.getByRole("dialog", { name: "NovelFork 主导航" });
     expect(within(sheet).getByRole("button", { name: "关闭主导航" })).toBeTruthy();
-    fireEvent.click(within(sheet).getByTestId("narrafork-global-fold-toggle"));
+    fireEvent.click(within(sheet).getByTestId("system-tools-fold-toggle"));
     fireEvent.click(within(sheet).getByRole("button", { name: "搜索" }));
 
     expect(onNavigate).toHaveBeenCalledWith({ kind: "search" });

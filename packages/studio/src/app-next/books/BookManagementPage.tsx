@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Download,
@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 
 import { BookCover } from "@/components/BookCover";
+import { fetchJson } from "@/lib/api-client";
+import { SAMPLE_BOOK_API_PATH } from "../backend-contract/api-paths";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -119,6 +121,10 @@ export interface BookManagementPageProps {
   readonly onCreateManuscriptBook?: (title: string) => Promise<string>;
   /** 导入状态变化后刷新书架。 */
   readonly onBooksChanged?: () => Promise<void> | void;
+  /** 地址要求直接打开「新建作品」对话框（侧栏「+ 新建作品」）。 */
+  readonly createRequested?: boolean;
+  /** 对话框已按地址打开：宿主据此把地址里的请求清掉，刷新或后退时不再重复弹出。 */
+  readonly onCreateRequestHandled?: () => void;
 }
 
 export function BookManagementPage({
@@ -138,9 +144,20 @@ export function BookManagementPage({
   manuscriptImportClient,
   onCreateManuscriptBook,
   onBooksChanged,
+  createRequested = false,
+  onCreateRequestHandled,
 }: BookManagementPageProps) {
   const [createOpen, setCreateOpen] = useState(false);
+  const createRequestHandledRef = useRef(onCreateRequestHandled);
+  createRequestHandledRef.current = onCreateRequestHandled;
+  useEffect(() => {
+    if (!createRequested) return;
+    setCreateOpen(true);
+    createRequestHandledRef.current?.();
+  }, [createRequested]);
   const [creating, setCreating] = useState(false);
+  const [creatingSample, setCreatingSample] = useState(false);
+  const creatingSampleRef = useRef(false);
   const [claimOpen, setClaimOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -161,6 +178,29 @@ export function BookManagementPage({
   const manuscriptImportEnabled = Boolean(manuscriptImportClient && onCreateManuscriptBook);
   const [manuscriptOpen, setManuscriptOpen] = useState(false);
   const [manuscriptResume, setManuscriptResume] = useState<{ bookId: string; jobId: string } | null>(null);
+
+  const openSampleBook = async () => {
+    if (creatingSampleRef.current) return;
+    creatingSampleRef.current = true;
+    setCreatingSample(true);
+    setActionError(null);
+    setActionMessage(null);
+    try {
+      const result = await fetchJson<{ bookId: string; created: boolean; title: string }>(
+        SAMPLE_BOOK_API_PATH,
+        { method: "POST" },
+      );
+      if (!result.bookId) throw new Error("示例作品未返回有效编号，请重试。");
+      // 先刷新宿主书架：工作台需要这本书的可信 Runtime 绑定摘要。
+      await onBooksChanged?.();
+      onNavigateToBook(result.bookId);
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : "示例作品准备失败，请重试；已有进度会保留。");
+    } finally {
+      creatingSampleRef.current = false;
+      setCreatingSample(false);
+    }
+  };
 
   const claimLegacyBook = async () => {
     const bookId = legacyBookId.trim();
@@ -277,6 +317,12 @@ export function BookManagementPage({
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
+          {books.length > 0 ? (
+            <Button variant="ghost" disabled={creatingSample || loading} aria-busy={creatingSample} onClick={() => void openSampleBook()}>
+              <BookOpen data-icon="inline-start" />
+              {creatingSample ? "正在准备示例…" : "示例作品"}
+            </Button>
+          ) : null}
           {archiveImportEnabled ? (
             <Button variant="outline" onClick={() => setArchiveImportOpen(true)}>
               <FileArchive data-icon="inline-start" />
@@ -348,11 +394,25 @@ export function BookManagementPage({
               新建作品，或导入已有内容后继续创作。
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex justify-center gap-2">
-            <Button onClick={() => setCreateOpen(true)}>新建作品</Button>
-            <Button variant="outline" onClick={() => setClaimOpen(true)}>
-              接管旧作品
-            </Button>
+          <CardContent className="flex flex-col items-center gap-4">
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button variant="outline" onClick={() => setCreateOpen(true)}>新建作品</Button>
+              {manuscriptImportEnabled ? (
+                <Button variant="outline" onClick={() => { setManuscriptResume(null); setManuscriptOpen(true); }}>导入书稿</Button>
+              ) : onImportBook ? (
+                <Button variant="outline" onClick={() => setPickerOpen(true)}>导入书稿</Button>
+              ) : null}
+              <Button variant="ghost" onClick={() => setClaimOpen(true)}>接管旧作品</Button>
+            </div>
+            <div className="flex flex-col items-center gap-2">
+              <Button variant="outline" size="lg" className="h-auto min-h-9 max-w-full whitespace-normal" disabled={creatingSample} aria-busy={creatingSample} aria-describedby="sample-book-description" onClick={() => void openSampleBook()}>
+                <BookOpen data-icon="inline-start" />
+                {creatingSample ? "正在准备示例作品…" : "体验完整示例作品（免配模型）"}
+              </Button>
+              <p id="sample-book-description" className="max-w-sm text-sm text-muted-foreground">
+                内置 3 章正文、角色设定、伏笔账本与页边批注，无需填写 API Key 即可逛透工作台
+              </p>
+            </div>
           </CardContent>
         </Card>
       ) : (

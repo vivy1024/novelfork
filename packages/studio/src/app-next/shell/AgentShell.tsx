@@ -139,26 +139,32 @@ export function AgentShell({
 
   useRecentNarratorKeyboardNavigation({ route, recentTabs, sessions, onNavigate });
 
+  // 极简三栏架构：进入单书工作台时隐藏最左侧全局侧栏，由单书自身的左栏承担「← 书架」与目录导航，
+  // 保证单书页面严格 ≤3 栏（左栏目录 + 中栏稿纸/主舞台 + 右栏纯 AI 对话）。
+  const hideGlobalSidebar = route.kind === "book";
+
   return (
     <div className="flex h-dvh bg-background text-foreground" data-slot="agent-shell" data-testid="agent-shell">
-      <div className="hidden h-full shrink-0 md:block">
-        <ShellSidebar
-          route={route}
-          books={books}
-          sessions={sessions}
-          onNavigate={onNavigate}
-          onDeleteBook={onDeleteBook}
-          recentTabs={recentTabs}
-          onRemoveRecentTab={onRemoveRecentTab}
-          onPinRecentTab={onPinRecentTab}
-          onMoveRecentTab={onMoveRecentTab}
-          onClearInactiveRecentTabs={onClearInactiveRecentTabs}
-          onLogout={onLogout}
-          onOpenSessionDrawer={() => setSessionDrawerOpen(true)}
-          collapsed={collapsed}
-          onToggleCollapse={() => setCollapsed((current) => !current)}
-        />
-      </div>
+      {!hideGlobalSidebar ? (
+        <div className="hidden h-full shrink-0 md:block">
+          <ShellSidebar
+            route={route}
+            books={books}
+            sessions={sessions}
+            onNavigate={onNavigate}
+            onDeleteBook={onDeleteBook}
+            recentTabs={recentTabs}
+            onRemoveRecentTab={onRemoveRecentTab}
+            onPinRecentTab={onPinRecentTab}
+            onMoveRecentTab={onMoveRecentTab}
+            onClearInactiveRecentTabs={onClearInactiveRecentTabs}
+            onLogout={onLogout}
+            onOpenSessionDrawer={() => setSessionDrawerOpen(true)}
+            collapsed={collapsed}
+            onToggleCollapse={() => setCollapsed((current) => !current)}
+          />
+        </div>
+      ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col">
         <header

@@ -88,6 +88,11 @@ const learnRoute = createRoute({
   path: "/learn",
 });
 
+const dissectRoute = createRoute({
+  getParentRoute: () => nextRoute,
+  path: "/dissect",
+});
+
 const marketRoute = createRoute({
   getParentRoute: () => nextRoute,
   path: "/market",
@@ -184,7 +189,7 @@ const catchAllRoute = createRoute({
 // Route tree + Router instance
 // ---------------------------------------------------------------------------
 
-const routeTree = rootRoute.addChildren([
+export const routeTree = rootRoute.addChildren([
   nextRoute.addChildren([
     homeRoute,
     narratorRoute,
@@ -198,6 +203,7 @@ const routeTree = rootRoute.addChildren([
     settingsRoute,
     settingsSectionRoute,
     learnRoute,
+    dissectRoute,
     marketRoute,
     ...runtimePageSubRoutes,
   ]),

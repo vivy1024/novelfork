@@ -670,7 +670,7 @@ export function MarketResearchPage() {
         <div>
           <h1 className="flex items-center gap-2 text-xl font-semibold">
             <TrendingUp className="size-5 text-primary" />
-            市场研究
+            市场风向
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
             扫一次起点、番茄的公开榜单，结果留在本机。

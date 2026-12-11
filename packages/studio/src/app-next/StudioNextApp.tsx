@@ -49,6 +49,11 @@ const MarketResearchPageLazy = lazy(() =>
     default: m.MarketResearchPage,
   })),
 );
+const GlobalDissectPageLazy = lazy(() =>
+  import("./pages/GlobalDissectPage").then((m) => ({
+    default: m.GlobalDissectPage,
+  })),
+);
 const RuntimeNarratorConversationLoaderLazy = lazy(() =>
   import("./runtime/RuntimeNarratorConversationRoute").then((m) => ({
     default: m.RuntimeNarratorConversationLoader,
@@ -492,11 +497,14 @@ function RouteMountPoint({
   selectedBook,
   onSelectBook,
   onNavigateRuntimePath,
+  onReplaceRoute,
 }: {
   readonly route: ShellRoute;
   readonly onCanvasContextChange: (context: WorkbenchCanvasContext) => void;
   readonly onNavigateToConversation: (sessionId: string) => void;
   readonly onNavigate: (route: ShellRoute) => void;
+  /** 改地址但不压历史（例如清掉已处理的一次性请求参数）。 */
+  readonly onReplaceRoute: (route: ShellRoute) => void;
   readonly books: readonly ShellBookItem[];
   readonly sessions: readonly ShellSessionItem[];
   readonly providerSummary: ShellDataProviderSummary | null;
@@ -535,6 +543,8 @@ function RouteMountPoint({
             <RuntimeWritingWorkbenchRouteLazy
               bookId={route.bookId}
               activeZone={route.panel === "settings" ? "settings" : route.zone ?? "write"}
+              dissectMode={route.dissectMode}
+              dissectDocPath={route.dissectDocPath}
               onZoneChange={(zone) => {
                 onNavigate({
                   kind: "book",
@@ -550,6 +560,26 @@ function RouteMountPoint({
                 onSelectBook(route.bookId);
                 onNavigate({ kind: "book", bookId: route.bookId, zone: "workflow" });
               }}
+              onBackToShelf={() => onNavigate({ kind: "books" })}
+            />
+          </Suspense>
+        </LazyErrorBoundary>
+      );
+    case "dissect":
+      return (
+        <LazyErrorBoundary fallbackLabel="拆书与练笔">
+          <Suspense fallback={<LazyFallback />}>
+            <GlobalDissectPageLazy
+              books={books}
+              loading={loading}
+              dissectDocPath={route.dissectDocPath}
+              onOpenBook={(bookId, mode) => onNavigate({
+                kind: "book",
+                bookId,
+                zone: "dissect",
+                ...(mode === "practice" ? { dissectMode: "practice" } : { dissectDocPath: route.dissectDocPath }),
+              })}
+              onNavigateToBooks={() => onNavigate({ kind: "books" })}
             />
           </Suspense>
         </LazyErrorBoundary>
@@ -633,6 +663,8 @@ function RouteMountPoint({
                 return operation.bookId;
               }}
               onBooksChanged={reloadRuntimeShell}
+              createRequested={route.kind === "books" && route.create === true}
+              onCreateRequestHandled={() => onReplaceRoute({ kind: "books" })}
             />
           </Suspense>
         </LazyErrorBoundary>
@@ -683,7 +715,7 @@ function RouteMountPoint({
     }
     case "market":
       return (
-        <LazyErrorBoundary fallbackLabel="市场研究">
+        <LazyErrorBoundary fallbackLabel="市场风向">
           <Suspense fallback={<LazyFallback />}>
             <MarketResearchPageLazy />
           </Suspense>
@@ -760,6 +792,15 @@ export function StudioNextApp(_props: StudioNextAppProps) {
       // 嵌入的 Runtime 原页会把 Studio 刚同步给它的路径再报告回来：同一地址不再压一条历史。
       if (href === currentHrefRef.current) return;
       void routerNavigate({ href });
+    },
+    [routerNavigate],
+  );
+
+  const replaceRoute = useCallback(
+    (route: ShellRoute) => {
+      const href = toShellPath(route);
+      if (href === currentHrefRef.current) return;
+      void routerNavigate({ href, replace: true });
     },
     [routerNavigate],
   );
@@ -911,6 +952,7 @@ export function StudioNextApp(_props: StudioNextAppProps) {
         selectedBook={selectedBook}
         onSelectBook={setSelectedBookId}
         onNavigateRuntimePath={navigateRuntimePath}
+        onReplaceRoute={replaceRoute}
       />
       <ToastContainer />
     </AgentShell>

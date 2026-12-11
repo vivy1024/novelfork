@@ -14,13 +14,10 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightOpen,
-  PenLine,
   Pin,
   Plus,
-  Route,
   Search,
   Settings,
-  Sparkles,
   Trash2,
   TrendingUp,
   Workflow,
@@ -78,72 +75,54 @@ const PLATFORM_SHORT_LABELS: Readonly<Record<string, string>> = {
   other: "通用网文",
 };
 
-interface BookZoneItem {
-  readonly id: BookWorkbenchZone;
-  readonly step?: string;
+/**
+ * 单书次级入口：单书内部导航由工作台自身承担（稿纸 + 右栏 Tab），
+ * 顶层左栏只保留「漫剧工坊」（节点画布）与「本书设置」两个轻量入口；
+ * lore / outline / write / dissect 的 URL 仍然合法，但不再在左栏露出。
+ */
+interface BookSubEntry {
+  readonly zone: BookWorkbenchZone;
   readonly label: string;
-  readonly shortLabel: string;
-  readonly subtitle: string;
   readonly description: string;
   readonly icon: LucideIcon;
 }
 
-const BOOK_CREATION_STEP_ITEMS: readonly BookZoneItem[] = [
+const BOOK_SUB_ENTRIES: readonly BookSubEntry[] = [
   {
-    id: "lore",
-    step: "01",
-    label: "立书",
-    shortLabel: "立书",
-    subtitle: "设定与地图",
-    description: "设定、人物关系与世界地图",
-    icon: BookOpen,
-  },
-  {
-    id: "outline",
-    step: "02",
-    label: "谋篇",
-    shortLabel: "谋篇",
-    subtitle: "大纲与脉络",
-    description: "总纲、卷纲、章节脉络与章后事实",
-    icon: Route,
-  },
-  {
-    id: "write",
-    step: "03",
-    label: "写章",
-    shortLabel: "写章",
-    subtitle: "筹备与正文",
-    description: "写章筹备、正文信纸与质检",
-    icon: PenLine,
-  },
-  {
-    id: "workflow",
-    step: "04",
-    label: "流水线",
-    shortLabel: "流水线",
-    subtitle: "自动写作",
-    description: "多步自动写作与批量处理",
+    zone: "workflow",
+    label: "漫剧工坊",
+    description: "节点画布：小说 → 剧本 → 生图/漫剧流水线",
     icon: Workflow,
   },
   {
-    id: "dissect",
-    step: "05",
-    label: "养料",
-    shortLabel: "养料",
-    subtitle: "拆书与文风",
-    description: "拆书库、知识书、文风与写作技能",
-    icon: Feather,
+    zone: "settings",
+    label: "本书设置",
+    description: "本书规格、节奏与协作设置",
+    icon: Settings,
   },
 ];
 
-const BOOK_SETTINGS_ZONE_ITEM: BookZoneItem = {
-  id: "settings",
-  label: "本书设置",
-  shortLabel: "本书设置",
-  subtitle: "规格与模型",
-  description: "本书规格、节奏与协作设置",
-  icon: Settings,
-};
+/** 「系统工具」折叠组展开状态记忆键。 */
+const SYSTEM_FOLD_STORAGE_KEY = "novelfork.shell.systemToolsOpen";
+
+function readStoredSystemFoldOpen(): boolean | null {
+  try {
+    const value = globalThis.localStorage?.getItem(SYSTEM_FOLD_STORAGE_KEY);
+    if (value === "1") return true;
+    if (value === "0") return false;
+  } catch {
+    // 隐私模式等场景下 localStorage 不可用，退回默认值。
+  }
+  return null;
+}
+
+function writeStoredSystemFoldOpen(open: boolean) {
+  try {
+    globalThis.localStorage?.setItem(SYSTEM_FOLD_STORAGE_KEY, open ? "1" : "0");
+  } catch {
+    // 写入失败只影响记忆，不影响本次交互。
+  }
+}
 
 function railIcon(Icon: LucideIcon) {
   return <Icon aria-hidden="true" className="size-5" strokeWidth={1.65} />;
@@ -166,11 +145,31 @@ function resolveEffectiveBookZone(route: ShellRoute): BookWorkbenchZone {
   return route.zone ?? "write";
 }
 
+/**
+ * 「拆书库」入口的目标书：当前书籍路由优先，其次最近打开的书籍会话，最后书架第一本。
+ * 返回 null 表示书架为空，入口降级为空状态引导。
+ */
+function resolveDissectTargetBookId(
+  route: ShellRoute,
+  books: readonly ShellBookItem[],
+  recentTabs: readonly ShellRecentTabItem[],
+  sessions: readonly ShellSessionItem[],
+): string | null {
+  if (route.kind === "book" && books.some((book) => book.id === route.bookId)) {
+    return route.bookId;
+  }
+  const bookIds = new Set(books.map((book) => book.id));
+  for (const entry of resolveRecentNarrators(recentTabs, sessions)) {
+    const projectId = entry.session?.projectId;
+    if (projectId && bookIds.has(projectId)) return projectId;
+  }
+  return books[0]?.id ?? null;
+}
+
 function ShellRailItem({
   icon,
   label,
   tooltip,
-  stepBadge,
   active = false,
   onClick,
   truncate = false,
@@ -181,7 +180,6 @@ function ShellRailItem({
   readonly icon: ReactNode;
   readonly label: string;
   readonly tooltip?: string;
-  readonly stepBadge?: string;
   readonly active?: boolean;
   readonly onClick?: () => void;
   readonly truncate?: boolean;
@@ -203,17 +201,6 @@ function ShellRailItem({
       )}
     >
       {active && <span aria-hidden="true" className="absolute bottom-2 left-0 top-2 w-[2px] rounded-r bg-primary" />}
-      {stepBadge && (
-        <span
-          aria-hidden="true"
-          className={cn(
-            "absolute right-1 top-1 rounded px-1 text-2xs font-semibold leading-tight tabular-nums",
-            active ? "bg-primary/15 text-primary" : "bg-muted/80 text-muted-foreground/80",
-          )}
-        >
-          {stepBadge}
-        </span>
-      )}
       {icon}
       <span
         className={cn(
@@ -362,15 +349,24 @@ export function ShellSidebar({
 }: ShellSidebarProps) {
   const isMobile = mode === "mobile";
   const isCollapsed = !isMobile && collapsed;
-  const [systemFoldOpen, setSystemFoldOpen] = useState(() =>
-    route.kind === "narrator"
-    || route.kind === "sessions"
-    || route.kind === "search"
-    || route.kind === "routines"
-    || route.kind === "knowledge"
-    || route.kind === "scheduled-tasks"
-    || route.kind === "learn",
-  );
+  // 「系统工具」折叠组：默认收起，处于系统页路由时自动展开；作者手动开合后记住选择（localStorage）。
+  const [systemFoldOpen, setSystemFoldOpenState] = useState(() => {
+    const stored = readStoredSystemFoldOpen();
+    if (stored !== null) return stored;
+    return (
+      route.kind === "narrator"
+      || route.kind === "sessions"
+      || route.kind === "search"
+      || route.kind === "routines"
+      || route.kind === "knowledge"
+      || route.kind === "scheduled-tasks"
+      || route.kind === "learn"
+    );
+  });
+  const setSystemFoldOpen = (open: boolean) => {
+    setSystemFoldOpenState(open);
+    writeStoredSystemFoldOpen(open);
+  };
   const [draggedRecentTabKey, setDraggedRecentTabKey] = useState<string | null>(null);
   const [dropTargetRecentTabKey, setDropTargetRecentTabKey] = useState<string | null>(null);
 
@@ -399,27 +395,28 @@ export function ShellSidebar({
     setDropTargetRecentTabKey(null);
   };
 
-  // 全局折叠抽屉收纳的系统级入口（市场扫榜与学习中心已提升为书房一级入口，设置常驻底栏）。
+  // 系统工具折叠组收纳的 Runtime 系统入口：学习中心、搜索、套路、知识库、定时任务。
+  // 市场风向与设置已提升为一级入口，不在折叠组内。
   const systemGlobalItems = items.filter(
-    (item) => item.group === "global" && item.route.kind !== "market" && item.route.kind !== "learn" && item.route.kind !== "settings",
+    (item) => item.group === "global" && item.route.kind !== "market" && item.route.kind !== "settings",
   );
 
-  // 当前上下文焦点书籍：处于某本书路由时取该书，否则默认取书架第一本书以展开 6 大创作区快捷入口。
-  const focusedBook = (route.kind === "book"
-    ? books.find((b) => b.id === route.bookId)
-    : undefined) ?? books[0] ?? null;
   const activeBookZone = resolveEffectiveBookZone(route);
+  const activeRouteBookId = route.kind === "book" ? route.bookId : null;
+
+  // 拆书与练笔为全局独立页，不再嵌套进单书工作台
+  const dissectActive = route.kind === "dissect";
 
   const navigateBookZone = (bookId: string, zone: BookWorkbenchZone) => {
-    if (zone === "settings") {
-      onNavigate({ kind: "book", bookId, zone: "settings" });
-      return;
-    }
     if (zone === "write") {
       onNavigate({ kind: "book", bookId });
       return;
     }
     onNavigate({ kind: "book", bookId, zone });
+  };
+
+  const openDissectLibrary = () => {
+    onNavigate({ kind: "dissect" });
   };
 
   return (
@@ -469,7 +466,7 @@ export function ShellSidebar({
             isCollapsed ? "items-center gap-1.5 overflow-x-hidden py-2" : "gap-3 px-2 py-2.5",
           )}
         >
-          {/* 1. 作品书架置顶（v6 书架卡片 + 右侧「+ 扫榜开书」） */}
+          {/* 1. 作品书架：一级入口 + 每本书卡片；点开的书展开「漫剧工坊 / 本书设置」两个次级入口 */}
           <section className={cn("flex flex-col", isCollapsed ? "items-center gap-1" : "gap-1.5")} aria-label="作品书架">
             {isCollapsed ? (
               <>
@@ -492,24 +489,37 @@ export function ShellSidebar({
                     />
                   );
                 })}
+                {activeRouteBookId ? (
+                  <>
+                    <div className="my-0.5 w-8 border-t border-border/70" role="separator" />
+                    {BOOK_SUB_ENTRIES.map((entry) => (
+                      <ShellRailItem
+                        key={entry.zone}
+                        testId={`book-zone-${entry.zone}`}
+                        icon={railIcon(entry.icon)}
+                        label={entry.label}
+                        tooltip={`${entry.label} · ${entry.description}`}
+                        active={activeBookZone === entry.zone}
+                        onClick={() => navigateBookZone(activeRouteBookId, entry.zone)}
+                      />
+                    ))}
+                  </>
+                ) : null}
               </>
             ) : (
               <>
-                <div className="flex items-center justify-between px-1">
+                <div className="flex items-center px-1">
                   <button
                     type="button"
+                    data-testid="sidebar-books-entry"
+                    aria-current={route.kind === "books" ? "page" : undefined}
                     onClick={() => onNavigate({ kind: "books" })}
-                    className="text-2xs font-bold tracking-wide text-muted-foreground transition-colors hover:text-primary"
+                    className={cn(
+                      "flex min-h-8 items-center rounded-md px-1 text-xs font-bold tracking-wide transition-colors",
+                      route.kind === "books" ? "text-primary" : "text-muted-foreground hover:text-primary",
+                    )}
                   >
                     作品书架
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate({ kind: "market" })}
-                    className="inline-flex items-center gap-0.5 text-2xs font-semibold text-primary hover:underline"
-                    data-testid="sidebar-market-newbook"
-                  >
-                    <span>+ 扫榜开书</span>
                   </button>
                 </div>
 
@@ -534,7 +544,7 @@ export function ShellSidebar({
                             aria-label={book.title}
                             aria-current={isBookActive ? "page" : undefined}
                             onClick={() => onNavigate({ kind: "book", bookId: book.id })}
-                            className="flex w-full items-center gap-2 text-left"
+                            className="flex min-h-8 w-full items-center gap-2 text-left"
                           >
                             <BookCover title={book.title} size="xs" />
                             <div className="min-w-0 flex-1">
@@ -557,20 +567,65 @@ export function ShellSidebar({
                             >
                               {book.manuscriptImportJobId ? "导入待确认" : "就绪"}
                             </span>
-                            <button
-                              type="button"
-                              aria-label={`设置 ${book.title}`}
-                              onClick={() => navigateBookZone(book.id, "settings")}
-                              className={cn(
-                                "-mx-1 -my-0.5 inline-flex min-h-8 min-w-8 items-center justify-center rounded px-2 text-2xs font-semibold transition-colors",
-                                isSettingsActive
-                                  ? "bg-primary/15 text-primary"
-                                  : "text-muted-foreground hover:text-primary",
-                              )}
-                            >
-                              本书设置
-                            </button>
+                            {!isBookActive ? (
+                              <button
+                                type="button"
+                                aria-label={`设置 ${book.title}`}
+                                onClick={() => navigateBookZone(book.id, "settings")}
+                                className={cn(
+                                  "-mx-1 -my-0.5 inline-flex min-h-8 min-w-8 items-center justify-center rounded px-2 text-2xs font-semibold transition-colors",
+                                  isSettingsActive
+                                    ? "bg-primary/15 text-primary"
+                                    : "text-muted-foreground hover:text-primary",
+                                )}
+                              >
+                                本书设置
+                              </button>
+                            ) : null}
                           </div>
+                          {isBookActive ? (
+                            <div
+                              className="mt-1 flex flex-col gap-0.5 border-t border-border/50 pt-1"
+                              data-testid="book-sub-entries"
+                            >
+                              {BOOK_SUB_ENTRIES.map((entry) => {
+                                const Icon = entry.icon;
+                                const active = activeBookZone === entry.zone;
+                                return (
+                                  <Tooltip key={entry.zone}>
+                                    <TooltipTrigger asChild>
+                                      <button
+                                        type="button"
+                                        data-testid={`book-zone-${entry.zone}`}
+                                        aria-current={active ? "page" : undefined}
+                                        onClick={() => navigateBookZone(book.id, entry.zone)}
+                                        className={cn(
+                                          "relative flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-offset-0",
+                                          active
+                                            ? "bg-primary/10 font-semibold text-primary"
+                                            : "text-muted-foreground hover:bg-muted/70 hover:text-foreground",
+                                        )}
+                                      >
+                                        {active && (
+                                          <span
+                                            aria-hidden="true"
+                                            className="absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-r bg-primary"
+                                          />
+                                        )}
+                                        <Icon
+                                          aria-hidden="true"
+                                          className={cn("size-3.5 shrink-0", active ? "text-primary" : "text-muted-foreground")}
+                                          strokeWidth={1.75}
+                                        />
+                                        <span className="truncate">{entry.label}</span>
+                                      </button>
+                                    </TooltipTrigger>
+                                    <TooltipContent side="right">{entry.description}</TooltipContent>
+                                  </Tooltip>
+                                );
+                              })}
+                            </div>
+                          ) : null}
                         </div>
                       );
                     })}
@@ -583,7 +638,9 @@ export function ShellSidebar({
 
                 <button
                   type="button"
-                  onClick={() => onNavigate({ kind: "home" })}
+                  data-testid="sidebar-create-book"
+                  // 跳到书架并直接打开「新建作品」对话框，不让作者再找一次按钮。
+                  onClick={() => onNavigate({ kind: "books", create: true })}
                   className="flex min-h-8 w-full items-center justify-center gap-1 rounded-md border border-dashed border-primary/40 bg-primary/5 px-2 py-1 text-2xs font-medium text-primary transition-colors hover:bg-primary/10"
                 >
                   <Plus className="size-3" />
@@ -593,224 +650,66 @@ export function ShellSidebar({
             )}
           </section>
 
-          {/* 2. 当前作品：创作五步（立书 → 谋篇 → 写章 → 流水线 → 养料）+ 独立辅助项「本书设置」 */}
-          {focusedBook ? (
-            <>
-              <div className="border-t border-border/80" />
-              <section
-                className={cn("flex flex-col", isCollapsed ? "items-center gap-0.5" : "gap-1")}
-                aria-label="当前作品创作分区"
-                data-testid="book-workbench-zones"
-              >
-                {!isCollapsed && (
-                  <div className="flex items-center justify-between gap-1 px-1 pb-0.5">
-                    <span className="truncate text-2xs font-bold text-muted-foreground">
-                      《{focusedBook.title}》
-                    </span>
-                    <span className="shrink-0 text-2xs text-muted-foreground/75">创作五步</span>
-                  </div>
-                )}
-                <div className={cn("flex flex-col", isCollapsed ? "items-center gap-0.5" : "gap-0.5")} data-testid="book-creation-steps">
-                  {BOOK_CREATION_STEP_ITEMS.map((zoneItem) => {
-                    const Icon = zoneItem.icon;
-                    const active =
-                      route.kind === "book"
-                      && route.bookId === focusedBook.id
-                      && activeBookZone === zoneItem.id;
-
-                    if (isCollapsed) {
-                      return (
-                        <ShellRailItem
-                          key={zoneItem.id}
-                          testId={`book-zone-${zoneItem.id}`}
-                          icon={railIcon(Icon)}
-                          label={zoneItem.shortLabel}
-                          stepBadge={zoneItem.step}
-                          tooltip={`${zoneItem.step} ${zoneItem.label} · ${zoneItem.description}`}
-                          active={active}
-                          onClick={() => navigateBookZone(focusedBook.id, zoneItem.id)}
-                        />
-                      );
-                    }
-
-                    return (
-                      <Tooltip key={zoneItem.id}>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            data-testid={`book-zone-${zoneItem.id}`}
-                            aria-current={active ? "page" : undefined}
-                            onClick={() => navigateBookZone(focusedBook.id, zoneItem.id)}
-                            className={cn(
-                              "group relative flex min-h-10 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-offset-0",
-                              active
-                                ? "bg-card text-foreground shadow-2xs"
-                                : "text-foreground/85 hover:bg-card/65 hover:text-foreground",
-                            )}
-                          >
-                            {active && (
-                              <span
-                                aria-hidden="true"
-                                className="absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-r bg-primary"
-                              />
-                            )}
-                            <span
-                              aria-hidden="true"
-                              className={cn(
-                                "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-2xs font-semibold tabular-nums transition-colors motion-reduce:transition-none",
-                                active
-                                  ? "bg-primary/14 text-primary"
-                                  : "bg-muted/85 text-muted-foreground group-hover:bg-muted group-hover:text-foreground/80",
-                              )}
-                            >
-                              {zoneItem.step}
-                            </span>
-                            <div className="min-w-0 flex-1 leading-tight">
-                              <div className={cn("truncate text-xs", active ? "font-semibold text-primary" : "font-medium text-foreground")}>
-                                {zoneItem.label}
-                              </div>
-                              <div className="mt-0.5 truncate text-2xs text-muted-foreground">
-                                {zoneItem.subtitle}
-                              </div>
-                            </div>
-                            <Icon
-                              aria-hidden="true"
-                              className={cn(
-                                "size-3.5 shrink-0 transition-colors motion-reduce:transition-none",
-                                active ? "text-primary" : "text-muted-foreground/75 group-hover:text-foreground/70",
-                              )}
-                              strokeWidth={1.75}
-                            />
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent side="right">
-                          {zoneItem.step} {zoneItem.label}：{zoneItem.description}
-                        </TooltipContent>
-                      </Tooltip>
-                    );
-                  })}
-                </div>
-
-                {/* 底部分隔条下方独立放置辅助项：本书设置（不编步骤号） */}
-                {(() => {
-                  const SettingsIcon = BOOK_SETTINGS_ZONE_ITEM.icon;
-                  const settingsActive =
-                    route.kind === "book"
-                    && route.bookId === focusedBook.id
-                    && activeBookZone === BOOK_SETTINGS_ZONE_ITEM.id;
-
-                  if (isCollapsed) {
-                    return (
-                      <>
-                        <div className="my-1 w-8 border-t border-border/70" role="separator" />
-                        <ShellRailItem
-                          testId="book-zone-settings"
-                          icon={railIcon(SettingsIcon)}
-                          label={BOOK_SETTINGS_ZONE_ITEM.shortLabel}
-                          tooltip={`${BOOK_SETTINGS_ZONE_ITEM.label} · ${BOOK_SETTINGS_ZONE_ITEM.description}`}
-                          active={settingsActive}
-                          onClick={() => navigateBookZone(focusedBook.id, BOOK_SETTINGS_ZONE_ITEM.id)}
-                        />
-                      </>
-                    );
-                  }
-
-                  return (
-                    <div className="mt-0.5 border-t border-border/60 pt-1" data-testid="book-zone-auxiliary">
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            data-testid="book-zone-settings"
-                            aria-current={settingsActive ? "page" : undefined}
-                            onClick={() => navigateBookZone(focusedBook.id, BOOK_SETTINGS_ZONE_ITEM.id)}
-                            className={cn(
-                              "relative flex min-h-9 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-offset-0",
-                              settingsActive
-                                ? "bg-card font-semibold text-primary shadow-2xs"
-                                : "text-muted-foreground hover:bg-card/60 hover:text-foreground",
-                            )}
-                          >
-                            {settingsActive && (
-                              <span
-                                aria-hidden="true"
-                                className="absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-r bg-primary"
-                              />
-                            )}
-                            <SettingsIcon
-                              aria-hidden="true"
-                              className={cn("size-3.5 shrink-0", settingsActive ? "text-primary" : "text-muted-foreground")}
-                              strokeWidth={1.75}
-                            />
-                            <span className="truncate">{BOOK_SETTINGS_ZONE_ITEM.label}</span>
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent side="right">{BOOK_SETTINGS_ZONE_ITEM.description}</TooltipContent>
-                      </Tooltip>
-                    </div>
-                  );
-                })()}
-              </section>
-            </>
-          ) : null}
-
           <div className="border-t border-border/80" />
 
-          {/* 3. 一级常驻入口：AI 扫榜 & 创意起书工具 + 创作手册 */}
-          <section className={cn("flex flex-col", isCollapsed ? "items-center gap-0.5" : "gap-0.5")} aria-label="扫榜与学习">
+          {/* 2. 一级常驻入口：市场风向（扫榜开书）与拆书库 */}
+          <section className={cn("flex flex-col", isCollapsed ? "items-center gap-0.5" : "gap-0.5")} aria-label="市场与拆书">
             {isCollapsed ? (
               <>
                 <ShellRailItem
-                  icon={railIcon(Sparkles)}
-                  label="扫榜起书"
+                  testId="sidebar-market"
+                  icon={railIcon(Compass)}
+                  label="市场风向"
                   active={route.kind === "market"}
                   onClick={() => onNavigate({ kind: "market" })}
                 />
                 <ShellRailItem
-                  icon={railIcon(BookOpen)}
-                  label="学习中心"
-                  active={route.kind === "learn"}
-                  onClick={() => onNavigate({ kind: "learn" })}
+                  testId="sidebar-dissect-library"
+                  icon={railIcon(Feather)}
+                  label="拆书与练笔"
+                  tooltip="拆书与练笔 · 全局拆书笔记与刻意练笔"
+                  active={dissectActive}
+                  onClick={openDissectLibrary}
                 />
               </>
             ) : (
               <>
                 <button
                   type="button"
-                  data-testid="sidebar-ideation-market"
+                  data-testid="sidebar-market"
                   aria-current={route.kind === "market" ? "page" : undefined}
                   onClick={() => onNavigate({ kind: "market" })}
                   className={cn(
-                    "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
+                    "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors duration-150 motion-reduce:transition-none",
                     route.kind === "market"
                       ? "border-primary bg-card font-semibold text-primary shadow-2xs"
                       : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
                   )}
                 >
                   <Compass className={cn("size-3.5 shrink-0", route.kind === "market" ? "text-primary" : "text-muted-foreground")} strokeWidth={1.75} />
-                  <span className="truncate">扫榜与开书</span>
+                  <span className="truncate">市场风向</span>
                 </button>
                 <button
                   type="button"
-                  data-testid="sidebar-learn-center"
-                  aria-current={route.kind === "learn" ? "page" : undefined}
-                  onClick={() => onNavigate({ kind: "learn" })}
+                  data-testid="sidebar-dissect-library"
+                  aria-current={dissectActive ? "page" : undefined}
+                  onClick={openDissectLibrary}
                   className={cn(
-                    "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors",
-                    route.kind === "learn"
+                    "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors duration-150 motion-reduce:transition-none",
+                    dissectActive
                       ? "border-primary bg-card font-semibold text-primary shadow-2xs"
                       : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
                   )}
                 >
-                  <BookOpen className={cn("size-3.5 shrink-0", route.kind === "learn" ? "text-primary" : "text-muted-foreground")} strokeWidth={1.75} />
-                  <span className="truncate">使用指南</span>
+                  <Feather className={cn("size-3.5 shrink-0", dissectActive ? "text-primary" : "text-muted-foreground")} strokeWidth={1.75} />
+                  <span className="truncate">拆书与练笔</span>
                 </button>
               </>
             )}
           </section>
         </div>
 
-        {/* 4. 底部：NarraFork 全局区折叠收纳 + 全局设置 / 退出登录 */}
+        {/* 3. 底部：系统工具折叠组（默认收起）+ 设置 / 退出登录 */}
         <nav
           className={cn(
             "flex flex-col gap-1 border-t border-border bg-secondary/90 py-2",
@@ -825,9 +724,9 @@ export function ShellSidebar({
               ) : null}
               <ShellRailItem
                 icon={railIcon(PackageMinus)}
-                label="全局区"
+                label="系统工具"
                 active={systemFoldOpen}
-                onClick={() => setSystemFoldOpen((v) => !v)}
+                onClick={() => setSystemFoldOpen(!systemFoldOpen)}
               />
               {systemFoldOpen &&
                 systemGlobalItems.map((item) => {
@@ -858,19 +757,19 @@ export function ShellSidebar({
               <button
                 type="button"
                 aria-expanded={systemFoldOpen}
-                data-testid="narrafork-global-fold-toggle"
-                onClick={() => setSystemFoldOpen((v) => !v)}
-                className="flex min-h-8 w-full items-center justify-between rounded-md px-2 py-1 text-2xs font-semibold text-muted-foreground transition-colors hover:bg-card/60 hover:text-foreground"
+                data-testid="system-tools-fold-toggle"
+                onClick={() => setSystemFoldOpen(!systemFoldOpen)}
+                className="flex min-h-8 w-full items-center justify-between rounded-md px-2 py-1 text-2xs font-semibold text-muted-foreground transition-colors duration-150 hover:bg-card/60 hover:text-foreground motion-reduce:transition-none"
               >
                 <span className="inline-flex items-center gap-1.5">
                   <PackageMinus className="size-3.5" />
-                  <span>更多工具</span>
+                  <span>系统工具</span>
                 </span>
                 {systemFoldOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
               </button>
 
               {systemFoldOpen && (
-                <div className="space-y-1.5 rounded-md border border-border/60 bg-card/50 p-1.5" data-testid="narrafork-global-fold-body">
+                <div className="space-y-1.5 rounded-md bg-card/50 p-1.5" data-testid="system-tools-fold-body">
                   {/* 独立叙述者会话收纳于此 */}
                   <div className="space-y-0.5">
                     <div className="flex items-center justify-between px-1.5 py-0.5">
@@ -967,7 +866,7 @@ export function ShellSidebar({
                           aria-current={isActive ? "page" : undefined}
                           onClick={() => onNavigate(item.route)}
                           className={cn(
-                            "flex min-h-8 w-full items-center gap-2 rounded px-2 py-1 text-left text-2xs transition-colors",
+                            "flex min-h-8 w-full items-center gap-2 rounded px-2 py-1 text-left text-2xs transition-colors duration-150 motion-reduce:transition-none",
                             isActive
                               ? "bg-primary/10 font-medium text-primary"
                               : "text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -988,14 +887,14 @@ export function ShellSidebar({
                   aria-current={route.kind === "settings" ? "page" : undefined}
                   onClick={() => onNavigate({ kind: "settings" })}
                   className={cn(
-                    "inline-flex min-h-8 flex-1 items-center gap-1.5 rounded-md px-2 py-1 text-2xs transition-colors",
+                    "inline-flex min-h-8 flex-1 items-center gap-1.5 rounded-md px-2 py-1 text-2xs transition-colors duration-150 motion-reduce:transition-none",
                     route.kind === "settings"
                       ? "bg-primary/10 font-semibold text-primary"
                       : "text-muted-foreground hover:bg-card/60 hover:text-foreground",
                   )}
                 >
                   <Settings className="size-3.5 shrink-0" />
-                  <span>全局设置</span>
+                  <span>设置</span>
                 </button>
                 {onLogout ? (
                   <button
@@ -1003,7 +902,7 @@ export function ShellSidebar({
                     aria-label="退出登录"
                     title="退出登录"
                     onClick={onLogout}
-                    className="inline-flex min-h-8 min-w-8 items-center gap-1 rounded-md px-2 py-1 text-2xs text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                    className="inline-flex min-h-8 min-w-8 items-center gap-1 rounded-md px-2 py-1 text-2xs text-muted-foreground transition-colors duration-150 hover:bg-destructive/10 hover:text-destructive motion-reduce:transition-none"
                   >
                     <LogOut className="size-3.5 shrink-0" />
                     <span>退出</span>

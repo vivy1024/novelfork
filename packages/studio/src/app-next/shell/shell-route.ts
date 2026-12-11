@@ -20,11 +20,13 @@ export function isBookWorkbenchZone(value: string | null | undefined): value is 
 export type ShellRoute =
   | { readonly kind: "home" }
   | { readonly kind: "narrator"; readonly sessionId: string }
-  | { readonly kind: "books" }
-  | { readonly kind: "book"; readonly bookId: string; readonly panel?: "settings"; readonly zone?: BookWorkbenchZone }
+  /** `create`：进书架后直接打开「新建作品」对话框（侧栏「+ 新建作品」）。 */
+  | { readonly kind: "books"; readonly create?: boolean }
+  | { readonly kind: "book"; readonly bookId: string; readonly panel?: "settings"; readonly zone?: BookWorkbenchZone; readonly dissectMode?: "practice"; readonly dissectDocPath?: string }
   | { readonly kind: "sessions"; readonly create?: boolean }
   | RuntimePageRoute
   | RoutinesPanelRoute
+  | { readonly kind: "dissect"; readonly dissectDocPath?: string }
   | { readonly kind: "market" };
 
 /**
@@ -167,7 +169,13 @@ function encodeSegment(segment: string): string {
   return encodeURIComponent(segment);
 }
 
-/** `href` 可带查询串与锚点；只有 Runtime 原页用得上它们（原样交给 Runtime）。 */
+function shellSearch(href: string): URLSearchParams {
+  const [pathAndSearch] = href.split("#", 1);
+  const queryIndex = pathAndSearch.indexOf("?");
+  return new URLSearchParams(queryIndex >= 0 ? pathAndSearch.slice(queryIndex) : "");
+}
+
+/** `href` 可带查询串与锚点；Runtime 原页的后缀原样转交。 */
 export function parseShellRoute(href = globalThis.location?.pathname ?? STUDIO_NEXT_BASE_PATH): ShellRoute {
   const normalized = normalizePathname(href);
   const parts = normalized.split("/").filter(Boolean);
@@ -202,21 +210,32 @@ export function parseShellRoute(href = globalThis.location?.pathname ?? STUDIO_N
     return runtimePageRoute(section, runtimePath === `/${section}` ? undefined : runtimePath);
   }
   if (section === "narrators" && id) return { kind: "narrator", sessionId: decodeSegment(id) };
-  if (section === "books" && !id) return { kind: "books" };
-  if (section === "books" && id) {
+  if (section === "books" && !id) {
     const queryIndex = href.indexOf("?");
     const search = queryIndex >= 0 ? href.slice(queryIndex).split("#", 1)[0] : "";
-    const params = search ? new URLSearchParams(search) : null;
-    const panelParam = params?.get("panel") ?? null;
-    const zoneParam = params?.get("zone") ?? null;
+    return search && new URLSearchParams(search).get("create") === "1" ? { kind: "books", create: true } : { kind: "books" };
+  }
+  if (section === "books" && id) {
+    const params = shellSearch(href);
+    const panelParam = params.get("panel");
+    const zoneParam = params.get("zone");
+    const isDissect = zoneParam === "dissect" && panelParam !== "settings";
+    const isPractice = isDissect && params.get("mode") === "practice";
+    const dissectDocPath = isDissect && !isPractice ? params.get("doc") : null;
     return {
       kind: "book",
       bookId: decodeSegment(id),
       ...(panelParam === "settings" ? { panel: "settings" as const } : {}),
       ...(isBookWorkbenchZone(zoneParam) && zoneParam !== "write" ? { zone: zoneParam } : {}),
+      ...(isPractice ? { dissectMode: "practice" as const } : {}),
+      ...(dissectDocPath?.trim() ? { dissectDocPath } : {}),
     };
   }
   if (section === "sessions") return { kind: "sessions", ...(id === "new" ? { create: true } : {}) };
+  if (section === "dissect") {
+    const dissectDocPath = shellSearch(href).get("doc");
+    return { kind: "dissect", ...(dissectDocPath?.trim() ? { dissectDocPath } : {}) };
+  }
   if (section === "market") return { kind: "market" };
   return { kind: "home" };
 }
@@ -226,13 +245,18 @@ export function toShellPath(route: ShellRoute): string {
     case "narrator":
       return `${STUDIO_NEXT_BASE_PATH}/narrators/${encodeSegment(route.sessionId)}`;
     case "books":
-      return `${STUDIO_NEXT_BASE_PATH}/books`;
+      return route.create ? `${STUDIO_NEXT_BASE_PATH}/books?create=1` : `${STUDIO_NEXT_BASE_PATH}/books`;
     case "book": {
       const base = `${STUDIO_NEXT_BASE_PATH}/books/${encodeSegment(route.bookId)}`;
       if (route.panel === "settings" || route.zone === "settings") {
         return route.panel === "settings" && !route.zone
           ? `${base}?panel=settings`
           : `${base}?zone=settings`;
+      }
+      if (route.zone === "dissect") {
+        const url = `${base}?zone=dissect`;
+        if (route.dissectMode === "practice") return `${url}&mode=practice`;
+        return route.dissectDocPath?.trim() ? `${url}&doc=${encodeSegment(route.dissectDocPath)}` : url;
       }
       if (route.zone && route.zone !== "write") {
         return `${base}?zone=${encodeSegment(route.zone)}`;
@@ -251,6 +275,8 @@ export function toShellPath(route: ShellRoute): string {
     case "scheduled-tasks":
     case "learn":
       return `${STUDIO_NEXT_BASE_PATH}${route.path ?? `/${route.kind}`}`;
+    case "dissect":
+      return `${STUDIO_NEXT_BASE_PATH}/dissect${route.dissectDocPath?.trim() ? `?doc=${encodeSegment(route.dissectDocPath)}` : ""}`;
     case "market":
       return `${STUDIO_NEXT_BASE_PATH}/market`;
     case "home":

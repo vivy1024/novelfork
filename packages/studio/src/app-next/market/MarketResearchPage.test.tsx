@@ -123,6 +123,8 @@ describe("MarketResearchPage", () => {
   it("lets the user scan without an agent", async () => {
     render(<MarketResearchPage />);
     expect(screen.getByTestId("market-research-page")).toBeTruthy();
+    // 页面标题与侧栏入口同名，都叫「市场风向」。
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("市场风向");
     expect(screen.getByText(/来源与时效/)).toBeTruthy();
     expect(screen.getAllByText(/番茄 · 男频阅读榜/).length).toBeGreaterThan(0);
     fireEvent.click(screen.getByRole("button", { name: "扫一次并留存" }));
