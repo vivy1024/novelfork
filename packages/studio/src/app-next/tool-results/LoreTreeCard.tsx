@@ -9,11 +9,11 @@ import { Button } from "@/components/ui/button";
 import { ToolResultSurface } from "./ToolResultSurface";
 import { asRecord, getNumber, getString, getToolResultData, type ToolResultArtifact, type ToolResultRenderer, type ToolResultRendererContext } from "./types";
 
-/** 「去时间线看」：写作工作台据此把侧栏切到谋篇 › 时间线。 */
+/** 「去编年史看」：写作工作台据此把画布切到谋篇 › 编年史时间线（旧时间线视图已并入编年史）。 */
 const STORYLINE_TIMELINE_ARTIFACT: ToolResultArtifact = {
   kind: WORKBENCH_VIEW_ARTIFACT_KIND,
   id: storylineViewArtifactId("timeline"),
-  title: "谋篇 › 时间线",
+  title: "谋篇 › 编年史时间线",
 };
 
 /**
@@ -204,12 +204,12 @@ export const LoreTreeCard: ToolResultRenderer = (context: ToolResultRendererCont
         </p>
       )}
 
-      {/* 事件是时序数据，不属于分类树；单独一行交代，避免混进层级 */}
-      {hasTree && events.count > 0 ? (
+      {/* 事件是时序数据，不属于分类树；单独一行交代，避免混进层级。没有事件不渲染，杜绝 undefined 章号。 */}
+      {hasTree && events.count > 0 && events.chapters.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground" data-testid="tool-result-lore-tree-events">
           <span>
             另有 {events.count} 个叙事事件（第 {events.chapters[0]}–{events.chapters[events.chapters.length - 1]} 章），
-            按章排在「谋篇 › 时间线」的「按章走势」里。
+            按章排在「谋篇 › 编年史时间线」里。
           </span>
           {/* 只有挂在写作工作台里的对话能切侧栏；独立对话页没有侧栏，只给文字说明 */}
           {context.onOpenArtifact ? (
@@ -219,7 +219,7 @@ export const LoreTreeCard: ToolResultRenderer = (context: ToolResultRendererCont
               data-testid="tool-result-lore-tree-open-timeline"
               onClick={() => context.onOpenArtifact?.(STORYLINE_TIMELINE_ARTIFACT)}
             >
-              去时间线看
+              去编年史看
             </Button>
           ) : null}
         </div>

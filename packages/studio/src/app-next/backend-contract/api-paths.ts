@@ -6,6 +6,7 @@ export const PROVIDER_MODELS_API_PATH = "/api/providers/models";
 export const PROVIDER_SUMMARY_API_PATH = "/api/providers/summary";
 export const BOOKS_API_PATH = "/api/books";
 export const BOOK_CREATE_API_PATH = "/api/books/create";
+export const SAMPLE_BOOK_API_PATH = "/api/novelfork/books/sample";
 export const SESSIONS_API_PATH = "/api/sessions";
 export const NARRATORS_API_PATH = "/api/narrators";
 export const WORKTREE_API_PATH = "/api/worktree";
@@ -26,6 +27,14 @@ export function buildMarketCustomRankApiPath(key: string): string {
 export function buildBookApiPath(
 	bookId: string,
 	...segments: readonly ApiPathSegment[]
+): string {
+	return joinApiPath(BOOKS_API_PATH, [bookId, ...segments]);
+}
+
+/** 构建书籍内 API 子路径（DomainWriteResultCard 等撤销动作统一走这里登记）。 */
+export function buildBookScopedApiPath(
+	bookId: string,
+	...segments: readonly string[]
 ): string {
 	return joinApiPath(BOOKS_API_PATH, [bookId, ...segments]);
 }

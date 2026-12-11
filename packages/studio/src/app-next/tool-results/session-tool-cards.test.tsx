@@ -345,19 +345,29 @@ describe("memory.graph / jingwei.read 故事树卡", () => {
     },
   };
 
-  it("树卡带事件时，「去时间线看」交出谋篇 › 时间线的产物，工作台据此切侧栏", () => {
+  it("树卡带事件时，「去编年史看」交出谋篇 › 编年史时间线的产物，工作台据此切画布", () => {
     const onOpenArtifact = vi.fn();
     render(<>{renderToolResult({ toolName: "jingwei.read", result: treeWithEvents, onOpenArtifact })}</>);
 
     const events = screen.getByTestId("tool-result-lore-tree-events");
     expect(events.textContent).toContain("2 个叙事事件（第 3–7 章）");
-    expect(events.textContent).toContain("谋篇 › 时间线");
+    expect(events.textContent).toContain("谋篇 › 编年史时间线");
     fireEvent.click(screen.getByTestId("tool-result-lore-tree-open-timeline"));
 
     expect(onOpenArtifact).toHaveBeenCalledTimes(1);
     const artifact = onOpenArtifact.mock.calls[0]![0];
     // 这份产物在工作台一侧必须能解析回真实存在的页签
     expect(parseStorylineViewArtifact(artifact)).toBe("timeline");
+  });
+
+  it("树卡没有事件时不渲染事件行，杜绝「第 undefined–undefined 章」", () => {
+    render(<>{renderToolResult({
+      toolName: "jingwei.read",
+      result: { data: { entries: [{ id: "c1", category: "characters", title: "林舟" }] } },
+    })}</>);
+    expect(screen.getByTestId("tool-result-lore-tree")).toBeTruthy();
+    expect(screen.queryByTestId("tool-result-lore-tree-events")).toBeNull();
+    expect(screen.queryByText(/undefined/)).toBeNull();
   });
 
   it("独立对话页（没有工作台）只给文字说明，不放点了没反应的按钮", () => {

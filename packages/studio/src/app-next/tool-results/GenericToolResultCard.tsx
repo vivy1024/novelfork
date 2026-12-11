@@ -16,8 +16,8 @@ import {
 const FRIENDLY_TOOL_TITLES: Readonly<Record<string, { readonly title: string; readonly kind: "style" | "mechanism" | "default" }>> = {
   style_manage: { title: "文风管理", kind: "style" },
   "style.manage": { title: "文风管理", kind: "style" },
-  mechanism_distill: { title: "中观剧情机制卡拆解", kind: "mechanism" },
-  "mechanism.distill": { title: "中观剧情机制卡拆解", kind: "mechanism" },
+  mechanism_distill: { title: "桥段套路拆解", kind: "mechanism" },
+  "mechanism.distill": { title: "桥段套路拆解", kind: "mechanism" },
   skills_manage: { title: "写作技能管理", kind: "default" },
   "skills.manage": { title: "写作技能管理", kind: "default" },
 };
@@ -54,7 +54,7 @@ export function GenericToolResultRenderer({ toolName, result, onOpenArtifact }: 
   const metaInfo = FRIENDLY_TOOL_TITLES[toolName];
   const displayTitle = metaInfo?.title ?? toolName;
 
-  // 提取结构化亮点（机制卡名称、铁律条数、机械索引章节数、文风蒸馏批次进度等）
+  // 提取结构化亮点（套路卡名称、铁律条数、索引章节数、文风蒸馏批次进度等）
   const appliedRule = data ? getString(data.appliedRule) : "";
   const consolidatedRules = Array.isArray(data?.consolidatedRules) ? data.consolidatedRules : [];
   const extractedCards = Array.isArray(data?.extracted)

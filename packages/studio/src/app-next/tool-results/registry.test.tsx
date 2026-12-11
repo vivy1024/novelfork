@@ -36,8 +36,9 @@ describe("tool-results registry", () => {
   it("result.renderer 优先于 toolName 且不会按前缀误匹配", () => {
     expect(resolveToolResultRendererKey({ toolName: "custom.wrapper", result: { renderer: "pipeline.chapter-result" } })).toBe("pipeline");
     expect(resolveToolResultRendererKey({ toolName: "book.import_extra", result: { renderer: "book.import_extra" } })).toBe("generic");
-    expect(resolveToolResultRendererKey({ toolName: "jingwei.write", result: { renderer: "generic", data: { applied: [] } } })).toBe("generic");
-    expect(resolveToolResultRendererKey({ toolName: "jingwei_write", result: { renderer: "generic", data: { applied: [] } } })).toBe("generic");
+    expect(resolveToolResultRendererKey({ toolName: "jingwei.write", result: { renderer: "generic", data: { applied: [] } } })).toBe("domain-write");
+    expect(resolveToolResultRendererKey({ toolName: "jingwei_write", result: { renderer: "generic", data: { applied: [] } } })).toBe("domain-write");
+    expect(resolveToolResultRendererKey({ toolName: "jingwei.write", result: { renderer: "cockpit.snapshot", data: {} } })).toBe("cockpit");
   });
 
   it("unknown fallback 保留 raw data，且支持解包 _truncated 长载荷为友好中文摘要卡", () => {

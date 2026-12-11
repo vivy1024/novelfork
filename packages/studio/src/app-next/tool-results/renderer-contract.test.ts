@@ -24,11 +24,8 @@ const TOOL_REGISTRY_PATH = resolve(
  * 想收窄体验就为它写专属卡并从这里删掉；不要反过来往这里加以让测试变绿。
  */
 const GENERIC_BY_DESIGN = new Set<string>([
-  "chapter.discard_range",
   "chapter.list",
   "character.consistency",
-  "hooks.manage",
-  "jingwei.write",
   // 市场数据的专属 UI 在市场页。
   "market.query",
   "narrative-memory.admin",

@@ -4,6 +4,7 @@ import { BookDissectCard } from "./BookDissectCard";
 import { ChapterAuditCard } from "./ChapterAuditCard";
 import { ChapterRevisionCard } from "./ChapterRevisionCard";
 import { CockpitSnapshotCard } from "./CockpitSnapshotCard";
+import { DomainWriteResultCard } from "./DomainWriteResultCard";
 import { GenericToolResultRenderer } from "./GenericToolResultCard";
 import { GuidedPlanCard } from "./GuidedPlanCard";
 import { LoreProposalCard } from "./LoreProposalCard";
@@ -49,6 +50,7 @@ export const RESERVED_TOOL_RESULT_RENDERERS = [
   "memory-settle",
   "lore-tree",
   "media-asset",
+  "domain-write",
 ] as const;
 
 const DEFAULT_RENDERERS: Record<(typeof RESERVED_TOOL_RESULT_RENDERERS)[number], ToolResultRenderer> = {
@@ -75,6 +77,7 @@ const DEFAULT_RENDERERS: Record<(typeof RESERVED_TOOL_RESULT_RENDERERS)[number],
   "memory-settle": MemorySettleCard,
   "lore-tree": LoreTreeCard,
   "media-asset": MediaAssetToolCard,
+  "domain-write": DomainWriteResultCard,
 };
 
 const EXACT_RUNTIME_RENDERERS: Record<string, (typeof RESERVED_TOOL_RESULT_RENDERERS)[number]> = {
@@ -133,6 +136,21 @@ const EXACT_RUNTIME_RENDERERS: Record<string, (typeof RESERVED_TOOL_RESULT_RENDE
   "memory_graph": "memory-graph",
   "narrative-memory.graph": "memory-graph",
   "memory-graph": "memory-graph",
+  // T2.3：领域写类工具统一结果卡（替代生硬 JSON 折叠块），两形式名称都覆盖。
+  "domain-write": "domain-write",
+  "domain.write": "domain-write",
+  "jingwei.write": "domain-write",
+  "jingwei_write": "domain-write",
+  "hooks.manage": "domain-write",
+  "hooks_manage": "domain-write",
+  "chapter.discard_range": "domain-write",
+  "chapter_discard_range": "domain-write",
+  "style.manage": "domain-write",
+  "style_manage": "domain-write",
+  "mechanism.distill": "domain-write",
+  "mechanism_distill": "domain-write",
+  "writing.method": "domain-write",
+  "writing_method": "domain-write",
   "memory.events": "memory-events",
   "memory_events": "memory-events",
   "narrative-memory.events": "memory-events",
