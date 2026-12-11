@@ -33,7 +33,7 @@ const overview: RuntimeLearningDocumentOverride = {
 		{
 			title: t("一本书怎么写下去", "How a book moves forward"),
 			body: t(
-				"立书：新建作品后走「四层立书向导」（默认雪花写作法），把题材、一句话前提、主角和故事骨架放进「立书」（设定与地图）。\n\n写章：在「写章 › 写前筹备」定好本章目标，交给右侧的叙述者写。叙述者是你的 AI 写作搭档，能读这本书的正文、设定和记忆。\n\n机器抽取直接生效、故事走向由你拍板：章后结算抽出的事实直接生效，记错了随时可改或撤销；只有置信度低的条目先留在待确认队列里等你过目，伏笔与关键剧情走向由叙述者当面问你。\n\n章后结算：每章写完，把这一章发生的事记进叙事记忆，下一章 AI 才知道前情与角色知情边界。",
+				"立书：新建作品后走「四层立书向导」（默认雪花写作法），把题材、一句话前提、主角和故事骨架放进「立书」（设定与地图）。\n\n写章：在「写章 › 写前筹备」定好本章目标，交给右侧的叙述者写。叙述者是你的 AI 写作搭档，能读这本书的正文、设定和记忆。\n\n机器抽取直接生效、故事走向由你拍板：章后结算抽出的事实直接生效，记错了随时可改或撤销；AI 拿不准的条目会先留在待确认里，等你点头，伏笔与关键剧情走向由叙述者当面问你。\n\n章后结算：每章写完，把这一章发生的事记进叙事记忆，下一章 AI 才知道前情与角色知情边界。",
 				"Set up: after creating a book, walk through the four-layer setup guide (Snowflake method by default) to put genre, premise, protagonist and story skeleton into Lore & Map.\n\nWrite a chapter: set the chapter goal in Write › Prep and hand it to the narrator on the right. The narrator is your AI writing partner and reads this book's text, settings and memory.\n\nFacts apply directly, story decisions stay yours: settled facts take effect immediately and can be edited or reverted anytime; only low-confidence items wait in the pending queue, while foreshadowing and major story turns are asked directly by the narrator.\n\nSettle the chapter: after each chapter, what happened is recorded in narrative memory so the next chapter knows the story so far and what each character knows.",
 			),
 		},
