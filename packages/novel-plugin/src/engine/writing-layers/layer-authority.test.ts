@@ -121,6 +121,8 @@ describe("当前聚焦迁移：旧 current_focus.md → 经纬创作罗盘", () 
     const { storage, bookRoot, bookId } = await setup();
     await addEntry(storage, { category: "current-focus", title: "创作罗盘", contentMd: "", fields: { goal: "罗盘里的目标" } });
     await writeFile(join(bookRoot, "story", "current_focus.md"), "旧设置里的聚焦\n", "utf8");
+    // 迁移已从读取路径移到启动时 / 写管线 / 导入 POST；这里显式跑一次，模拟启动迁移。
+    await runLayerAuthorityMigration({ storage, bookId, bookRoot });
 
     const layers = await resolveWritingLayers({ bookRoot, storage, bookId });
 
@@ -158,6 +160,7 @@ describe("本书规则迁移：旧 book_rules.md → 经纬写作规则", () => 
   it("只有文件有内容：建一条已确认的写作规则，写章立刻生效", async () => {
     const { storage, bookRoot, bookId } = await setup();
     await writeFile(join(bookRoot, "story", "book_rules.md"), "---\nprohibitions:\n  - 不得越级杀敌\n---\n主角必须隐忍。\n", "utf8");
+    await runLayerAuthorityMigration({ storage, bookId, bookRoot });
 
     const layers = await resolveWritingLayers({ bookRoot, storage, bookId });
 
@@ -183,6 +186,7 @@ describe("本书规则迁移：旧 book_rules.md → 经纬写作规则", () => 
     const { storage, bookRoot, bookId } = await setup();
     await addEntry(storage, { category: "rules", title: "文风基调", contentMd: "基调：冷峻。" });
     await writeFile(join(bookRoot, "story", "book_rules.md"), "旧版规则：不得写网络用语。\n", "utf8");
+    await runLayerAuthorityMigration({ storage, bookId, bookRoot });
 
     const layers = await resolveWritingLayers({ bookRoot, storage, bookId });
 

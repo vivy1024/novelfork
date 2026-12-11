@@ -7,7 +7,9 @@
  *   - 作者意图在经纬里没有对应分类，仍以 story/author_intent.md 为唯一来源（不在本模块）。
  *
  * 旧版把前两者写在 story/current_focus.md、story/book_rules.md。现在不再有任何代码写这两个文件，
- * 也不再从它们读取写作上下文；存量书在首次读取时按下列规则迁移一次（幂等、绝不覆盖经纬里已有的非空值）：
+ * 也不再从它们读取写作上下文；存量书按下列规则迁移一次（幂等、绝不覆盖经纬里已有的非空值）。
+ * 迁移只在产品启动整批、写管线与显式 POST 里执行；浏览路径只做只读预演（previewLayerAuthorityMigration），
+ * 展示迁移后的样子但不落库：
  *   - 只有文件有内容 → 写进经纬（作者亲手写的内容，按已确认处理）；
  *   - 两边内容相同 → 什么都不做；
  *   - 两边都有且不同 → 保留经纬；聚焦记一条提示（附旧内容，作者可抄回罗盘），
@@ -275,15 +277,31 @@ function migrationEntryBase(input: { bookId: string; sectionId: string; title: s
   };
 }
 
-async function migrateCurrentFocus(storage: StorageDatabase, bookId: string, fileRaw: string | null): Promise<Omit<LayerFieldMarker, "fileRevision">> {
+// 判定与写入分开：迁移（写）与浏览路径的只读预演共用同一套判定，预演看到的就是迁移后会落库的样子。
+
+interface FocusDecision {
+  readonly marker: Omit<LayerFieldMarker, "fileRevision">;
+  /** outcome=migrated 时要写进罗盘「本章目标」的旧聚焦正文。 */
+  readonly legacy?: string;
+}
+
+function decideCurrentFocus(storage: StorageDatabase, bookId: string, fileRaw: string | null): FocusDecision {
   const legacy = legacyFocusText(fileRaw);
-  if (!legacy) return { outcome: "empty" };
+  if (!legacy) return { marker: { outcome: "empty" } };
   const authority = readAuthoritativeCurrentFocus(storage, bookId);
   const asCompass = serializeCurrentFocusDoc({ ...emptyCurrentFocus(), goal: legacy });
   if (authority) {
-    if (sameText(authority, legacy) || sameText(authority, asCompass)) return { outcome: "same" };
-    return { outcome: "kept-authority", legacyText: legacy.slice(0, LEGACY_TEXT_LIMIT) };
+    if (sameText(authority, legacy) || sameText(authority, asCompass)) return { marker: { outcome: "same" } };
+    return { marker: { outcome: "kept-authority", legacyText: legacy.slice(0, LEGACY_TEXT_LIMIT) } };
   }
+  return { marker: { outcome: "migrated" }, legacy };
+}
+
+async function migrateCurrentFocus(storage: StorageDatabase, bookId: string, fileRaw: string | null): Promise<Omit<LayerFieldMarker, "fileRevision">> {
+  const decision = decideCurrentFocus(storage, bookId, fileRaw);
+  if (decision.marker.outcome !== "migrated" || !decision.legacy) return decision.marker;
+  const legacy = decision.legacy;
+  const asCompass = serializeCurrentFocusDoc({ ...emptyCurrentFocus(), goal: legacy });
   // 经纬为空：旧聚焦整段放进「本章目标」，罗盘面板与写章读到的是同一份字段。
   const entryRepo = createStoryJingweiEntryRepository(storage);
   const existing = selectCurrentFocusEntry(
@@ -303,54 +321,117 @@ async function migrateCurrentFocus(storage: StorageDatabase, bookId: string, fil
       layer: "dynamic",
     });
   }
-  return { outcome: "migrated" };
+  return decision.marker;
 }
 
 function liveRulesEntries(entries: readonly StoryJingweiEntryRecord[]): StoryJingweiEntryRecord[] {
   return entries.filter((entry) => resolveJingweiReadCategory(entry) === BOOK_RULES_CATEGORY);
 }
 
-async function migrateBookRules(storage: StorageDatabase, bookId: string, fileRaw: string | null): Promise<Omit<LayerFieldMarker, "fileRevision">> {
-  if (!fileRaw || isPlaceholderRulesDoc(fileRaw)) return { outcome: "empty" };
+interface RulesDecision {
+  readonly marker: Omit<LayerFieldMarker, "fileRevision">;
+  /** 要建的条目：confirmed = 经纬原本没有生效规则，直接迁入；needs-review = 两边不一致，另建待确认条目。 */
+  readonly create?: { readonly status: "confirmed" | "needs-review"; readonly content: string };
+}
+
+async function decideBookRules(storage: StorageDatabase, bookId: string, fileRaw: string | null): Promise<RulesDecision> {
+  if (!fileRaw || isPlaceholderRulesDoc(fileRaw)) return { marker: { outcome: "empty" } };
   const legacy = fileRaw.trim();
-  const entryRepo = createStoryJingweiEntryRepository(storage);
   const authoritative = await listAuthoritativeBookRules(storage, bookId);
-  const live = liveRulesEntries(await entryRepo.listByBook(bookId));
+  const live = liveRulesEntries(await createStoryJingweiEntryRepository(storage).listByBook(bookId));
   const alreadyPresent = live.some((entry) => sameText(entry.contentMd, legacy));
 
   if (authoritative.length > 0) {
     if (authoritative.some((rule) => sameText(rule.content, legacy)) || sameText(joinBookRulesRaw(authoritative), legacy)) {
-      return { outcome: "same" };
+      return { marker: { outcome: "same" } };
     }
-    if (!alreadyPresent) {
-      const sectionId = await ensureSection(storage, bookId, BOOK_RULES_CATEGORY, "写作规则");
-      await entryRepo.create({
-        ...migrationEntryBase({ bookId, sectionId, title: LEGACY_BOOK_RULES_REVIEW_TITLE, contentMd: legacy, legacyPath: LEGACY_BOOK_RULES_RELATIVE_PATH }),
-        category: BOOK_RULES_CATEGORY,
-        fields: {},
-        status: "needs-review",
-        participatesInAi: false,
-        priorityTier: "core",
-        layer: "canon",
-      });
-    }
-    return { outcome: "review-created" };
+    return { marker: { outcome: "review-created" }, ...(alreadyPresent ? {} : { create: { status: "needs-review", content: legacy } }) };
   }
 
   // 经纬没有生效的写作规则：作者在旧版设置里亲手写的规则，按已确认迁入（此前它一直在写章时生效）。
   // 同内容的条目已存在（例如还待确认）就不重复建，也不替作者把它改成已确认。
-  if (alreadyPresent) return { outcome: "same" };
+  if (alreadyPresent) return { marker: { outcome: "same" } };
+  return { marker: { outcome: "migrated" }, create: { status: "confirmed", content: legacy } };
+}
+
+async function migrateBookRules(storage: StorageDatabase, bookId: string, fileRaw: string | null): Promise<Omit<LayerFieldMarker, "fileRevision">> {
+  const decision = await decideBookRules(storage, bookId, fileRaw);
+  if (!decision.create) return decision.marker;
   const sectionId = await ensureSection(storage, bookId, BOOK_RULES_CATEGORY, "写作规则");
-  await entryRepo.create({
-    ...migrationEntryBase({ bookId, sectionId, title: MIGRATED_BOOK_RULES_TITLE, contentMd: legacy, legacyPath: LEGACY_BOOK_RULES_RELATIVE_PATH }),
-    category: BOOK_RULES_CATEGORY,
-    fields: {},
-    status: "confirmed",
-    priorityTier: "core",
-    importance: 90,
-    layer: "canon",
-  });
-  return { outcome: "migrated" };
+  const entryRepo = createStoryJingweiEntryRepository(storage);
+  if (decision.create.status === "needs-review") {
+    await entryRepo.create({
+      ...migrationEntryBase({ bookId, sectionId, title: LEGACY_BOOK_RULES_REVIEW_TITLE, contentMd: decision.create.content, legacyPath: LEGACY_BOOK_RULES_RELATIVE_PATH }),
+      category: BOOK_RULES_CATEGORY,
+      fields: {},
+      status: "needs-review",
+      participatesInAi: false,
+      priorityTier: "core",
+      layer: "canon",
+    });
+  } else {
+    await entryRepo.create({
+      ...migrationEntryBase({ bookId, sectionId, title: MIGRATED_BOOK_RULES_TITLE, contentMd: decision.create.content, legacyPath: LEGACY_BOOK_RULES_RELATIVE_PATH }),
+      category: BOOK_RULES_CATEGORY,
+      fields: {},
+      status: "confirmed",
+      priorityTier: "core",
+      importance: 90,
+      layer: "canon",
+    });
+  }
+  return decision.marker;
+}
+
+/** 预演里迁入规则的占位 id：真正迁移后由经纬条目 id 取代。 */
+export const PREVIEW_LEGACY_BOOK_RULE_ID = "legacy-preview:book_rules";
+
+export interface LayerAuthorityPreview {
+  /** 已落盘的记账 + 尚未迁移字段的预演结果（供提示条展示）。 */
+  readonly marker: LayerAuthorityMarker;
+  /** 预演为 migrated 的当前聚焦：迁移后罗盘会读到的内容。 */
+  readonly currentFocus?: string;
+  /** 预演为 migrated 的本书规则：迁移后会生效的那条规则。 */
+  readonly bookRule?: AuthoritativeBookRule;
+}
+
+/**
+ * 只读预演（浏览零隐式写）：对旧文件 revision 与记账不符、还没迁移的字段，按与迁移完全相同的判定
+ * 算出结果，但不写经纬、不写记账。浏览路径用它展示「迁移后的样子」，存量书首次打开设置不会看到空白；
+ * 真正落库只在产品启动整批、写管线与显式 POST（含收起提示）里发生。
+ */
+export async function previewLayerAuthorityMigration(input: EnsureLayerAuthorityInput): Promise<LayerAuthorityPreview> {
+  let marker = await readLayerAuthorityMarker(input.bookRoot);
+  let currentFocus: string | undefined;
+  let bookRule: AuthoritativeBookRule | undefined;
+  for (const field of Object.keys(MIGRATORS) as LayerAuthorityField[]) {
+    let fileRaw: string | null;
+    try {
+      fileRaw = await readLegacyFile(join(input.bookRoot, MIGRATORS[field].path));
+    } catch {
+      continue; // 读不出（占用 / 权限）：这次按没有旧文件展示。
+    }
+    const revision = fileRevision(fileRaw);
+    if (marker[field]?.fileRevision === revision) continue;
+    try {
+      if (field === "currentFocus") {
+        const decision = decideCurrentFocus(input.storage, input.bookId, fileRaw);
+        marker = { ...marker, currentFocus: { fileRevision: revision, ...decision.marker } };
+        if (decision.marker.outcome === "migrated" && decision.legacy) {
+          currentFocus = serializeCurrentFocusDoc({ ...emptyCurrentFocus(), goal: decision.legacy });
+        }
+      } else {
+        const decision = await decideBookRules(input.storage, input.bookId, fileRaw);
+        marker = { ...marker, bookRules: { fileRevision: revision, ...decision.marker } };
+        if (decision.create?.status === "confirmed") {
+          bookRule = { id: PREVIEW_LEGACY_BOOK_RULE_ID, title: MIGRATED_BOOK_RULES_TITLE, content: decision.create.content };
+        }
+      }
+    } catch {
+      // 判定失败（书不在库里等）：按没有旧文件展示。
+    }
+  }
+  return { marker, ...(currentFocus ? { currentFocus } : {}), ...(bookRule ? { bookRule } : {}) };
 }
 
 const MIGRATORS: Record<LayerAuthorityField, { path: string; run: typeof migrateCurrentFocus }> = {

@@ -67,6 +67,32 @@ describe("文风预设 HTTP 契约", () => {
     expect((await drift.json()).base).toEqual(profile);
   });
 
+  it("旧版指纹只读；手动采纳后只写本书的新预设，保留旧统计与原文件", async () => {
+    const { app, bookRoot } = await setup();
+    const legacyPath = join(bookRoot, "story", "style_profile.json");
+    const presetPath = join(bookRoot, "story", "style_preset.json");
+    const legacy = JSON.stringify({ avgSentenceLength: 18, sentenceLengthStdDev: 4, vocabularyDiversity: 0.6 });
+    await writeFile(legacyPath, legacy);
+    const base = "/api/books/book-a/style";
+    const before = await (await app.request(`${base}/preset`)).json();
+    expect(before).toMatchObject({ source: "legacy", revision: expect.any(String), preset: { fingerprint: JSON.parse(legacy) } });
+    await expect(readFile(presetPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const result = await app.request(`${base}/memories/confirm`, request({
+      expectedRevision: before.revision, rules: [{ text: "让动作接住对话", evidence: "她答了一声，随即推开门。" }],
+      samples: [{ text: "她答了一声，随即推开门。", sceneType: "action" }],
+    }, "POST"));
+    expect(result.status).toBe(200);
+    const persisted = JSON.parse(await readFile(presetPath, "utf8"));
+    expect(persisted).toMatchObject({ fingerprint: JSON.parse(legacy), sources: [{
+      title: "手动写法记忆", rules: [{ text: "让动作接住对话", status: "confirmed" }],
+      samples: [{ text: "她答了一声，随即推开门。", sceneType: "action", status: "confirmed" }],
+    }] });
+    expect((await (await app.request(`${base}/preset`)).json()).source).toBe("preset");
+    expect((await (await app.request("/api/books/book-b/style/preset")).json()).source).toBe("none");
+    expect(await readFile(legacyPath, "utf8")).toBe(legacy);
+  });
+
   it("坏文件明确报错并保留内容，不显示为未配置", async () => {
     const { app, bookRoot } = await setup();
     const path = join(bookRoot, "story", "style_preset.json"); await writeFile(path, "invalid");

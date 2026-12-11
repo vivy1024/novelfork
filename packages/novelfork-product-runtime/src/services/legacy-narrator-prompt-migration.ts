@@ -45,6 +45,41 @@ export interface LegacyNarratorPromptReconciliation {
 }
 
 /**
+ * 历史只读产品叙述者的一次性升级：P0 时代建书的叙述者是 permissionMode=readOnly + read-only 标记，
+ * 现在的产品叙述者一律可写。启动时把它们整批升级，浏览类 GET 不再承担这条隐式写
+ * （写路径里的 ensureProductNarratorWriteMode 仍保留为兜底，供启动后手工改回 readOnly 的异常情形）。
+ *
+ * 与逐行版同一语义：清掉内置历史提示（回落到每轮注入）、去掉 read-only 标记并补 chapter-write，
+ * 作者定制的提示词原样保留；幂等，升级后的行不再命中。
+ */
+export async function reconcileLegacyReadOnlyBookNarrators(): Promise<{ readonly upgraded: number }> {
+	const rows = await runtimeDb
+		.select({ id: narrators.id, traits: narrators.traits, systemPrompt: narrators.systemPrompt, permissionMode: narrators.permissionMode })
+		.from(narrators)
+		.where(eq(narrators.permissionMode, "readOnly"));
+
+	let upgraded = 0;
+	for (const row of rows) {
+		if (!Array.isArray(row.traits) || !row.traits.includes("novelfork-product")) continue;
+		const [updated] = await runtimeDb
+			.update(narrators)
+			.set({
+				permissionMode: "default",
+				...(isHistoricalBuiltInNovelistPrompt(row.systemPrompt) ? { systemPrompt: null } : {}),
+				traits: [...new Set((row.traits as string[]).filter((trait: string) => trait !== "read-only").concat("chapter-write"))],
+				updatedAt: new Date().toISOString(),
+			})
+			.where(and(eq(narrators.id, row.id), eq(narrators.permissionMode, "readOnly")))
+			.returning({ id: narrators.id });
+		upgraded += updated ? 1 : 0;
+	}
+	if (upgraded > 0) {
+		logger.info("Upgraded legacy read-only NovelFork book narrators to writable", { upgraded });
+	}
+	return { upgraded };
+}
+
+/**
  * 把历史建书留在 narrators.system_prompt 里的内置提示清空为 null，使这些叙述者回落到每轮注入的
  * 内置提示（product.novelfork-novel.core），不再与新版工具流打架。
  *

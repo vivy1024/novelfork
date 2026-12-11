@@ -5,6 +5,7 @@ import { Hono } from "hono";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStyleDistillationsRouter } from "./style-distillations.js";
 import { loadStylePreset } from "../engine/writing-layers/style-preset-store.js";
+import { hasLiveStyleDistillationRunner } from "../engine/writing-layers/style-distillation-runner.js";
 import type { RouterContext } from "./context.js";
 
 const roots: string[] = [];
@@ -295,6 +296,8 @@ describe("文风自动蒸馏路由", () => {
     await vi.waitFor(async () => {
       const job = await router.request(`/api/books/book-a/style/distillations/jobs/${created.job.jobId}`);
       expect(((await job.json()) as { job: { status: string } }).job.status).not.toBe("running");
+      // 任务状态先落盘，执行者随后释放锁；第二次取消要检验的是完整退出后的语义。
+      expect(await hasLiveStyleDistillationRunner(bookRoot, created.job.jobId)).toBe(false);
     });
     const again = await router.request(cancelPath, { method: "POST" });
     expect(again.status).toBe(409);

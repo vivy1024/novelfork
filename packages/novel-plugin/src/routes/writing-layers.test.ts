@@ -99,8 +99,8 @@ describe("createWritingLayersRouter", () => {
     expect(Object.keys(data.revisions)).toEqual(["authorIntent"]);
   });
 
-  it("存量书首次打开设置：旧文件内容迁进经纬后显示（只有文件有内容的情形）", async () => {
-    const { get, bookDir } = await setup();
+  it("存量书首次打开设置：旧文件内容按迁移后的样子只读显示，不落库（只有文件有内容的情形）", async () => {
+    const { get, bookDir, storage } = await setup();
     await writeFile(join(bookDir, "story", "current_focus.md"), "# 当前聚焦\n\n药园日常。\n", "utf8");
     await writeFile(join(bookDir, "story", "book_rules.md"), "主角必须隐忍。\n", "utf8");
 
@@ -108,6 +108,10 @@ describe("createWritingLayersRouter", () => {
 
     expect(data.bookDesign.currentFocus).toBe("药园日常。");
     expect(data.bookRules.map((rule) => rule.content)).toEqual(["主角必须隐忍。"]);
+    // 浏览零隐式写：GET 不写迁移记账，也不往经纬建条目。
+    await expect(readFile(join(bookDir, "story", ".layer-authority-migration.json"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    const rows = storage.sqlite.prepare<{ n: number }>("SELECT COUNT(*) AS n FROM story_jingwei_entry WHERE book_id = ?").get("book-1");
+    expect(rows?.n).toBe(0);
   });
 
   it("两边都有且不同：显示经纬的值，旧聚焦作为提示返回；点「知道了」后收起", async () => {
