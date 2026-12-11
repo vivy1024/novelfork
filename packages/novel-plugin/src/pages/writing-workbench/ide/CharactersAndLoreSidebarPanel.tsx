@@ -12,7 +12,7 @@
  * 只用已有的结构化数据，缺哪项就不显示哪项；正文碎句、别名、长标签、条目正文一律不上卡面，点开详情才看。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -40,12 +40,13 @@ import { fetchJson } from "@/hooks/use-api";
 import { SidebarPageHead } from "./SidebarPageHead";
 import { SidebarTabs, sidebarTabPanelProps } from "./SidebarTabs";
 import { fetchCharacterKernels, type CharacterKernelSummary } from "../character-kernel-client";
-import { DissectDraftPanel } from "../DissectDraftPanel";
 import { useNarrativeStructure } from "../useNarrativeStructure";
 import { usePacingProfile } from "../usePacingProfile";
 import { pacingChapters } from "../../../engine/pacing-profile/profile";
 import type { PacingProfile } from "../../../engine/pacing-profile/types";
 import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
+import { dispatchWritingProgress } from "../writing-progress-event";
+import type { CharacterRenamePreview } from "../../../engine/jingwei/character-rename";
 import { CATEGORY_META, normalizeCategory, type JingweiCategory } from "../../../engine/jingwei/unified-categories";
 import type { NarrativeEntityInfo } from "../../../engine/narrative-taxonomy/narrative-structure";
 import {
@@ -97,7 +98,7 @@ export interface CharactersAndLoreSidebarPanelProps {
   onChanged?: () => void;
 }
 
-type MainTab = "characters" | "cast" | "settings" | "draft";
+type MainTab = "characters" | "cast" | "settings";
 type SettingsCategoryFilter = JingweiCategory | "all";
 type JingweiTemplateId = "blank" | "basic" | "enhanced" | "genre-recommended";
 
@@ -216,27 +217,6 @@ export function CharactersAndLoreSidebarPanel({
   // 这个角色册面板就是作者查「这个角色现在是谁」的地方——顺带把内核贴上来，不必再翻叙事记忆面板。
   const [kernelsByCharacterId, setKernelsByCharacterId] = useState<ReadonlyMap<string, CharacterKernelSummary>>(new Map());
   const kernelGenerationRef = useRef(0);
-  // 拆书草案计数：只在「作品基础」侧面提示「拆了没处理过的新草案还有几条」。
-  const [draftCount, setDraftCount] = useState(0);
-  const draftGenerationRef = useRef(0);
-  const loadDraftCount = useCallback(async () => {
-    if (!bookId) return;
-    const generation = ++draftGenerationRef.current;
-    try {
-      const data = await fetchJson<{ total?: number; count?: number }>(
-        `/api/books/${encodeURIComponent(bookId)}/jingwei/staging?limit=1`,
-      );
-      if (generation === draftGenerationRef.current) setDraftCount(data.total ?? data.count ?? 0);
-    } catch {
-      if (generation === draftGenerationRef.current) setDraftCount(0);
-    }
-  }, [bookId]);
-
-  useEffect(() => {
-    void loadDraftCount();
-    return () => { draftGenerationRef.current += 1; };
-  }, [loadDraftCount]);
-  useWritingProgressRefresh(bookId, loadDraftCount);
 
   const loadKernels = useCallback(() => {
     if (!bookId) return;
@@ -258,13 +238,13 @@ export function CharactersAndLoreSidebarPanel({
     loadKernels();
     return () => { kernelGenerationRef.current += 1; };
   }, [loadKernels]);
-  useWritingProgressRefresh(bookId, loadKernels);
+  useWritingProgressRefresh(bookId, loadKernels, { scopes: ["jingwei", "chapter", "memory"], debounceMs: 150 });
 
   // 叙事结构快照：实体索引里的首末出场章（结算写入的本章出场名单 + 事件章号），以及全书当前章。
   const { state: structureState, reload: reloadStructure } = useNarrativeStructure(bookId || undefined);
   // 卡面冷场阈值按本书节奏档案；加载前用规则默认。
   const { profile: pacingProfile } = usePacingProfile(bookId || undefined);
-  useWritingProgressRefresh(bookId, reloadStructure);
+  useWritingProgressRefresh(bookId, reloadStructure, { scopes: ["chapter", "memory", "outline", "hooks", "jingwei"], debounceMs: 150 });
   const structure = structureState.status === "ready" ? structureState.data : null;
   const entityByEntryId = useMemo(() => {
     const map = new Map<string, NarrativeEntityInfo>();
@@ -321,6 +301,9 @@ export function CharactersAndLoreSidebarPanel({
     }
     return { charactersList: chars, worldList: world };
   }, [allEntries]);
+  const renameCharacter = activeTab === "settings" || bulkMode ? undefined
+    : charactersList.find((entry) => entry.id === selectedNodeId && entry.capabilities.edit);
+  const renameEntryId = renameCharacter && entryNodeId(renameCharacter);
 
   // 设定条目的分类页签：固定分类始终在（空的也能点进去新建），名单外的设定分类有条目时追加在后面。
   const settingsCategoryTabs = useMemo(() => {
@@ -636,7 +619,7 @@ export function CharactersAndLoreSidebarPanel({
         icon={BookOpen}
         title="作品基础"
         purpose="这本书的骨头：人物、设定、待确认的草案"
-        status={`角色 ${charactersList.length} · 设定 ${worldList.length} · 待确认 ${draftCount}`}
+        status={`角色 ${charactersList.length} · 设定 ${worldList.length}`}
       />
 
       {/* 顶部工具条：导入、AI 注入预览、设定图谱；窄侧栏下整体换行，「新角色」始终靠右 */}
@@ -843,7 +826,6 @@ export function CharactersAndLoreSidebarPanel({
           { id: "characters", label: "角色册", count: charactersList.length },
           { id: "cast", label: "人物表", title: "全部角色一张表：境界、位置、立场、最近出场、存亡" },
           { id: "settings", label: "设定条目", count: worldList.length },
-          { id: "draft", label: "草案", count: draftCount, title: "拆书找到的候选条目，确认后才存入设定" },
         ]}
       />
 
@@ -862,7 +844,6 @@ export function CharactersAndLoreSidebarPanel({
       )}
 
       {/* 搜索框 + 待确认条目快捷筛选 */}
-      {activeTab !== "draft" && (
       <div className="shrink-0 p-2 border-b border-border/60 bg-[var(--nf-panel-surface,var(--card))] flex flex-col gap-1.5">
       <div className="flex items-center gap-1.5">
         <div className="flex flex-1 min-w-0 items-center gap-1.5 rounded-[var(--nf-control-radius,var(--radius-md))] border border-input bg-background px-2 h-7 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring/40 transition-colors">
@@ -924,10 +905,9 @@ export function CharactersAndLoreSidebarPanel({
         </div>
       )}
       </div>
-      )}
 
       {/* 批量动作条：只在批量模式出现，紧凑一行，全选 / 清空 / 状态 / 移动 / 删除 */}
-      {bulkMode && activeTab !== "draft" && (
+      {bulkMode && (
         <div
           className="shrink-0 flex flex-wrap items-center gap-1 border-b border-border bg-[var(--nf-subsurface,var(--muted))] px-2 py-1.5"
           data-testid="lore-bulk-bar"
@@ -1085,12 +1065,13 @@ export function CharactersAndLoreSidebarPanel({
         </div>
       )}
 
-      {/* 卡片流展示区：草案 tab 时替换为拆书草案确认面板；人物表 tab 时换成表格 */}
-      {activeTab === "draft" ? (
-        <div className="flex-1 min-h-0">
-          <DissectDraftPanel bookId={bookId} onChanged={loadDraftCount} />
-        </div>
-      ) : activeTab === "cast" ? (
+      {renameCharacter && renameEntryId ? (
+        <CharacterRenamePanel key={`${bookId}:${renameEntryId}`} bookId={bookId} entryId={renameEntryId}
+          oldName={renameCharacter.title} onChanged={onChanged} />
+      ) : null}
+
+      {/* 卡片流展示区：人物表 tab 时换成表格 */}
+      {activeTab === "cast" ? (
         <div className="flex-1 min-h-0 overflow-auto p-2">
           {castRows.length === 0 ? (
             <div className="py-12 text-center">
@@ -1178,6 +1159,114 @@ export function CharactersAndLoreSidebarPanel({
       </div>
       )}
       </div>
+    </div>
+  );
+}
+
+export function CharacterRenamePanel({ bookId, entryId, oldName, onChanged }: {
+  bookId: string; entryId: string; oldName: string; onChanged?: () => void;
+}) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [scope, setScope] = useState<"all" | "from">("all");
+  const [from, setFrom] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<CharacterRenamePreview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const canPreview = newName.trim().length > 0 && newName.trim() !== oldName.trim()
+    && (scope === "all" || /^[1-9]\d{0,8}$/u.test(from));
+
+  function resetPreview() {
+    setPreview(null);
+    setError(null);
+    setNotice(null);
+  }
+
+  async function submit(action: "preview" | "apply") {
+    if (!canPreview || busy || (action === "apply" && !preview)) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    const payload = { entryId, oldName, newName: newName.trim(), ...(scope === "from" ? { fromChapter: Number(from) } : {}) };
+    const path = `/api/books/${encodeURIComponent(bookId)}/jingwei/character-rename/${action}`;
+    const write = (body: object): RequestInit => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    try {
+      if (action === "preview") {
+        setPreview(null);
+        setPreview(await fetchJson<CharacterRenamePreview>(path, write(payload)));
+      } else if (preview) {
+        const result = await fetchJson<{ chapterNumbers: number[]; replacementCount: number }>(path, write({ ...payload, expectedRevision: preview.revision }));
+        setPreview(null);
+        setNewName("");
+        setOpen(false);
+        setNotice(`已改名为「${payload.newName}」，替换 ${result.chapterNumbers.length} 章正文中的 ${result.replacementCount} 处，旧名已保留为曾用名。`);
+        dispatchWritingProgress({ bookId, reason: "character-rename" });
+        onChanged?.();
+      }
+    } catch (failure) {
+      if (action === "apply") setPreview(null);
+      setError(failure instanceof Error ? failure.message : "操作未完成，请稍后重试。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="shrink-0 bg-muted/45 px-2 py-1.5" data-slot="character-rename">
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 truncate font-medium">{oldName}</span>
+        <Button type="button" variant="ghost" aria-expanded={open} aria-controls={open ? id : undefined} disabled={busy}
+          onClick={() => { setOpen((value) => !value); resetPreview(); }}>全书改名</Button>
+      </div>
+      {notice ? <p role="status" className="text-muted-foreground tabular-nums">{notice}</p> : null}
+      {open ? (
+        <form id={id} className="flex max-h-64 flex-col gap-2 overflow-y-auto pb-1" aria-busy={busy}
+          onSubmit={(event) => { event.preventDefault(); void submit("preview"); }}>
+          <label className="flex flex-col gap-1">
+            新名字
+            <Input value={newName} maxLength={100} disabled={busy} onChange={(event) => { setNewName(event.target.value); resetPreview(); }} />
+          </label>
+          <label className="flex flex-col gap-1">
+            替换范围
+            <select value={scope} disabled={busy} className="min-h-8 rounded-md bg-background px-2 text-xs text-foreground outline-offset-1 focus-visible:outline-ring"
+              onChange={(event) => { setScope(event.target.value === "from" ? "from" : "all"); resetPreview(); }}>
+              <option value="all">全书替换</option>
+              <option value="from">从指定章起生效（保留前文旧称）</option>
+            </select>
+          </label>
+          {scope === "from" ? (
+            <label className="flex flex-col gap-1">
+              起始章号
+              <Input type="number" min={1} max={999999999} step={1} inputMode="numeric" value={from} disabled={busy}
+                className="tabular-nums" onChange={(event) => { setFrom(event.target.value); resetPreview(); }} />
+            </label>
+          ) : null}
+          {error ? <p role="alert" className="text-destructive">{error}</p> : null}
+          <div className="flex flex-wrap gap-1">
+            <Button type="submit" variant="outline" disabled={!canPreview || busy}>预览命中</Button>
+            {preview && (preview.totalMatches > 0 || preview.characterTitleWillChange) ? (
+              <Button type="button" variant="secondary" disabled={busy} onClick={() => void submit("apply")}>确认替换</Button>
+            ) : null}
+          </div>
+          {preview ? (
+            <div className="flex flex-col gap-1 tabular-nums" aria-live="polite">
+              {preview.ambiguityWarning ? <p className="text-warning" role="alert">{preview.ambiguityWarning}</p> : null}
+              <p>正文命中 {preview.totalMatches} 处{preview.totalOutlineMatches ? `；章纲命中 ${preview.totalOutlineMatches} 处（仅预览）` : ""}。</p>
+              {preview.characterTitleWillChange ? <p className="text-muted-foreground">角色卡将使用新名字，旧名保留为曾用名。</p> : null}
+              <ul className="flex flex-col gap-1">
+                {preview.chapters.map((chapter) => (
+                  <li key={chapter.chapterNumber} className="rounded-md bg-card/65 px-2 py-1">
+                    第 {chapter.chapterNumber} 章：正文 {chapter.count} 处{chapter.outlineCount ? ` · 章纲 ${chapter.outlineCount} 处` : ""}
+                    {chapter.contexts.map((text) => <p key={text} className="break-words text-muted-foreground">{text}</p>)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </form>
+      ) : null}
     </div>
   );
 }

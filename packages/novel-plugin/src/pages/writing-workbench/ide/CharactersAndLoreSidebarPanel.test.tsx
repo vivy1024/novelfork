@@ -95,6 +95,41 @@ beforeEach(() => {
 });
 afterEach(() => cleanup());
 
+describe("全书角色改名", () => {
+  it("仅选中角色时提供入口，预览后用同一章号范围与版本确认替换", async () => {
+    const character = characterNode("雨生");
+    const world = entryNode("雨城", "locations");
+    const onChanged = vi.fn();
+    fetchJson.mockImplementation(async (url: string) => {
+      if (url.endsWith("/character-rename/preview")) return {
+        chapters: [{ chapterNumber: 5, count: 2, outlineCount: 1, contexts: ["雨生进城"] }],
+        totalMatches: 2, totalOutlineMatches: 1, ambiguityWarning: "有包含关系", revision: "preview-5", characterTitleWillChange: true,
+      };
+      if (url.endsWith("/character-rename/apply")) return { chapterNumbers: [5], replacementCount: 2 };
+      return {};
+    });
+    const panel = (selectedNodeId: string) => <CharactersAndLoreSidebarPanel bookId="book-1" nodes={[character, world]}
+      selectedNodeId={selectedNodeId} onOpen={vi.fn()} onChanged={onChanged} />;
+    const { rerender } = render(panel(world.id));
+    expect(screen.queryByRole("button", { name: "全书改名" })).toBeNull();
+    rerender(panel(character.id));
+    fireEvent.click(screen.getByRole("button", { name: "全书改名" }));
+    fireEvent.change(screen.getByLabelText("新名字"), { target: { value: "江澜" } });
+    fireEvent.change(screen.getByLabelText("替换范围"), { target: { value: "from" } });
+    fireEvent.change(screen.getByLabelText("起始章号"), { target: { value: "5" } });
+    expect(screen.queryByRole("button", { name: "确认替换" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "预览命中" }));
+    expect(await screen.findByText("第 5 章：正文 2 处 · 章纲 1 处")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("有包含关系");
+    fireEvent.click(screen.getByRole("button", { name: "确认替换" }));
+    expect(fetchJson).toHaveBeenCalledWith("/api/books/book-1/jingwei/character-rename/apply", expect.objectContaining({
+      body: JSON.stringify({ entryId: "雨生", oldName: "雨生", newName: "江澜", fromChapter: 5, expectedRevision: "preview-5" }),
+    }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(screen.getByText(/旧名已保留为曾用名/)).toBeTruthy();
+  });
+});
+
 describe("CharactersAndLoreSidebarPanel 卡面一行状态", () => {
   it("只取一条状态类事实，按 状态→位置→伤势→境界 排序，性格/关系不算状态", () => {
     renderPanel(
@@ -239,11 +274,11 @@ describe("CharactersAndLoreSidebarPanel 卡面只放四样", () => {
 });
 
 describe("CharactersAndLoreSidebarPanel 作品基础分类", () => {
-  it("主页签是真正的 tablist：角色册 / 人物表 / 设定条目 / 草案，选中项 aria-selected", () => {
+  it("主页签是真正的 tablist：角色册 / 人物表 / 设定条目（草案子页签已随拆书草案面板下线），选中项 aria-selected", () => {
     renderPanel([characterNode("主角")], []);
 
     const tablist = screen.getByRole("tablist", { name: "作品基础视图" });
-    expect(within(tablist).getAllByRole("tab").map((tab) => tab.textContent?.replace(/\d+$/u, ""))).toEqual(["角色册", "人物表", "设定条目", "草案"]);
+    expect(within(tablist).getAllByRole("tab").map((tab) => tab.textContent?.replace(/\d+$/u, ""))).toEqual(["角色册", "人物表", "设定条目"]);
     expect(screen.getByRole("tab", { name: /角色册/ }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("tab", { name: /设定条目/ }).getAttribute("aria-selected")).toBe("false");
     // 界面上不再有「世界录」

@@ -16,6 +16,8 @@ import {
 import { CATEGORY_SCHEMAS, getCategorySchema, type CategoryFieldSchema } from "./jingwei/category-schemas";
 import { Textarea } from "@/components/ui/textarea";
 import { parseChapterWindowInput } from "./JingweiCanonPanel";
+import { notifyBookCreationChanged } from "./book-creation/book-creation-client";
+import type { SavedBookCreationEditResult } from "../../engine/book-creation/state";
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -1011,7 +1013,7 @@ function JingweiEntryEditorForm({
     setStructureBusy(true);
     setStructureError(null);
     try {
-      await fetchJson(`/api/books/${encodeURIComponent(bookId)}/jingwei/relations`, {
+      const saved = await fetchJson<{ bookCreationEdit?: SavedBookCreationEditResult }>(`/api/books/${encodeURIComponent(bookId)}/jingwei/relations`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1025,7 +1027,9 @@ function JingweiEntryEditorForm({
       setStructureSearch("");
       setStructureResults([]);
       setRelationLabelInput("");
+      if (saved?.bookCreationEdit?.ok) notifyBookCreationChanged();
       await loadStructure();
+      if (saved?.bookCreationEdit?.ok === false) setStructureError(saved.bookCreationEdit.explanation);
     } catch (cause) {
       setStructureError(cause instanceof Error ? cause.message : "添加关系失败");
     } finally {
@@ -1038,8 +1042,10 @@ function JingweiEntryEditorForm({
     setStructureBusy(true);
     setStructureError(null);
     try {
-      await fetchJson(`/api/books/${encodeURIComponent(bookId)}/jingwei/relations/${encodeURIComponent(relationId)}`, { method: "DELETE" });
+      const saved = await fetchJson<{ bookCreationEdit?: SavedBookCreationEditResult }>(`/api/books/${encodeURIComponent(bookId)}/jingwei/relations/${encodeURIComponent(relationId)}`, { method: "DELETE" });
+      if (saved?.bookCreationEdit?.ok) notifyBookCreationChanged();
       await loadStructure();
+      if (saved?.bookCreationEdit?.ok === false) setStructureError(saved.bookCreationEdit.explanation);
     } catch (cause) {
       setStructureError(cause instanceof Error ? cause.message : "移除关系失败");
     } finally {

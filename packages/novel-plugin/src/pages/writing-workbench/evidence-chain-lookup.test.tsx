@@ -20,7 +20,7 @@ vi.mock("@/hooks/use-api", () => ({
   },
 }));
 
-import { EvidenceChainLookup } from "./NarrativeMemoryPanel";
+import { EvidenceChainLookup } from "./EvidenceChainLookup";
 
 beforeEach(() => {
   apiMock.fetchJsonImpl = () =>

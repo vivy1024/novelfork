@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { JingweiEntryEditor } from "./JingweiEntryEditor";
+import { BOOK_CREATION_CHANGED_EVENT } from "./book-creation/book-creation-client";
 
 afterEach(() => {
   cleanup();
@@ -597,6 +598,49 @@ describe("JingweiEntryEditor 结构化依赖与静态关系", () => {
     expect(within(relations).getByTestId("jingwei-relation-row").textContent).toContain("师徒");
     fireEvent.click(within(relations).getByRole("button", { name: "青云宗" }));
     expect(onNavigateToEntry).toHaveBeenCalledWith("entry-fac");
+  });
+
+  it("关系保存成功但五步未更新时保留关系并提示；移除确认更新后刷新提醒", async () => {
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    const item = { id: "entry-peer", title: "方工" };
+    const relation = { id: "rel-1", source_entry_id: "entry-lin", target_entry_id: item.id, relation_type: "师徒" };
+    const explanation = "内容已保存，但立书五步的待核对提醒未能更新。";
+    let relations: typeof relation[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/search")) return json({ results: [item] });
+      if (url.includes("/relations")) {
+        if (init?.method === "POST") {
+          relations = [relation];
+          return json({ bookCreationEdit: { ok: false, explanation } });
+        }
+        if (init?.method === "DELETE") {
+          relations = [];
+          return json({ bookCreationEdit: { ok: true } });
+        }
+        return json({ relations });
+      }
+      if (url.includes("/dependencies")) return json({ dependsOn: [], dependedBy: [] });
+      if (url.endsWith("/entries")) return json({ entries: [item] });
+      return json({ revisions: [] });
+    }));
+    const changed = vi.fn();
+    window.addEventListener(BOOK_CREATION_CHANGED_EVENT, changed);
+    try {
+      render(<JingweiEntryEditor bookId="book-1" entry={{ id: "entry-lin", title: "林舟", contentMd: "正文", sectionId: "sec-1", category: "characters" }} onSave={vi.fn()} />);
+      fireEvent.click(screen.getByRole("button", { name: /关联/ }));
+      fireEvent.change(screen.getByRole("textbox", { name: "关系类型" }), { target: { value: "师徒" } });
+      fireEvent.click(screen.getByRole("button", { name: "添加关系" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "搜索关系另一端的条目" }), { target: { value: "方工" } });
+      fireEvent.click(await screen.findByRole("button", { name: "方工" }));
+      expect((await screen.findByRole("alert")).textContent).toContain(explanation);
+      expect(changed).not.toHaveBeenCalled();
+      fireEvent.click(await screen.findByRole("button", { name: "移除关系 师徒" }));
+      await waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(screen.queryByTestId("jingwei-relation-row")).toBeNull());
+    } finally {
+      window.removeEventListener(BOOK_CREATION_CHANGED_EVENT, changed);
+    }
   });
 
   it("移除依赖会调用 DELETE 接口", async () => {
