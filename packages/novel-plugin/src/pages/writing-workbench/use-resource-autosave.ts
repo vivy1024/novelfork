@@ -2,16 +2,34 @@ import { useCallback, useLayoutEffect, useMemo, useReducer } from "react";
 import { resourceNeedsDetailHydration } from "./ResourceDetailLoader";
 import type { WorkbenchResourceNode } from "./useWorkbenchResources";
 
-type SaveResource = (node: WorkbenchResourceNode, content: string) => Promise<void> | void;
+export interface ResourceSaveBaseline {
+  readonly expectedHash?: string;
+  readonly previousText?: string;
+}
+
+export interface ResourceSaveResult {
+  readonly contentHash?: string;
+}
+
+export type SaveResource = (node: WorkbenchResourceNode, content: string, baseline?: ResourceSaveBaseline) => Promise<void | ResourceSaveResult> | void | ResourceSaveResult;
+
+function chapterContentHash(node: WorkbenchResourceNode | null): string | undefined {
+  const hash = node?.metadata?.chapterContentHash;
+  return typeof node?.content === "string" && typeof hash === "string" ? hash : undefined;
+}
 
 interface SaveSession {
   node: WorkbenchResourceNode | null;
   onSave: SaveResource;
   content: string;
   savedContent: string | null;
+  baseHash: string | undefined;
+  baseText: string | undefined;
   sourceContent: string | undefined;
+  sourceHash: string | undefined;
   revision: number;
   dirty: boolean;
+  conflict: boolean;
   error: string | null;
   writable: boolean;
   automatic: boolean;
@@ -28,7 +46,7 @@ function clearTimer(session: SaveSession) {
 
 function flush(session: SaveSession): Promise<void> {
   clearTimer(session);
-  if (!session.writable || !session.node || !session.dirty) return Promise.resolve();
+  if (!session.writable || !session.node || !session.dirty || session.conflict) return Promise.resolve();
   session.queued = true;
   if (session.inFlight) return session.inFlight;
 
@@ -40,18 +58,27 @@ function flush(session: SaveSession): Promise<void> {
         node: { ...session.node, ...(session.node.metadata ? { metadata: { ...session.node.metadata } } : {}) },
         content: session.content,
         revision: session.revision,
+        baseline: session.baseHash === undefined ? undefined : {
+          expectedHash: session.baseHash,
+          ...(session.baseText !== undefined ? { previousText: session.baseText } : {}),
+        },
         onSave: session.onSave,
       };
       session.error = null;
       session.notify?.();
       try {
-        await snapshot.onSave(snapshot.node, snapshot.content);
+        const saved = await (snapshot.baseline === undefined
+          ? snapshot.onSave(snapshot.node, snapshot.content)
+          : snapshot.onSave(snapshot.node, snapshot.content, snapshot.baseline));
         session.savedContent = snapshot.content;
+        session.baseText = snapshot.content;
+        session.baseHash = saved?.contentHash;
+        session.conflict = false;
         session.dirty = session.revision !== snapshot.revision && session.content !== snapshot.content;
       } catch (cause) {
-        // 失败时无法确认磁盘是否已写入，撤回到旧正文也必须重新保存确认。
-        // 不无限重试；保留正文和错误，下一次输入或手动保存可重试。
-        session.savedContent = null;
+        // 冲突时维持旧基准，不用服务器的新指纹替脏稿解锁；其他失败保留手动重试。
+        session.conflict = cause instanceof Error && "code" in cause && cause.code === "CHAPTER_CONTENT_CONFLICT";
+        if (!session.conflict) session.savedContent = null;
         session.error = cause instanceof Error ? cause.message : String(cause);
         session.dirty = true;
         session.queued = false;
@@ -79,9 +106,13 @@ export function useResourceAutosave(
     node, onSave,
     content: node?.content ?? "",
     savedContent: node?.content ?? "",
+    baseHash: chapterContentHash(node),
+    baseText: node?.content,
     sourceContent: node?.content,
+    sourceHash: chapterContentHash(node),
     revision: 0,
     dirty: false,
+    conflict: false,
     error: null,
     writable: false,
     automatic: false,
@@ -120,12 +151,16 @@ export function useResourceAutosave(
       clearTimer(session);
       session.queued = false;
     }
-    if (session.sourceContent !== node?.content) {
+    const sourceHash = chapterContentHash(node);
+    if (session.sourceContent !== node?.content || session.sourceHash !== sourceHash) {
       session.sourceContent = node?.content;
-      // 保存回包、资源树刷新都可能返回较旧的正文，不能覆盖在途请求或未保存输入。
+      session.sourceHash = sourceHash;
+      // 保存回包、资源树刷新都可能返回较旧的正文，不能覆盖在途请求或未保存输入的基准。
       if (!session.dirty && !session.inFlight) {
         session.content = node?.content ?? "";
         session.savedContent = session.content;
+        session.baseText = node?.content;
+        session.baseHash = sourceHash;
         session.revision += 1;
         render();
       }
@@ -137,10 +172,10 @@ export function useResourceAutosave(
     session.content = content;
     session.revision += 1;
     // 即使撤回到旧基准，在途写入仍可能改变磁盘，必须等它结束再核对。
-    session.dirty = !!session.inFlight || content !== session.savedContent;
-    session.error = null;
+    session.dirty = session.conflict || !!session.inFlight || content !== session.savedContent;
+    if (!session.conflict) session.error = null;
     clearTimer(session);
-    if (session.automatic && session.dirty) {
+    if (session.automatic && session.dirty && !session.conflict) {
       session.timer = setTimeout(() => { void flush(session); }, 3000);
     }
     session.notify?.();
@@ -153,5 +188,5 @@ export function useResourceAutosave(
   }, [session]);
 
   return { resourceKey, content: session.content, dirty: session.dirty, saving: !!session.inFlight,
-    saveError: session.error, setContent, save, setSaveError };
+    saveError: session.error, saveConflict: session.conflict, setContent, save, setSaveError };
 }
