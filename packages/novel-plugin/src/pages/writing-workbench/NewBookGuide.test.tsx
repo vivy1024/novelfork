@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  */
 
 const postCalls: Array<{ path: string; body: unknown }> = [];
+const fetchJsonCalls: Array<{ path: string; init?: RequestInit }> = [];
 let postResult: unknown = {};
 let fetchResult: unknown = {};
 
@@ -18,11 +19,15 @@ vi.mock("@/hooks/use-api", () => ({
     postCalls.push({ path, body });
     return Promise.resolve(postResult);
   },
-  fetchJson: () => Promise.resolve(fetchResult),
+  fetchJson: (path: string, init?: RequestInit) => {
+    fetchJsonCalls.push({ path, init });
+    return Promise.resolve(fetchResult);
+  },
 }));
 
 beforeEach(async () => {
   postCalls.length = 0;
+  fetchJsonCalls.length = 0;
   postResult = {};
   fetchResult = {};
   const { cleanup } = await import("@testing-library/react");
@@ -112,6 +117,17 @@ describe("NewBookGuide 雪花法四层立书向导", () => {
     expect(answers.writingMethod).toEqual({ mode: "preset", value: "snowflake" });
     expect(answers.storySkeleton?.value).toContain("第一次灾难");
     await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
+
+    // 保存成功后按五步标脏：填过的层标脏自己，下游步同步待对齐
+    const editCalls = fetchJsonCalls.filter((call) => call.path.includes("/book-creation/steps/") && call.path.endsWith("/edits"));
+    const editSteps = editCalls.map((call) => call.path.split("/steps/")[1]?.replace("/edits", ""));
+    expect(editSteps).toContain("story-core");
+    expect(editSteps).toContain("protagonist");
+    expect(editSteps).toContain("volume-beats");
+    expect(editSteps).not.toContain("chapter-scenes");
+    for (const call of editCalls) {
+      expect(call.init?.method).toBe("POST");
+    }
   });
 
   it("轻量题材在第 2 层默认折叠世界观与力量体系，可按需展开", async () => {
@@ -193,6 +209,55 @@ describe("NewBookGuide 雪花法四层立书向导", () => {
     ]) {
       expect(Object.keys(answers)).toContain(field);
     }
+  });
+
+  it("没有可用模型时只在建书向导提示本次发送失败", async () => {
+    const { fireEvent, render, screen } = await import("@testing-library/react");
+    const { NewBookGuide } = await import("./NewBookGuide");
+    const onSendToNarrator = vi.fn().mockRejectedValue(new Error("还没有配置写作模型，请去设置配置。"));
+    render(<NewBookGuide bookId="book-no-model" bookTitle="三方向测试" onComplete={vi.fn()} onSendToNarrator={onSendToNarrator} />);
+
+    fireEvent.click(screen.getByTestId("guide-three-directions-1"));
+    expect((await screen.findByRole("alert")).textContent).toBe("还没有配置写作模型，请去设置配置。");
+    expect(onSendToNarrator).toHaveBeenCalledOnce();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+
+  it("每层有「让叙述者帮我想 3 个方向」，发送的是求候选不代写的中文指令", async () => {
+    const { fireEvent, render, screen } = await import("@testing-library/react");
+    const { NewBookGuide } = await import("./NewBookGuide");
+
+    const onSendToNarrator = vi.fn();
+    render(<NewBookGuide bookId="book-5" bookTitle="三方向测试" onComplete={() => {}} onSendToNarrator={onSendToNarrator} />);
+
+    // 第 1 层：先写点内容，再点三方向
+    fireEvent.click(screen.getByRole("button", { name: "仙侠" }));
+    fireEvent.change(screen.getByTestId("guide-premise-textarea"), {
+      target: { value: "账房发现欠条能改命数。" },
+    });
+    fireEvent.click(screen.getByTestId("guide-three-directions-1"));
+
+    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
+    const message = String(onSendToNarrator.mock.calls[0]?.[0] ?? "");
+    expect(message).toContain("3 个差异化方向");
+    expect(message).toContain("不要替我定稿");
+    expect(message).toContain("账房发现欠条能改命数");
+
+    // 切到第 2、3、4 层，三方向按钮都在
+    fireEvent.click(screen.getByTestId("guide-layer-tab-2"));
+    expect(screen.getByTestId("guide-three-directions-2")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("guide-layer-tab-3"));
+    expect(screen.getByTestId("guide-three-directions-3")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("guide-layer-tab-4"));
+    expect(screen.getByTestId("guide-three-directions-4")).toBeTruthy();
+  });
+
+  it("没传叙述者回调时不出现三方向按钮", async () => {
+    const { render, screen } = await import("@testing-library/react");
+    const { NewBookGuide } = await import("./NewBookGuide");
+
+    render(<NewBookGuide bookId="book-6" bookTitle="无回调" onComplete={() => {}} />);
+    expect(screen.queryByTestId("guide-three-directions-1")).toBeNull();
   });
 
   it("支持在题材页拉取最新扫榜热门题材并一键填入", async () => {

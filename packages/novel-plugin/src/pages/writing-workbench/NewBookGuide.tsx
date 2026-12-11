@@ -25,6 +25,8 @@ import { cn } from "@/lib/utils";
 import { getGenreComplexity, type GenreComplexity } from "../../engine/jingwei/genre-templates";
 import { BUILTIN_WRITING_METHODS, SNOWFLAKE_METHOD } from "../../engine/writing-methods/builtin/index";
 import type { WritingMethod, WritingMethodLayer } from "../../engine/writing-methods/types";
+import { recordBookCreationEdit, type BookCreationStepId } from "./book-creation/book-creation-client";
+import { CraftCapsuleSection } from "./craft/CraftCapsuleRow";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -52,7 +54,23 @@ export interface NewBookGuideProps {
   bookTitle: string;
   /** 开书引导提交成功后回调；带上 guided-setup 的返回体供上层做后续编排。 */
   onComplete: (outcome?: GuidedSetupOutcome) => void;
+  /** 每层的「帮我想 3 个方向」与胶囊「和叙述者讨论」：把中文指令送进当前叙述者。 */
+  onSendToNarrator?: (message: string) => Promise<void> | void;
 }
+
+/**
+ * 立书四层向导 → 立书五步的对应关系（五步见服务端 book-creation/state.ts）：
+ * - 第 1 层（题材 + 一句话立意）→ 故事核 story-core
+ * - 第 2 层（主角与金手指）→ 主角 protagonist
+ * - 第 3 层（故事骨架）→ 近似对应卷纲节拍 volume-beats（骨架覆盖全书走向，是节拍的上游蓝本）
+ * - 第 4 层（发布平台与写作偏好）→ 不属于内容五步，不硬凑
+ * 五步里的「人物关系网」「章纲场景」在开书阶段还没有内容可写，不在向导里出现。
+ */
+const LAYER_STEP: Readonly<Partial<Record<LayerIndex, BookCreationStepId>>> = {
+  0: "story-core",
+  1: "protagonist",
+  2: "volume-beats",
+};
 
 type LayerIndex = 0 | 1 | 2 | 3;
 
@@ -295,14 +313,14 @@ function formatAnchorPosition(anchor: WritingMethod["pacingAnchors"][number]): s
       ? `约 ${Number((anchor.words / 10_000).toFixed(1))} 万字`
       : `约 ${anchor.words.toLocaleString("zh-CN")} 字`;
   }
-  return anchor.scope === "volume" ? "本卷节点" : "全书节点";
+  return anchor.scope === "volume" ? "本卷内" : "全书内";
 }
 
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
 
-export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProps) {
+export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }: NewBookGuideProps) {
   const [selectedMethodId, setSelectedMethodId] = useState<string>(SNOWFLAKE_METHOD.id);
   const [activeLayer, setActiveLayer] = useState<LayerIndex>(0);
   const [answers, setAnswers] = useState<Partial<Record<StandardFieldKey, GuideAnswer>>>({});
@@ -383,7 +401,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
       setMarketSnapHint({
         categories: [],
         totalBooks: 0,
-        error: err instanceof Error ? err.message : "读取榜单快照失败",
+        error: err instanceof Error ? err.message : "读取榜单数据失败",
       });
     } finally {
       setMarketSnapLoading(false);
@@ -485,6 +503,35 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
     }
   };
 
+  // 每层已写内容的汇总（一句话给叙述者和胶囊用）：预设与手写都算，空层返回空串。
+  const layerContentText = (layer: LayerIndex): string => {
+    const take = (...fields: StandardFieldKey[]) =>
+      fields
+        .map((field) => answers[field])
+        .filter((answer) => answer && answer.mode !== "random" && answer.value.trim())
+        .map((answer) => answer!.value.trim());
+    if (layer === 0) return [...take("genre", "premise")].join("\n");
+    if (layer === 1) return [...take("protagonist", "goldenFinger", "tone", "worldModel", "powerSystem")].join("\n");
+    if (layer === 2) return storySkeleton.trim();
+    return [...take("platform", "chapterWordCount", "writingPhilosophy", "aiTasteLevel")].join("\n");
+  };
+
+  // 「帮我想 3 个方向」：只让叙述者出差异化候选供作者挑，严禁替他定稿。
+  const handleAskThreeDirections = async (layer: LayerIndex) => {
+    if (!onSendToNarrator) return;
+    const meta = GUIDE_LAYERS[layer];
+    const content = layerContentText(layer);
+    setError(null);
+    try {
+      await onSendToNarrator([
+        `我正在开新书，进行到「${meta.shortTitle}」这一步。请就这一步给我 3 个差异化方向供我挑选，每个方向两三句话说清它会带来什么不一样的故事，不要替我定稿、不要直接写进设定。`,
+        content ? `\n我目前已经写了：\n${content}` : "\n我这一步还没写内容，请从零开始发散。",
+      ].join("\n"));
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "未能把请求发给叙述者，请重试。");
+    }
+  };
+
   const handleSubmit = async () => {
     setSubmitting(true);
     setError(null);
@@ -505,6 +552,23 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
         `/books/${encodeURIComponent(bookId)}/guided-setup`,
         { answers: payload },
       )) as GuidedSetupOutcome | null;
+
+      // 立书五步标脏：填了内容的层记一次实质修改，服务端自动把下游标为待核对。
+      // 这是温和的后台记账（失败只影响提醒出现与否），不阻断也不打扰开书主流程。
+      const layerNotes: Readonly<Partial<Record<LayerIndex, string>>> = {
+        0: `题材与一句话立意：${layerContentText(0).slice(0, 60)}`,
+        1: `主角与金手指：${layerContentText(1).slice(0, 60)}`,
+        2: `故事骨架：${storySkeleton.trim().slice(0, 60)}`,
+      };
+      for (const layer of [0, 1, 2] as const) {
+        const step = LAYER_STEP[layer];
+        if (!step || !layerContentText(layer)) continue;
+        try {
+          await recordBookCreationEdit(bookId, step, { ...(layerNotes[layer] ? { note: layerNotes[layer]! } : {}) });
+        } catch {
+          // 记账失败不让开书流程跟着失败；下游提醒只是少出现一次。
+        }
+      }
 
       const recommended = result?.recommendedWritingSkills ?? [];
       if (recommended.length > 0) {
@@ -599,7 +663,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
         </>
       ) : (
         <p className="text-muted-foreground">
-          暂无最新榜单快照；可在左侧「市场扫榜」抓取一次后再对照选材。
+          还没有最近的榜单数据；先去「市场扫榜」扫一次，再回来对照选材。
         </p>
       )}
     </div>
@@ -741,23 +805,37 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
           })}
         </nav>
 
-        {/* 主体两栏：左四层编辑工作区 + 右侧实时「我的立书小卡」 */}
-        <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_280px]">
+        {/* 主体两栏：左四层编辑工作区 + 右侧实时「我的立书小卡」。
+            向导嵌在写作台中栏里，宽度取决于左右栏而非视口，不能按视口断点切两栏
+            （1440 宽、右栏展开时编辑区会被挤到 200px）；按自身可用宽度换行：放得下 26rem + 280px 才并排。 */}
+        <div className="flex flex-wrap items-start gap-5">
           <section
             role="tabpanel"
             id={`guide-layer-panel-${currentLayerMeta.id}`}
             aria-labelledby={`guide-layer-tab-${currentLayerMeta.id}`}
-            className="space-y-5 rounded-xl bg-card p-5 ring-1 ring-border/70"
+            className="min-w-0 flex-[999_1_26rem] space-y-5 rounded-xl bg-card p-5 ring-1 ring-border/70"
             data-testid={`guide-layer-panel-${activeLayer + 1}`}
           >
             {/* 本层导语 */}
             <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs text-primary">
-                {activeLayer === 0 ? <Feather className="size-3.5" /> : null}
-                {activeLayer === 1 ? <UserRound className="size-3.5" /> : null}
-                {activeLayer === 2 ? <Layers className="size-3.5" /> : null}
-                {activeLayer === 3 ? <SlidersHorizontal className="size-3.5" /> : null}
-                <span className="font-medium">第 {activeLayer + 1} 层 · {currentLayerMeta.shortTitle}</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-primary">
+                  {activeLayer === 0 ? <Feather className="size-3.5" /> : null}
+                  {activeLayer === 1 ? <UserRound className="size-3.5" /> : null}
+                  {activeLayer === 2 ? <Layers className="size-3.5" /> : null}
+                  {activeLayer === 3 ? <SlidersHorizontal className="size-3.5" /> : null}
+                  <span className="font-medium">第 {activeLayer + 1} 层 · {currentLayerMeta.shortTitle}</span>
+                </div>
+                {onSendToNarrator ? (
+                  <button
+                    type="button"
+                    onClick={() => handleAskThreeDirections(activeLayer)}
+                    data-testid={`guide-three-directions-${activeLayer + 1}`}
+                    className="min-h-8 shrink-0 rounded-md px-2 text-2xs text-primary transition-colors duration-150 ease-out hover:bg-primary/10 motion-reduce:transition-none"
+                  >
+                    让叙述者帮我想 3 个方向
+                  </button>
+                ) : null}
               </div>
               <h3 className="text-base font-semibold text-foreground">{currentLayerMeta.title}</h3>
               <p className="text-xs text-muted-foreground">{currentLayerMeta.subtitle}</p>
@@ -904,6 +982,13 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
                       已写 {premiseLength} 字{premiseLength > 0 && premiseLength <= 45 ? "（刚刚好）" : ""}
                     </span>
                   </div>
+
+                  <CraftCapsuleSection
+                    bookId={bookId}
+                    stage="story-core"
+                    currentContent={[answers.genre?.value, answers.premise?.value].filter((v) => v?.trim()).join("\n")}
+                    {...(onSendToNarrator ? { onSendToNarrator } : {})}
+                  />
                 </div>
               </div>
             ) : null}
@@ -966,6 +1051,12 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
                     onChange={(e) => setFieldAnswer("protagonist", "custom", e.target.value)}
                     placeholder="描述主角性格、软肋或核心欲望，如：表面平庸实则心思缜密的大学生，只想查清失踪兄长的下落…"
                     className="min-h-20 text-sm"
+                  />
+                  <CraftCapsuleSection
+                    bookId={bookId}
+                    stage="protagonist"
+                    currentContent={answers.protagonist?.mode === "random" ? "" : (answers.protagonist?.value ?? "")}
+                    {...(onSendToNarrator ? { onSendToNarrator } : {})}
                   />
                 </div>
 
@@ -1162,7 +1253,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
                       onClick={() => setStorySkeleton((prev) => (prev.trim() ? prev : buildSkeletonTemplate(selectedMethod)))}
                       data-testid="guide-skeleton-template-btn"
                     >
-                      填入分项提示模板
+                      按提示分项填入
                     </Button>
                   </div>
 
@@ -1220,8 +1311,14 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
                     data-testid="guide-skeleton-textarea"
                   />
                   <p className="text-2xs text-muted-foreground">
-                    不必写满：这一层只是草稿路标，进工作台后随时可以改，也可以让叙述者帮你想 3 个走向版本。
+                    不必写满：这一层只是草稿，进工作台后随时可以改。
                   </p>
+                  <CraftCapsuleSection
+                    bookId={bookId}
+                    stage="volume-beats"
+                    currentContent={storySkeleton}
+                    {...(onSendToNarrator ? { onSendToNarrator } : {})}
+                  />
                 </div>
 
                 {selectedMethod.pacingAnchors.length > 0 ? (
@@ -1471,7 +1568,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete }: NewBookGuideProp
           {/* 右侧/底部实时沉淀：我的立书小卡 */}
           <aside
             aria-label="我的立书小卡"
-            className="space-y-3 rounded-xl bg-muted/35 p-4 lg:sticky lg:top-4"
+            className="min-w-0 flex-[1_1_280px] space-y-3 rounded-xl bg-muted/35 p-4 lg:sticky lg:top-4"
             data-testid="new-book-guide-card-preview"
           >
             <div className="flex items-center justify-between gap-2">

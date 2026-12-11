@@ -35,7 +35,18 @@ export function markNewBookGuideCompleted(bookId: string): void {
     /* 存储不可用时只影响本机记忆，不阻断流程 */
   }
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(NEW_BOOK_GUIDE_COMPLETED_EVENT, { detail: { bookId } }));
+    window.dispatchEvent(new CustomEvent(NEW_BOOK_GUIDE_COMPLETED_EVENT, { detail: { bookId, completed: true } }));
+  }
+}
+
+export function clearNewBookGuideCompleted(bookId: string): void {
+  try {
+    localStorage.removeItem(newBookGuideStorageKey(bookId));
+  } catch {
+    /* 存储不可用时只影响本机记忆，不阻断流程 */
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(NEW_BOOK_GUIDE_COMPLETED_EVENT, { detail: { bookId, completed: false } }));
   }
 }
 
@@ -53,8 +64,8 @@ export function useNewBookGuideCompleted(bookId: string | undefined): boolean {
     if (!bookId || typeof window === "undefined") return;
     // 事件本身就代表「这本书答完了」：本机存储不可用时也要在本次会话里生效。
     const handler = (event: Event) => {
-      const detail = (event as CustomEvent<{ bookId?: string }>).detail;
-      if (detail?.bookId === bookId) setCompleted(true);
+      const detail = (event as CustomEvent<{ bookId?: string; completed?: boolean }>).detail;
+      if (detail?.bookId === bookId) setCompleted(detail.completed ?? true);
     };
     window.addEventListener(NEW_BOOK_GUIDE_COMPLETED_EVENT, handler);
     return () => window.removeEventListener(NEW_BOOK_GUIDE_COMPLETED_EVENT, handler);

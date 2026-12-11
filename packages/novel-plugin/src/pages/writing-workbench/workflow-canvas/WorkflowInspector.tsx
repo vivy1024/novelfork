@@ -6,7 +6,9 @@
 import { useEffect, useId, useMemo, useState, type KeyboardEvent } from "react";
 import { AlertTriangle, ChevronDown, ChevronUp, Plus, Sparkles, Trash2, X } from "lucide-react";
 
-import type { NovelParallelSubagentConfig } from "../../../engine/workflows/novel-workflows.js";
+import type { NovelParallelSubagentConfig, NovelWorkflowStepKind } from "../../../engine/workflows/novel-workflows.js";
+import { MAX_AUDIT_AUTO_RETURNS } from "../../../engine/workflows/run-state-machine.js";
+import { writesChapter } from "../../workflows/workflow-step-list-model";
 import { getStepPromptPresetsForKind, STEP_PROMPT_PRESETS } from "../../../engine/workflows/step-prompt-presets.js";
 import {
   START_NODE_ID,
@@ -156,6 +158,19 @@ const APPROVER_LABEL = {
 } as const;
 
 const FAILURE_LABEL = { stop: "停下等作者处理", retry: "自动重试", skip: "跳过继续" } as const;
+
+/** 这道工序是否负责把正文写进书里：统一引用步骤列表模型，判定链最终落在引擎 run-state-machine 的落盘工具集合上，不在这里重写清单。 */
+function stepWritesChapter(tools: readonly string[] | undefined): boolean {
+  return writesChapter({ tools });
+}
+
+/** 落盘工序不能选「跳过继续」：跳过会让运行显示完成、正文却没进书。 */
+const FAILURE_LABEL_PERSIST = { stop: FAILURE_LABEL.stop, retry: FAILURE_LABEL.retry } as const;
+
+/** 审校类工序（与引擎 REVIEW_GATE_KINDS 中的审校两型一致）：可配置不通过时自动打回上游重写的轮数。 */
+function isAuditStepKind(kind: NovelWorkflowStepKind): boolean {
+  return kind === "audit" || kind === "adversarial-audit";
+}
 
 const RESULT_STRATEGY_LABEL = {
   "formal-chapter": "写入正式章节",
@@ -777,12 +792,40 @@ function StepFields({
 
       <label className={labelClass}>
         失败时
-        <select aria-label="失败时" value={step.onFailure ?? "stop"} disabled={!editable} onChange={(event) => update({ onFailure: event.target.value })} className={fieldClass}>
-          {Object.entries(FAILURE_LABEL).map(([value, text]) => (
+        <select
+          aria-label="失败时"
+          value={stepWritesChapter(step.tools) && step.onFailure === "skip" ? "stop" : step.onFailure ?? "stop"}
+          disabled={!editable}
+          onChange={(event) => update({ onFailure: event.target.value })}
+          className={fieldClass}
+        >
+          {Object.entries(stepWritesChapter(step.tools) ? FAILURE_LABEL_PERSIST : FAILURE_LABEL).map(([value, text]) => (
             <option key={value} value={value}>{text}</option>
           ))}
         </select>
       </label>
+      {stepWritesChapter(step.tools) ? (
+        <p className="text-2xs text-muted-foreground" data-testid="persist-no-skip-note">这道工序负责把正文写进书里，失败不能跳过：跳过会让运行显示完成，正文却没进书。</p>
+      ) : null}
+      {isAuditStepKind(step.kind) ? (
+        <label className={labelClass}>
+          最多自动打回重写轮数（0–5，不通过时沿打回线回到上游重写；用尽后停下来等你决定）
+          <input
+            aria-label="最多自动打回重写轮数"
+            type="number"
+            min={0}
+            max={5}
+            value={step.maxAutoReturns ?? MAX_AUDIT_AUTO_RETURNS}
+            disabled={!editable}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              if (!Number.isInteger(next) || next < 0 || next > 5) return;
+              update({ maxAutoReturns: next === MAX_AUDIT_AUTO_RETURNS ? null : next });
+            }}
+            className={fieldClass}
+          />
+        </label>
+      ) : null}
         </>
       ) : null}
 

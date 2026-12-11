@@ -190,12 +190,17 @@ export function BookWorkflowStudio({
     setDirty(false);
   };
 
-  const handleDistillFromSession = () => {
+  const handleDistillFromSession = async () => {
     if (!onSendToNarrator) return;
-    void onSendToNarrator(
-      "请总结我们刚才在这个会话里实际采用的写章步骤、调用的工具、技能和写作帮手，调用 workflow_manage(action=\"distill\", name=\"...\", steps=[...]) 沉淀为一份可复用工作流草稿。",
-    );
-    onBackToWrite?.();
+    setError(null);
+    try {
+      await onSendToNarrator(
+        "请总结我们刚才在这个会话里实际采用的写章步骤、调用的工具、技能和写作帮手，调用 workflow_manage(action=\"distill\", name=\"...\", steps=[...]) 沉淀为一份可复用工作流草稿。",
+      );
+      onBackToWrite?.();
+    } catch (error) {
+      setError(errorExplanation(error));
+    }
   };
 
   const handleExportSelected = async () => {
