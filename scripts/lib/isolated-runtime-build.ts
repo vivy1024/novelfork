@@ -144,6 +144,7 @@ const workspaceCopyExcludedDirectories = new Set([
 	".git",
 	".worktrees",
 	".bun-cache",
+	".narrafork",
 	".narrafork-runtime-backups",
 	"node_modules",
 ]);
