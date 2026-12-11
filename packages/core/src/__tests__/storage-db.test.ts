@@ -701,6 +701,127 @@ describe("storage SQLite database", () => {
     }
   });
 
+  it("0046 无损重建带早期坏外键的 media_jobs：重建后无外键、数据完整、索引恢复、幂等", async () => {
+    // 构造「早期 0044（带 FOREIGN KEY book_id REFERENCES book(id)）已迁移」的遗留库：
+    // 迁移目录全部照抄，仅把 0044 替换成最初版本（带坏外键），然后再追加正式的 0046。
+    const legacy0044 = await readFile(join(migrationsSourceDir, "0044_media_jobs_and_workflow_claims.sql"), "utf-8");
+    const badFk0044 = legacy0044.replace(
+      '"finished_at"     INTEGER\n);',
+      '"finished_at"     INTEGER,\n  FOREIGN KEY ("book_id") REFERENCES "book"("id") ON DELETE CASCADE\n);',
+    );
+    expect(badFk0044).toContain('FOREIGN KEY ("book_id") REFERENCES "book"("id")');
+
+    const databasePath = await createTempDbPath();
+    const migrationsDir = join(dirname(databasePath), "legacy-fk-migrations");
+    await mkdir(migrationsDir, { recursive: true });
+    const files = (await readdir(migrationsSourceDir)).filter((file) => /^\d+.*\.sql$/u.test(file));
+    for (const file of files) {
+      if (file === "0044_media_jobs_and_workflow_claims.sql") {
+        await writeFile(join(migrationsDir, file), badFk0044, "utf-8");
+      } else if (file !== "0046_media_jobs_rebuild_drop_legacy_book_fk.sql") {
+        await copyFile(join(migrationsSourceDir, file), join(migrationsDir, file));
+      }
+    }
+
+    const storage = createStorageDatabase({ databasePath });
+    try {
+      // 第一轮：迁移到 0045 为止，media_jobs 带坏外键
+      runStorageMigrations(storage, { migrationsDir });
+      const fkRowsBefore = storage.sqlite
+        .prepare<{ table: string }>(`PRAGMA foreign_key_list("media_jobs")`)
+        .all();
+      expect(fkRowsBefore.some((row) => row.table === "book")).toBe(true);
+
+      // 遗留数据：一行属于有 book 的书，一行属于无 book 行的认领旧书（坏外键下写不进去的历史正常书行）
+      storage.sqlite.exec(`
+        INSERT INTO "book" ("id", "name", "created_at", "updated_at") VALUES ('book-normal', '正常书', 1, 1);
+        INSERT INTO "media_jobs" (
+          "id", "book_id", "asset_id", "provider_id", "protocol", "capability",
+          "fingerprint", "created_at", "updated_at"
+        ) VALUES
+          ('job-alpha', 'book-normal', 'ma_alpha_00000001', 'p1', 'openai-image', 'text-to-image', 'fp-alpha-1', 100, 100),
+          ('job-beta', 'book-normal', 'ma_beta1_00000002', 'p1', 'comfyui', 'image-to-image', 'fp-beta-11', 200, 200);
+        UPDATE "media_jobs" SET "status" = 'succeeded', "finished_at" = 300 WHERE "id" = 'job-beta';
+      `);
+
+      // 第二轮：追加 0046 后重建，外键消失、两行数据完整保留
+      await copyFile(
+        join(migrationsSourceDir, "0046_media_jobs_rebuild_drop_legacy_book_fk.sql"),
+        join(migrationsDir, "0046_media_jobs_rebuild_drop_legacy_book_fk.sql"),
+      );
+      const result = runStorageMigrations(storage, { migrationsDir });
+      expect(result.applied).toEqual(["0046_media_jobs_rebuild_drop_legacy_book_fk.sql"]);
+
+      const fkRowsAfter = storage.sqlite
+        .prepare<{ table: string }>(`PRAGMA foreign_key_list("media_jobs")`)
+        .all();
+      expect(fkRowsAfter).toEqual([]);
+
+      const rows = storage.sqlite
+        .prepare<{ id: string; book_id: string; status: string; finished_at: number | null; fingerprint: string }>(
+          `SELECT "id", "book_id", "status", "finished_at", "fingerprint" FROM "media_jobs" ORDER BY "id"`,
+        )
+        .all();
+      expect(rows).toEqual([
+        { id: "job-alpha", book_id: "book-normal", status: "queued", finished_at: null, fingerprint: "fp-alpha-1" },
+        { id: "job-beta", book_id: "book-normal", status: "succeeded", finished_at: 300, fingerprint: "fp-beta-11" },
+      ]);
+
+      // 索引恢复
+      const indexNames = storage.sqlite
+        .prepare<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'media_jobs' ORDER BY name`)
+        .all()
+        .map((row) => row.name);
+      expect(indexNames).toEqual(expect.arrayContaining([
+        "idx_media_jobs_book_created",
+        "idx_media_jobs_source_step",
+        "idx_media_jobs_status_updated",
+      ]));
+
+      // 重建后无 book 行的书也能写入（这正是坏外键要修的症候）
+      storage.sqlite.exec(`
+        INSERT INTO "media_jobs" (
+          "id", "book_id", "asset_id", "provider_id", "protocol", "capability",
+          "fingerprint", "created_at", "updated_at"
+        ) VALUES ('job-orphan-book', 'book-no-row', 'ma_gamma_00000003', 'p1', 'gemini-image', 'text-to-image', 'fp-gamma1', 400, 400);
+      `);
+      const orphanCount = storage.sqlite
+        .prepare<{ count: number }>(`SELECT COUNT(*) AS count FROM "media_jobs" WHERE "book_id" = 'book-no-row'`)
+        .get();
+      expect(orphanCount?.count).toBe(1);
+
+      // 幂等：账本已记，重复执行是空操作
+      expect(runStorageMigrations(storage, { migrationsDir }).applied).toEqual([]);
+
+      // workflow_run_step_claims 等其他表不受重建影响
+      const claimsTable = storage.sqlite
+        .prepare<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workflow_run_step_claims'`)
+        .get();
+      expect(claimsTable?.name).toBe("workflow_run_step_claims");
+    } finally {
+      storage.close();
+    }
+
+    // 嵌入（EXE）路径：全新库直接迁移到最新，media_jobs 一开始就是无外键版本，重建幂等无害
+    const embeddedDatabasePath = await createTempDbPath();
+    const embeddedStorage = createStorageDatabase({ databasePath: embeddedDatabasePath });
+    try {
+      const embeddedResult = runStorageMigrations(embeddedStorage, {
+        migrationsDir: join(dirname(embeddedDatabasePath), "missing-migrations"),
+      });
+      expect(embeddedResult.applied).toContain("0046_media_jobs_rebuild_drop_legacy_book_fk.sql");
+      const fkEmbedded = embeddedStorage.sqlite
+        .prepare<{ table: string }>(`PRAGMA foreign_key_list("media_jobs")`)
+        .all();
+      expect(fkEmbedded).toEqual([]);
+      expect(runStorageMigrations(embeddedStorage, {
+        migrationsDir: join(dirname(embeddedDatabasePath), "missing-migrations"),
+      }).applied).toEqual([]);
+    } finally {
+      embeddedStorage.close();
+    }
+  });
+
   it("reuses a singleton storage database until it is closed", async () => {
     const databasePath = await createTempDbPath();
 
