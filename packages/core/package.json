@@ -60,6 +60,10 @@
     "./i18n": {
       "types": "./src/i18n/index.ts",
       "import": "./dist/i18n/index.js"
+    },
+    "./utils/human-model-errors": {
+      "types": "./src/utils/human-model-errors.ts",
+      "import": "./dist/utils/human-model-errors.js"
     }
   },
   "files": [

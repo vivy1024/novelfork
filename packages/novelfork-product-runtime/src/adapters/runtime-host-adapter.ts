@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { formatHumanReadableModelError } from "@vivy1024/novelfork-core/utils/human-model-errors";
 import {
 	db,
 	narratorToolCalls,
@@ -52,11 +53,16 @@ import {
 	workflowWorkerExtension,
 	writingInjectionPreserveExtension,
 } from "./workflow-run-gate";
+import { workbenchFocusExtension } from "../services/workbench-focus";
 import {
 	auditWorkflowDraftWrites,
 	draftWriteAuditPhase,
 	type DraftWriteAuditSeams,
 } from "./workflow-draft-write-audit";
+import {
+	assertGenerationHasContent,
+	withReasoningExhaustionDiagnostic,
+} from "../services/reasoning-exhausted-diagnostic";
 
 const FORBIDDEN_MODEL_FIELDS = new Set([
   "bookId",
@@ -457,6 +463,8 @@ export class NovelRuntimeHostAdapter {
 		// 写作注入保留件（T4.7 尾巴）：最近一次写作注入的原文快照同通道重建，压缩后案头仍有原件。
 		const bookRoot = boundBookRoot(context);
 		const preserveExtension = await writingInjectionPreserveExtension(bookRoot, bookId);
+		// 当前画布焦点（T2.4）：独立 extensionId，不污染小说核心提示缓存。
+		const focusExtension = workbenchFocusExtension(bookId);
 		// 可用写作帮手动态名册（P3）：只对领导者/主叙述者注入（子代理/工人不能再委派，不注入）。
 		const subagentRosterPrompt =
 			!controllingRun && !delegation && bookRoot
@@ -486,6 +494,7 @@ export class NovelRuntimeHostAdapter {
 			...(subagentRosterExtension ? [subagentRosterExtension] : []),
 			...(indexCardExtension ? [{ ...indexCardExtension, content: this.toModelFacingText(indexCardExtension.content) }] : []),
 			...(preserveExtension ? [{ ...preserveExtension, content: this.toModelFacingText(preserveExtension.content) }] : []),
+			...(focusExtension ? [{ ...focusExtension, content: this.toModelFacingText(focusExtension.content) }] : []),
 			...(workflowExtension ? [{ ...workflowExtension, content: this.toModelFacingText(workflowExtension.content) }] : []),
 		];
 		return {
@@ -796,14 +805,18 @@ export class NovelRuntimeHostAdapter {
 				...(hostExecution?.provider && hostExecution.model
 					? { model: { provider: hostExecution.provider, id: hostExecution.model } }
 					: {}),
-				...(hostExecution?.generateText ? { generateText: hostExecution.generateText } : {}),
+				// T4.3.3：推理耗尽（正文为空、输出额度被 reasoning token 花完）在适配层统一改写为
+			// 可执行诊断，不再让插件侧笼统误报「模型返回空内容」。
+			...(hostExecution?.generateText ? { generateText: withReasoningExhaustionDiagnostic(hostExecution.generateText) } : {}),
 				...(actorUserId
 					? {
 						actorUserId,
 						// 不随本轮取消的服务端模型（作者配置的默认模型，用量记到触发者名下），与网页端同源；
 						// 供必须在本次工具调用之后继续运行的后台任务使用。
-						backgroundGenerateText: async (request) => {
-							const generated = await runtimeProductHostServices.generateText(
+					backgroundGenerateText: async (request) => {
+						// T4.3.3：正文为空 + 截断/有输出成本 → 直接抛推理耗尽诊断（见 reasoning-exhausted-diagnostic）。
+						const generated = assertGenerationHasContent(
+							await runtimeProductHostServices.generateText(
 								{
 									messages: request.messages,
 									...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
@@ -811,15 +824,16 @@ export class NovelRuntimeHostAdapter {
 									modelRole: "default",
 								},
 								{ userId: actorUserId },
-							);
-							// 截断判定（如文风蒸馏的拆半重试）读 outputTruncated / usage，原样带出。
-							const result: { text: string; outputTruncated?: boolean; usage?: typeof generated.usage } = {
-								text: generated.text,
-							};
-							if (generated.outputTruncated) result.outputTruncated = true;
-							if (generated.usage) result.usage = generated.usage;
-							return result;
-						},
+							),
+						);
+						// 截断判定（如文风蒸馏的拆半重试）读 outputTruncated / usage，原样带出。
+						const result: { text: string; outputTruncated?: boolean; usage?: typeof generated.usage } = {
+							text: generated.text,
+						};
+						if (generated.outputTruncated) result.outputTruncated = true;
+						if (generated.usage) result.usage = generated.usage;
+						return result;
+					},
 					}
 					: {}),
 				...(emitOutput ? { emitOutput } : {}),
@@ -846,8 +860,11 @@ export class NovelRuntimeHostAdapter {
 			) {
 				throw error;
 			}
-			const message = error instanceof Error ? error.message : String(error);
-			return errorResult("runtime-tool-error", message, toolName, runtimeMetadata);
+			const humanError = formatHumanReadableModelError(error);
+			return errorResult("runtime-tool-error", `${humanError.title}。${humanError.advice}`, toolName, {
+				...runtimeMetadata,
+				modelErrorAction: humanError.actionKind,
+			});
 		}
 	}
 

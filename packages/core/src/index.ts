@@ -1,5 +1,6 @@
 // I18n
 export * from "./i18n/index.js";
+export { formatHumanReadableModelError, type HumanReadableModelError } from "./utils/human-model-errors.js";
 
 // Models
 export { type BookConfig, type Platform, type Genre, type BookStatus, type FanficMode, BookConfigSchema, PlatformSchema, GenreSchema, BookStatusSchema, FanficModeSchema } from "./models/book.js";
