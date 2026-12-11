@@ -265,6 +265,7 @@ export function MapSettingsInspectorTab({
             {historyLoading ? "加载中…" : "刷新"}
           </Button>
         </div>
+        <p className="text-2xs text-muted-foreground">恢复完整地图快照会一并恢复当时的底图、点位等地图状态。</p>
         {historyEntries.length === 0 ? (
           <p className="text-2xs text-muted-foreground">暂无保存快照。</p>
         ) : (

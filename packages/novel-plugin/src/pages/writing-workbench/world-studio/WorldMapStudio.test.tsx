@@ -258,7 +258,7 @@ function buildSampleAtlas(): WorldAtlasDocument {
   };
 }
 
-function setupMockApi(atlasOverride?: WorldAtlasDocument) {
+function setupMockApi(atlasOverride?: WorldAtlasDocument, savedSnapshot?: WorldAtlasDocument) {
   const baseDoc = atlasOverride ?? buildSampleAtlas();
   mockFetchJson.mockReset();
   mockFitView.mockReset();
@@ -328,6 +328,32 @@ function setupMockApi(atlasOverride?: WorldAtlasDocument) {
     if (method === "POST" && url.endsWith("/world-map/restore-archived")) {
       return { ok: true, map: baseDoc, revision: "rev-restored-archived" };
     }
+    if (method === "GET" && url.includes("/world-map/locations/") && url.includes("/memory")) {
+      return {
+        ok: true,
+        memory: {
+          locationId: "loc-fanchuan",
+          locationName: "樊川区",
+          lastSeenChapter: 2,
+          latestStateSummary: "第2章：樊川区出现异常灵光",
+          openChanges: [],
+          chapters: [
+            {
+              chapterNumber: 2,
+              items: [
+                {
+                  id: "ev-fc-2",
+                  kind: "event",
+                  summary: "樊川区出现异常灵光",
+                  status: "applied",
+                  evidenceText: "樊川四高操场上忽然亮起异常灵光。",
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
     if (method === "POST" && url.endsWith("/world-map/wrap-root")) {
       const req = JSON.parse(init?.body ?? "{}") as { name: string; scaleTier: WorldAtlasDocument["maps"][number]["scaleTier"]; kind: WorldAtlasDocument["maps"][number]["kind"] };
       const newRootId = "map-wrapped-root";
@@ -340,13 +366,17 @@ function setupMockApi(atlasOverride?: WorldAtlasDocument) {
             name: req.name,
             scaleTier: req.scaleTier,
             kind: req.kind,
-            frame: { kind: "2d", aspect: 2, northUp: true },
+            frame: req.kind === "planet-3d"
+              ? { kind: "planet", radiusKm: 6371, textureKind: "bundled-earth" }
+              : req.kind === "star-map-3d"
+                ? { kind: "space", unit: "ly", extent: 50_000 }
+                : { kind: "2d", aspect: 2, northUp: true },
             versions: [],
           },
           ...baseDoc.maps.map((m) => (m.id === baseDoc.rootMapId ? { ...m, parentMapId: newRootId } : m)),
         ],
       };
-      return { ok: true, map: wrappedDoc, revision: "rev-wrapped", newRootMapId };
+      return { ok: true, map: wrappedDoc, revision: "rev-wrapped", newRootMapId: newRootId };
     }
     if (method === "POST" && url.endsWith("/world-map/delete-map")) {
       const req = JSON.parse(init?.body ?? "{}") as { mapId: string };
@@ -359,7 +389,13 @@ function setupMockApi(atlasOverride?: WorldAtlasDocument) {
       };
     }
     if (method === "GET" && url.endsWith("/world-map/history")) {
-      return { ok: true, history: [] };
+      return { ok: true, history: savedSnapshot ? [{
+        id: "snapshot-before-move", savedAt: 1_700_000_000_000,
+        locationCount: savedSnapshot.locations.length, edgeCount: savedSnapshot.edges.length, factionCount: savedSnapshot.factions.length,
+      }] : [] };
+    }
+    if (method === "POST" && url.endsWith("/world-map/restore") && savedSnapshot) {
+      return { ok: true, map: savedSnapshot, revision: "rev-restored-snapshot" };
     }
     if (method === "POST" && url.endsWith("/world-map/query")) {
       return {
@@ -388,6 +424,45 @@ afterEach(() => {
 });
 
 describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
+  it("只切换底图并保留搬迁后的点位，完整快照才恢复旧地图状态", async () => {
+    const base = buildSampleAtlas();
+    const versions = ["旧底图", "新底图"].map((label, index) => ({
+      versionId: `base-${index}`, assetId: `asset-${index}`, label,
+      includeLocationIds: [], recognitions: [], createdAt: 1_700_000_000_000 + index, createdBy: "author" as const,
+    }));
+    const current: WorldAtlasDocument = {
+      ...base,
+      maps: base.maps.map((map) => map.id === base.rootMapId ? { ...map, versions, activeVersionId: "base-1" } : map),
+    };
+    const snapshot: WorldAtlasDocument = {
+      ...current,
+      locations: current.locations.map((location) => location.id === "loc-xijing"
+        ? { ...location, placement: { mapId: "map-fanchuan", pos: { u: 0.2, v: 0.4 } } }
+        : location),
+    };
+    setupMockApi(current, snapshot);
+    render(<WorldMapStudio bookId="book-1" />);
+
+    fireEvent.click(await screen.findByTestId("picture-versions-btn"));
+    expect(screen.getByText(/切换版本只换底图，保留当前点位/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "换用此底图" }));
+    expect(screen.getByText("已换用底图「旧底图」，点位保持不变。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByTestId("world-map-save-btn"));
+    const saveRequest = mockFetchJson.mock.calls.find(([url, init]) => url.endsWith("/world-map") && init?.method === "PUT");
+    const saved = JSON.parse(saveRequest?.[1].body).map as WorldAtlasDocument;
+    expect(saved.maps.find((map) => map.id === current.rootMapId)?.activeVersionId).toBe("base-0");
+    expect(saved.locations).toEqual(current.locations);
+    expect(screen.queryByTestId("rf-node-loc-xijing")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "设置", exact: true }));
+    expect(screen.getByText(/恢复完整地图快照会一并恢复/)).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "恢复此版" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认恢复" }));
+    await waitFor(() => expect(screen.queryByTestId("rf-node-loc-xijing")).toBeNull());
+    expect(mockFetchJson).toHaveBeenCalledWith(expect.stringMatching(/\/world-map\/restore$/), expect.objectContaining({ method: "POST", body: JSON.stringify({ historyId: "snapshot-before-move" }) }));
+  });
+
   it("渲染目录树、面包屑与 2D 画布，支持子图双击钻入、叠层标签切换与面包屑返回", async () => {
     setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
@@ -645,11 +720,145 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
 
       // 切到 planet-3d 节点：在 jsdom 无 WebGL 环境下平滑切到降级视图并保留托盘
       fireEvent.click(screen.getByTestId("map-tree-item-map-planet"));
-      await waitFor(() => expect(screen.getByTestId("webgl-fallback-banner")).toBeTruthy());
+      // 首次载入独立 3D 模块的时间不应算作降级行为失败。
+      expect(await screen.findByTestId("webgl-fallback-banner", {}, { timeout: 5_000 })).toBeTruthy();
       expect(screen.getByTestId("placement-tray")).toBeTruthy();
     } finally {
       window.matchMedia = originalMatchMedia;
     }
+  });
+
+  it("尺度与 2D/3D 切换条常驻顶栏下方：已有尺度一键切图；本书没有 3D 层时「3D 立体」打开顶层补层向导并预选星球", async () => {
+    setupMockApi();
+    render(<WorldMapStudio bookId="book-1" />);
+    await waitFor(() => expect(screen.getByTestId("world-map-scale-switcher")).toBeTruthy());
+    const shell = screen.getByTestId("world-atlas-shell");
+
+    // 根图「关中」是区域 · 图片地图（2D）：2D 按下、区域是当前尺度，3D 按钮是「补建」形态
+    expect(screen.getByTestId("world-map-dimension-2d").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("world-map-dimension-3d").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("world-map-dimension-3d").getAttribute("data-action")).toBe("create");
+    expect(screen.getByTestId("world-map-scale-region").getAttribute("aria-current")).toBe("true");
+    expect(screen.getByTestId("world-map-scale-planet").getAttribute("data-dimension")).toBe("3d");
+    expect(screen.getByTestId("world-map-scale-planet").getAttribute("data-action")).toBe("create");
+    expect(screen.getByTestId("world-map-current-kind").textContent).toContain("区域");
+
+    // 点「城镇」直接钻入樊川区，再点「区域」回到关中
+    fireEvent.click(screen.getByTestId("world-map-scale-city"));
+    expect(shell.getAttribute("data-active-map-id")).toBe("map-fanchuan");
+    expect(screen.getByTestId("world-map-scale-city").getAttribute("aria-current")).toBe("true");
+    fireEvent.click(screen.getByTestId("world-map-scale-region"));
+    expect(shell.getAttribute("data-active-map-id")).toBe("map-guanzhong");
+
+    // 本书还没有 3D 层：点「3D 立体」打开顶层补层向导，预选「星球」尺度与 3D 星球图种
+    fireEvent.click(screen.getByTestId("world-map-dimension-3d"));
+    await waitFor(() => expect(screen.getByTestId("map-create-wizard")).toBeTruthy());
+    expect(screen.getByTestId("map-create-wizard").textContent).toContain("在顶层上方补一层");
+    expect(screen.getByTestId("wizard-scale-planet").getAttribute("aria-pressed")).toBe("true");
+    expect((screen.getByTestId("wizard-kind-planet-3d") as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.change(screen.getByLabelText("地图名称"), { target: { value: "玄黄星" } });
+    fireEvent.click(screen.getByTestId("wizard-submit-btn"));
+    await waitFor(() => {
+      const wrapCall = mockFetchJson.mock.calls.find((call) => String(call[0]).endsWith("/world-map/wrap-root"));
+      expect(wrapCall).toBeTruthy();
+      expect(JSON.parse(String((wrapCall![1] as { body?: string }).body))).toMatchObject({ name: "玄黄星", scaleTier: "planet", kind: "planet-3d" });
+    });
+    // 补建后落到新的 3D 星球根图（jsdom 无 WebGL → 降级视图），3D 按钮转为按下
+    await waitFor(() => expect(shell.getAttribute("data-active-map-id")).toBe("map-wrapped-root"));
+    await waitFor(() => expect(screen.getByTestId("webgl-fallback-banner")).toBeTruthy(), { timeout: 5000 });
+    expect(screen.getByTestId("world-map-dimension-3d").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("尺度与 2D/3D 切换条：有 3D 星球层时一键 3D ⇄ 2D 来回切换视图；比根图更大的星系尺度走顶层补层并预选星图", async () => {
+    const base = buildSampleAtlas();
+    const withPlanetRoot: WorldAtlasDocument = {
+      ...base,
+      rootMapId: "map-planet",
+      maps: [
+        {
+          id: "map-planet",
+          name: "玄黄星",
+          scaleTier: "planet",
+          kind: "planet-3d",
+          frame: { kind: "planet", radiusKm: 6371, textureKind: "bundled-earth" },
+          versions: [],
+        },
+        ...base.maps.map((m) => (m.id === base.rootMapId ? { ...m, parentMapId: "map-planet" } : m)),
+      ],
+    };
+    setupMockApi(withPlanetRoot);
+    render(<WorldMapStudio bookId="book-1" />);
+
+    // 首屏落在根图（3D 星球）：jsdom 无 WebGL，挂载降级视图
+    await waitFor(() => expect(screen.getByTestId("webgl-fallback-banner")).toBeTruthy());
+    const shell = screen.getByTestId("world-atlas-shell");
+    expect(shell.getAttribute("data-active-map-kind")).toBe("planet-3d");
+    expect(screen.getByTestId("world-map-dimension-3d").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("world-map-scale-switcher").getAttribute("data-current-dimension")).toBe("3d");
+
+    // 「2D 平面」：钻到最近的 2D 层（关中），挂载 2D 画布
+    fireEvent.click(screen.getByTestId("world-map-dimension-2d"));
+    expect(shell.getAttribute("data-active-map-id")).toBe("map-guanzhong");
+    await waitFor(() => expect(screen.getByTestId("plane-2d-view")).toBeTruthy());
+    expect(screen.getByTestId("world-map-dimension-2d").getAttribute("aria-pressed")).toBe("true");
+
+    // 「3D 立体」：回到星球层
+    fireEvent.click(screen.getByTestId("world-map-dimension-3d"));
+    expect(shell.getAttribute("data-active-map-id")).toBe("map-planet");
+    await waitFor(() => expect(screen.getByTestId("webgl-fallback-banner")).toBeTruthy());
+
+    // 尺度阶梯里点「星球」也能从 2D 层直接回到 3D
+    fireEvent.click(screen.getByTestId("world-map-scale-region"));
+    expect(shell.getAttribute("data-active-map-id")).toBe("map-guanzhong");
+    fireEvent.click(screen.getByTestId("world-map-scale-planet"));
+    expect(shell.getAttribute("data-active-map-id")).toBe("map-planet");
+
+    // 星系比根图（星球）更大且本书没有：顶层补层向导预选「星系/银河」与 3D 星图
+    expect(screen.getByTestId("world-map-scale-galaxy").getAttribute("data-action")).toBe("create");
+    fireEvent.click(screen.getByTestId("world-map-scale-galaxy"));
+    await waitFor(() => expect(screen.getByTestId("map-create-wizard")).toBeTruthy());
+    expect(screen.getByTestId("wizard-scale-galaxy").getAttribute("aria-pressed")).toBe("true");
+    expect((screen.getByTestId("wizard-kind-star-map-3d") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("阶段3：托盘展示章后新地点原句与忽略动作，选中地点可按章回看原句并一键跳回该章定位", async () => {
+    const base = buildSampleAtlas();
+    const withChapterTray: WorldAtlasDocument = {
+      ...base,
+      locations: [
+        ...base.locations,
+        {
+          id: "loc-tray-quote",
+          name: "暗河鬼市",
+          kind: "landmark",
+          tags: ["第3章出场"],
+          summary: "第 3 章新出场：「沈砚掀开石板，顺着台阶潜入地底的暗河鬼市。」",
+          provenance: { source: "ai", status: "needs-review" },
+        },
+      ],
+    };
+    setupMockApi(withChapterTray);
+    const onOpenChapter = vi.fn();
+
+    render(<WorldMapStudio bookId="book-1" onOpenChapter={onOpenChapter} />);
+    await waitFor(() => expect(screen.getByTestId("plane-2d-view")).toBeTruthy());
+
+    // 1. 待放置托盘展示来源章节、原句，并支持点击忽略
+    const trayItem = screen.getByTestId("tray-location-loc-tray-quote");
+    expect(trayItem.textContent).toContain("暗河鬼市");
+    expect(trayItem.textContent).toContain("第3章出场");
+    expect(trayItem.textContent).toContain("顺着台阶潜入地底的暗河鬼市");
+
+    fireEvent.click(screen.getByTestId("tray-dismiss-loc-tray-quote"));
+    expect(screen.queryByTestId("tray-location-loc-tray-quote")).toBeNull();
+
+    // 2. 在画布点选「樊川区」节点，右侧检查器展示按章记忆与原句回看，点原句触发带 quote 的章节跳转
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    const memoryBox = await screen.findByTestId("inspector-location-memory");
+    await waitFor(() => expect(memoryBox.textContent).toContain("樊川四高操场上忽然亮起异常灵光"));
+
+    fireEvent.click(screen.getByTestId("location-jump-quote-ev-fc-2"));
+    expect(onOpenChapter).toHaveBeenCalledWith(2, "樊川四高操场上忽然亮起异常灵光。");
   });
 });
 

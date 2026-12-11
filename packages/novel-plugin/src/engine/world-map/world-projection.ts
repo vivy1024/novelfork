@@ -688,12 +688,15 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
   };
 
   const explorationOf = (mapId: string): MapExplorationState => {
+    // 主角视角下子图探索态必须看主角的披露表：主角跟过/到过的地点在 POV 眼里至少 partial，
+    // 只用 reader 全知表会把主角明明走过的子图框标成 hidden，与视角语义冲突（缺陷 1 同源）。
+    const disclosureTable = povName ? povDisclosureByLoc : readerDisclosure;
     const ids = subtreeLocationIdsOf(mapId);
     let revealedCount = 0;
     let nonHiddenCount = 0;
     let totalWithState = 0;
     for (const id of ids) {
-      const state = readerDisclosure[id]?.state;
+      const state = disclosureTable[id]?.state;
       if (!state) continue;
       totalWithState += 1;
       if (state !== "hidden") nonHiddenCount += 1;

@@ -28,6 +28,7 @@ import {
   createEmptyWorldMap,
   DEFAULT_ROOT_MAP_ID,
   WORLD_ATLAS_SCHEMA_VERSION,
+  WorldAtlasDocumentSchema,
   type WorldMapDocument,
 } from "./types.js";
 
@@ -310,6 +311,46 @@ describe("v1→v2 读时迁移", () => {
       expect(loc.placement!.pos.v).toBeCloseTo(0.5, 5);
     }
   });
+
+  it("v1 非根层子图历史版本无损迁移：location 作用域 layers 挂到新建子图，relativePin 落回子图", async () => {
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    const v1 = {
+      schemaVersion: 1,
+      scale: { unit: "km", pixelsPerUnit: 1, travelSpeeds: { walk: 4, ride: 15, flight: 120, boat: 8 } },
+      basemap: { mode: "custom-image", style: "modern", customImageFile: "city.png", worldWidth: 2000, worldHeight: 1000 },
+      regions: [],
+      locations: [
+        { id: "loc-city", name: "青云城", kind: "city", x: 1000, y: 500, submap: { frameWidth: 1000, frameHeight: 700, basemap: { mode: "custom-image", customImageFile: "alley.png" } } },
+        { id: "loc-alley", name: "东巷", kind: "custom", x: 1100, y: 520, parentLocationId: "loc-city", relativePin: { x: 0.3, y: 0.4 } },
+      ],
+      edges: [],
+      factions: [],
+      characterPins: [],
+      layers: {
+        root: { versions: [{ versionId: "v-root-1", assetId: "ma_upload_1234abcd", label: "根图版本", createdAt: 1, createdBy: "ai" }], activeVersionId: "v-root-1" },
+        "loc-city": { versions: [{ versionId: "v-sub-1", assetId: "ma_upload_abcd1234", label: "子图版本", createdAt: 2, createdBy: "author" }], activeVersionId: "v-sub-1" },
+      },
+    };
+    await writeFile(join(bookRoot, WORLD_MAP_RELATIVE_PATH), JSON.stringify(v1, null, 2), "utf8");
+
+    const loaded = await loadWorldMap(bookRoot);
+    // 子图被迁出来，representsLocationId 指向父地点，历史版本原样挂上。
+    const childMap = loaded.map.maps.find((m) => m.representsLocationId === "loc-city");
+    expect(childMap).toBeDefined();
+    expect(childMap!.parentMapId).toBe(loaded.map.rootMapId);
+    expect(childMap!.versions).toHaveLength(1);
+    expect(childMap!.versions[0]!.assetId).toBe("ma_upload_abcd1234");
+    expect(childMap!.activeVersionId).toBe("v-sub-1");
+    // 根图版本也保留。
+    const rootMap = loaded.map.maps.find((m) => m.id === loaded.map.rootMapId)!;
+    expect(rootMap.versions).toHaveLength(1);
+    // 带 relativePin 的子地点落回子图（落点一致性成立），不进托盘。
+    const alley = loaded.map.locations.find((l) => l.id === "loc-alley")!;
+    expect(alley.placement?.mapId).toBe(childMap!.id);
+    expect(alley.placement && "u" in alley.placement.pos ? alley.placement.pos.u : 0).toBeCloseTo(0.3, 5);
+    // deprecated layers 镜像字段仍原样保留。
+    expect(loaded.map.layers?.["loc-city"]?.versions).toHaveLength(1);
+  });
 });
 
 describe("树操作：wrapRootMapAbove / deleteMapNode / rebuildMapLayer / restoreArchivedMap", () => {
@@ -401,6 +442,93 @@ describe("树操作：wrapRootMapAbove / deleteMapNode / rebuildMapLayer / resto
     expect(starRes.migratedPlacements).toBe(0);
     expect(starRes.trayPlacements).toBe(2);
     expect(starRes.doc.locations.every((l) => l.placement === undefined)).toBe(true);
+  });
+
+  it("rebuild 撤销级联安全解绑：新子图挂回原图、zones/stages/annotations 不留悬空引用", () => {
+    const base = makeMap();
+    const withChild: WorldMapDocument = {
+      ...base,
+      maps: [
+        ...base.maps,
+        {
+          id: "map-city",
+          name: "青云城内景",
+          parentMapId: DEFAULT_ROOT_MAP_ID,
+          representsLocationId: "loc-a",
+          scaleTier: "city" as const,
+          kind: "picture-2d" as const,
+          frame: { kind: "2d" as const, aspect: 1.5, northUp: true },
+          versions: [],
+          createdAt: 1,
+        },
+      ],
+      factions: [{ id: "fac-1", name: "玄天宗", color: "#123456", controlledLocationIds: [] }],
+      zones: [
+        { id: "zone-1", factionId: "fac-1", mapId: DEFAULT_ROOT_MAP_ID, points: [{ u: 0.1, v: 0.1 }, { u: 0.4, v: 0.1 }, { u: 0.4, v: 0.4 }] },
+      ],
+      stages: [
+        { id: "stage-1", name: "序幕", status: "confirmed" as const, source: "author" as const, mapIds: [DEFAULT_ROOT_MAP_ID], chapterRange: { from: 1 } },
+      ],
+      annotations: {
+        [DEFAULT_ROOT_MAP_ID]: [{ id: "ann-1", kind: "text" as const, x: 0.2, y: 0.2, text: "标注", color: "#ffffff" }],
+      },
+    };
+    const res = rebuildMapLayer(withChild, DEFAULT_ROOT_MAP_ID, "terrain-2d", { scaleTier: "region", newMapId: "map-rebuilt" });
+    expect(res.doc.maps.some((m) => m.id === "map-rebuilt")).toBe(true);
+    // 重建把子图改挂到新图上。
+    expect(res.doc.maps.find((m) => m.id === "map-city")!.parentMapId).toBe("map-rebuilt");
+
+    // 重建之后、撤销之前：作者又在新图上新建了一张孙图、画了势力范围与标注。
+    const afterEdits: WorldMapDocument = {
+      ...res.doc,
+      maps: [
+        ...res.doc.maps,
+        {
+          id: "map-alley",
+          name: "东巷",
+          parentMapId: "map-rebuilt",
+          representsLocationId: "loc-alley",
+          scaleTier: "site" as const,
+          kind: "picture-2d" as const,
+          frame: { kind: "2d" as const, aspect: 1.5, northUp: true },
+          versions: [],
+          createdAt: 2,
+        },
+      ],
+      locations: [
+        ...res.doc.locations,
+        { id: "loc-alley", name: "东巷", kind: "custom", parentLocationId: "loc-a" },
+      ],
+      zones: [
+        ...res.doc.zones,
+        { id: "zone-2", factionId: "fac-1", mapId: "map-rebuilt", points: [{ u: 0.5, v: 0.5 }, { u: 0.8, v: 0.5 }, { u: 0.8, v: 0.8 }] },
+      ],
+      stages: [
+        { id: "stage-2", name: "新篇", status: "candidate" as const, source: "author" as const, mapIds: ["map-rebuilt"], chapterRange: { from: 5 } },
+      ],
+      annotations: {
+        ...res.doc.annotations,
+        "map-rebuilt": [{ id: "ann-2", kind: "text" as const, x: 0.1, y: 0.1, text: "新图标注", color: "#ffffff" }],
+      },
+    };
+
+    const restored = restoreArchivedMap(afterEdits, res.doc.archivedMaps[0]!.id);
+    // 原图回来了，新图被移除。
+    expect(restored.maps.some((m) => m.id === DEFAULT_ROOT_MAP_ID)).toBe(true);
+    expect(restored.maps.some((m) => m.id === "map-rebuilt")).toBe(false);
+    // 快照里的子图（map-city）按快照挂回原图；重建后新建的孙图（map-alley）也安全挂回原图，不悬空。
+    expect(restored.maps.find((m) => m.id === "map-city")!.parentMapId).toBe(DEFAULT_ROOT_MAP_ID);
+    expect(restored.maps.find((m) => m.id === "map-alley")!.parentMapId).toBe(DEFAULT_ROOT_MAP_ID);
+    // zones / stages / annotations 重定向到被恢复的原图，不留指向已消失新图的悬空引用。
+    expect(restored.zones.every((z) => z.mapId !== "map-rebuilt")).toBe(true);
+    expect(restored.zones.find((z) => z.id === "zone-2")!.mapId).toBe(DEFAULT_ROOT_MAP_ID);
+    expect(restored.stages.flatMap((s) => s.mapIds)).not.toContain("map-rebuilt");
+    expect(restored.annotations["map-rebuilt"]).toBeUndefined();
+    expect(restored.annotations[DEFAULT_ROOT_MAP_ID]!.some((ann) => ann.id === "ann-2")).toBe(true);
+    // 落点快照还原：loc-a/loc-b 的 placement 指向原图。
+    expect(restored.locations.find((l) => l.id === "loc-a")!.placement?.mapId).toBe(DEFAULT_ROOT_MAP_ID);
+    // 整份文档通过完整性校验（不再有悬空引用）。
+    expect(() => WorldAtlasDocumentSchema.parse(restored)).not.toThrow();
   });
 });
 
@@ -496,5 +624,244 @@ describe("经纬同步（v2：新地点一律进托盘）", () => {
 
     const second = syncLocationsAndFactionsFromJingwei(result.map, jingweiEntries);
     expect(second.updatedSummaries).toBe(0);
+  });
+});
+
+describe("图种/尺度与地形版本防原地覆盖锁（阶段 1.1 & v1 备份保护）", () => {
+  function makeTerrainDoc(): WorldMapDocument {
+    const base = makeMap();
+    return {
+      ...base,
+      maps: base.maps.map((m) =>
+        m.id === DEFAULT_ROOT_MAP_ID
+          ? {
+              ...m,
+              scaleTier: "continent" as const,
+              kind: "terrain-2d" as const,
+              frame: { kind: "2d" as const, aspect: 1.5, northUp: true },
+              activeVersionId: "ver-1",
+              versions: [
+                {
+                  versionId: "ver-1",
+                  assetId: "ma_terrain_0000a47d",
+                  label: "初版九州",
+                  includeLocationIds: [],
+                  recognitions: [],
+                  generationParams: {
+                    seed: 42109,
+                    template: "nine-provinces",
+                    seaLevel: 20,
+                    cellCount: 600,
+                    width: 1200,
+                    height: 800,
+                    patches: [],
+                  },
+                  createdAt: 1_700_000_000_000,
+                  createdBy: "author" as const,
+                },
+              ],
+            }
+          : m),
+    };
+  }
+
+  it("拒绝原地修改已有地图的 kind 或 scaleTier（WORLD_MAP_KIND_LOCKED），并带三段式 explanation", async () => {
+    const initial = await saveWorldMap(bookRoot, { map: makeTerrainDoc() });
+
+    const changedKind: WorldMapDocument = {
+      ...initial.map,
+      maps: initial.map.maps.map((m) =>
+        m.id === DEFAULT_ROOT_MAP_ID ? { ...m, kind: "picture-2d" as const } : m),
+    };
+    const kindErr = await saveWorldMap(bookRoot, {
+      map: changedKind,
+      expectedRevision: initial.revision,
+      enforceRevision: true,
+    }).catch((e: unknown) => e);
+    expect(kindErr).toBeInstanceOf(WorldMapError);
+    expect((kindErr as WorldMapError).code).toBe("WORLD_MAP_KIND_LOCKED");
+    expect((kindErr as WorldMapError).explanation).toMatchObject({
+      what: expect.any(String),
+      why: expect.any(String),
+      next: expect.any(String),
+    });
+
+    const changedScale: WorldMapDocument = {
+      ...initial.map,
+      maps: initial.map.maps.map((m) =>
+        m.id === DEFAULT_ROOT_MAP_ID ? { ...m, scaleTier: "region" as const } : m),
+    };
+    await expect(saveWorldMap(bookRoot, {
+      map: changedScale,
+      expectedRevision: initial.revision,
+      enforceRevision: true,
+    })).rejects.toMatchObject({ code: "WORLD_MAP_KIND_LOCKED" });
+
+    // 磁盘原文未被污染
+    expect((await loadWorldMap(bookRoot)).revision).toBe(initial.revision);
+  });
+
+  it("拒绝原地修改已有版本的地形模板、种子、海平面或补丁（WORLD_MAP_VERSION_IMMUTABLE），也拒绝删掉已有版本", async () => {
+    const initial = await saveWorldMap(bookRoot, { map: makeTerrainDoc() });
+
+    for (const mutatedParams of [
+      { template: "archipelago" },
+      { seed: 99999 },
+      { seaLevel: 42 },
+      { patches: [{ u: 0.4, v: 0.4, radius: 0.08, delta: 16 }] },
+    ]) {
+      const mutated: WorldMapDocument = {
+        ...initial.map,
+        maps: initial.map.maps.map((m) =>
+          m.id === DEFAULT_ROOT_MAP_ID
+            ? {
+                ...m,
+                versions: m.versions.map((ver) =>
+                  ver.versionId === "ver-1"
+                    ? { ...ver, generationParams: { ...ver.generationParams, ...mutatedParams } }
+                    : ver),
+              }
+            : m),
+      };
+      const err = await saveWorldMap(bookRoot, {
+        map: mutated,
+        expectedRevision: initial.revision,
+        enforceRevision: true,
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(WorldMapError);
+      expect((err as WorldMapError).code).toBe("WORLD_MAP_VERSION_IMMUTABLE");
+      expect((err as WorldMapError).explanation).toMatchObject({
+        what: expect.any(String),
+        why: expect.any(String),
+        next: expect.any(String),
+      });
+    }
+
+    // 用新版本替换而非保留旧版本（丢弃 ver-1）同样拒绝
+    const droppedOldVersion: WorldMapDocument = {
+      ...initial.map,
+      maps: initial.map.maps.map((m) =>
+        m.id === DEFAULT_ROOT_MAP_ID
+          ? {
+              ...m,
+              activeVersionId: "ver-2",
+              versions: [
+                {
+                  versionId: "ver-2",
+                  assetId: "ma_terrain_0001869f",
+                  label: "群岛新版",
+                  includeLocationIds: [],
+                  recognitions: [],
+                  generationParams: {
+                    seed: 99999,
+                    template: "archipelago",
+                    seaLevel: 20,
+                    cellCount: 600,
+                    width: 1200,
+                    height: 800,
+                    patches: [],
+                  },
+                  createdAt: 1_700_000_001_000,
+                  createdBy: "author" as const,
+                },
+              ],
+            }
+          : m),
+    };
+    await expect(saveWorldMap(bookRoot, {
+      map: droppedOldVersion,
+      expectedRevision: initial.revision,
+      enforceRevision: true,
+    })).rejects.toMatchObject({ code: "WORLD_MAP_VERSION_IMMUTABLE" });
+  });
+
+  it("新增版本（保留旧版本）与新增子地图均可正常保存，且支持切回旧版本", async () => {
+    const initial = await saveWorldMap(bookRoot, { map: makeTerrainDoc() });
+    const nextVersion = {
+      versionId: "ver-2",
+      assetId: "ma_terrain_0001869f",
+      label: "群岛新版",
+      includeLocationIds: [],
+      recognitions: [],
+      generationParams: {
+        seed: 99999,
+        template: "archipelago",
+        seaLevel: 26,
+        cellCount: 600,
+        width: 1200,
+        height: 800,
+        patches: [],
+      },
+      createdAt: 1_700_000_001_000,
+      createdBy: "author" as const,
+    };
+    const withNewVersion: WorldMapDocument = {
+      ...initial.map,
+      maps: [
+        ...initial.map.maps.map((m) =>
+          m.id === DEFAULT_ROOT_MAP_ID
+            ? { ...m, activeVersionId: "ver-2", versions: [nextVersion, ...m.versions] }
+            : m),
+        {
+          id: "map-sub-city",
+          name: "青云城坊图",
+          parentMapId: DEFAULT_ROOT_MAP_ID,
+          representsLocationId: "loc-a",
+          scaleTier: "city" as const,
+          kind: "sketch-2d" as const,
+          frame: { kind: "2d" as const, aspect: 1.5, northUp: true },
+          versions: [],
+          createdAt: 1_700_000_002_000,
+        },
+      ],
+    };
+
+    const saved = await saveWorldMap(bookRoot, {
+      map: withNewVersion,
+      expectedRevision: initial.revision,
+      enforceRevision: true,
+    });
+    const rootAfter = saved.map.maps.find((m) => m.id === DEFAULT_ROOT_MAP_ID)!;
+    expect(rootAfter.versions).toHaveLength(2);
+    expect(rootAfter.activeVersionId).toBe("ver-2");
+
+    // 切回旧版本 ver-1 正常放行
+    const switchedBack: WorldMapDocument = {
+      ...saved.map,
+      maps: saved.map.maps.map((m) =>
+        m.id === DEFAULT_ROOT_MAP_ID ? { ...m, activeVersionId: "ver-1" } : m),
+    };
+    const savedBack = await saveWorldMap(bookRoot, {
+      map: switchedBack,
+      expectedRevision: saved.revision,
+      enforceRevision: true,
+    });
+    expect(savedBack.map.maps.find((m) => m.id === DEFAULT_ROOT_MAP_ID)!.activeVersionId).toBe("ver-1");
+  });
+
+  it("v1 迁移备份写失败时拒绝覆盖原文件，保留磁盘上的 v1 原文", async () => {
+    await mkdir(join(bookRoot, "story", ".history"), { recursive: true });
+    // 用同名普通文件占住 .history/world-map 目录路径，制造备份写入失败
+    await writeFile(join(bookRoot, "story", ".history", "world-map"), "blocker-file", "utf8");
+    const v1Raw = JSON.stringify({
+      schemaVersion: 1,
+      scale: { unit: "km", pixelsPerUnit: 1, travelSpeeds: { walk: 4, ride: 15, flight: 120, boat: 8 } },
+      basemap: { mode: "fantasy", style: "ink", fantasySeed: 42109, fantasyPreset: "nine-provinces", seaLevel: 0.46, showFactionTerritories: true, worldWidth: 2000, worldHeight: 1000 },
+      regions: [],
+      locations: [{ id: "loc-1", name: "青云城", kind: "city", x: 500, y: 500 }],
+      edges: [],
+      factions: [],
+      characterPins: [],
+    }, null, 2);
+    await writeFile(join(bookRoot, WORLD_MAP_RELATIVE_PATH), v1Raw, "utf8");
+
+    const loaded = await loadWorldMap(bookRoot);
+    await expect(saveWorldMap(bookRoot, { map: loaded.map })).rejects.toMatchObject({
+      code: "WORLD_MAP_V1_BACKUP_FAILED",
+    });
+    // 磁盘上的 v1 原文一丝不动
+    const diskRaw = await readFile(join(bookRoot, WORLD_MAP_RELATIVE_PATH), "utf8");
+    expect(diskRaw).toBe(v1Raw);
+    expect(JSON.parse(diskRaw).schemaVersion).toBe(1);
   });
 });

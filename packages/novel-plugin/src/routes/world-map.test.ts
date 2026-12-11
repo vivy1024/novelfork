@@ -13,6 +13,7 @@ import { createStorageDatabase, runStorageMigrations, type StorageDatabase } fro
 import { createBookRepository } from "../engine/jingwei/repositories/book-repo.js";
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "../engine/jingwei/repositories/section-repo.js";
+import { readMediaAssetContent } from "../engine/media-assets/index.js";
 import { createEmptyWorldMap, type WorldMapDocument } from "../engine/world-map/index.js";
 import { createWorldMapRouter } from "./world-map.js";
 import type { RouterContext } from "./context.js";
@@ -121,6 +122,63 @@ describe("世界地图路由：读写与乐观锁", () => {
       why: expect.any(String),
       next: expect.any(String),
     });
+  });
+
+  it("PUT 原地修改已有地图 kind 或既有版本地形模板时返回 409 并附 explanation", async () => {
+    const server = app();
+    const base = makeMap();
+    const terrainDoc: WorldMapDocument = {
+      ...base,
+      maps: base.maps.map((m) =>
+        m.id === base.rootMapId
+          ? {
+              ...m,
+              scaleTier: "continent" as const,
+              kind: "terrain-2d" as const,
+              activeVersionId: "ver-1",
+              versions: [
+                {
+                  versionId: "ver-1",
+                  assetId: "ma_terrain_0000a47d",
+                  label: "初版地形",
+                  includeLocationIds: [],
+                  recognitions: [],
+                  generationParams: { seed: 42109, template: "nine-provinces", seaLevel: 20, patches: [] },
+                  createdAt: 1_700_000_000_000,
+                  createdBy: "author" as const,
+                },
+              ],
+            }
+          : m),
+    };
+    const created = await (await server.request("/api/books/book-1/world-map", json({ map: terrainDoc }, "PUT"))).json();
+
+    const kindChanged = {
+      ...created.map,
+      maps: created.map.maps.map((m: { id: string }) =>
+        m.id === base.rootMapId ? { ...m, kind: "picture-2d" } : m),
+    };
+    const kindRes = await server.request("/api/books/book-1/world-map", json({ map: kindChanged, expectedRevision: created.revision }, "PUT"));
+    expect(kindRes.status).toBe(409);
+    const kindBody = await kindRes.json();
+    expect(kindBody.code).toBe("WORLD_MAP_KIND_LOCKED");
+    expect(kindBody.explanation).toMatchObject({ what: expect.any(String), why: expect.any(String), next: expect.any(String) });
+
+    const templateChanged = {
+      ...created.map,
+      maps: created.map.maps.map((m: { id: string; versions: Array<Record<string, unknown>> }) =>
+        m.id === base.rootMapId
+          ? {
+              ...m,
+              versions: m.versions.map((v) => ({ ...v, generationParams: { seed: 42109, template: "archipelago", seaLevel: 20, patches: [] } })),
+            }
+          : m),
+    };
+    const verRes = await server.request("/api/books/book-1/world-map", json({ map: templateChanged, expectedRevision: created.revision }, "PUT"));
+    expect(verRes.status).toBe(409);
+    const verBody = await verRes.json();
+    expect(verBody.code).toBe("WORLD_MAP_VERSION_IMMUTABLE");
+    expect(verBody.explanation).toMatchObject({ what: expect.any(String), why: expect.any(String), next: expect.any(String) });
   });
 
   it("结构不合法的地图 400 且不写盘", async () => {
@@ -392,10 +450,13 @@ describe("世界地图路由：统一空间查询", () => {
     expect(uploadBody.asset.fileName.endsWith(".png")).toBe(true);
     expect(uploadBody.asset.width).toBe(1024);
 
-    const fetchRes = await server.request(uploadBody.url);
-    expect(fetchRes.status).toBe(200);
-    expect(fetchRes.headers.get("content-type")).toBe("image/png");
-    expect(fetchRes.headers.get("x-content-type-options")).toBe("nosniff");
+    // 上传底图统一落进媒体资产库：返回 assetId 与媒体内容端点（由 media-assets 路由提供，不在本路由器内）。
+    expect(typeof uploadBody.assetId).toBe("string");
+    expect(uploadBody.url).toBe(`/api/books/book-1/media-assets/${encodeURIComponent(uploadBody.assetId)}/content`);
+    const stored = await readMediaAssetContent(bookRoot, uploadBody.assetId);
+    expect(stored.record.status).toBe("ready");
+    expect(stored.record.mimeType).toBe("image/png");
+    expect(stored.byteSize).toBe(png.byteLength);
 
     // 拒绝 SVG 上传防 XSS
     const svgRes = await server.request("/api/books/book-1/world-map/basemap-assets", {

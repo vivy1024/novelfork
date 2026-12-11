@@ -10,19 +10,16 @@ import {
   type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent,
 } from "react";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Dices, Hand, MapPinPlus, RotateCcw, Ruler, Save, Undo2, ZoomIn, ZoomOut,
+  ArrowDownToLine, ArrowUpFromLine, GitBranchPlus, Hand, Lock, MapPinPlus, RotateCcw, Ruler, Save, Undo2, ZoomIn, ZoomOut,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
   generateTerrainBundle,
   normalizeTerrainParams,
   TERRAIN_TEMPLATE_LABELS,
-  TERRAIN_TEMPLATES,
   type TerrainGenerationParams,
   type TerrainHeightPatch,
-  type TerrainTemplateId,
 } from "../../../../engine/world-map/terrain";
 import type { MapMotionProfile } from "../map-motion";
 import { TRAY_LOCATION_DRAG_MIME } from "../PlacementTray";
@@ -34,6 +31,7 @@ import {
   resolveFactionColor,
   type MapExplorationState,
   type MapNode,
+  type MapVersion,
   type Pos2D,
   type WorldAtlasDocument,
   type WorldProjectionResult,
@@ -50,6 +48,7 @@ import {
   type TerrainLayerRoute,
   type TerrainLayerZone,
 } from "./TerrainLayer";
+import { TerrainNewVersionDrawer } from "./TerrainNewVersionDrawer";
 
 export type TerrainInteractionMode = "pan" | "raise" | "lower" | "measure";
 export type TerrainBrushSizeKey = "sm" | "md" | "lg";
@@ -62,6 +61,11 @@ const BRUSH_RADII: Readonly<Record<TerrainBrushSizeKey, { readonly label: string
   lg: { label: "大", radius: 0.145, delta: 22 },
 };
 const DASHED_TERRAINS: ReadonlySet<WorldRouteTerrain> = new Set(["sea", "air", "portal", "secret", "blocked", "passage", "jump"]);
+
+export interface TerrainSaveVersionOptions {
+  readonly label?: string;
+  readonly relocatedPositions?: Readonly<Record<string, Pos2D>>;
+}
 
 export interface TerrainViewProps {
   readonly doc: WorldAtlasDocument;
@@ -79,8 +83,10 @@ export interface TerrainViewProps {
   readonly measureState?: MeasureOverlayState | null;
   readonly onSetMeasureState?: (state: MeasureOverlayState | null) => void;
   readonly bottomRightSlot?: React.ReactNode;
-  /** 保存种子/模板/海平面/笔刷补丁到当前地图激活版本的 generationParams。 */
-  readonly onSaveTerrainParams: (params: TerrainGenerationParams) => void;
+  /** 另存种子/模板/海平面/笔刷补丁为新的 MapVersion 并切换为激活版本（保留旧版本供切回）。 */
+  readonly onSaveTerrainParams: (params: TerrainGenerationParams, options?: TerrainSaveVersionOptions) => void;
+  /** 切换回已保存的历史地形版本（可选）。 */
+  readonly onActivateVersion?: (version: MapVersion) => void;
   /** 托盘拖放或点击放置地点到归一化 0..1 坐标。 */
   readonly onPlaceLocationAt: (locationId: string, pos: Pos2D) => void;
   /** 拖拽调整已放置地点坐标（可选）。 */
@@ -119,11 +125,13 @@ export function TerrainView({
   onSetMeasureState,
   bottomRightSlot,
   onSaveTerrainParams,
+  onActivateVersion,
   onPlaceLocationAt,
   onUpdateLocationPos,
 }: TerrainViewProps) {
   const [params, setParams] = useState<TerrainGenerationParams>(() => readInitialTerrainParams(currentMap));
   const [dirty, setDirty] = useState(false);
+  const [versionDrawerOpen, setVersionDrawerOpen] = useState(false);
   const [mode, setMode] = useState<TerrainInteractionMode>("pan");
   const [brushSize, setBrushSize] = useState<TerrainBrushSizeKey>("md");
   const [pendingPlaceId, setPendingPlaceId] = useState<string | null>(null);
@@ -143,10 +151,15 @@ export function TerrainView({
     | null
   >(null);
 
-  const activeVersionKey = `${currentMap.id}:${currentMap.activeVersionId ?? currentMap.versions[0]?.versionId ?? ""}`;
+  const activeVersion = useMemo(
+    () => (currentMap.activeVersionId ? currentMap.versions.find((v) => v.versionId === currentMap.activeVersionId) : undefined) ?? currentMap.versions[0],
+    [currentMap.activeVersionId, currentMap.versions],
+  );
+  const activeVersionKey = `${currentMap.id}:${activeVersion?.versionId ?? ""}`;
   useEffect(() => {
     setParams(readInitialTerrainParams(currentMap));
     setDirty(false);
+    setVersionDrawerOpen(false);
     setThematicAttrKey(null);
     setMeasureStartId(null);
     setPendingPlaceId(null);
@@ -475,64 +488,33 @@ export function TerrainView({
       onDragOver={handleDragOver}
       onDrop={handleDrop}
     >
-      {/* 顶部轻量浮条（每屏仅一个实心主按钮「保存地形参数」） */}
+      {/* 顶部轻量浮条（当前版本模板与种子只读锁定；改地形走「另存为新地形版本…」抽屉） */}
       <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex flex-col items-center gap-1 px-2">
         <div
-          className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-border bg-card/95 px-2 py-1 text-xs shadow-sm backdrop-blur-md"
+          className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-border bg-card/95 px-2.5 py-1 text-xs shadow-sm backdrop-blur-md"
           data-testid="terrain-toolbar"
         >
-          <select
-            aria-label="地形模板"
-            value={params.template}
-            onChange={(e) => {
-              const nextTemplate = e.currentTarget.value as TerrainTemplateId;
-              updateParams((prev) => ({ ...prev, template: nextTemplate }));
-            }}
-            className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
-            data-testid="terrain-template-select"
+          <div
+            className="flex items-center gap-1.5 rounded-md bg-muted/60 px-2 py-1 text-2xs text-foreground"
+            data-testid="terrain-readonly-version"
           >
-            {TERRAIN_TEMPLATES.map((id) => (
-              <option key={id} value={id}>{TERRAIN_TEMPLATE_LABELS[id]}</option>
-            ))}
-          </select>
-
-          <div className="flex items-center gap-1">
-            <label htmlFor="terrain-seed-input" className="text-2xs text-muted-foreground">种子</label>
-            <Input
-              id="terrain-seed-input"
-              type="number"
-              min={1}
-              value={params.seed}
-              onChange={(e) => {
-                const n = Number(e.currentTarget.value);
-                if (Number.isFinite(n) && n >= 1) updateParams((prev) => ({ ...prev, seed: Math.floor(n) }));
-              }}
-              className="h-7 w-20 px-2 text-xs tabular-nums"
-              data-testid="terrain-seed-input"
-            />
-            <Button type="button" size="icon-xs" variant="outline" onClick={() => updateParams((prev) => ({ ...prev, seed: Math.floor(Math.random() * 899_999) + 100_000 }))} aria-label="随机种子" title="随机种子" data-testid="terrain-random-seed-btn">
-              <Dices className="size-3.5" />
-            </Button>
+            <Lock className="size-3 shrink-0 text-muted-foreground" />
+            <span className="max-w-36 truncate font-medium">{activeVersion?.label ?? "初版地形"}</span>
+            <span className="text-muted-foreground tabular-nums">
+              {TERRAIN_TEMPLATE_LABELS[params.template]} · 种子 #{params.seed} · 海平面 {params.seaLevel}
+            </span>
           </div>
 
-          <div className="flex items-center gap-1.5 border-l border-border/70 pl-2">
-            <label htmlFor="terrain-sealevel-input" className="text-2xs text-muted-foreground">海平面</label>
-            <input
-              id="terrain-sealevel-input"
-              type="range"
-              min={5}
-              max={60}
-              step={1}
-              value={Math.min(60, Math.max(5, params.seaLevel))}
-              onChange={(e) => {
-                const nextSeaLevel = Number(e.currentTarget.value);
-                updateParams((prev) => ({ ...prev, seaLevel: nextSeaLevel }));
-              }}
-              className="h-1.5 w-20 cursor-pointer accent-primary"
-              data-testid="terrain-sealevel-slider"
-            />
-            <span className="w-6 text-right text-2xs text-foreground tabular-nums" data-testid="terrain-sealevel-value">{params.seaLevel}</span>
-          </div>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => setVersionDrawerOpen(true)}
+            data-testid="terrain-open-version-drawer-btn"
+          >
+            <GitBranchPlus className="size-3" />
+            另存为新地形版本…
+          </Button>
 
           <div className="flex items-center gap-1 border-l border-border/70 pl-2" role="group" aria-label="地形修整模式">
             <Button type="button" size="xs" variant={mode === "pan" ? "secondary" : "ghost"} onClick={() => { setMode("pan"); setPendingPlaceId(null); }} data-testid="terrain-mode-pan"><Hand className="size-3" />浏览</Button>
@@ -567,9 +549,26 @@ export function TerrainView({
             <Button type="button" size="icon-xs" variant="ghost" onClick={() => setZoom((z) => clampZoom(z * 1.25))} aria-label="放大" data-testid="terrain-zoom-in-btn"><ZoomIn className="size-3.5" /></Button>
           </div>
 
-          <Button type="button" size="xs" variant="default" onClick={() => { onSaveTerrainParams(params); setDirty(false); }} data-testid="terrain-save-params-btn" data-dirty={dirty ? "true" : "false"}>
-            <Save className="size-3" />保存地形参数
-          </Button>
+          {(dirty || currentMap.versions.length === 0) ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="default"
+              onClick={() => {
+                onSaveTerrainParams(params, {
+                  label: currentMap.versions.length === 0
+                    ? `${TERRAIN_TEMPLATE_LABELS[params.template]} 初版（#${params.seed}）`
+                    : `笔刷修整 v${currentMap.versions.length + 1}（${params.patches.length} 笔）`,
+                });
+                setDirty(false);
+              }}
+              data-testid="terrain-save-params-btn"
+              data-dirty={dirty ? "true" : "false"}
+            >
+              <Save className="size-3" />
+              {currentMap.versions.length === 0 ? "保存初始地形版本" : "存为修整新版本"}
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -632,6 +631,24 @@ export function TerrainView({
           {bottomRightSlot}
         </div>
       ) : null}
+
+      <TerrainNewVersionDrawer
+        open={versionDrawerOpen}
+        onOpenChange={setVersionDrawerOpen}
+        doc={doc}
+        currentMap={currentMap}
+        currentParams={params}
+        currentBundle={bundle}
+        onActivateVersion={onActivateVersion}
+        onConfirmNewVersion={({ params: nextParams, label, relocatedPositions }) => {
+          setParams(nextParams);
+          setDirty(false);
+          onSaveTerrainParams(nextParams, {
+            ...(label ? { label } : {}),
+            ...(relocatedPositions ? { relocatedPositions } : {}),
+          });
+        }}
+      />
     </div>
   );
 }

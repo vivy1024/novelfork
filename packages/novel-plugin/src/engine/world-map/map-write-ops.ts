@@ -149,6 +149,7 @@ export type MapWriteOp =
 
 export type MapWriteRejectionCode =
   | "author-locked-position"
+  | "author-locked-stage"
   | "jingwei-owned-name"
   | "ambiguous-name"
   | "parent-cycle"
@@ -843,10 +844,18 @@ export function applyMapWriteOps(
         continue;
       }
       const existingStage = stageInput.id ? doc.stages.find((s) => s.id === stageInput.id) : undefined;
+      if (existingStage?.authorLocked) {
+        rejected.push(rejection(existingStage.name, "author-locked-stage", {
+          whatHappened: `舞台卡「${existingStage.name}」（${existingStage.id}）已被作者手工修改并锁定，AI 写入已跳过，未覆盖作者设定。`,
+          whyItMatters: "作者手改过的舞台卡受保护，避免 AI 自动更新冲掉作者的剧情安排。",
+          suggestedAction: "保留现有舞台卡；如需补充新舞台请新建一张舞台卡，或由作者在舞台检查器里手动调整。",
+        }));
+        continue;
+      }
       const stage: StageCard = {
         id: stageInput.id?.trim() || `stage-${randomUUID().slice(0, 8)}`,
         name,
-        status: stageInput.status ?? existingStage?.status ?? "candidate",
+        status: stageInput.status ?? existingStage?.status ?? "confirmed",
         source: stageInput.source ?? existingStage?.source ?? "author",
         mapIds: mapIds.length > 0 ? [...mapIds] : (existingStage?.mapIds ?? []),
         role: existingStage?.role ?? "main",

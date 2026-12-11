@@ -22,6 +22,10 @@ import {
   type SpatialContinuityReport,
 } from "./spatial-query.js";
 import { loadWorldMap, saveWorldMap, WorldMapError } from "./store.js";
+import {
+  buildLocationMemoryProjection,
+  type LocationMemoryProjection,
+} from "./location-memory-projection.js";
 import { resolveWorldProjection, type ProjectedActiveVoyage } from "./world-projection.js";
 import type { CharacterLocationPin, StageCard, WorldLocationNode, WorldMapDocument } from "./types.js";
 
@@ -97,7 +101,9 @@ export interface PreflightCharacterLocation {
 export interface PreflightSpatialSummary {
   readonly issues: readonly SpatialContinuityIssue[];
   readonly characterLocations: readonly PreflightCharacterLocation[];
-  /** 适合直接拼进写前提示的紧凑中文简报（≤600 字）。 */
+  /** 与世界地图检查器共享同一投影的地点近期状态与未闭合变化。 */
+  readonly locationMemories?: readonly LocationMemoryProjection[];
+  /** 适合直接拼进写前提示的紧凑中文简报（≤800 字）。 */
   readonly briefingText: string;
 }
 
@@ -373,7 +379,7 @@ const ISSUE_KIND_LABELS: Readonly<Record<SpatialContinuityIssue["kind"], string>
 };
 
 /**
- * 本章命中、且覆盖该地点落点图的 confirmed 舞台卡（§6.1：candidate 不注入写前上下文）。
+ * 本章命中、且覆盖该地点落点图的舞台卡（AI 写入的舞台卡直接生效并注入写前上下文，作者修改后自动锁定）。
  * 匹配规则：chapterRange 覆盖本章，且 mapIds 含该地点落点图（无落点的托盘地点不参与舞台匹配）。
  */
 function matchStageForLocation(
@@ -385,8 +391,7 @@ function matchStageForLocation(
   const mapId = location?.placement?.mapId;
   if (!mapId) return null;
   const candidates = map.stages.filter((stage) =>
-    stage.status === "confirmed"
-    && stage.chapterRange.from <= chapterNumber
+    stage.chapterRange.from <= chapterNumber
     && (stage.chapterRange.to === undefined || stage.chapterRange.to >= chapterNumber)
     && stage.mapIds.includes(mapId));
   if (candidates.length === 0) return null;
@@ -527,7 +532,16 @@ export async function buildPreflightSpatialSummary(
     });
   }
 
-  if (issues.length === 0 && characterLocations.length === 0) return null;
+  const locationMemories = input.storage && input.bookId
+    ? buildLocationMemoryProjection({
+      storage: input.storage,
+      bookId: input.bookId,
+      map,
+      asOfChapter: chapterNumber,
+    })
+    : [];
+
+  if (issues.length === 0 && characterLocations.length === 0 && locationMemories.length === 0) return null;
 
   const lines: string[] = [];
   if (issues.length > 0) {
@@ -566,10 +580,21 @@ export async function buildPreflightSpatialSummary(
     }
     if (characterLocations.length > 10) lines.push(`- ……另有 ${characterLocations.length - 10} 名角色。`);
   }
+  const notableLocations = locationMemories.filter((item) => item.latestStateSummary || item.openChanges.length > 0);
+  if (notableLocations.length > 0) {
+    lines.push("【相关地点近期状态】");
+    for (const loc of notableLocations.slice(0, 6)) {
+      const bits: string[] = [];
+      if (loc.latestStateSummary) bits.push(loc.latestStateSummary);
+      if (loc.openChanges.length > 0) bits.push(loc.openChanges[0]!);
+      lines.push(`- 「${loc.locationName}」：${bits.join("；")}`);
+    }
+  }
 
   return {
     issues,
     characterLocations,
-    briefingText: truncate(lines.join("\n"), 600),
+    ...(locationMemories.length > 0 ? { locationMemories } : {}),
+    briefingText: truncate(lines.join("\n"), 800),
   };
 }

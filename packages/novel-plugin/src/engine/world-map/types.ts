@@ -491,6 +491,8 @@ export const StageCardSchema = z.object({
   returnHook: z.string().trim().max(400).optional(),
   evidenceChapters: z.array(z.number().int().positive()).max(200).default([]),
   provenance: MapProvenanceSchema.optional(),
+  /** 作者在检查器中手工修改后自动锁定，AI 写入不再覆盖（缺省 false）。 */
+  authorLocked: z.boolean().optional(),
 }).strict();
 
 export type StageCard = z.infer<typeof StageCardSchema>;

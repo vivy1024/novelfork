@@ -4,9 +4,9 @@
  * 规则：
  * - 含表单，禁止点击外部蒙层误关闭（`onInteractOutside={(e) => e.preventDefault()}`）；
  * - 支持三种建图位置：当前图的子图（钻入）、同一地点的叠层（地表/地下/秘境等）、在顶层上方补一层（wrap-root）；
- * - 根据 `ALLOWED_KINDS_BY_SCALE` / `STACK_LAYER_ALLOWED_KINDS` 动态展示可选图种；
- *   其中 `terrain-2d`、`planet-3d`、`star-map-3d` 仍按尺度表展示，清晰标注「即将提供」并禁选提交，
- *   本阶段仅可提交创建 `picture-2d` 或 `sketch-2d`；
+ * - 根据 `ALLOWED_KINDS_BY_SCALE` / `STACK_LAYER_ALLOWED_KINDS` 动态展示可选图种，五类图种
+ *   （图片 / 白纸 / 地形 2D、星球 / 星图 3D）全部可建；预设可带 `scaleTier` 预选尺度
+ *   （尺度切换条点到本书还没有的尺度时直接落到对应 3D/2D 图种）；
  * - 每屏只留 1 个实心 Primary 主按钮（「创建这张图」）。
  */
 
@@ -40,6 +40,8 @@ export interface MapCreateWizardPreset {
   readonly mode: CreateMapMode;
   readonly parentMapId?: string;
   readonly representsLocationId?: string;
+  /** 预选尺度（尺度切换条点到本书还没有的尺度时带入，如「星球（3D）」）；叠层模式忽略。 */
+  readonly scaleTier?: MapScaleTier;
 }
 
 export interface CreateLocalMapInput {
@@ -116,15 +118,17 @@ export function MapCreateWizard({
       preset?.representsLocationId
       ?? (nextMode === "stack" ? (activeMap.representsLocationId ?? "") : ""),
     );
-    const defaultTier: MapScaleTier = nextMode === "wrap-root"
-      ? "continent"
-      : nextMode === "stack"
-        ? activeMap.scaleTier
-        : activeMap.scaleTier === "continent"
-          ? "region"
-          : activeMap.scaleTier === "region"
-            ? "city"
-            : "site";
+    const defaultTier: MapScaleTier = nextMode !== "stack" && preset?.scaleTier
+      ? preset.scaleTier
+      : nextMode === "wrap-root"
+        ? "continent"
+        : nextMode === "stack"
+          ? activeMap.scaleTier
+          : activeMap.scaleTier === "continent"
+            ? "region"
+            : activeMap.scaleTier === "region"
+              ? "city"
+              : "site";
     setScaleTier(defaultTier);
     const allowed = getAllowedKindsForWizard(nextMode, defaultTier);
     const firstEnabled = allowed.find((k) => PHASE2_ENABLED_MAP_KINDS.has(k)) ?? allowed[0]!;
@@ -366,6 +370,7 @@ export function MapCreateWizard({
                       key={tier}
                       type="button"
                       onClick={() => setScaleTier(tier)}
+                      aria-pressed={scaleTier === tier}
                       data-testid={`wizard-scale-${tier}`}
                       className={`rounded-md border px-2 py-1.5 text-left text-xs transition-colors ${
                         scaleTier === tier

@@ -493,7 +493,7 @@ function buildStageDraftFromCandidate(input: {
   return {
     id: input.id,
     name: input.name,
-    status: "candidate",
+    status: "confirmed",
     source: input.source,
     mapIds: [],
     role: "main",

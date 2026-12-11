@@ -64,6 +64,7 @@ export function StageInspectorTab({
       coreEvents: [],
       evidenceChapters: [],
       provenance: { source: "author", status: "confirmed" },
+      authorLocked: true,
     };
     onUpdateDocument((prev) => ({
       ...prev,
@@ -81,7 +82,7 @@ export function StageInspectorTab({
   const updateStage = (stageId: string, patch: Partial<StageCard>) => {
     onUpdateDocument((prev) => ({
       ...prev,
-      stages: prev.stages.map((s) => (s.id === stageId ? { ...s, ...patch } : s)),
+      stages: prev.stages.map((s) => (s.id === stageId ? { ...s, ...patch, authorLocked: true } : s)),
     }));
   };
 
@@ -92,7 +93,7 @@ export function StageInspectorTab({
       : [...stage.mapIds, mapId];
     onUpdateDocument((prev) => ({
       ...prev,
-      stages: prev.stages.map((s) => (s.id === stage.id ? { ...s, mapIds: nextMapIds } : s)),
+      stages: prev.stages.map((s) => (s.id === stage.id ? { ...s, mapIds: nextMapIds, authorLocked: true } : s)),
       maps: prev.maps.map((m) => {
         if (m.id !== mapId) return m;
         const currentIds = m.stageIds ?? [];

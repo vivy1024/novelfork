@@ -1,11 +1,11 @@
 /**
  * 分层世界地图共用外壳（返工计划 §4.0 & §5）。
  *
- * 三栏架构：左侧地图目录树 + 中央（面包屑 / 叠层标签 / 2D 画布 / 底部章节视角栏）+ 右侧检查器，
- * 彻底移除旧四模式切换、画风切换、智能排图与在线瓦片入口。
+ * 三栏架构：左侧地图目录树 + 中央（面包屑 / 尺度与 2D·3D 切换条 / 叠层标签 / 2D·3D 画布 / 底部章节视角栏）+ 右侧检查器，
+ * 外壳被挤窄时自动收起检查器与目录树保住画布宽度；彻底移除旧四模式切换、画风切换、智能排图与在线瓦片入口。
  */
 
-import { lazy, Suspense, useCallback, useMemo } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -19,10 +19,10 @@ import {
   Save,
 } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { planAtlasSidePanels } from "./atlas-layout";
 import { ChapterScrubber } from "./ChapterScrubber";
-import { MapCreateWizard } from "./MapCreateWizard";
+import { MapCreateWizard, type MapCreateWizardPreset } from "./MapCreateWizard";
 import { MAP_MOTION_CSS_VARS, MAP_MOTION_REDUCED_CSS_VARS } from "./map-motion";
 import { PlacementTray } from "./PlacementTray";
 import { RebuildLayerDrawer } from "./RebuildLayerDrawer";
@@ -30,13 +30,10 @@ import { useWorldAtlasController } from "./useWorldAtlasController";
 import { Plane2DView } from "./views/Plane2DView";
 import { TerrainView } from "./views/TerrainView";
 import { WorldAtlasInspector } from "./WorldAtlasInspector";
+import { WorldMapScaleSwitcher } from "./WorldMapScaleSwitcher";
 import { WorldMapTree } from "./WorldMapTree";
 import { WorldMapVersionsDrawer } from "./WorldMapVersionsDrawer";
-import {
-  MAP_KIND_LABELS,
-  SCALE_TIER_LABELS,
-  type Pos,
-} from "./world-map-client-types";
+import { type Pos } from "./world-map-client-types";
 
 const LazyPlanet3DView = lazy(() =>
   import("./space/Planet3DView").then((m) => ({ default: m.Planet3DView })),
@@ -48,6 +45,7 @@ const LazyStarMap3DView = lazy(() =>
 export interface WorldAtlasShellProps {
   readonly bookId: string;
   readonly onOpenEntry?: (entryId: string, title: string) => void;
+  readonly onOpenChapter?: (chapterNumber: number, quote?: string) => void;
   readonly focusEntryId?: string | null;
   readonly className?: string;
 }
@@ -55,6 +53,7 @@ export interface WorldAtlasShellProps {
 export function WorldAtlasShell({
   bookId,
   onOpenEntry,
+  onOpenChapter,
   focusEntryId,
   className,
 }: WorldAtlasShellProps) {
@@ -109,6 +108,44 @@ export function WorldAtlasShell({
   const totalSyncPending = ctrl.syncCandidates.locations.length + ctrl.syncCandidates.factions.length;
   const cssMotionVars = (motion.reduced ? MAP_MOTION_REDUCED_CSS_VARS : MAP_MOTION_CSS_VARS) as React.CSSProperties;
 
+  // 外壳自带目录树（196px）与检查器（264px）：外壳被挤窄时先收检查器、再收目录树，保住画布可用宽度。
+  // 只在外壳宽度变化时裁决（作者手动展开的面板不会被立刻收回）；宽度未知（未布局 / jsdom）不动。
+  const shellRef = useRef<HTMLDivElement>(null);
+  const { setTreeOpen, setInspectorOpen } = ctrl;
+  const sidePanelsRef = useRef({ treeOpen: ctrl.treeOpen, inspectorOpen: ctrl.inspectorOpen });
+  sidePanelsRef.current = { treeOpen: ctrl.treeOpen, inspectorOpen: ctrl.inspectorOpen };
+  const shellReady = !ctrl.loading && !ctrl.loadError;
+  useEffect(() => {
+    const el = shellRef.current;
+    if (!shellReady || !el) return;
+    let lastWidth = 0;
+    const apply = (width: number) => {
+      if (!(width > 0)) return;
+      const shrinking = lastWidth === 0 || width < lastWidth;
+      lastWidth = width;
+      if (!shrinking) return;
+      const current = sidePanelsRef.current;
+      const plan = planAtlasSidePanels(width, current);
+      if (current.inspectorOpen && !plan.inspectorOpen) setInspectorOpen(false);
+      if (current.treeOpen && !plan.treeOpen) setTreeOpen(false);
+    };
+    apply(el.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width;
+      if (typeof width === "number") apply(width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [setInspectorOpen, setTreeOpen, shellReady]);
+
+  const { setWizardPreset, setWizardError, setWizardOpen } = ctrl;
+  const openCreateWizard = useCallback((preset: MapCreateWizardPreset) => {
+    setWizardPreset(preset);
+    setWizardError(null);
+    setWizardOpen(true);
+  }, [setWizardError, setWizardOpen, setWizardPreset]);
+
   if (ctrl.loading) {
     return (
       <div className={`flex h-full min-h-[360px] items-center justify-center gap-2 text-xs text-muted-foreground ${className ?? ""}`}>
@@ -140,6 +177,12 @@ export function WorldAtlasShell({
         ctrl.setInspectorTab("location");
         ctrl.setInspectorOpen(true);
       }}
+      onDismissLocation={(locId) => {
+        ctrl.applyDocumentMutation((prev) => ({
+          ...prev,
+          locations: prev.locations.filter((item) => item.id !== locId),
+        }));
+      }}
     />
   );
 
@@ -151,10 +194,12 @@ export function WorldAtlasShell({
 
   return (
     <div
-      className={`flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-background text-foreground ${className ?? ""}`}
+      ref={shellRef}
+      className={`flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-background text-foreground ${className ?? ""}`}
       style={cssMotionVars}
       data-testid="world-atlas-shell"
       data-active-map-id={currentMap.id}
+      data-active-map-kind={currentMap.kind}
     >
       {/* 顶栏：面包屑导航 + 经纬同步 + 保存 */}
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/85 px-2.5 py-1.5">
@@ -204,10 +249,6 @@ export function WorldAtlasShell({
               );
             })}
           </nav>
-
-          <Badge variant="outline" className="hidden text-2xs sm:inline-flex">
-            {SCALE_TIER_LABELS[currentMap.scaleTier]} · {MAP_KIND_LABELS[currentMap.kind]}
-          </Badge>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -259,6 +300,14 @@ export function WorldAtlasShell({
           ) : null}
         </div>
       </header>
+
+      {/* 尺度与 2D/3D 视图切换条：七级尺度阶梯 + 2D/3D 一键切换；本书缺的尺度点开建图向导并预选该尺度。 */}
+      <WorldMapScaleSwitcher
+        doc={doc}
+        currentMap={currentMap}
+        onNavigate={(mapId, direction) => ctrl.navigateToMap(mapId, direction)}
+        onCreate={openCreateWizard}
+      />
 
       {/* 叠层标签栏（仅同 parentMapId + 同 representsLocationId 存在多张叠层图时出现） */}
       {stackTabs.length > 1 ? (
@@ -355,6 +404,8 @@ export function WorldAtlasShell({
               ctrl.setWizardOpen(true);
             }}
             onCollapse={() => ctrl.setTreeOpen(false)}
+            projection={projection}
+            perspectiveMode={ctrl.perspectiveMode}
           />
         ) : null}
 
@@ -364,7 +415,6 @@ export function WorldAtlasShell({
               bookId={bookId}
               doc={doc}
               currentMap={currentMap}
-              uploadedBasemapUrl={ctrl.uploadedBasemapByMapId[currentMap.id]}
               projection={projection}
               perspectiveMode={perspectiveMode}
               activeTool={ctrl.activeTool}
@@ -412,6 +462,7 @@ export function WorldAtlasShell({
               onPlaceLocationAt={ctrl.placeLocationOnCurrentMap}
               onUpdateLocationPos={ctrl.placeLocationOnCurrentMap}
               onSaveTerrainParams={ctrl.saveTerrainParams}
+              onActivateVersion={(ver) => ctrl.handleActivateVersion(currentMap.id, ver)}
               onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
               onMeasureBetweenLocations={ctrl.handleMeasureBetweenLocations}
               measureState={ctrl.measureState}
@@ -471,7 +522,9 @@ export function WorldAtlasShell({
           {/* 底部常驻章节进度条：视角切换 + 章节拖动 + 按章回放 */}
           <ChapterScrubber
             perspectiveMode={perspectiveMode}
-            onPerspectiveChange={ctrl.setPerspectiveMode}
+            onPerspectiveChange={ctrl.changePerspectiveMode}
+            povCharacter={ctrl.povCharacter}
+            onPovCharacterChange={ctrl.changePovCharacter}
             asOfChapter={asOfChapter}
             onChapterChange={handleChapterChange}
             projection={projection}
@@ -481,6 +534,9 @@ export function WorldAtlasShell({
 
         {ctrl.inspectorOpen ? (
           <WorldAtlasInspector
+            bookId={bookId}
+            asOfChapter={asOfChapter}
+            onOpenChapter={onOpenChapter}
             doc={doc}
             currentMap={currentMap}
             activeTab={ctrl.inspectorTab}

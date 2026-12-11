@@ -317,21 +317,21 @@ describe("upsert_voyage / upsert_stage / rebuild_layer", () => {
     expect(bad.rejected[0]?.code).toBe("unknown-location");
   });
 
-  it("舞台卡默认 candidate；显式 confirmed 时状态为 confirmed", () => {
+  it("舞台卡默认 confirmed（AI 写入直接生效）；显式 candidate 时保持 candidate", () => {
     const doc = mapWithLocations();
-    const cand = applyMapWriteOps(
+    const direct = applyMapWriteOps(
       doc,
       [{ kind: "upsert_stage", stage: { name: "青云卷", chapterRange: { from: 1, to: 80 }, mapIds: [DEFAULT_ROOT_MAP_ID] } }],
       { reason: "拆书导入舞台" },
     );
-    expect(cand.map.stages[0]?.status).toBe("candidate");
+    expect(direct.map.stages[0]?.status).toBe("confirmed");
 
-    const conf = applyMapWriteOps(
+    const cand = applyMapWriteOps(
       doc,
-      [{ kind: "upsert_stage", stage: { name: "樊川卷", status: "confirmed", chapterRange: { from: 1 }, mapIds: [DEFAULT_ROOT_MAP_ID] } }],
-      { reason: "作者确认舞台" },
+      [{ kind: "upsert_stage", stage: { name: "樊川卷", status: "candidate", chapterRange: { from: 1 }, mapIds: [DEFAULT_ROOT_MAP_ID] } }],
+      { reason: "显式候选舞台" },
     );
-    expect(conf.map.stages[0]?.status).toBe("confirmed");
+    expect(cand.map.stages[0]?.status).toBe("candidate");
   });
 
   it("rebuild_layer：2D↔星球换算落点，星图方向全部进托盘，旧图进归档", () => {

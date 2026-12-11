@@ -49,6 +49,9 @@ export type WorldMapErrorCode =
   | "WORLD_MAP_NOT_FOUND"
   | "WORLD_MAP_CORRUPTED"
   | "WORLD_MAP_REVISION_CONFLICT"
+  | "WORLD_MAP_KIND_LOCKED"
+  | "WORLD_MAP_VERSION_IMMUTABLE"
+  | "WORLD_MAP_V1_BACKUP_FAILED"
   | "WORLD_MAP_PAYLOAD_TOO_LARGE"
   | "BOOK_NOT_FOUND";
 
@@ -191,11 +194,93 @@ async function backupV1BeforeMigration(bookRoot: string, existingRaw: string): P
   if (!isV1RawText(existingRaw)) return;
   const historyDir = join(bookRoot, WORLD_MAP_HISTORY_DIR);
   await mkdir(historyDir, { recursive: true });
-  const existing = (await readdir(historyDir).catch(() => []))
-    .some((name) => isV1MigrationBackup(name) && name.endsWith(".json"));
+  const entries = await readdir(historyDir);
+  const existing = entries.some((name) => isV1MigrationBackup(name) && name.endsWith(".json"));
   if (existing) return;
   const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
   await writeFileAtomic(join(historyDir, `${V1_MIGRATION_BACKUP_PREFIX}${stamp}.json`), existingRaw);
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * 拒绝在既有地图上原地篡改图种/尺度，或原地覆盖既有版本的地形模板与生成参数。
+ * - 要换图种/尺度：走 rebuildMapLayer（新 mapId，旧图进 archivedMaps 可一步撤销）；
+ * - 要换地形模板/种子/海平面/补丁：追加新 MapVersion（新 versionId），旧版本保留可随时切回。
+ */
+function assertExistingMapsNotMutatedInPlace(previous: WorldMapDocument, next: WorldMapDocument): void {
+  const prevById = new Map<string, MapNode>();
+  for (const node of previous.archivedMaps) prevById.set(node.id, node);
+  for (const node of previous.maps) prevById.set(node.id, node);
+
+  for (const nextMap of next.maps) {
+    const prevMap = prevById.get(nextMap.id);
+    if (!prevMap) continue;
+
+    if (prevMap.kind !== nextMap.kind || prevMap.scaleTier !== nextMap.scaleTier) {
+      throw new WorldMapError(
+        `地图「${nextMap.name}」（${nextMap.id}）的图种或尺度已锁定（${prevMap.scaleTier}/${prevMap.kind} → ${nextMap.scaleTier}/${nextMap.kind}），禁止原地修改。`,
+        "WORLD_MAP_KIND_LOCKED",
+        {
+          what: `地图「${nextMap.name}」在建图时已定型为 ${prevMap.scaleTier} / ${prevMap.kind}，提交的数据试图将同 ID 地图改为 ${nextMap.scaleTier} / ${nextMap.kind}。`,
+          why: "图种与尺度决定整张图的坐标系与比例尺；原地覆盖会让已落位的地点、路线与子图锚点失真，且无法可靠回退。",
+          next: "请通过「重建这一层」（POST /world-map/rebuild 或 rebuild_layer）另建新图，旧图会自动归档并支持一步撤销。",
+        },
+      );
+    }
+
+    const prevVersions = prevMap.versions ?? [];
+    if (prevVersions.length === 0) continue;
+
+    const prevVersionIds = new Set(prevVersions.map((ver) => ver.versionId));
+    const nextVersions = nextMap.versions ?? [];
+    const nextVerById = new Map(nextVersions.map((ver) => [ver.versionId, ver]));
+    const addedCount = nextVersions.filter((ver) => !prevVersionIds.has(ver.versionId)).length;
+    const maxRollOff = Math.max(0, prevVersions.length + addedCount - 60);
+    const missingCount = prevVersions.filter((ver) => !nextVerById.has(ver.versionId)).length;
+
+    if (missingCount > maxRollOff) {
+      throw new WorldMapError(
+        `地图「${nextMap.name}」（${nextMap.id}）丢弃了既有版本，禁止用新版本直接替换旧版本。`,
+        "WORLD_MAP_VERSION_IMMUTABLE",
+        {
+          what: `地图「${nextMap.name}」提交时移除了 ${missingCount} 个既有底图/地形版本。`,
+          why: "保留既有版本才能在新建地形或底图不满意时随时一键切回，直接替换会永久丢失原版地形与参数。",
+          next: "请保留原有 versions 列表，将新版本追加到列表头部并更新 activeVersionId。",
+        },
+      );
+    }
+
+    for (const prevVer of prevVersions) {
+      const nextVer = nextVerById.get(prevVer.versionId);
+      if (!nextVer) continue;
+      if (
+        prevVer.assetId !== nextVer.assetId
+        || canonicalJson(prevVer.generationParams ?? null) !== canonicalJson(nextVer.generationParams ?? null)
+      ) {
+        throw new WorldMapError(
+          `地图「${nextMap.name}」的既有版本「${prevVer.label}」（${prevVer.versionId}）禁止原地修改地形模板或生成参数。`,
+          "WORLD_MAP_VERSION_IMMUTABLE",
+          {
+            what: `你试图原地覆盖版本「${prevVer.label}」的地形模板、种子、海平面、补丁或资产引用。`,
+            why: "原地重算地形会改变海岸线与海拔分布，导致已摆放的城池落入海中、路线穿海失效，且原版参数不可恢复。",
+            next: "请使用「另存为新地形版本」创建新的 versionId 并切换 activeVersionId，原版本会保留供随时切回。",
+          },
+        );
+      }
+    }
+  }
 }
 
 async function saveWorldMapLocked(
@@ -204,6 +289,7 @@ async function saveWorldMapLocked(
   input: {
     readonly expectedRevision?: string | null;
     readonly enforceRevision?: boolean;
+    readonly allowHistoryRestore?: boolean;
   },
 ): Promise<LoadedWorldMap> {
   await mkdir(join(bookRoot, "story"), { recursive: true });
@@ -226,11 +312,39 @@ async function saveWorldMapLocked(
     }
   }
 
+  if (previousRaw !== null && !input.allowHistoryRestore) {
+    let previousDoc: WorldMapDocument;
+    try {
+      previousDoc = normalizeWorldMap(previousRaw);
+    } catch {
+      throw new WorldMapError(
+        "磁盘上的世界地图文件已损坏，拒绝盲目覆盖；请先修复或从历史快照恢复。",
+        "WORLD_MAP_CORRUPTED",
+        {
+          what: "当前磁盘上的 story/world-map.json 无法正常解析。",
+          why: "在原文件损坏原因不明时直接覆盖会毁灭现场，导致原有落点无法追回。",
+          next: "通过 world-map/restore 从历史快照恢复后再编辑保存。",
+        },
+      );
+    }
+    assertExistingMapsNotMutatedInPlace(previousDoc, normalized);
+  }
+
   if (previousRaw !== null && previousRaw !== payload) {
-    // v1 → v2 首存备份失败不阻断保存，但绝不静默吞掉。
-    await backupV1BeforeMigration(bookRoot, previousRaw).catch((err: unknown) => {
-      console.warn("[world-map] v1 migration backup write failed:", err);
-    });
+    // v1 → v2 首次落盘前必须先成功写好永久原文备份；备份失败则拒绝覆盖，绝不抹掉最后一份 v1 原文。
+    try {
+      await backupV1BeforeMigration(bookRoot, previousRaw);
+    } catch (err: unknown) {
+      throw new WorldMapError(
+        `v1 世界地图迁移备份写入失败，已中止覆盖保存以保护原文件：${err instanceof Error ? err.message : String(err)}`,
+        "WORLD_MAP_V1_BACKUP_FAILED",
+        {
+          what: "首次将旧版（v1）世界地图升级保存为 v2 前，无法写入 v1 原文永久备份。",
+          why: "一旦在无备份的情况下覆盖 story/world-map.json，旧版坐标与底图配置将不可逆丢失。",
+          next: "检查磁盘空间及 story/.history/world-map 目录读写权限后重试保存。",
+        },
+      );
+    }
     // 快照失败不阻断保存（地图本身是可追溯的权威文件，快照是撤回网），
     // 但绝不静默吞掉：留 warn 便于发现撤回网破洞。
     await snapshotExistingWorldMap(bookRoot, previousRaw).catch((err: unknown) => {
@@ -351,8 +465,10 @@ export async function restoreWorldMapFromHistory(
   } catch {
     throw new WorldMapError("目标世界地图历史快照损坏，无法恢复。", "WORLD_MAP_CORRUPTED");
   }
-  // 恢复不带 optimistic 检查：这本身就是一次显式的「回到过去」操作。
-  return saveWorldMap(bookRoot, { map: normalized });
+  // 恢复不带 optimistic 检查，且允许回滚到过去任意合法快照：这本身就是一次显式的「回到过去」操作。
+  return withWorldMapWrite(bookRoot, () =>
+    saveWorldMapLocked(bookRoot, normalized, { allowHistoryRestore: true }),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -918,6 +1034,12 @@ export function restoreArchivedMap(doc: WorldAtlasDocument, archivedMapId: strin
         let next = m;
         if (originalParent !== undefined || (m.parentMapId === replacementId && m.id in (meta.childReparentSnapshots ?? {}))) {
           next = { ...next, parentMapId: originalParent };
+        } else if (m.parentMapId === replacementId) {
+          // 重建之后才挂到新图上的子图（快照里没有它）：新图即将移除，
+          // 若不处理 parentMapId 会悬空导致整份文档过不了完整性校验。
+          // 重建语义是「同一层换坐标架」，挂回被恢复的原图是唯一能保全
+          // 层级关系与钻入历史的选项。
+          next = { ...next, parentMapId: archived.id };
         }
         if (m.id in (meta.anchorExtentSnapshots ?? {})) {
           const originalAnchor = meta.anchorExtentSnapshots![m.id];
@@ -925,11 +1047,35 @@ export function restoreArchivedMap(doc: WorldAtlasDocument, archivedMapId: strin
         }
         return next;
       });
+    // 级联安全解绑：新图被移除后，一切指向它的 zones / stages.mapIds / annotations 键
+    // 都会悬空（regions 与路线只引用地点不受影响）。势力范围与标注都是 2D 归一化坐标，
+    // 而重建新旧图代表同一地点，重挂回原图是唯一能保全作者劳动的选项——删除才是丢失。
+    const zones = doc.zones.map((zone) =>
+      zone.mapId === replacementId ? { ...zone, mapId: archived.id } : zone);
+    const stages = doc.stages.map((stage) => (
+      stage.mapIds.includes(replacementId)
+        ? {
+          ...stage,
+          mapIds: stage.mapIds.map((id) => (id === replacementId ? archived.id : id)),
+        }
+        : stage
+    ));
+    const annotations = { ...doc.annotations };
+    if (replacementId in annotations) {
+      const moved = annotations[replacementId] ?? [];
+      delete annotations[replacementId];
+      if (moved.length > 0) {
+        annotations[archived.id] = [...(annotations[archived.id] ?? []), ...moved];
+      }
+    }
     return {
       ...doc,
       rootMapId: doc.rootMapId === replacementId ? archived.id : doc.rootMapId,
       maps: [...maps, restoredNode],
       locations,
+      zones,
+      stages,
+      annotations,
       archivedMaps: doc.archivedMaps.filter((m) => m.id !== archivedMapId),
     };
   }

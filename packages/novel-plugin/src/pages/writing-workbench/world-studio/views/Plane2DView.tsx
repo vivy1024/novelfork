@@ -58,7 +58,6 @@ export interface Plane2DViewProps {
   readonly bookId: string;
   readonly doc: WorldAtlasDocument;
   readonly currentMap: MapNode;
-  readonly uploadedBasemapUrl?: string;
   readonly projection: WorldProjectionResult | null;
   readonly perspectiveMode: "author" | "pov";
   readonly activeTool: MapCanvasTool;
@@ -98,7 +97,6 @@ export function Plane2DView({
   bookId,
   doc,
   currentMap,
-  uploadedBasemapUrl,
   projection,
   perspectiveMode,
   activeTool,
@@ -150,8 +148,9 @@ export function Plane2DView({
     }
   }, [currentMap.id, motion, reactFlow, transitionMode]);
 
-  const basemapMeta = useMemo(() => resolveMapBasemapImageUrl(bookId, currentMap), [bookId, currentMap]);
-  const authorizedBasemapUrl = useAuthorizedMediaUrl(basemapMeta.url ?? uploadedBasemapUrl ?? null);
+  const basemapMeta = useMemo(() => resolveMapBasemapImageUrl(bookId, currentMap, doc), [bookId, currentMap, doc]);
+  // 底图唯一数据源是文档里的版本表（激活版本优先）；媒体资产端点需要鉴权加载。
+  const authorizedBasemapUrl = useAuthorizedMediaUrl(basemapMeta.url ?? null);
 
   const mapLocations = useMemo(
     () => doc.locations.filter((loc) => loc.placement?.mapId === currentMap.id && isPos2D(loc.placement.pos)),
@@ -505,7 +504,7 @@ export function Plane2DView({
                 data-testid="picture-versions-btn"
               >
                 <Layers className="size-3" />
-                版本与地名核验（{currentMap.versions.length}）
+                底图版本与地名核验（{currentMap.versions.length}）
               </Button>
             </>
           ) : null}

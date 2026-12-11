@@ -4,8 +4,9 @@
  * 组合四个标签页：地点详情 / 路线与寻路 / 舞台卡（`StageInspectorTab`）/ 地图设置与历史（`MapSettingsInspectorTab`）。
  */
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
+  BookOpen,
   Bookmark,
   Check,
   ExternalLink,
@@ -22,6 +23,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { fetchJson } from "@/hooks/use-api";
 import { MapSettingsInspectorTab } from "./MapSettingsInspectorTab";
 import { StageInspectorTab } from "./StageInspectorTab";
 import type { AtlasSelection } from "./views/Plane2DView";
@@ -43,6 +45,9 @@ import {
 export type InspectorTabKey = "location" | "route" | "stage" | "settings";
 
 export interface WorldAtlasInspectorProps {
+  readonly bookId?: string;
+  readonly asOfChapter?: number | null;
+  readonly onOpenChapter?: (chapterNumber: number, quote?: string) => void;
   readonly doc: WorldAtlasDocument;
   readonly currentMap: MapNode;
   readonly activeTab: InspectorTabKey;
@@ -75,6 +80,9 @@ export interface WorldAtlasInspectorProps {
 }
 
 export function WorldAtlasInspector({
+  bookId,
+  asOfChapter,
+  onOpenChapter,
   doc,
   currentMap,
   activeTab,
@@ -412,6 +420,15 @@ export function WorldAtlasInspector({
                     </Button>
                   )}
                 </div>
+
+                {bookId ? (
+                  <LocationMemoryTimelineSection
+                    bookId={bookId}
+                    locationId={selectedLocation.id}
+                    asOfChapter={asOfChapter}
+                    onOpenChapter={onOpenChapter}
+                  />
+                ) : null}
               </div>
             ) : (
               <div className="space-y-1.5">
@@ -614,5 +631,121 @@ export function WorldAtlasInspector({
         ) : null}
       </div>
     </aside>
+  );
+}
+
+interface ClientLocationMemoryResponse {
+  readonly ok?: boolean;
+  readonly memory?: {
+    readonly locationId: string;
+    readonly locationName: string;
+    readonly lastSeenChapter: number | null;
+    readonly latestStateSummary: string | null;
+    readonly openChanges: readonly string[];
+    readonly chapters: ReadonlyArray<{
+      readonly chapterNumber: number;
+      readonly items: ReadonlyArray<{
+        readonly id: string;
+        readonly kind: "event" | "fact" | "pin";
+        readonly summary: string;
+        readonly status: string;
+        readonly evidenceText?: string;
+      }>;
+    }>;
+  } | null;
+}
+
+function LocationMemoryTimelineSection({
+  bookId,
+  locationId,
+  asOfChapter,
+  onOpenChapter,
+}: {
+  bookId: string;
+  locationId: string;
+  asOfChapter?: number | null;
+  onOpenChapter?: (chapterNumber: number, quote?: string) => void;
+}) {
+  const [memory, setMemory] = useState<ClientLocationMemoryResponse["memory"]>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const qs = typeof asOfChapter === "number" && asOfChapter > 0 ? `?asOfChapter=${asOfChapter}` : "";
+    void fetchJson<ClientLocationMemoryResponse>(
+      `/api/books/${encodeURIComponent(bookId)}/world-map/locations/${encodeURIComponent(locationId)}/memory${qs}`,
+    )
+      .then((res) => {
+        if (!cancelled) setMemory(res?.memory ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setMemory(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bookId, locationId, asOfChapter]);
+
+  return (
+    <div className="space-y-2 border-t border-border pt-2.5" data-testid="inspector-location-memory">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-2xs font-semibold text-foreground">按章记忆与原句回看</span>
+        {memory?.lastSeenChapter ? (
+          <span className="text-2xs tabular-nums text-muted-foreground">最近出场：第 {memory.lastSeenChapter} 章</span>
+        ) : null}
+      </div>
+
+      {!memory || memory.chapters.length === 0 ? (
+        <p className="text-2xs text-muted-foreground">暂无该地点的章后事实或出场记录。</p>
+      ) : (
+        <div className="max-h-48 space-y-2 overflow-y-auto pr-0.5">
+          {memory.chapters.map((ch) => {
+            const firstQuote = ch.items.find((item) => item.evidenceText)?.evidenceText;
+            return (
+              <div key={ch.chapterNumber} className="rounded-md border border-border/70 bg-background/70 p-2 space-y-1">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-2xs font-semibold tabular-nums text-primary">第 {ch.chapterNumber} 章</span>
+                  {onOpenChapter ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenChapter(ch.chapterNumber, firstQuote)}
+                      data-testid={`location-jump-chapter-${ch.chapterNumber}`}
+                      className="inline-flex items-center gap-0.5 text-2xs text-primary hover:underline"
+                    >
+                      <BookOpen className="size-3" />
+                      <span>跳回本章</span>
+                    </button>
+                  ) : null}
+                </div>
+                {ch.items.map((item) => (
+                  <div key={item.id} className="space-y-0.5 text-2xs">
+                    <div className="text-foreground">
+                      {item.summary}
+                      {item.status === "pending" ? <span className="ml-1 text-warning">（待确认）</span> : null}
+                    </div>
+                    {item.evidenceText ? (
+                      onOpenChapter ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenChapter(ch.chapterNumber, item.evidenceText)}
+                          data-testid={`location-jump-quote-${item.id}`}
+                          className="block w-full border-l-2 border-primary/40 pl-1.5 text-left text-muted-foreground hover:border-primary hover:text-foreground"
+                          title="点击跳回该章并定位到此原句"
+                        >
+                          「{item.evidenceText}」
+                        </button>
+                      ) : (
+                        <blockquote className="border-l-2 border-primary/40 pl-1.5 text-muted-foreground">
+                          「{item.evidenceText}」
+                        </blockquote>
+                      )
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }

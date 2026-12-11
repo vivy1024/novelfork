@@ -8,7 +8,7 @@
  */
 
 import { useState } from "react";
-import { ChevronDown, ChevronUp, GripVertical, Inbox, MapPin } from "lucide-react";
+import { ChevronDown, ChevronUp, GripVertical, Inbox, MapPin, X } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,6 +26,7 @@ export interface PlacementTrayProps {
   readonly canDropOnCurrentMap: boolean;
   readonly onPlaceAtCenter: (locationId: string) => void;
   readonly onSelectLocation?: (locationId: string) => void;
+  readonly onDismissLocation?: (locationId: string) => void;
 }
 
 export function PlacementTray({
@@ -34,6 +35,7 @@ export function PlacementTray({
   canDropOnCurrentMap,
   onPlaceAtCenter,
   onSelectLocation,
+  onDismissLocation,
 }: PlacementTrayProps) {
   const [expanded, setExpanded] = useState(true);
 
@@ -96,22 +98,44 @@ export function PlacementTray({
                     <div className="truncate font-medium text-foreground">{loc.name}</div>
                     <div className="truncate text-2xs text-muted-foreground">
                       {kindLabel}
+                      {loc.tags?.[0] ? ` · ${loc.tags[0]}` : ""}
                       {loc.legacyGeo ? ` · 旧经纬 ${loc.legacyGeo.lat.toFixed(1)}°, ${loc.legacyGeo.lng.toFixed(1)}°` : ""}
                     </div>
+                    {loc.summary ? (
+                      <div className="mt-0.5 line-clamp-2 text-2xs text-muted-foreground/85" title={loc.summary}>
+                        {loc.summary}
+                      </div>
+                    ) : null}
                   </button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    disabled={!canDropOnCurrentMap}
-                    onClick={() => onPlaceAtCenter(loc.id)}
-                    className="h-7 shrink-0 gap-1 px-2 text-2xs"
-                    data-testid={`tray-place-center-${loc.id}`}
-                    aria-label={`将「${loc.name}」放到画布中心`}
-                  >
-                    <MapPin className="size-3" />
-                    放中心
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      disabled={!canDropOnCurrentMap}
+                      onClick={() => onPlaceAtCenter(loc.id)}
+                      className="h-7 shrink-0 gap-1 px-2 text-2xs"
+                      data-testid={`tray-place-center-${loc.id}`}
+                      aria-label={`将「${loc.name}」放到画布中心`}
+                    >
+                      <MapPin className="size-3" />
+                      放中心
+                    </Button>
+                    {onDismissLocation ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => onDismissLocation(loc.id)}
+                        className="h-7 w-7 shrink-0 p-0 text-muted-foreground hover:text-destructive"
+                        data-testid={`tray-dismiss-${loc.id}`}
+                        aria-label={`忽略托盘地点「${loc.name}」`}
+                        title="忽略此候选地点"
+                      >
+                        <X className="size-3.5" />
+                      </Button>
+                    ) : null}
+                  </div>
                 </li>
               );
             })}

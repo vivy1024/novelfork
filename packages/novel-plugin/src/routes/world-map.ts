@@ -21,11 +21,13 @@ import {
   recordAuthorRejection,
   stageShiftCandidateRejectionKey,
 } from "../engine/narrative-memory/author-rejections.js";
+import { buildLocationMemoryProjection } from "../engine/world-map/location-memory-projection.js";
 import {
   auditStagesAgainstOutline,
   buildSpatialBriefForChapter,
   collectJingweiSyncCandidates,
   deleteMapNode,
+  detectSafeBasemapImage,
   detectSpatialContinuityIssues,
   findShortestPath,
   listWorldMapHistory,
@@ -39,7 +41,6 @@ import {
   restoreArchivedMap,
   restoreWorldMapFromHistory,
   saveWorldMap,
-  saveWorldMapBasemapAsset,
   syncLocationsAndFactionsFromJingwei,
   TRAVEL_MODES,
   withWorldMapWrite,
@@ -53,6 +54,13 @@ import {
 } from "../engine/world-map/index.js";
 import { detectBookStageCandidates } from "../handlers/map-stage-candidates.js";
 import { loadCurrentVolumeContext } from "../handlers/outline-volume.js";
+import {
+  computeMediaFingerprint,
+  generateMediaAssetId,
+  removeMediaAssetBlob,
+  upsertMediaAssetRecord,
+  writeMediaAssetBinary,
+} from "../engine/media-assets/index.js";
 import type { RouterContext } from "./context.js";
 
 export interface CreateWorldMapRouterOptions {
@@ -65,11 +73,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function errorStatus(code: string): 400 | 404 | 409 | 413 | 422 {
+function errorStatus(code: string): 400 | 404 | 409 | 413 | 422 | 500 {
   if (code === "WORLD_MAP_NOT_FOUND" || code === "BOOK_NOT_FOUND") return 404;
-  if (code === "WORLD_MAP_REVISION_CONFLICT") return 409;
+  if (
+    code === "WORLD_MAP_REVISION_CONFLICT"
+    || code === "WORLD_MAP_KIND_LOCKED"
+    || code === "WORLD_MAP_VERSION_IMMUTABLE"
+  ) {
+    return 409;
+  }
   if (code === "WORLD_MAP_CORRUPTED") return 422;
   if (code === "WORLD_MAP_PAYLOAD_TOO_LARGE") return 413;
+  if (code === "WORLD_MAP_V1_BACKUP_FAILED") return 500;
   return 400;
 }
 
@@ -212,6 +227,31 @@ export function createWorldMapRouter(
     const parsed = Number.parseInt(raw, 10);
     return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
   }
+
+  // -------------------------------------------------------------------------
+  // 单地点按章记忆与原文引句回看：GET /api/books/:bookId/world-map/locations/:locationId/memory
+  // -------------------------------------------------------------------------
+  app.get("/api/books/:bookId/world-map/locations/:locationId/memory", async (c) => {
+    const bookId = c.req.param("bookId");
+    assertBookId(bookId);
+    const locationId = c.req.param("locationId")?.trim();
+    if (!locationId) {
+      return c.json({ error: "缺少 locationId" }, 400);
+    }
+    const asOfChapter = parseAsOfChapter(c.req.query("asOfChapter"));
+    const loaded = await loadWorldMap(resolveBookRoot(bookId));
+    const projections = buildLocationMemoryProjection({
+      storage: await resolveStorage(),
+      bookId,
+      map: loaded.map,
+      locationId,
+      ...(asOfChapter !== undefined ? { asOfChapter } : {}),
+    });
+    return c.json({
+      ok: true,
+      memory: projections[0] ?? null,
+    });
+  });
 
   // -------------------------------------------------------------------------
   // 独立投影端点：GET /api/books/:bookId/world-map/projection?asOfChapter=N
@@ -683,6 +723,7 @@ export function createWorldMapRouter(
     }
     const contentType = c.req.header("content-type") ?? "";
     let bytes: Uint8Array;
+    let originalFileName = "";
     if (contentType.includes("multipart/form-data")) {
       const form = await c.req.formData().catch(() => null);
       const file = form?.get("file");
@@ -690,14 +731,79 @@ export function createWorldMapRouter(
         throw new WorldMapError("请使用 multipart/form-data 的 file 字段上传图片。", "WORLD_MAP_INVALID_INPUT");
       }
       bytes = new Uint8Array(await file.arrayBuffer());
+      originalFileName = typeof file.name === "string" ? file.name : "";
     } else {
       bytes = new Uint8Array(await c.req.arrayBuffer());
     }
-    const saved = await saveWorldMapBasemapAsset(resolveBookRoot(bookId), { bytes });
+    const bookRoot = resolveBookRoot(bookId);
+    // 格式魔数校验 + 尺寸解析（复用底图安全校验，拒绝 SVG/脚本；与媒体库的白名单互为双保险）。
+    const detected = detectSafeBasemapImage(bytes);
+    if (!detected) {
+      throw new WorldMapError(
+        "不支持的底图格式：仅允许 PNG、JPEG 或 WebP 光栅图片。",
+        "WORLD_MAP_INVALID_INPUT",
+        {
+          what: "上传的文件不是有效的 PNG / JPEG / WebP 图片。",
+          why: "为防止脚本注入与渲染异常，底图只接受经过文件头校验的安全光栅图片。",
+          next: "将地图导出为 PNG、JPG 或 WebP 后重新上传。",
+        },
+      );
+    }
+    if (bytes.byteLength > MAX_BASEMAP_ASSET_BYTES) {
+      throw new WorldMapError("自定义底图体积不能超过 8 MiB。", "WORLD_MAP_PAYLOAD_TOO_LARGE");
+    }
+
+    // 上传底图统一进媒体资产库（story/media-assets）：assetId 直接可作 MapVersion.assetId，
+    // 存进地图文档随 PUT 持久化，前端不再依赖易丢的内存态/旧目录副本。
+    const now = Date.now();
+    const assetId = generateMediaAssetId(now);
+    const titleBase = originalFileName.replace(/\.[a-zA-Z0-9]{2,5}$/u, "").trim().slice(0, 200);
+    const written = await writeMediaAssetBinary(bookRoot, assetId, bytes, "image");
+    try {
+      await upsertMediaAssetRecord(bookRoot, {
+        assetId,
+        bookId,
+        kind: "image",
+        title: titleBase || "作者上传的地图底图",
+        status: "ready",
+        revision: 1,
+        prompt: "",
+        providerId: "author-upload",
+        protocol: "author-upload",
+        model: "",
+        fingerprint: computeMediaFingerprint({
+          bookId,
+          kind: "image",
+          providerId: "author-upload",
+          model: "",
+          prompt: `upload:${assetId}`,
+        }),
+        fileName: written.fileName,
+        mimeType: written.mimeType,
+        byteSize: written.byteSize,
+        ...(detected.width !== undefined && detected.height !== undefined
+          ? { width: detected.width, height: detected.height }
+          : {}),
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (error) {
+      // 登记失败时清掉孤儿二进制，避免媒体库出现无法管理的残留文件。
+      await removeMediaAssetBlob(bookRoot, written.fileName).catch(() => {});
+      throw error;
+    }
     return c.json({
       ok: true,
-      asset: saved,
-      url: `/api/books/${encodeURIComponent(bookId)}/world-map/basemap-assets/${encodeURIComponent(saved.fileName)}`,
+      assetId,
+      asset: {
+        fileName: written.fileName,
+        mimeType: written.mimeType,
+        size: written.byteSize,
+        ...(detected.width !== undefined && detected.height !== undefined
+          ? { width: detected.width, height: detected.height }
+          : {}),
+      },
+      url: `/api/books/${encodeURIComponent(bookId)}/media-assets/${encodeURIComponent(assetId)}/content`,
     }, 201);
   });
 

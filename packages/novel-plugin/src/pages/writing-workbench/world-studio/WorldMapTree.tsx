@@ -31,6 +31,7 @@ import {
   type MapKind,
   type MapNode,
   type WorldAtlasDocument,
+  type WorldProjectionResult,
 } from "./world-map-client-types";
 
 export interface MapTreeItem {
@@ -141,6 +142,37 @@ export interface WorldMapTreeProps {
     readonly representsLocationId?: string;
   }) => void;
   readonly onCollapse?: () => void;
+  /** 世界投影结果（可选）。主角视角下用于按探索度隐藏未披露的子图。 */
+  readonly projection?: WorldProjectionResult | null;
+  /** 视角模式；仅 "pov"（主角视角）下启用按投影隐藏，作者视角行为不变。 */
+  readonly perspectiveMode?: string;
+}
+
+/**
+ * 主角视角下的隐藏判据（与 Plane2DView 保持一致）：
+ * 一张非根子图被隐藏，当且仅当它在父图投影中的探索度为 hidden，
+ * 或其代表地点在 POV 披露表里为 hidden（兜底，覆盖投影未覆盖该父图的情况）。
+ * 根图与被提根的孤儿图不参与隐藏——它们是导航骨架，丢掉会让目录断层。
+ */
+function computePovHiddenMapIds(doc: WorldAtlasDocument, projection: WorldProjectionResult | null | undefined): ReadonlySet<string> {
+  const hidden = new Set<string>();
+  if (!projection) return hidden;
+  const povByLocation = projection.disclosure.pov?.byLocation ?? {};
+  const parentById = new Map(doc.maps.map((m) => [m.id, m.parentMapId]));
+  for (const node of doc.maps) {
+    if (!node.parentMapId || node.id === doc.rootMapId) continue;
+    const parentId = parentById.get(node.id);
+    if (!parentId || !doc.maps.some((m) => m.id === parentId)) continue; // 孤儿提根，按骨架保留
+    const exploration = projection.byMapId[parentId]?.childMaps.find((c) => c.childMapId === node.id)?.exploration;
+    if (exploration === "hidden") {
+      hidden.add(node.id);
+      continue;
+    }
+    if (node.representsLocationId && povByLocation[node.representsLocationId]?.state === "hidden") {
+      hidden.add(node.id);
+    }
+  }
+  return hidden;
 }
 
 export function WorldMapTree({
@@ -149,7 +181,23 @@ export function WorldMapTree({
   onSelectMap,
   onOpenCreateWizard,
   onCollapse,
+  projection,
+  perspectiveMode,
 }: WorldMapTreeProps) {
+  const isPovMode = perspectiveMode === "pov";
+  const hiddenMapIds = useMemo(
+    () => (isPovMode ? computePovHiddenMapIds(doc, projection) : new Set<string>()),
+    [doc, isPovMode, projection],
+  );
+  const povHiddenLocationIds = useMemo(() => {
+    if (!isPovMode) return new Set<string>();
+    const ids = new Set<string>();
+    const povByLocation = projection?.disclosure.pov?.byLocation ?? {};
+    for (const [locationId, entry] of Object.entries(povByLocation)) {
+      if (entry.state === "hidden") ids.add(locationId);
+    }
+    return ids;
+  }, [isPovMode, projection]);
   const tree = useMemo(() => buildMapTree(doc), [doc]);
   const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [focusedId, setFocusedId] = useState<string>(activeMapId);
@@ -175,10 +223,12 @@ export function WorldMapTree({
     const counts = new Map<string, number>();
     for (const loc of doc.locations) {
       if (!loc.placement) continue;
+      // 主角视角下未披露地点不计入数量徽章，避免「看不见的地点」从计数里漏出存在性
+      if (isPovMode && povHiddenLocationIds.has(loc.id)) continue;
       counts.set(loc.placement.mapId, (counts.get(loc.placement.mapId) ?? 0) + 1);
     }
     return counts;
-  }, [doc.locations]);
+  }, [doc.locations, isPovMode, povHiddenLocationIds]);
 
   const stackCountByKey = useMemo(() => {
     const counts = new Map<string, number>();
@@ -192,6 +242,8 @@ export function WorldMapTree({
   const visibleItems = useMemo<MapTreeItem[]>(() => {
     const out: MapTreeItem[] = [];
     const walk = (node: MapTreeNode, depth: number) => {
+      // 主角视角：隐藏子图整棵子树都不进目录（暗桩若可见，整片场景等于没藏住）
+      if (hiddenMapIds.has(node.map.id)) return;
       const hasChildren = node.children.length > 0;
       const stackKey = `${node.map.parentMapId ?? ""}|${node.map.representsLocationId ?? ""}`;
       out.push({
@@ -213,7 +265,19 @@ export function WorldMapTree({
       walk(root, 0);
     }
     return out;
-  }, [collapsedIds, doc.rootMapId, locationCountByMapId, stackCountByKey, tree.roots]);
+  }, [collapsedIds, doc.rootMapId, hiddenMapIds, locationCountByMapId, stackCountByKey, tree.roots]);
+
+  const visibleMapCount = useMemo(() => {
+    if (!isPovMode) return doc.maps.length;
+    let count = 0;
+    const walk = (node: MapTreeNode) => {
+      if (hiddenMapIds.has(node.map.id)) return;
+      count += 1;
+      for (const child of node.children) walk(child);
+    };
+    for (const root of tree.roots) walk(root);
+    return count;
+  }, [doc.maps.length, hiddenMapIds, isPovMode, tree.roots]);
 
   const toggleExpand = useCallback((mapId: string) => {
     setCollapsedIds((prev) => {
@@ -273,7 +337,7 @@ export function WorldMapTree({
         <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
           <Layers className="size-3.5 text-primary" />
           <span>地图目录</span>
-          <span className="text-2xs text-muted-foreground tabular-nums">({doc.maps.length})</span>
+          <span className="text-2xs text-muted-foreground tabular-nums">({visibleMapCount})</span>
         </div>
         {onCollapse ? (
           <Button

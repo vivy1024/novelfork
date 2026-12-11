@@ -11,7 +11,9 @@ import { useCallback, useRef, useState } from "react";
 import type {
   FactionZone,
   LocationPlacement,
+  MapVersion,
   Pos,
+  Pos2D,
   WorldAtlasDocument,
   WorldLocationNode,
   WorldMapAnnotation,
@@ -330,6 +332,64 @@ export function createDeleteZoneCommand(zone: FactionZone): MapCommand {
         ? doc
         : { ...doc, zones: [...doc.zones, zone] }
     ),
+  };
+}
+
+/** 另存地形新版本（保留旧版本供随时切回，并可联动更新落海地点的等比放入坐标；支持 Ctrl+Z 一步撤销）。 */
+export function createSaveTerrainVersionCommand(params: {
+  readonly mapId: string;
+  readonly prevActiveVersionId: string | undefined;
+  readonly newVersion: MapVersion;
+  readonly prevPositionsByLocationId?: Readonly<Record<string, Pos2D>>;
+  readonly nextPositionsByLocationId?: Readonly<Record<string, Pos2D>>;
+}): MapCommand {
+  const {
+    mapId,
+    prevActiveVersionId,
+    newVersion,
+    prevPositionsByLocationId,
+    nextPositionsByLocationId,
+  } = params;
+  return {
+    id: nextCommandId("terrain_ver"),
+    label: `新建地形版本「${newVersion.label}」`,
+    redo: (doc) => ({
+      ...doc,
+      maps: doc.maps.map((m) =>
+        m.id !== mapId
+          ? m
+          : {
+              ...m,
+              activeVersionId: newVersion.versionId,
+              versions: [newVersion, ...m.versions.filter((v) => v.versionId !== newVersion.versionId)].slice(0, 60),
+            }),
+      locations: nextPositionsByLocationId && Object.keys(nextPositionsByLocationId).length > 0
+        ? doc.locations.map((loc) => {
+            const nextPos = nextPositionsByLocationId[loc.id];
+            if (!nextPos || loc.placement?.mapId !== mapId) return loc;
+            return { ...loc, placement: { mapId, pos: nextPos } };
+          })
+        : doc.locations,
+    }),
+    undo: (doc) => ({
+      ...doc,
+      maps: doc.maps.map((m) => {
+        if (m.id !== mapId) return m;
+        const remaining = m.versions.filter((v) => v.versionId !== newVersion.versionId);
+        return {
+          ...m,
+          activeVersionId: prevActiveVersionId ?? remaining[0]?.versionId,
+          versions: remaining,
+        };
+      }),
+      locations: prevPositionsByLocationId && Object.keys(prevPositionsByLocationId).length > 0
+        ? doc.locations.map((loc) => {
+            const prevPos = prevPositionsByLocationId[loc.id];
+            if (!prevPos || loc.placement?.mapId !== mapId) return loc;
+            return { ...loc, placement: { mapId, pos: prevPos } };
+          })
+        : doc.locations,
+    }),
   };
 }
 

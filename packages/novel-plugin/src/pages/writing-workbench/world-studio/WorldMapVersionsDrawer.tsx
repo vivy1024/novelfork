@@ -166,7 +166,7 @@ export function WorldMapVersionsDrawer({
             底图版本与地名核验 · {scopeName}
           </SheetTitle>
           <SheetDescription className="text-xs">
-            本层包含 {scopeLocations.length} 个地点。切换不同分辨率底图时，子图图钉自动按 0–1 相对坐标对齐零漂移；每个版本的地名核验独立归档。
+            本层有 {scopeLocations.length} 个地点。切换版本只换底图，保留当前点位，不会还原已搬迁的地点。要恢复点位等地图状态，请到地图设置中恢复历史快照。各版本的地名核验独立保存。
           </SheetDescription>
         </SheetHeader>
 
@@ -223,7 +223,7 @@ export function WorldMapVersionsDrawer({
                     </div>
                     {!isActive ? (
                       <Button type="button" size="xs" variant="outline" onClick={() => onActivateVersion(scopeKey, ver)}>
-                        切换启用
+                        换用此底图
                       </Button>
                     ) : null}
                   </div>

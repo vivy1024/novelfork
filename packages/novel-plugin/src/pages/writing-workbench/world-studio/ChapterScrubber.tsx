@@ -120,6 +120,9 @@ export function playbackIntervalMs(speed: PlaybackSpeed): number {
 export interface ChapterScrubberProps {
   readonly perspectiveMode: "author" | "pov";
   readonly onPerspectiveChange: (mode: "author" | "pov") => void;
+  /** 主角视角下的 POV 角色名（默认主角）；传入投影请求启用真战争迷雾。 */
+  readonly povCharacter?: string;
+  readonly onPovCharacterChange?: (name: string) => void;
   /** null 表示「全书最新」。 */
   readonly asOfChapter: number | null;
   readonly onChapterChange: (chapter: number | null) => void;
@@ -133,6 +136,8 @@ const toolBtnClass =
 export function ChapterScrubber({
   perspectiveMode,
   onPerspectiveChange,
+  povCharacter,
+  onPovCharacterChange,
   asOfChapter,
   onChapterChange,
   projection,
@@ -224,6 +229,17 @@ export function ChapterScrubber({
             主角视角
           </button>
         </div>
+        {perspectiveMode === "pov" ? (
+          <input
+            type="text"
+            value={povCharacter ?? ""}
+            onChange={(e) => onPovCharacterChange?.(e.target.value)}
+            placeholder="POV 角色名"
+            aria-label="POV 角色名"
+            data-testid="pov-character-input"
+            className="h-7 w-24 rounded-md border border-border bg-background px-1.5 text-2xs outline-none focus:border-primary/60"
+          />
+        ) : null}
       </div>
 
       {/* 回放控制 + 进度条 */}

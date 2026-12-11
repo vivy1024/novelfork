@@ -228,6 +228,8 @@ export interface WorldMapApiRestoreArchivedResponse {
 
 export interface WorldMapApiBasemapUploadResponse {
   readonly ok?: boolean;
+  /** 上传图片在统一媒体资产库中的 ID：直接作为新 MapVersion.assetId 写入地图文档随 PUT 持久化。 */
+  readonly assetId: string;
   readonly asset: {
     readonly fileName: string;
     readonly mimeType: string;
@@ -235,6 +237,7 @@ export interface WorldMapApiBasemapUploadResponse {
     readonly width?: number;
     readonly height?: number;
   };
+  /** 媒体资产内容端点 URL（需要带鉴权加载，走 useAuthorizedMediaUrl）。 */
   readonly url: string;
 }
 
@@ -405,20 +408,106 @@ export function isPos2D(pos: Pos | undefined): pos is Pos2D {
   return Boolean(pos && "u" in pos && "v" in pos);
 }
 
-/** 获取指定地图上传的自定义底图 URL（通过 annotations/versions 或 basemap 兼容层读取）。 */
-export function resolveMapBasemapImageUrl(bookId: string, mapNode: MapNode): {
+/**
+ * 从 v1 历史底图文件引用中提取安全的文件名。
+ * 历史上的写入方约定存纯文件名（"basemap-xxx.png"），但部分旧文档/手工编辑文档
+ * 里可能混入了完整 URL（/api/books/.../world-map/files/xxx.png 或 basemap-assets/xxx.png）
+ * 或相对路径（story/world-map-assets/xxx.png）——直接拼端点会得到非法嵌套 URL，图片静默 404。
+ * 一律取末段文件名再校验白名单字符，非法（含穿越符等）返回 null 放弃底图而不是拼出坏链接。
+ */
+function extractLegacyBasemapFileName(raw: string): string | null {
+  let value = raw.trim();
+  if (!value) return null;
+  // 去掉 query/hash
+  value = value.split(/[?#]/u, 1)[0] ?? "";
+  // 统一正反斜杠后取末段；含穿越段（..）的引用整体视为非法，绝不静默取末段放行
+  const segments = value.replace(/\\/gu, "/").split("/").filter((seg) => seg.length > 0);
+  if (segments.some((seg) => seg === "..")) return null;
+  const fileName = segments[segments.length - 1] ?? "";
+  if (!fileName) return null;
+  let decoded = fileName;
+  try {
+    decoded = decodeURIComponent(fileName);
+  } catch {
+    // 非法百分号编码保持原样，后续白名单校验兜底
+  }
+  if (!/^[\p{L}\p{N}._-]+\.(?:png|jpg|jpeg|webp)$/iu.test(decoded) || decoded.includes("..")) return null;
+  return decoded;
+}
+
+/** 获取指定地图上传的自定义底图 URL（通过 versions 优先，缺失时兼容读取 v1 basemap / submap.basemap 的 customImageAssetId 与 customImageFile）。 */
+export function resolveMapBasemapImageUrl(
+  bookId: string,
+  mapNode: MapNode,
+  doc?: Pick<WorldAtlasDocument, "rootMapId" | "basemap" | "locations">,
+): {
   readonly kind: "media-asset" | "legacy-basemap-file" | "none";
   readonly url?: string;
   readonly activeVersion?: MapVersion;
 } {
-  const activeVersion = mapNode.versions.find((ver) => ver.versionId === mapNode.activeVersionId) ?? mapNode.versions[0];
-  if (activeVersion?.assetId) {
+  // 图层优先级（按版本计划定稿）：当前激活版本（含刚上传的底图版本）> 其余历史版本 > v1 遗留字段。
+  // versions 数组按「最新在最前」排列，activeVersionId 是作者显式选择，绝不退化成 versions[0] 抢跑。
+  // 程序化地形版本的 assetId 是占位符（不是真实媒体资产），靠 generationParams 识别并跳过——
+  // 拿占位 ID 拼媒体端点只会 404。
+  const hasRealBasemap = (ver: MapVersion): boolean => Boolean(ver.assetId) && ver.generationParams === undefined;
+  const activeVersion = mapNode.versions.find((ver) => ver.versionId === mapNode.activeVersionId);
+  if (activeVersion && hasRealBasemap(activeVersion)) {
     return {
       kind: "media-asset",
       url: `/api/books/${encodeURIComponent(bookId)}/media-assets/${encodeURIComponent(activeVersion.assetId)}/content`,
       activeVersion,
     };
   }
+
+  // 激活版本缺失/悬空/无真实底图时，退回数组中第一个有真实底图的历史版本。
+  const fallbackVersion = mapNode.versions.find((ver) => hasRealBasemap(ver));
+  if (fallbackVersion) {
+    return {
+      kind: "media-asset",
+      url: `/api/books/${encodeURIComponent(bookId)}/media-assets/${encodeURIComponent(fallbackVersion.assetId)}/content`,
+      activeVersion: fallbackVersion,
+    };
+  }
+
+  // v1 遗留字段（customImageAssetId / customImageFile）排在最后：
+  // 版本表（含 v1 layers 迁移过来的 AI 制图版本）是图的正式版本史，
+  // 旧字段只在没有任何可用版本时兜底，且无论何种情况都不能越过作者显式激活的版本。
+  if (doc) {
+    let legacyBasemap: Record<string, unknown> | undefined;
+    if (mapNode.id === doc.rootMapId || !mapNode.parentMapId) {
+      if (doc.basemap && typeof doc.basemap === "object") {
+        legacyBasemap = doc.basemap;
+      }
+    } else if (mapNode.representsLocationId) {
+      const loc = doc.locations.find((item) => item.id === mapNode.representsLocationId);
+      const submap = loc?.submap;
+      if (submap && typeof submap === "object" && submap.basemap && typeof submap.basemap === "object") {
+        legacyBasemap = submap.basemap as Record<string, unknown>;
+      }
+    }
+
+    const customImageAssetId = typeof legacyBasemap?.customImageAssetId === "string"
+      ? legacyBasemap.customImageAssetId.trim()
+      : "";
+    if (customImageAssetId) {
+      return {
+        kind: "media-asset",
+        url: `/api/books/${encodeURIComponent(bookId)}/media-assets/${encodeURIComponent(customImageAssetId)}/content`,
+      };
+    }
+
+    const customImageFile = typeof legacyBasemap?.customImageFile === "string"
+      ? legacyBasemap.customImageFile.trim()
+      : "";
+    const legacyFileName = customImageFile ? extractLegacyBasemapFileName(customImageFile) : null;
+    if (legacyFileName) {
+      return {
+        kind: "legacy-basemap-file",
+        url: `/api/books/${encodeURIComponent(bookId)}/world-map/basemap-assets/${encodeURIComponent(legacyFileName)}`,
+      };
+    }
+  }
+
   return { kind: "none" };
 }
 

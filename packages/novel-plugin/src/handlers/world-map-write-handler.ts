@@ -597,7 +597,7 @@ export async function handleWorldMapWrite(
       let createdJingweiEntryId: string | undefined;
 
       // upsert_stage：应用莲花图 role/hubStageId 字段，并经 validateStageCard 校验（防环/防悬空引用）。
-      if (built.op!.kind === "upsert_stage" && input.stage) {
+      if (built.op!.kind === "upsert_stage" && input.stage && appliedResult.rejected.length === 0) {
         const targetStage = input.stage.id
           ? finalMap.stages.find((s) => s.id === input.stage!.id)
           : finalMap.stages.at(-1);

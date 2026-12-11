@@ -310,8 +310,45 @@ export function migrateV1ToV2(v1: WorldMapV1Document): V1MigrationResult {
     ...(rootLayer?.activeVersionId ? { activeVersionId: rootLayer.activeVersionId } : {}),
   };
 
+  // 非根层子图历史版本无损迁移：v1 的 location 作用域 layers（多版本 AI 制图记录）
+  // 必须挂到 v2 对应的子图 MapNode 上，否则迁移后作者再也打不开自己画过的子图底图版本。
+  // v1 里「有子图」的信号：location.submap 存在，或 layers 里有以该 locationId 为键的非空版本表。
+  const layerScopeEntries = Object.entries(v1.layers ?? {}).filter(([key]) => key !== "root");
+  const submapLocationIds = new Set<string>();
+  for (const loc of v1.locations) {
+    if (loc.submap !== undefined) submapLocationIds.add(loc.id);
+  }
+  for (const [key, layer] of layerScopeEntries) {
+    if ((layer.versions?.length ?? 0) > 0) submapLocationIds.add(key);
+  }
+  const childMaps: MapNode[] = [];
+  const locationById = new Map(v1.locations.map((loc) => [loc.id, loc]));
+  for (const locationId of submapLocationIds) {
+    const loc = locationById.get(locationId);
+    if (!loc) continue; // layers 键悬空（v1 数据损坏）时镜像字段仍保留在 doc.layers，不捏造子图
+    const scopeLayer = v1.layers?.[locationId];
+    const childVersions: MapVersion[] = (scopeLayer?.versions ?? []).map((ver) => ({ ...ver }));
+    const submapMode = loc.submap?.basemap?.mode;
+    const childKind: MapNode["kind"] = submapMode && submapMode !== "earth"
+      ? MODE_TO_ROOT_KIND[submapMode as Exclude<WorldMapV1BasemapMode, "earth">] ?? "sketch-2d"
+      : submapMode === "earth" || loc.submap === undefined ? "sketch-2d" : "sketch-2d";
+    const subAspect = loc.submap ? loc.submap.frameWidth / Math.max(1, loc.submap.frameHeight) : rootAspect;
+    childMaps.push({
+      id: `map-v1-sub-${loc.id}`,
+      name: `${loc.name}（旧版子图）`,
+      parentMapId: rootMap.id,
+      representsLocationId: loc.id,
+      scaleTier: "site",
+      kind: childKind,
+      frame: { kind: "2d", aspect: Math.max(0.1, subAspect), northUp: true },
+      versions: childVersions,
+      ...(scopeLayer?.activeVersionId ? { activeVersionId: scopeLayer.activeVersionId } : {}),
+    });
+  }
+
   let placed = 0;
   let tray = 0;
+  const childMapByRepresentsId = new Map(childMaps.map((m) => [m.representsLocationId!, m]));
   const locations = v1.locations.map((loc) => {
     const base: Record<string, unknown> = {
       id: loc.id,
@@ -342,9 +379,15 @@ export function migrateV1ToV2(v1: WorldMapV1Document): V1MigrationResult {
       // earth：x/y 没有真实世界含义，一律托盘；geo 已收进 legacyGeo。
       tray += 1;
     } else if (loc.parentLocationId !== undefined) {
-      // 有父地点：v2 落点一致性约束下无法静默落根图（根图不代表其父），进托盘。
-      // 原位置由 deprecated 透传字段无损保留。
-      tray += 1;
+      // 有父地点：若父地点迁出了子图（representsLocationId === parentLocationId，落点一致性天然成立），
+      // 用 v1 relativePin 把它落回子图；没有 relativePin 或没有子图才进托盘。
+      const childMap = childMapByRepresentsId.get(loc.parentLocationId);
+      if (childMap && loc.relativePin) {
+        base.placement = { mapId: childMap.id, pos: { u: clamp01(loc.relativePin.x), v: clamp01(loc.relativePin.y) } };
+        placed += 1;
+      } else {
+        tray += 1;
+      }
     } else {
       const pos: Pos2D = {
         u: clamp01(loc.x / v1.basemap.worldWidth),
@@ -373,7 +416,7 @@ export function migrateV1ToV2(v1: WorldMapV1Document): V1MigrationResult {
       travelSpeeds: { ...v1.scale.travelSpeeds },
     }),
     rootMapId: rootMap.id,
-    maps: [rootMap],
+    maps: [rootMap, ...childMaps],
     archivedMaps: [],
     regions: v1.regions.map((region) => ({ ...region })),
     locations: locations as unknown as WorldAtlasDocument["locations"],

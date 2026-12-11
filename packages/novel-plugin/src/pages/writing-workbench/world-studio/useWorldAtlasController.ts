@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useReactFlow } from "@xyflow/react";
 
 import { ApiRequestError, fetchJson } from "@/hooks/use-api";
+import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
 import type { CreateLocalMapInput, MapCreateWizardPreset, WrapRootSubmitInput } from "./MapCreateWizard";
 import { resolveToolByShortcutKey, type MapCanvasTool } from "./MapDrawingToolbar";
 import { buildViewportTransitionOptions, useMapMotion } from "./map-motion";
@@ -16,23 +17,27 @@ import {
   createAddLocationCommand,
   createDeleteEdgeCommand,
   createPlaceLocationCommand,
+  createSaveTerrainVersionCommand,
   useMapCommandHistory,
 } from "./useMapCommandHistory";
-import type { TerrainGenerationParams } from "../../../engine/world-map/terrain";
+import { TERRAIN_TEMPLATE_LABELS, type TerrainGenerationParams } from "../../../engine/world-map/terrain";
 import type { SpacePlacementPayload } from "./space/FallbackSpaceView";
 import type { AtlasSelection } from "./views/Plane2DView";
 import type { MeasureOverlayState } from "./views/Plane2DOverlays";
+import type { TerrainSaveVersionOptions } from "./views/TerrainView";
 import type { InspectorTabKey } from "./WorldAtlasInspector";
 import {
   buildMapBreadcrumbPath,
   createClientEmptyWorldMap,
   createDefaultFrameForKind,
   getMapStackTabs,
+  isPos2D,
   type JingweiSyncCandidate,
   type MapNode,
   type MapRecognitionStatus,
   type MapVersion,
   type Pos,
+  type Pos2D,
   type ShortestPathResult,
   type SpatialContinuityReport,
   type WorldAtlasDocument,
@@ -95,6 +100,8 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
 
   const [projection, setProjection] = useState<WorldProjectionResult | null>(null);
   const [perspectiveMode, setPerspectiveMode] = useState<"author" | "pov">("author");
+  // 主角视角的 POV 角色名：默认取首位角色锚点（主角通常第一个钉在图上），作者可在视角条改。
+  const [povCharacter, setPovCharacter] = useState<string>("");
   const [asOfChapter, setAsOfChapter] = useState<number | null>(null);
 
   const [measureState, setMeasureState] = useState<MeasureOverlayState | null>(null);
@@ -115,7 +122,6 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   const [deletingMap, setDeletingMap] = useState(false);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [uploadingBasemap, setUploadingBasemap] = useState(false);
-  const [uploadedBasemapByMapId, setUploadedBasemapByMapId] = useState<Readonly<Record<string, string>>>({});
 
   const baseApi = `/api/books/${encodeURIComponent(bookId)}/world-map`;
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -141,8 +147,11 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
 
   const history = useMapCommandHistory({ onApplyDocument: applyDocumentMutation });
 
+  // 首载之后的热刷新不再点亮整屏 loading：否则画布被卸载重建，视口与选中项全丢。
+  const atlasLoadedOnceRef = useRef(false);
+
   const loadAtlas = useCallback(async () => {
-    setLoading(true);
+    if (!atlasLoadedOnceRef.current) setLoading(true);
     setLoadError(null);
     setConflictBanner(false);
     try {
@@ -157,17 +166,31 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
       setActiveMapId((prev) => (nextDoc.maps.some((m) => m.id === prev) ? prev : nextDoc.rootMapId));
       setDirty(false);
       history.clear();
+      atlasLoadedOnceRef.current = true;
     } catch (error) {
-      setLoadError(error instanceof Error ? error.message : "加载世界地图失败。");
+      const message = error instanceof Error ? error.message : "加载世界地图失败。";
+      // 热刷新失败不顶掉已在画布上的图：旧图顶多是稍旧，整屏错误却是全丢。
+      if (atlasLoadedOnceRef.current) showNotice(message, "error");
+      else setLoadError(message);
     } finally {
       setLoading(false);
     }
-  }, [baseApi, history]);
+  }, [baseApi, history, showNotice]);
 
   useEffect(() => {
+    // 换书等价首次加载：恢复整屏 loading 语义。
+    atlasLoadedOnceRef.current = false;
     void loadAtlas();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookId]);
+
+  // 世界地图领域热刷新（T2.2）：经纬条目同步、章节结算、写章、地图自身变更后自动重拉。
+  // 作者在画布上有未保存改动时只刷新投影数据，不整图重载（避免踩掉本地编辑）；
+  // 事件合并防抖 150ms，整个改图过程保持画布视口与选中项不动。
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const asOfChapterRef = useRef(asOfChapter);
+  asOfChapterRef.current = asOfChapter;
 
   useEffect(() => {
     if (!focusEntryId) return;
@@ -198,17 +221,48 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     setMeasureState(null);
   }, [currentMap.id]);
 
-  const refreshProjection = useCallback(async (chapter: number | null) => {
+  const refreshProjection = useCallback(async (chapter: number | null, overrides?: { perspectiveMode?: "author" | "pov"; povCharacter?: string }) => {
     const seq = ++projectionReqSeqRef.current;
     try {
-      const qs = chapter !== null ? `?asOfChapter=${chapter}` : "";
+      const mode = overrides?.perspectiveMode ?? perspectiveMode;
+      const povName = overrides?.povCharacter ?? povCharacter;
+      const params = new URLSearchParams();
+      if (chapter !== null) params.set("asOfChapter", String(chapter));
+      // 主角视角必须把 POV 角色名传给投影端点——此前只传章号，战争迷雾在后端根本没启用（缺陷 1 根因）。
+      if (mode === "pov" && povName.trim()) params.set("pov", povName.trim());
+      const qs = params.size > 0 ? `?${params.toString()}` : "";
       const res = await fetchJson<WorldMapApiProjectionResponse>(`${baseApi}/projection${qs}`);
       if (seq !== projectionReqSeqRef.current) return;
       setProjection(res.projection ?? null);
     } catch {
       // 投影失败不阻断画布编辑
     }
-  }, [baseApi]);
+  }, [baseApi, perspectiveMode, povCharacter]);
+
+  // 主角视角：首次进入时默认取图上最早锚定的角色（通常就是主角）；之后作者可在视角条自由改。
+  useEffect(() => {
+    if (povCharacter.trim() !== "") return;
+    const first = [...doc.characterPins].sort((a, b) => a.chapterNumber - b.chapterNumber)[0];
+    if (first) setPovCharacter(first.characterName);
+  }, [doc.characterPins, povCharacter]);
+
+  useWritingProgressRefresh(bookId, () => {
+    void refreshProjection(asOfChapterRef.current);
+    if (!dirtyRef.current) void loadAtlas();
+  }, { scopes: ["world-map", "jingwei", "chapter", "memory"], debounceMs: 150 });
+
+  const changePerspectiveMode = useCallback((mode: "author" | "pov") => {
+    setPerspectiveMode(mode);
+    // 视角切换立即重取投影（state 尚未生效，必须用 override 传递新视角）。
+    void refreshProjection(asOfChapter, { perspectiveMode: mode });
+  }, [asOfChapter, refreshProjection]);
+
+  const changePovCharacter = useCallback((name: string) => {
+    setPovCharacter(name);
+    if (perspectiveMode === "pov") {
+      void refreshProjection(asOfChapter, { povCharacter: name });
+    }
+  }, [asOfChapter, perspectiveMode, refreshProjection]);
 
   const placeLocationOnCurrentMap = useCallback((locationId: string, pos: Pos) => {
     const loc = doc.locations.find((item) => item.id === locationId);
@@ -230,7 +284,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     placeLocationOnCurrentMap(locationId, payload.pos);
   }, [placeLocationOnCurrentMap]);
 
-  const saveTerrainParams = useCallback((params: TerrainGenerationParams) => {
+  const saveTerrainParams = useCallback((params: TerrainGenerationParams, options?: TerrainSaveVersionOptions) => {
     const serialized: Record<string, unknown> = {
       seed: params.seed,
       template: params.template,
@@ -240,39 +294,43 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
       height: params.height,
       patches: params.patches.map((p) => ({ u: p.u, v: p.v, radius: p.radius, delta: p.delta })),
     };
-    applyDocumentMutation((prev) => ({
-      ...prev,
-      maps: prev.maps.map((m) => {
-        if (m.id !== currentMap.id) return m;
-        const active = (m.activeVersionId ? m.versions.find((v) => v.versionId === m.activeVersionId) : undefined) ?? m.versions[0];
-        if (active) {
-          return {
-            ...m,
-            activeVersionId: active.versionId,
-            versions: m.versions.map((v) =>
-              v.versionId === active.versionId ? { ...v, generationParams: serialized } : v),
-          };
+    const seedHex = (Math.abs(Math.floor(params.seed)) >>> 0).toString(16).padStart(8, "0").slice(-8);
+    const nextIndex = currentMap.versions.length + 1;
+    const defaultLabel = params.patches.length > 0
+      ? `笔刷修整 v${nextIndex}（${params.patches.length} 笔）`
+      : `${TERRAIN_TEMPLATE_LABELS[params.template]} v${nextIndex}（#${params.seed}）`;
+    const newVersion: MapVersion = {
+      versionId: makeClientId("ver"),
+      assetId: `ma_terrain_${seedHex}`,
+      label: options?.label?.trim() || defaultLabel,
+      includeLocationIds: [],
+      recognitions: [],
+      generationParams: serialized,
+      createdAt: Date.now(),
+      createdBy: "author",
+    };
+
+    const prevPositionsByLocationId: Record<string, Pos2D> = {};
+    if (options?.relocatedPositions) {
+      for (const locId of Object.keys(options.relocatedPositions)) {
+        const existing = doc.locations.find((l) => l.id === locId);
+        if (existing?.placement?.mapId === currentMap.id && isPos2D(existing.placement.pos)) {
+          prevPositionsByLocationId[locId] = existing.placement.pos;
         }
-        const seedHex = (Math.abs(Math.floor(params.seed)) >>> 0).toString(16).padStart(8, "0").slice(-8);
-        const newVersion: MapVersion = {
-          versionId: makeClientId("ver"),
-          assetId: `ma_terrain_${seedHex}`,
-          label: `地形种子 #${params.seed}`,
-          includeLocationIds: [],
-          recognitions: [],
-          generationParams: serialized,
-          createdAt: Date.now(),
-          createdBy: "author",
-        };
-        return {
-          ...m,
-          activeVersionId: newVersion.versionId,
-          versions: [newVersion],
-        };
-      }),
+      }
+    }
+
+    history.execute(createSaveTerrainVersionCommand({
+      mapId: currentMap.id,
+      prevActiveVersionId: currentMap.activeVersionId ?? currentMap.versions[0]?.versionId,
+      newVersion,
+      ...(Object.keys(prevPositionsByLocationId).length > 0 ? { prevPositionsByLocationId } : {}),
+      ...(options?.relocatedPositions && Object.keys(options.relocatedPositions).length > 0
+        ? { nextPositionsByLocationId: options.relocatedPositions }
+        : {}),
     }));
-    showNotice("已更新地形生成参数，请记得保存地图");
-  }, [applyDocumentMutation, currentMap.id, showNotice]);
+    showNotice(`已新建地形版本「${newVersion.label}」（旧版本已保留，可随时切回），请记得保存地图`);
+  }, [currentMap.activeVersionId, currentMap.id, currentMap.versions, doc.locations, history, showNotice]);
 
   const moveLocationToTray = useCallback((locationId: string) => {
     const loc = doc.locations.find((item) => item.id === locationId);
@@ -326,7 +384,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     } catch (error) {
       if (error instanceof ApiRequestError && error.status === 409) {
         setConflictBanner(true);
-        showNotice("地图已在其他位置更新（版本冲突 409），请重新加载后再保存。", "error");
+        showNotice(error.message?.trim() || "地图已在其他位置更新（版本冲突 409），请重新加载后再保存。", "error");
       } else {
         showNotice(error instanceof Error ? error.message : "保存地图失败。", "error");
       }
@@ -489,16 +547,35 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
         method: "POST",
         body: form,
       });
-      setUploadedBasemapByMapId((prev) => ({ ...prev, [currentMap.id]: res.url }));
-      if (res.asset.width && res.asset.height) {
-        const aspect = Math.max(0.4, Math.min(4, res.asset.width / res.asset.height));
-        applyDocumentMutation((prev) => ({
-          ...prev,
-          maps: prev.maps.map((m) =>
-            m.id === currentMap.id && m.frame.kind === "2d" ? { ...m, frame: { ...m.frame, aspect } } : m),
-        }));
-      }
-      showNotice("底图图片已上传");
+      // 上传的底图落进统一媒体资产库（assetId），在这里写成当前地图的新 MapVersion
+      // 并置为激活版本，随文档 PUT 持久化——刷新/换机后底图不再丢失，
+      // 也不再依赖此前仅存活于内存的 uploadedBasemapByMapId。
+      const baseName = file.name.replace(/\.[a-zA-Z0-9]{2,5}$/u, "").trim() || "自定义底图";
+      const newVersion: MapVersion = {
+        versionId: makeClientId("ver"),
+        assetId: res.assetId,
+        label: `上传底图「${baseName}」`,
+        includeLocationIds: [],
+        recognitions: [],
+        createdAt: Date.now(),
+        createdBy: "author",
+      };
+      applyDocumentMutation((prev) => ({
+        ...prev,
+        maps: prev.maps.map((m) => {
+          if (m.id !== currentMap.id) return m;
+          const nextFrame = res.asset.width && res.asset.height && m.frame.kind === "2d"
+            ? { ...m.frame, aspect: Math.max(0.4, Math.min(4, res.asset.width / res.asset.height)) }
+            : m.frame;
+          return {
+            ...m,
+            frame: nextFrame,
+            activeVersionId: newVersion.versionId,
+            versions: [newVersion, ...m.versions].slice(0, 60),
+          };
+        }),
+      }));
+      showNotice(`底图「${baseName}」已上传并设为当前版本，请记得保存地图`);
     } catch (error) {
       showNotice(error instanceof Error ? error.message : "上传底图失败。", "error");
     } finally {
@@ -598,7 +675,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
       ...prev,
       maps: prev.maps.map((m) => (m.id === currentMap.id ? { ...m, activeVersionId: version.versionId } : m)),
     }));
-    showNotice(`已切换底图版本：${version.label}`);
+    showNotice(`已换用底图「${version.label}」，点位保持不变。`);
   }, [applyDocumentMutation, currentMap.id, showNotice]);
 
   const handleUpdateRecognition = useCallback((_scopeKey: string, versionId: string, locationId: string, status: MapRecognitionStatus) => {
@@ -759,6 +836,9 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     projection,
     perspectiveMode,
     setPerspectiveMode,
+    povCharacter,
+    changePovCharacter,
+    changePerspectiveMode,
     asOfChapter,
     setAsOfChapter,
     measureState,
@@ -785,7 +865,6 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     versionsOpen,
     setVersionsOpen,
     uploadingBasemap,
-    uploadedBasemapByMapId,
     history,
     applyDocumentMutation,
     loadAtlas,
