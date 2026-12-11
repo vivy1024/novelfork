@@ -175,25 +175,22 @@
   -moz-osx-font-smoothing: grayscale;
 
   --nf-manuscript-bg: var(--nf-paper);
-  --nf-manuscript-pattern: radial-gradient(ellipse 80% 420px at 50% 0, var(--nf-glow), transparent 78%);
-  --nf-manuscript-pattern-size: 100% 100%;
+  --nf-manuscript-pattern: none;
+  --nf-manuscript-pattern-size: auto;
   --nf-manuscript-attachment: scroll;
 
   --nf-cover-bg: var(--card);
-  --nf-cover-pattern: radial-gradient(circle at 50% 18%, var(--nf-glow), transparent 70%);
-  --nf-cover-pattern-size: 100% 100%;
+  --nf-cover-pattern: none;
+  --nf-cover-pattern-size: auto;
   --nf-cover-border: var(--border);
   --nf-cover-spine: color-mix(in srgb, var(--primary) 40%, transparent);
   --nf-cover-slip-bg: transparent;
   --nf-cover-slip-border: transparent;
   --nf-cover-slip-ink: var(--primary);
 
-  /* 卡片：顶部自带柔烛暖晕，圆润大圆角，阴影是大范围低对比的漫反射 */
+  /* 卡片：圆润大圆角，干净纯色明度阶梯 */
   --nf-card-radius: 16px;
-  --nf-card-bg:
-    radial-gradient(ellipse 130% 70px at 50% 0, color-mix(in srgb, var(--nf-glow) 95%, transparent), transparent 76%) no-repeat,
-    linear-gradient(180deg, color-mix(in srgb, var(--nf-glow) 55%, var(--card)), var(--card) 62%) no-repeat,
-    var(--card);
+  --nf-card-bg: var(--card);
   --nf-card-border: color-mix(in srgb, var(--primary) 16%, var(--border));
   --nf-card-shadow:
     inset 0 1px 0 color-mix(in srgb, var(--nf-glow) 90%, transparent),
@@ -220,7 +217,7 @@
     0 9px 20px -9px color-mix(in srgb, var(--primary) 58%, transparent);
   --nf-btn-hover-translate: 0 0;
   --nf-btn-tracking: normal;
-  --nf-btn-primary-bg: linear-gradient(180deg, color-mix(in srgb, var(--primary) 92%, var(--primary-foreground)), var(--primary));
+  --nf-btn-primary-bg: var(--primary);
   --nf-btn-primary-border: transparent;
 
   --nf-tab-active-bg: color-mix(in srgb, var(--accent) 85%, var(--card));
@@ -229,7 +226,7 @@
   --nf-tab-shadow: inset 0 1px 0 color-mix(in srgb, var(--nf-glow) 80%, transparent);
   --nf-tab-tracking: normal;
 
-  --nf-head-bg: linear-gradient(90deg, color-mix(in srgb, var(--nf-glow) 85%, var(--card)), color-mix(in srgb, var(--muted) 35%, transparent));
+  --nf-head-bg: color-mix(in srgb, var(--muted) 40%, var(--card));
   --nf-head-shadow: inset 0 -1px 0 color-mix(in srgb, var(--primary) 14%, transparent);
   --nf-head-icon-bg: color-mix(in srgb, var(--primary) 16%, transparent);
   --nf-head-icon-border: color-mix(in srgb, var(--primary) 28%, transparent);
@@ -295,8 +292,8 @@
   --nf-tab-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 24%, transparent);
   --nf-tab-tracking: 0.08em;
 
-  /* 侧栏头：雕版书栏横线压在上述素底上 */
-  --nf-head-bg: repeating-linear-gradient(to bottom, transparent 0 17px, color-mix(in srgb, var(--primary) 18%, transparent) 17px 18px), color-mix(in srgb, var(--secondary) 55%, var(--card));
+  /* 侧栏头：素底纯色阶梯 */
+  --nf-head-bg: color-mix(in srgb, var(--secondary) 55%, var(--card));
   --nf-head-shadow: inset 0 -2px 0 color-mix(in srgb, var(--primary) 40%, transparent);
   --nf-head-icon-bg: color-mix(in srgb, var(--primary) 10%, var(--card));
   --nf-head-icon-border: color-mix(in srgb, var(--primary) 45%, transparent);
@@ -311,26 +308,22 @@
 :root[data-nf-style="ruyao"],
 [data-nf-theme-preview="ruyao"] {
   --nf-manuscript-bg: var(--nf-paper);
-  --nf-manuscript-pattern:
-    radial-gradient(ellipse 90% 340px at 85% 0%, var(--nf-glow), transparent 72%),
-    radial-gradient(ellipse 70% 280px at 15% 100%, var(--nf-glow), transparent 75%);
-  --nf-manuscript-pattern-size: 100% 100%;
+  --nf-manuscript-pattern: none;
+  --nf-manuscript-pattern-size: auto;
   --nf-manuscript-attachment: scroll;
 
-  --nf-cover-bg: linear-gradient(155deg, var(--card), color-mix(in srgb, var(--accent) 85%, var(--card)));
-  --nf-cover-pattern: radial-gradient(circle at 75% 22%, var(--nf-glow), transparent 65%);
-  --nf-cover-pattern-size: 100% 100%;
+  --nf-cover-bg: var(--card);
+  --nf-cover-pattern: none;
+  --nf-cover-pattern-size: auto;
   --nf-cover-border: color-mix(in srgb, var(--primary) 28%, var(--border));
   --nf-cover-spine: color-mix(in srgb, var(--primary) 45%, transparent);
   --nf-cover-slip-bg: color-mix(in srgb, var(--card) 82%, transparent);
   --nf-cover-slip-border: color-mix(in srgb, var(--primary) 24%, var(--border));
   --nf-cover-slip-ink: var(--primary);
 
-  /* 卡片：16px 大圆角 + 顶部 1px 亮釉边 + 轻薄半透玉质阴影 */
+  /* 卡片：16px 大圆角 + 干净纯色表面 */
   --nf-card-radius: var(--radius-lg);
-  --nf-card-bg:
-    linear-gradient(180deg, color-mix(in srgb, var(--accent) 60%, var(--card)), var(--card) 48%) no-repeat,
-    var(--card);
+  --nf-card-bg: var(--card);
   --nf-card-border: color-mix(in srgb, var(--primary) 18%, var(--border));
   --nf-card-shadow:
     inset 0 1px 0 var(--nf-sheen),
@@ -356,7 +349,7 @@
     0 8px 18px -9px color-mix(in srgb, var(--primary) 48%, transparent);
   --nf-btn-hover-translate: 0 -1px;
   --nf-btn-tracking: 0.02em;
-  --nf-btn-primary-bg: linear-gradient(135deg, var(--primary), color-mix(in srgb, var(--primary) 82%, var(--info)));
+  --nf-btn-primary-bg: var(--primary);
   --nf-btn-primary-border: transparent;
 
   --nf-tab-active-bg: color-mix(in srgb, var(--primary) 10%, var(--card));
@@ -365,7 +358,7 @@
   --nf-tab-shadow: inset 0 1px 0 var(--nf-sheen);
   --nf-tab-tracking: 0.02em;
 
-  --nf-head-bg: linear-gradient(180deg, color-mix(in srgb, var(--accent) 62%, var(--card)), color-mix(in srgb, var(--card) 92%, transparent));
+  --nf-head-bg: color-mix(in srgb, var(--muted) 42%, var(--card));
   --nf-head-shadow: inset 0 1px 0 var(--nf-sheen);
   --nf-head-icon-bg: color-mix(in srgb, var(--primary) 12%, var(--card));
   --nf-head-icon-border: color-mix(in srgb, var(--primary) 24%, transparent);
@@ -397,14 +390,14 @@
   color: var(--foreground);
 }
 
-/* 天青汝窑侧栏：浅雾青瓷底与微透光泽 */
+/* 天青汝窑侧栏：浅雾青瓷纯色底 */
 :root[data-nf-style="ruyao"] [data-nf-surface="rail"] {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 72%, var(--background)), var(--secondary));
+  background-color: var(--secondary);
 }
 
-/* 夜更烛光侧栏：顶部一缕暖光 */
+/* 夜更烛光侧栏：干净纯色底 */
 :root[data-nf-style="yegeng"] [data-nf-surface="rail"] {
-  background-image: radial-gradient(ellipse 140% 240px at 50% 0%, var(--nf-glow), transparent 72%);
+  background-color: var(--background);
 }
 
 /* ── 组件级通用风格修饰（绑定 data-slot 与 .nf-* 类，不按主题名写死分支） ── */
