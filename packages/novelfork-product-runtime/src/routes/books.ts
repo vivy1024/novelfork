@@ -18,11 +18,16 @@ import {
 	WORKSPACE_FILE_WRITE_MODES,
 } from "../services/book-provision";
 import type { BoundNarratorActor } from "../services/narrator-access";
+import { seedSampleBook } from "../services/sample-book-seed";
 import { resolveDomainBookRoot } from "./domain";
 import { forwardErrorsToParent } from "./forward-errors";
 import { getProductBootstrapContract } from "../services/product-contract";
 import { getPublicStorageIntegrityAlert } from "../adapters/storage";
 import { WORKFLOW_WORKER_TRAIT } from "../adapters/workflow-run-gate";
+import {
+	setWorkbenchFocus,
+	type WorkbenchActiveFocusRecord,
+} from "../services/workbench-focus";
 
 const guidedSetupAnswerSchema = z
 	.object({
@@ -108,7 +113,10 @@ const bookRebindWorkspaceSchema = z
 	})
 	.strict();
 
-const workspaceResourceSaveSchema = z.object({ content: z.string().max(2_000_000) }).strict();
+const workspaceResourceSaveSchema = z.object({
+	content: z.string().max(2_000_000),
+	expectedHash: z.string().regex(/^[a-f\d]{64}$/u).optional(),
+}).strict();
 const workspaceChapterCreateSchema = z
 	.object({
 		title: z.string().trim().min(1).max(200).optional(),
@@ -193,6 +201,11 @@ novelForkProductBooksRoutes.post("/books", async (c) => {
 	return c.json(operation, operation.state === "ready" ? 201 : 202);
 });
 
+novelForkProductBooksRoutes.post("/books/sample", async (c) => {
+	const result = await seedSampleBook(actor(c));
+	return c.json(result, result.created ? 201 : 200);
+});
+
 novelForkProductBooksRoutes.post("/books/import", async (c) => {
 	const parsed = bookImportSchema.safeParse(await c.req.json());
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
@@ -257,6 +270,35 @@ export async function assertBookProductAccess(
  * reviving the deleted Studio server.
  */
 export const bookDomainRoutes = forwardErrorsToParent(new Hono());
+
+const workbenchFocusPayloadSchema = z
+	.object({
+		focus: z
+			.object({
+				zone: z.string().trim().min(1).max(80),
+				zoneLabel: z.string().trim().min(1).max(80),
+				kind: z.enum(["zone", "map", "character", "chapter-prep", "chapter", "selection", "node"]),
+				label: z.string().trim().min(1).max(200),
+				targetId: z.string().trim().max(200).optional(),
+				chapterNumber: z.number().int().min(1).max(100_000).optional(),
+				selectedExcerpt: z.string().max(400).optional(),
+				updatedAt: z.string().max(80).optional(),
+			})
+			.strict()
+			.nullable(),
+	})
+	.strict();
+
+/** 画布焦点轻量状态登记（T2.4）：PUT /api/books/:bookId/workbench-focus */
+bookDomainRoutes.put("/workbench-focus", async (c) => {
+	const parsed = workbenchFocusPayloadSchema.safeParse(await c.req.json().catch(() => ({})));
+	if (!parsed.success) throw new ValidationError(parsed.error.message);
+	const bookId = requiredParam(c, "bookId");
+	// 确认当前用户有权访问本书（与同路由其他端点保持一致）
+	await novelForkProductBookService.listBookNarrators(bookId, actor(c));
+	const saved = setWorkbenchFocus(bookId, parsed.data.focus as WorkbenchActiveFocusRecord | null);
+	return c.json({ ok: true, focus: saved });
+});
 
 /** NewBookGuide completion: POST /api/books/:bookId/guided-setup */
 bookDomainRoutes.post("/guided-setup", async (c) => {
@@ -381,6 +423,7 @@ bookDomainRoutes.get("/chapters/:chapterNumber", async (c) => {
 		chapterNumber,
 		filename: typeof resource.metadata?.fileName === "string" ? resource.metadata.fileName : null,
 		content: resource.content,
+		chapterContentHash: resource.metadata?.chapterContentHash,
 	});
 });
 
@@ -419,13 +462,14 @@ bookDomainRoutes.put("/chapters/:chapterNumber", async (c) => {
 	}
 	const parsed = workspaceResourceSaveSchema.safeParse(await c.req.json());
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
-	await novelForkProductBookService.saveWorkspaceResource(
+	const { resource } = await novelForkProductBookService.saveWorkspaceResource(
 		requiredParam(c, "bookId"),
 		`chapter:${chapterNumber}`,
 		parsed.data.content,
 		actor(c),
+		{ expectedHash: parsed.data.expectedHash },
 	);
-	return c.json({ ok: true, chapterNumber });
+	return c.json({ ok: true, chapterNumber, chapterContentHash: resource.metadata?.chapterContentHash });
 });
 
 // Complete IDE filesystem gateway. Every operation resolves against the trusted
@@ -489,6 +533,9 @@ bookWorkspaceRoutes.get("/", async (c) => {
 	);
 });
 
+// GET /workspace 只返回内存视图、不落盘；磁盘与索引不一致（pendingReconcile > 0）时，
+// 由写作台轮询的显式 POST /chapters/reconcile 落库（见上方 bookDomainRoutes）。
+
 bookWorkspaceRoutes.post("/chapters", async (c) => {
 	const parsed = workspaceChapterCreateSchema.safeParse(await c.req.json().catch(() => ({})));
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
@@ -511,6 +558,7 @@ bookWorkspaceRoutes.put("/resources/:resourceId", async (c) => {
 			requiredParam(c, "resourceId"),
 			parsed.data.content,
 			actor(c),
+			{ expectedHash: parsed.data.expectedHash },
 		),
 	);
 });

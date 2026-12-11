@@ -126,7 +126,8 @@ describe("book.json 并发写入不丢字段", () => {
 
 		for (let round = 0; round < 4; round += 1) {
 			const wordCount = 3100 + round;
-			const maxTokens = 20000 + round;
+			// 记忆配置只剩功能开关：每轮翻转波动召回开关，验证并发写入不丢字段。
+			const waveEnabled = round % 2 === 0;
 			const results = await Promise.all([
 				app.request(`/api/books/${bookId}/chapters/1`, {
 					method: "PUT",
@@ -141,7 +142,7 @@ describe("book.json 并发写入不丢字段", () => {
 				app.request(`/api/books/${bookId}/narrative-memory/config`, {
 					method: "PUT",
 					headers: { "content-type": "application/json" },
-					body: JSON.stringify({ config: { retrieval: { maxTokens } } }),
+					body: JSON.stringify({ config: { retrieval: { waveEnabled } } }),
 				}),
 			]);
 			const outcomes = await Promise.all(
@@ -155,10 +156,10 @@ describe("book.json 并发写入不丢字段", () => {
 
 			const saved = JSON.parse(await readFile(join(bookRoot, "book.json"), "utf8")) as {
 				chapterWordCount?: number;
-				narrativeMemory?: { retrieval?: { maxTokens?: number } };
+				narrativeMemory?: { retrieval?: { waveEnabled?: boolean } };
 			};
-			expect({ round, chapterWordCount: saved.chapterWordCount, maxTokens: saved.narrativeMemory?.retrieval?.maxTokens })
-				.toEqual({ round, chapterWordCount: wordCount, maxTokens });
+			expect({ round, chapterWordCount: saved.chapterWordCount, waveEnabled: saved.narrativeMemory?.retrieval?.waveEnabled })
+				.toEqual({ round, chapterWordCount: wordCount, waveEnabled });
 		}
 	});
 });

@@ -8,6 +8,8 @@ import {
 } from "@vivy1024/novelfork-core";
 import {
 	createBookArchiveRouter,
+	createChapterAnnotationsRouter,
+	createChapterTrashRouter,
 	createCharacterVoiceRouter,
 	createCockpitRouter,
 	createComplianceRouter,
@@ -39,6 +41,8 @@ import {
 	createWorkflowsRouter,
 	createWorkflowRunsRouter,
 	createWorldMapRouter,
+	createContinuityRouter,
+	createPracticeRouter,
 	createPacingProfileRouter,
 	createWritingMethodRouter,
 	createNarrativeStructureRouter,
@@ -62,6 +66,7 @@ import { getControlledBooksRoot } from "../services/book-binding";
 import { novelForkProductBookService } from "../services/book-provision";
 import rootPackage from "../../../../package.json";
 import { assertBookNarratorAccess } from "../services/narrator-access";
+import { withReasoningExhaustionDiagnostic } from "../services/reasoning-exhausted-diagnostic";
 
 /**
  * Novel-domain HTTP surface hosted by the NarraFork Runtime process.
@@ -214,16 +219,22 @@ export function createProductTextGenerationResolver(
 			available: true,
 			model: `${status.provider}:${status.model}`,
 			actorId: userId,
-			generateText: (request) =>
+			// T4.3.3：正文为空、输出额度被推理花完时明确诊断，避免泛化成「模型返回空内容」。
+			generateText: withReasoningExhaustionDiagnostic((request: {
+				readonly messages: readonly { readonly role: string; readonly content: string }[];
+				readonly temperature?: number;
+				readonly maxTokens?: number;
+			}) =>
 				services.generateText(
 					{
-						messages: request.messages,
+						messages: request.messages as never,
 						...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
 						...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
 						modelRole: "default",
 					},
 					{ userId },
 				),
+			),
 		};
 	};
 }
@@ -323,7 +334,10 @@ novelDomainRoutes.route(
 // 经纬：从文件导入等需要读书根的端点按可信绑定解析，外部作品不再被拼成受控目录。
 novelDomainRoutes.route(
 	"",
-	asRuntimeRouter(createJingweiRouter({ resolveBookRoot: resolveDomainBookRoot })),
+	asRuntimeRouter(createJingweiRouter({
+		resolveBookRoot: resolveDomainBookRoot,
+		onCharacterRename: (bookId, changes) => novelForkProductBookService.notifyWorkspaceChaptersRenamed(bookId, changes),
+	})),
 );
 // 角色声线：权威源是经纬角色条目 fields_json.voice；草稿待审、作者逐项确认，写入带版本校验。
 // 「请模型增补」走 Runtime 提供的服务端文本生成（当前用户、默认模型）；没有模型时只出规则初稿并说明原因。
@@ -368,6 +382,25 @@ novelDomainRoutes.route(
 	"",
 	asRuntimeRouter(
 		createWritingLayersRouter(productRouterContext, {
+			resolveBookRoot: resolveDomainBookRoot,
+		}),
+	),
+);
+// 章节旁批（稿纸页边便签）：按书按章存 story/annotations/chapter-NNNN.json，随书进快照、版本记录与档案。
+// GET 零写入；PUT 整章覆盖并带 revision 乐观并发（冲突 409）。书根只经可信绑定解析。
+novelDomainRoutes.route(
+	"",
+	asRuntimeRouter(
+		createChapterAnnotationsRouter({
+			resolveBookRoot: resolveDomainBookRoot,
+		}),
+	),
+);
+// 章节回收站：软删除到 <bookRoot>/.novelfork/trash/，支持原位恢复、另存新章与彻底清除。
+novelDomainRoutes.route(
+	"",
+	asRuntimeRouter(
+		createChapterTrashRouter({
 			resolveBookRoot: resolveDomainBookRoot,
 		}),
 	),
@@ -448,6 +481,26 @@ novelDomainRoutes.route(
 	"",
 	asRuntimeRouter(
 		createWritingMethodRouter(productRouterContext, {
+			resolveBookRoot: resolveDomainBookRoot,
+		}),
+	),
+);
+// 全书级连续性（11 类零 AI 检查 + 单条知情豁免）、立书五步标脏/对齐、规律胶囊库与 quiet-chapter 保护。
+// 与叙事记忆章级一致性检测互补：那套管单章，这套管跨章全书。
+novelDomainRoutes.route(
+	"",
+	asRuntimeRouter(
+		createContinuityRouter({
+			resolveBookRoot: resolveDomainBookRoot,
+		}),
+	),
+);
+// 刻意练笔工坊（出题/交稿/双视角看稿校验/练笔历史）与输入法词库导出。
+// NO_GHOSTWRITING：路由只出题与校验，正文永远作者写。
+novelDomainRoutes.route(
+	"",
+	asRuntimeRouter(
+		createPracticeRouter({
 			resolveBookRoot: resolveDomainBookRoot,
 		}),
 	),

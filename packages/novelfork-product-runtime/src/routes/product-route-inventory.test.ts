@@ -7,6 +7,7 @@ import {
 	novelForkProductBooksRoutes,
 } from "./books";
 import { bundledPluginRoutes } from "./bundled-plugins";
+import { novelDomainRoutes } from "./domain";
 import { novelForkProductBookService } from "../services/book-provision";
 import {
 	getProductBootstrapCapabilities,
@@ -59,6 +60,7 @@ describe("NovelFork product route inventory", () => {
 				"GET /bootstrap",
 				"POST /books",
 				"POST /books/import",
+				"POST /books/sample",
 				"POST /books/:bookId/claim",
 				"POST /books/:bookId/rebind-workspace",
 				"POST /books/:bookId/repair",
@@ -98,5 +100,13 @@ describe("NovelFork product route inventory", () => {
 		expect(paths).not.toContain("PUT /presets");
 		expect(paths).not.toContain("GET /beat-templates");
 		expect(paths).not.toContain("PUT /beat-template");
+	});
+
+	test("mounts book-scoped chapter annotations (read + whole-chapter save) on the trusted domain surface", () => {
+		const paths = inventory(novelDomainRoutes);
+		expect(paths).toEqual(expect.arrayContaining([
+			"GET /api/books/:bookId/chapters/:chapterNumber/annotations",
+			"PUT /api/books/:bookId/chapters/:chapterNumber/annotations",
+		]));
 	});
 });

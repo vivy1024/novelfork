@@ -145,9 +145,18 @@ describe("product model status", () => {
 		const status = getProductModelStatus();
 		expect(status.setupRequired).toBe(true);
 		expect(status.label).toContain("供应商 like 还没有可用的模型");
-		// 叙述者自己选了 like 的完整模型 ID 时仍可发送；全局默认模型的供应商不存在则不行
+		// 叙述者自己选了 like 的完整模型 ID 时仍可发送。
 		expect(canSendToConfiguredModel("like:antigravity:gemini-3.8-flash-high")).toBe(true);
+		// 全局默认模型的前缀产品层不认得（可能是 cline / OAuth 类 Runtime 供应商）：不在发送前误拦，交给 Runtime 判。
+		expect(canSendToConfiguredModel(null)).toBe(true);
+	});
+
+	test("blocks sending only for a product provider it knows but that lacks credentials or is disabled", () => {
+		settings.agent.defaultModel = "like:antigravity:gemini-3.8-flash-high";
+		settings.nugProviders = [nugProvider({ disabled: true })];
 		expect(canSendToConfiguredModel(null)).toBe(false);
+		settings.agent.defaultModel = "codex:gpt-6";
+		expect(canSendToConfiguredModel(null)).toBe(true);
 	});
 
 	test("prefixes a NUG default model that carries a gateway channel (kiro:… is not a provider)", () => {
@@ -166,6 +175,27 @@ describe("product model status", () => {
 		settings.nugProviders = [nugProvider({ apiKey: "" })];
 		expect(getProductModelStatus()).toEqual({ setupRequired: true, label: NO_PROVIDER_LABEL });
 		expect(canSendToConfiguredModel(null)).toBe(false);
+	});
+
+	test("cannot send when the narrator follows an unset default model", () => {
+		// Studio 据此在发送前提示「还没有配置写作模型」，而不是让消息在 Runtime 队列里静默排着。
+		expect(canSendToConfiguredModel(null)).toBe(false);
+		expect(canSendToConfiguredModel("")).toBe(false);
+		expect(canSendToConfiguredModel(FOLLOW_DEFAULT_MODEL)).toBe(false);
+	});
+
+	test("treats the __default__ sentinel as following the global default model", () => {
+		settings.agent.defaultModel = "like:antigravity:gemini-3.8-flash-high";
+		settings.nugProviders = [nugProvider()];
+		expect(canSendToConfiguredModel(FOLLOW_DEFAULT_MODEL)).toBe(true);
+	});
+
+	test("leaves auto and aggregated models to the Runtime instead of blocking them", () => {
+		// 这两种由 Runtime 在发送时挑供应商，产品层核对不了，不能误报「没有模型」。
+		expect(canSendToConfiguredModel("auto:claude-sonnet-4.5")).toBe(true);
+		expect(canSendToConfiguredModel("__agg__:writers")).toBe(true);
+		settings.agent.defaultModel = "auto:claude-sonnet-4.5";
+		expect(canSendToConfiguredModel(null)).toBe(true);
 	});
 });
 

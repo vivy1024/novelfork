@@ -1123,7 +1123,7 @@ export function createRuntimeProductClient(
       bookId: string,
       resourceId: string,
       content: string,
-      requestOptions: RuntimeRequestOptions = {},
+      requestOptions: RuntimeRequestOptions & { readonly expectedHash?: string } = {},
     ): Promise<RuntimeWorkspaceResourceMutation> => {
       if (typeof content !== "string" || content.length > 2_000_000) {
         throw new Error("章节正文必须为长度不超过 2000000 的字符串");
@@ -1134,7 +1134,7 @@ export function createRuntimeProductClient(
           {
             method: "PUT",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ content }),
+            body: JSON.stringify({ content, expectedHash: requestOptions.expectedHash }),
             signal: requestOptions.signal,
           },
           fetchOptions,

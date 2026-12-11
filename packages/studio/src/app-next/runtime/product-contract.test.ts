@@ -377,7 +377,8 @@ describe("Runtime product contract", () => {
 
     await client.listNarrators("book-1", { signal: controller.signal });
     await client.getWorkspace("book-1", { signal: controller.signal });
-    await client.saveWorkspaceResource("book-1", "chapter:1", "新正文", { signal: controller.signal });
+    await client.saveWorkspaceResource("book-1", "chapter:1", "新正文", { signal: controller.signal, expectedHash: "chapter-base" });
+    expect(JSON.parse(String(fetchImpl.mock.calls[2]?.[1]?.body))).toEqual({ content: "新正文", expectedHash: "chapter-base" });
 
     expect(fetchImpl.mock.calls.map(([, init]) => init?.signal)).toEqual([
       controller.signal,
