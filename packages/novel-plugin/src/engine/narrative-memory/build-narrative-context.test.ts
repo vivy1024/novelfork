@@ -15,6 +15,7 @@ import { upsertNarrativeFact } from "./facts.js";
 import { getLatestNarrativeRetrievalLog, upsertCharacterKernel, upsertNarrativeContextVector } from "./storage.js";
 import { createScene } from "./scene-store.js";
 import { createStylePreset } from "../writing-layers/style-preset.js";
+import type { RuntimeStateSnapshot } from "../runtime-state/runtime-state-snapshot.js";
 import type { NarrativeEmbeddingProvider } from "./channels/semantic-channel.js";
 import type { NarrativeContextCard, NarrativeContextVector, NarrativeFact } from "./types.js";
 
@@ -455,23 +456,41 @@ describe("buildNarrativeContext", () => {
     }
   });
 
-  it("labels machine facts whose source chapter was reworked after settlement", async () => {
+  it("隔离谓词的历史误归约记录不能作为状态、事实或剧情线重返写作包", async () => {
     const storage = await createStorage();
     try {
-      upsertNarrativeFact(storage, fact({ id: "machine-stale", subject: "韩立", predicate: "持有", object: "小瓶", sourceType: "event", sourceChapter: 3, validFromChapter: 3 }));
-
+      runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+      upsertNarrativeFact(storage, fact({ id: "bad", subject: "许穗", predicate: "world-belief:v1", object: "认知专用密文", sourceChapter: 1, category: "world_fact" }));
+      upsertNarrativeFact(storage, fact({ id: "valid", subject: "许穗", predicate: "所在", object: "青州", sourceChapter: 1, category: "location" }));
       const result = await buildNarrativeContext({
-        storage,
-        bookId: "book-1",
-        purpose: "write_chapter",
-        chapterNumber: 12,
-        sceneSpec,
-        entities: ["韩立"],
-        staleSettlementChapters: [3],
+        storage, bookId: "book-1", purpose: "write_chapter", chapterNumber: 2, entities: ["许穗"], persistRetrievalLog: false,
       });
+      expect(result.writingContext?.dynamic).toContain("青州");
+      expect(JSON.stringify(result).includes("认知专用密文")).toBe(false);
+    } finally {
+      storage.close();
+    }
+  });
 
-      expect(result.sections.facts).toContain("韩立 持有 小瓶");
-      expect(result.sections.facts).toContain("这条事实可能已过期");
+  it("写作包的状态、剧情线、事实和知情禁忌共用失效章，重结算恢复后仍只看 N-1", async () => {
+    const storage = await createStorage();
+    try {
+      runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+      const location = { subject: "韩立", predicate: "位置", category: "location" };
+      upsertNarrativeFact(storage, fact({ ...location, id: "old", object: "南港", sourceChapter: 1, validUntilChapter: 3 }));
+      upsertNarrativeFact(storage, fact({ ...location, id: "stale", object: "新南港", sourceChapter: 3 }));
+      upsertNarrativeFact(storage, fact({ ...location, id: "future", object: "北港", sourceChapter: 5 }));
+      upsertNarrativeFact(storage, fact({ id: "secret", subject: "墨大夫", predicate: "目击", object: "桥断", category: "world_fact", sourceChapter: 3, sourceType: "runtime-state" }));
+      const input = { storage, bookId: "book-1", purpose: "write_chapter", chapterNumber: 5, entities: ["韩立"], persistRetrievalLog: false } as const;
+      const stale = await buildNarrativeContext({ ...input, staleSettlementChapters: [3] });
+      expect(JSON.stringify(stale)).not.toMatch(/新南港|桥断|北港/u);
+      expect(stale.sections.state).toContain("南港");
+      expect(stale.writingContext?.dynamic).toContain("上次确认");
+      const fresh = await buildNarrativeContext({ ...input, staleSettlementChapters: [] });
+      expect(fresh.writingContext?.dynamic).toContain("新南港");
+      expect(JSON.stringify(fresh)).not.toContain("北港");
+      const first = await buildNarrativeContext({ ...input, chapterNumber: 1 });
+      expect(JSON.stringify(first)).not.toMatch(/南港|桥断|北港/u);
     } finally {
       storage.close();
     }
@@ -895,6 +914,76 @@ describe("buildNarrativeContext 七栏写前上下文按 N-1 截断章后状态"
     }
   });
 
+  it("失效章的角色、伏笔、故事时间在七栏归约前剔除，恢复后重新生效", async () => {
+    const storage = await createStorage();
+    try {
+      runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: stateDelta(1, "南港") });
+      commitChapterStateDelta(storage, { bookId: "book-1", delta: stateDelta(3, "新南港", "旧稿伏笔") });
+      const input = { storage, bookId: "book-1", purpose: "write_chapter", chapterNumber: 4, entities: ["韩立"], persistRetrievalLog: false } as const;
+      const stale = await buildNarrativeContext({ ...input, staleSettlementChapters: [3] });
+      expect(stale.writeProfile?.locationAndTime.items[0]?.chapter).toBe(1);
+      expect(JSON.stringify(stale.writeProfile)).toContain("南港");
+      expect(JSON.stringify(stale.writeProfile)).not.toMatch(/新南港|旧稿伏笔/u);
+      const fresh = await buildNarrativeContext(input);
+      expect(fresh.writeProfile?.locationAndTime.items[0]?.chapter).toBe(3);
+      expect(JSON.stringify(fresh.writeProfile)).toContain("新南港");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("首章没有前情也注入舞台规则；同舞台与角色位置只展示一次", async () => {
+    const storage = await createStorage();
+    try {
+      const stage = { id: "stage", name: "南港渡口", mapIds: ["port"], powerRange: { low: "炼气", high: "筑基", topCount: "二人" } };
+      const spatial = { stagePlans: [stage], issues: [], briefingText: "", earthReference: "地球背景：2077 年。现代地图仅作参考。" };
+      const input = { storage, bookId: "book-1", purpose: "write_chapter", entities: ["许穗"], persistRetrievalLog: false } as const;
+      const first = await buildNarrativeContext({ ...input, chapterNumber: 1, spatialSummary: { ...spatial, characterLocations: [] } });
+      const rules = first.cards.find((card) => card.id === "spatial:must-have")?.content;
+      expect(rules).toContain("本章舞台，非前情");
+      expect(rules).toContain("战力 炼气–筑基");
+      expect(first.writingContext?.dynamic).toContain("地球背景：2077 年");
+      expect(rules).toContain("二人");
+      expect(rules).not.toContain("当前位于");
+      expect(first.writingContext?.dynamic).toContain("本章舞台，非前情");
+      const next = await buildNarrativeContext({ ...input, chapterNumber: 2, spatialSummary: { ...spatial, characterLocations: [{
+        characterName: "许穗", locationId: "loc", locationName: "南港", sinceChapter: 1, pinSource: "author", adjacentLandmarks: [],
+        stage: { id: stage.id, name: stage.name, chapterRangeLabel: "第1–2章" },
+      }] } });
+      expect(next.writingContext?.dynamic.match(/南港渡口/gu)).toHaveLength(1);
+      expect(next.writingContext?.dynamic).toContain("当前位于「南港」");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("空间卡按精确名称命中，过期位置只报上次确认和待复核章", async () => {
+    const storage = await createStorage();
+    try {
+      const base = { sinceChapter: 1, pinSource: "narrative-memory", adjacentLandmarks: [] } as const;
+      const result = await buildNarrativeContext({
+        storage, bookId: "book-1", purpose: "write_chapter", chapterNumber: 5, entities: ["许穗", "南港"],
+        persistRetrievalLog: false,
+        spatialSummary: {
+          characterLocations: [
+            { ...base, characterName: "许穗", locationId: "s", locationName: "南港", staleSinceChapter: 3 },
+            { ...base, characterName: "许穗娘", locationId: "n", locationName: "新南港" },
+          ],
+          locationMemories: [{ locationId: "n", locationName: "新南港", lastSeenChapter: 1, latestStateSummary: "禁航", chapters: [], openChanges: [] }],
+          issues: [], staleChapters: [3, 4], briefingText: "",
+        },
+      });
+      const must = result.cards.find((card) => card.id === "spatial:must-have")?.content;
+      expect(must).toContain("第1章上次确认");
+      expect(must).toContain("第3章起待复核");
+      expect(must).toContain("第4章");
+      expect(must).not.toMatch(/当前位于|许穗娘|新南港|禁航/u);
+    } finally {
+      storage.close();
+    }
+  });
+
   it("写第 1 章没有任何章后状态", async () => {
     const storage = await createStorage();
     try {
@@ -992,6 +1081,198 @@ describe("通道超时/出错显式告警（批次 2：不许静默变薄）", (
       expect(warning).toContain("写崩设定");
     } finally {
       bare.close();
+    }
+  });
+});
+
+describe("跨通道旧事实与失效事实零重现保证（A0.3）", () => {
+  it("已被取代或作废的旧事实不会经 facts、state、semantic、knowledge、剧情线状态卡或滞后快照重返上下文", async () => {
+    const storage = await createStorage();
+    try {
+      runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
+      const createdAt = new Date("2026-06-22T00:00:00.000Z");
+      await createBookRepository(storage).create({
+        id: "book-1",
+        name: "雾港巡夜人",
+        jingweiMode: "dynamic",
+        currentChapter: 3,
+        createdAt,
+        updatedAt: createdAt,
+      });
+      await createStoryJingweiSectionRepository(storage).create({
+        id: "sec-chars",
+        bookId: "book-1",
+        key: "characters",
+        name: "人物",
+        description: "",
+        icon: null,
+        order: 1,
+        enabled: true,
+        showInSidebar: true,
+        participatesInAi: true,
+        defaultVisibility: "tracked",
+        fieldsJson: [],
+        builtinKind: "people",
+        sourceTemplate: null,
+        createdAt,
+        updatedAt: createdAt,
+      });
+      const entryRepo = createStoryJingweiEntryRepository(storage);
+      for (const [id, title] of [["ent-lin", "林岚"], ["ent-su", "苏晚"], ["ent-chen", "老陈"]] as const) {
+        await entryRepo.create({
+          id,
+          bookId: "book-1",
+          sectionId: "sec-chars",
+          title,
+          contentMd: `${title}人物设定`,
+          category: "characters",
+          tags: [],
+          aliases: [],
+          customFields: { category: "characters" },
+          relatedChapterNumbers: [1, 3],
+          relatedEntryIds: [],
+          visibilityRule: { type: "tracked" },
+          participatesInAi: true,
+          tokenBudget: null,
+          status: "confirmed",
+          createdAt,
+          updatedAt: createdAt,
+        });
+      }
+
+      // 1. 跨层未显式关闭的旧位置（canon 层：东栈桥） vs 第 3 章最新位置（dynamic 层：雾港灯塔）
+      upsertNarrativeFact(storage, fact({
+        id: "su-old-loc",
+        subject: "苏晚",
+        predicate: "当前位置",
+        object: "旧东栈桥暗哨",
+        category: "location",
+        layer: "canon",
+        sourceType: "import",
+        sourceChapter: 1,
+        validFromChapter: 1,
+      }));
+      upsertNarrativeFact(storage, fact({
+        id: "su-new-loc",
+        subject: "苏晚",
+        predicate: "所在",
+        object: "雾港灯塔",
+        category: "location",
+        layer: "dynamic",
+        sourceType: "manual",
+        sourceChapter: 3,
+        validFromChapter: 3,
+      }));
+
+      // 2. 在第 3 章末已关闭/作废的旧持有物（validUntilChapter = 3，原槽无新值）
+      upsertNarrativeFact(storage, fact({
+        id: "chen-retired-watch",
+        subject: "老陈",
+        predicate: "持有",
+        object: "旧怀表残骸",
+        category: "character_state",
+        sourceType: "manual",
+        sourceChapter: 1,
+        validFromChapter: 1,
+        validUntilChapter: 3,
+      }));
+      upsertNarrativeFact(storage, fact({
+        id: "lin-new-watch",
+        subject: "林岚",
+        predicate: "保管",
+        object: "旧怀表",
+        category: "character_state",
+        sourceType: "manual",
+        sourceChapter: 3,
+        validFromChapter: 3,
+      }));
+
+      // 重建实体与知情索引（模拟结算后知情表同时留下了历史行）
+      const { rebuildNarrativeEntityIndex } = await import("../narrative-entity/entity-index.js");
+      rebuildNarrativeEntityIndex(storage, "book-1");
+
+      // 注入残留的旧事实向量快照
+      const provider: NarrativeEmbeddingProvider = {
+        modelId: "fake-embedding-v1",
+        dim: 3,
+        embed: () => [1, 0, 0],
+      };
+      upsertNarrativeContextVector(storage, vector({
+        cardId: "fact:su-old-loc",
+        vector: [1, 0, 0],
+        sourceCard: card({
+          id: "fact:su-old-loc",
+          sourceType: "fact",
+          sourceId: "su-old-loc",
+          channel: "facts",
+          title: "苏晚 当前位置 旧东栈桥暗哨",
+          content: "苏晚 当前位置 旧东栈桥暗哨",
+          entities: ["苏晚", "旧东栈桥暗哨"],
+          validFromChapter: 1,
+        }),
+      }));
+      upsertNarrativeContextVector(storage, vector({
+        cardId: "fact:chen-retired-watch",
+        vector: [1, 0, 0],
+        sourceCard: card({
+          id: "fact:chen-retired-watch",
+          sourceType: "fact",
+          sourceId: "chen-retired-watch",
+          channel: "facts",
+          title: "老陈 持有 旧怀表残骸",
+          content: "老陈 持有 旧怀表残骸",
+          entities: ["老陈"],
+          validFromChapter: 1,
+        }),
+      }));
+
+      // 注入滞后的 RuntimeStateSnapshot
+      const laggingRuntime: RuntimeStateSnapshot = {
+        schemaVersion: 1,
+        bookId: "book-1",
+        asOfChapter: 3,
+        staleChapters: [],
+        generatedAt: "2026-06-22T00:00:00.000Z",
+        sources: ["facts"],
+        currentState: {
+          chapter: 3,
+          facts: [
+            { subject: "苏晚", predicate: "当前位置", object: "旧东栈桥暗哨", validFromChapter: 1, validUntilChapter: null, sourceChapter: 1 },
+            { subject: "老陈", predicate: "持有", object: "旧怀表残骸", validFromChapter: 1, validUntilChapter: null, sourceChapter: 1 },
+          ],
+        },
+        hooks: { hooks: [] },
+        chapterSummaries: { rows: [] },
+        timeline: { entries: [] },
+      };
+
+      // 写第 4 章，即使查询里同时提到了旧地点与相关角色，任何通道都不得放行旧事实
+      const pack = await buildNarrativeContext({
+        storage,
+        bookId: "book-1",
+        purpose: "write_chapter",
+        chapterNumber: 4,
+        sceneText: "林岚与苏晚在雾港灯塔核对名册，老陈提到旧东栈桥暗哨。",
+        entities: ["林岚", "苏晚", "老陈", "旧东栈桥暗哨"],
+        runtimeSnapshot: laggingRuntime,
+        semanticProvider: provider,
+        semanticConfig: { enabled: true, topK: 5, minSimilarity: 0.5, maxCandidates: 10 },
+        persistRetrievalLog: false,
+      });
+
+      const allInjected = [
+        ...Object.values(pack.sections),
+        pack.writingContext?.static ?? "",
+        pack.writingContext?.semiStatic ?? "",
+        pack.writingContext?.dynamic ?? "",
+      ].join("\n");
+
+      expect(allInjected).toContain("雾港灯塔");
+      expect(allInjected).toContain("旧怀表");
+      expect(allInjected).not.toContain("旧东栈桥暗哨");
+      expect(allInjected).not.toContain("旧怀表残骸");
+    } finally {
+      storage.close();
     }
   });
 });

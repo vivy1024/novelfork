@@ -28,7 +28,7 @@ export function RuntimePageMount({ section, path, onPathChange, onNavigateOutsid
   const colorScheme = useColorScheme();
   const isEmbeddedPath = useCallback((pathname: string) => runtimePathInSection(section, pathname), [section]);
   return (
-    <div data-testid="runtime-page-mount" data-runtime-section={section} className="h-full min-h-0 overflow-auto">
+    <div data-testid="runtime-page-mount" data-runtime-section={section} className="h-full min-h-0 min-w-0 w-full flex-1 overflow-auto">
       <Suspense fallback={<div role="status" className="p-4 text-sm text-muted-foreground">正在加载…</div>}>
         <EmbeddedRuntimePageHost
           key={section}

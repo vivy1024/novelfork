@@ -3,14 +3,21 @@
  *
  * 输入作者选定的参考样文，输出可作为本书基线的 `StyleProfile`。它写入
  * 本书文风预设的 fingerprint 字段；节奏分析与漂移检测都经共用读取入口取值。
- * 旧 `story/style_profile.json` 仅在没有预设时作为兼容输入。
+ * 旧 `story/style_profile.json` 由产品启动 / 绑定时一次性升级为预设，不再直接读取。
  *
  * 只提取可复用的语言统计特征。样文里的专名、人物口癖和具体情节**不进指纹**：
  * 那些属于来源绑定内容，混进基线会污染当前作品。
  */
 
 import { bigramTypeTokenRatio, burstiness, stdDev } from "../../filter/engine/tokenizer.js";
-import type { StyleProfile } from "./multi-work-style.js";
+
+/** 文风指纹的四个基础维度：漂移检测与蒸馏共用。 */
+export interface StyleProfile {
+  avgSentenceLength: number;
+  sentenceLengthStdDev: number;
+  vocabularyDiversity: number;
+  dialogueRatio: number;
+}
 
 /**
  * 蒸馏产物。前 4 个字段与 `StyleProfile` 同构，因此可直接作为

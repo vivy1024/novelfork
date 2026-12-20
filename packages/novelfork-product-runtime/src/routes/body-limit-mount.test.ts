@@ -24,6 +24,8 @@ const PROBE_PATHS = [
 	"/api/works/import",
 	"/api/style/personal-profile",
 	"/api/novelfork/books",
+	"/api/novelfork/study/dissect-library/build",
+	"/api/novelfork/study/practice/sessions",
 	ARCHIVE_IMPORT_PATH,
 	"/api/books/b1/jingwei/entries",
 	"/api/books/b1/style/distillations/preview",
@@ -110,6 +112,12 @@ describe("product body limit, as mounted by index.ts (T-11)", () => {
 		// 书籍路径随后还有书籍守卫（测试库里没有这本书），只要求不是被上限拦下的 413。
 		const distill = await buildMountedApp().request(sized("/api/books/b1/style/distillations/preview", 3 * MiB));
 		expect(distill.status).not.toBe(413);
+	});
+
+	test("个人拆书上传允许长文，练笔请求保留默认上限", async () => {
+		const app = buildMountedApp();
+		expect((await app.request(chunked("/api/novelfork/study/dissect-library/build", 3 * MiB))).status).toBe(200);
+		await expectExplained413(await app.request(chunked("/api/novelfork/study/practice/sessions", 3 * MiB)));
 	});
 
 	test("still caps the long-text entries at 64 MiB", async () => {

@@ -7,6 +7,10 @@ import { createStorageDatabase, runStorageMigrations, type StorageDatabase } fro
 import * as coreModule from "@vivy1024/novelfork-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { autoCommitBookChapter } from "../engine/writing-resource/book-git-commit.js";
+import { withChapterIndexLock } from "../engine/writing-resource/chapter-index-lock.js";
 import { createChapterRevisionRouter } from "./chapter-revision.js";
 
 const tempDirs: string[] = [];
@@ -41,7 +45,7 @@ async function seedChapter(chapterNumber: number, content: string): Promise<void
   await writeFile(join(testDir, "chapters", fileName), content, "utf8");
   await writeFile(
     join(testDir, "chapters", "index.json"),
-    JSON.stringify([{ id: `chapter:${chapterNumber}`, fileName, chapterNumber, title: "旧章", wordCount: content.length, status: "accepted", updatedAt: new Date().toISOString() }]),
+    JSON.stringify([{ id: `chapter:${chapterNumber}`, fileName, number: chapterNumber, title: "旧章", wordCount: content.length, status: "accepted", updatedAt: new Date().toISOString() }]),
     "utf8",
   );
 }
@@ -50,66 +54,72 @@ function hash(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function applyRequest(body: unknown) {
-  return new Request("http://local/api/books/book-1/chapters/3/revision-apply", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-}
-
-describe("chapter revision-apply（T5.3 采用落盘）", () => {
-  it("originalHash 缺失或形状错误 → 400", async () => {
-    const resp = await app.request(applyRequest({ content: "新正文" }));
-    expect(resp.status).toBe(400);
-    const body = await resp.json();
-    expect(body.error).toBe("invalid-original-hash");
-
-    const resp2 = await app.request(applyRequest({ originalHash: "not-hex", content: "新正文" }));
-    expect(resp2.status).toBe(400);
+describe("章节历史恢复", () => {
+  const relativePath = "chapters/卷01/0003_旧章.md";
+  const restore = (commitSha: string, expectedHash?: string, expectedManuscriptId?: string | null) => app.request("/api/books/book-1/chapters/3/restore", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ commitSha, expectedHash, expectedManuscriptId }),
   });
 
-  it("正文被改过后采用 → 409，正文不被覆盖", async () => {
-    const original = "原来的第 3 章正文。";
-    await seedChapter(3, original);
-    const originalHash = hash(original);
-    // 模拟候选生成后正文又变了
-    await writeFile(join(testDir, "chapters", "卷01", "0003_旧章.md"), "被别人改过的正文。", "utf8");
-
-    const resp = await app.request(applyRequest({ originalHash, content: "候选的新正文。" }));
-    expect(resp.status).toBe(409);
-    const body = await resp.json();
-    expect(body.error).toBe("chapter-concurrent-modification");
-    expect((await readFile(join(testDir, "chapters", "卷01", "0003_旧章.md"), "utf8"))).toContain("被别人改过");
+  it("不带基准、基准非法或仅换行变动时不触发旧书布局迁移、索引回填", async () => {
+    const path = join(testDir, "chapters/0003_旧章.md");
+    const text = "作者版本。\r\n";
+    await writeFile(path, text);
+    const history = await app.request("/api/books/book-1/chapters/3/history");
+    expect(await history.json()).toMatchObject({ relativePath: "chapters/0003_旧章.md" });
+    expect((await restore("1234567", "not-a-sha")).status).toBe(400);
+    expect((await restore("1234567", hash(text), "replaced")).status).toBe(409);
+    for (const expectedHash of [undefined, hash("作者版本。\n")]) {
+      const response = await restore("1234567", expectedHash);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ ok: false, error: "chapter-concurrent-modification", explanation: {
+        whatHappened: expect.any(String), whyItMatters: expect.any(String), suggestedAction: expect.any(String),
+      } });
+    }
+    expect(await readFile(path, "utf8")).toBe(text);
+    await expect(readFile(join(testDir, "chapters/index.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("hash 一致 → 写入正文并返回新 hash", async () => {
-    // 本书目标 3000 字（硬范围约 2200–3800）：候选正文按实际长度给，字数门是叙述者候选也要过的合同。
-    const original = "原来的第 3 章正文。".repeat(300);
-    await seedChapter(3, original);
-    const originalHash = hash(original);
-    const next = `${original}\n\n叙述者建议的收束段。`.repeat(1);
+  it.each([relativePath, "chapters/0003_旧章.md"])("%s：排队恢复不覆盖新稿，正确基准返回正文、原样指纹与现行路径", async (historyPath) => {
+    const original = "  第三章历史原文。\n\n";
+    if (historyPath === relativePath) await seedChapter(3, original);
+    else {
+      await writeFile(join(testDir, historyPath), original);
+      await writeFile(join(testDir, "chapters/index.json"), "[]");
+    }
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+    for (const name of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"]) delete (env as NodeJS.ProcessEnv)[name];
+    await promisify(execFile)("git", ["-C", testDir, "init"], { env, windowsHide: true });
+    const snapshot = await autoCommitBookChapter({
+      bookRoot: testDir, chapterNumber: 3, title: "旧章", mode: "new", relativePaths: [historyPath, "chapters/index.json"],
+    });
+    expect(snapshot).toMatchObject({ status: "committed", commitSha: expect.any(String) });
+    const commitSha = snapshot.commitSha!;
+    const file = join(testDir, historyPath);
+    const opened = "已打开的稿件\n";
+    const newer = "另一个窗口的新稿\r\n";
+    await writeFile(file, opened);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const writer = withChapterIndexLock(testDir, async () => {
+      await gate;
+      await writeFile(file, newer);
+    });
+    const pending = restore(commitSha, hash(opened));
+    release();
+    await writer;
+    expect((await pending).status).toBe(409);
+    expect(await readFile(file, "utf8")).toBe(newer);
+    const restored = await restore(commitSha, hash(newer));
+    expect(restored.status).toBe(200);
+    expect(await restored.json()).toMatchObject({ ok: true, content: original, chapterContentHash: hash(original), relativePath, committed: true });
+    expect(await readFile(join(testDir, relativePath), "utf8")).toBe(original);
+    const { stdout } = await promisify(execFile)("git", ["-C", testDir, "show", `HEAD:${relativePath}`], { env, windowsHide: true });
+    expect(stdout).toBe(original);
+    expect((await restore(commitSha, hash(newer))).status).toBe(409);
+  }, 20_000);
+});
 
-    const resp = await app.request(applyRequest({ originalHash, content: next }));
-    expect(resp.status).toBe(200);
-    const body = await resp.json();
-    expect(body.ok).toBe(true);
-    expect(body.kind).toBe("chapter-revision-applied");
-    expect(body.newHash).toBe(hash(next));
-    expect((await readFile(join(testDir, "chapters", "卷01", "0003_旧章.md"), "utf8"))).toContain("收束段");
-  });
-
-  it("章节不存在于目录时也走新建写入（originalHash=空串 sha256）", async () => {
-    const emptyHash = hash("");
-    const resp = await app.request(new Request("http://local/api/books/book-1/chapters/9/revision-apply", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ originalHash: emptyHash, content: "全新的第 9 章。" }),
-    }));
-    // 新建时 handleChapterWrite 对不存在的章节会因 update 落空而拒绝——如实返回 422
-    expect([422, 200]).toContain(resp.status);
-  });
-
+describe("章节历史接口的越界防护", () => {
   it("索引里的 fileName 越出 chapters/ 时，历史与恢复接口绝不按它读到书外文件", async () => {
     // 恶意/损坏索引：fileName 含 .. 指向书根的 book.json。防线是双层的：
     // readChapterIndex（S1.1）读取时整条过滤越界条目，chapter-revision 的

@@ -26,16 +26,20 @@ import {
 import { recordLedgerConflict } from "../engine/jingwei/ledger-conflict-store.js";
 import { handleChapterAuditV2 } from "./chapter-audit-v2.js";
 import { handleChapterRead } from "./chapter-read.js";
-import { handleChapterWrite } from "./chapter-write.js";
 import { createWritingResourceService } from "../engine/writing-resource/service.js";
 import { writeFileAtomic } from "../engine/writing-resource/atomic-write.js";
 import { withChapterIndexLock } from "../engine/writing-resource/chapter-index-lock.js";
-import { executePipelineWrite, type PipelineWriteInput, type PipelineWriteOptions } from "./pipeline-write-service.js";
+import { commitChapter, type ChapterToolCallDispatcher } from "./chapter-commit-service.js";
 import { createRuntimeChapterEventExtractor } from "../engine/narrative-memory/chapter-event-extractor.js";
 import { DEFAULT_PACING_PROFILE } from "../engine/pacing-profile/profile.js";
 import type { PacingProfile } from "../engine/pacing-profile/types.js";
 import { buildForeshadowDebts, foreshadowDebtThresholdsFromProfile } from "../engine/narrative-taxonomy/foreshadow-debts.js";
-import { handleSceneSpec, getCachedSceneSpec, type SceneSpec } from "./scene-spec-handler.js";
+import { handleSceneSpec, type SceneSpec } from "./scene-spec-handler.js";
+import {
+  attachWritingBlueprint,
+  readWritingSessionRecord,
+  type WritingSessionVerdict,
+} from "./writing-session-record.js";
 import { executeWorkflowRecipeTool } from "./workflow-recipe-tools.js";
 import {
   resolveChapterWritingState,
@@ -43,9 +47,12 @@ import {
 } from "./chapter-writing-state.js";
 import { executeWorkflowRunTool } from "./workflow-run-tools.js";
 import { getApprovedProse, getApprovedSceneSpec } from "../engine/workflows/run-service.js";
-import { getActiveWorkflowRunForNarrator } from "../engine/workflows/run-store.js";
+import { getActiveWorkflowRunForNarrator, type WorkflowRunRecord } from "../engine/workflows/run-store.js";
+import { writesChapter } from "../engine/workflows/run-state-machine.js";
 import { executeStyleDistillationTool } from "./style-distill-tools.js";
 import { handleWorldMapWrite, type WorldMapWriteInput } from "./world-map-write-handler.js";
+import { downloadStreetArea } from "../engine/world-map/street-lookup.js";
+import { StreetError } from "../engine/world-map/street-source.js";
 import { handleMediaManage } from "./media-manage-handler.js";
 import { handleWritingMethod } from "./writing-method-handler.js";
 import { BookTextFileError, readBookTextFile } from "../engine/writing-layers/source-file-index.js";
@@ -70,7 +77,6 @@ import {
   type ChapterIndexRecord,
 } from "../engine/writing-resource/chapter-layout.js";
 import { createChapterFileResolver } from "../engine/writing-resource/chapter-path-guard.js";
-import { autoCommitBookChapter } from "../engine/writing-resource/book-git-commit.js";
 import { formatForeshadowSuggestionPrompt, formatStoryDecisionNoticePrompt } from "./foreshadow-suggestions.js";
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 
@@ -112,18 +118,6 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 function stringArray(value: unknown): string[] | undefined {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined;
-}
-
-function writingSkillAcknowledgements(
-  value: unknown,
-): PipelineWriteInput["acknowledgedSkills"] {
-  if (!Array.isArray(value)) return undefined;
-  const acknowledgements = value.flatMap((item) => {
-    const entry = record(item);
-    if (!entry || typeof entry.slug !== "string" || typeof entry.quote !== "string") return [];
-    return [{ slug: entry.slug, quote: entry.quote }];
-  });
-  return acknowledgements.length > 0 ? acknowledgements : undefined;
 }
 
 function trustedBookState(binding: TrustedRuntimeBookBinding): StateManager {
@@ -929,7 +923,7 @@ async function hooksManage(
       const description = typeof input.description === "string" ? input.description.trim() : "";
       const chapterNumber = optionalPositiveInteger(input.chapterNumber);
       if (!description) return fail("invalid-input", "plant 需要 description。");
-      upsertLedgerEntry(storage, {
+      const planted = upsertLedgerEntry(storage, {
         bookId: binding.bookId,
         category: "foreshadowing",
         title: description,
@@ -943,7 +937,15 @@ async function hooksManage(
         reason: "plant-hook",
       });
       await exportPendingHooksMarkdown(storage, binding.bookId, binding.root);
-      return ok(`已埋设伏笔：${description}`, { action, description, chapterNumber });
+      return ok(`已埋设伏笔：${description}`, {
+        action,
+        bookId: binding.bookId,
+        hookId: planted.id,
+        title: planted.title,
+        description,
+        chapterNumber,
+        version: planted.version,
+      });
     }
 
     const hookId = typeof input.hookId === "string" ? input.hookId : "";
@@ -951,30 +953,42 @@ async function hooksManage(
     if (!selected) return fail("hook-not-found", `伏笔 ${hookId || "(空)"} 不存在。`);
 
     if (action === "payoff") {
+      const fresh = findLedgerEntryById(storage, binding.bookId, selected.id);
+      if (!fresh) return fail("hook-not-found", `伏笔 ${hookId || "(空)"} 不存在。`);
+      const freshPlanted = typeof fresh.fields.plantedChapter === "number" ? fresh.fields.plantedChapter : selected.plantedChapter;
       const chapterNumber = optionalPositiveInteger(input.chapterNumber);
-      upsertLedgerEntry(storage, {
+      const updated = upsertLedgerEntry(storage, {
         bookId: binding.bookId,
         category: "foreshadowing",
-        title: selected.text,
-        contentMd: selected.contentMd || selected.text,
+        title: fresh.title,
+        contentMd: fresh.contentMd || fresh.title,
         // 保留条目上已有字段（触发条件、预定回收区间、回收要求等），只改状态与章号
         fields: {
-          ...selected.fields,
+          ...fresh.fields,
           status: "paid_off",
-          ...(selected.plantedChapter ? { plantedChapter: selected.plantedChapter } : {}),
+          ...(freshPlanted ? { plantedChapter: freshPlanted } : {}),
           ...(chapterNumber ? { payoffChapter: chapterNumber } : {}),
         },
+        expectedVersion: fresh.version,
         changedBy: "hooks.manage",
         reason: "payoff-hook",
       });
       await exportPendingHooksMarkdown(storage, binding.bookId, binding.root);
-      return ok(`伏笔已兑现：${selected.text}`, { action, hookId: selected.id, chapterNumber });
+      return ok(`伏笔已兑现：${updated.title}`, {
+        action,
+        bookId: binding.bookId,
+        hookId: updated.id,
+        title: updated.title,
+        chapterNumber,
+        version: updated.version,
+        ...(updated.writeBeforeRevisionId ? { writeBeforeRevisionId: updated.writeBeforeRevisionId } : {}),
+      });
     }
 
     if (action === "delete") {
       softDeleteLedgerEntry(storage, binding.bookId, selected.id);
       await exportPendingHooksMarkdown(storage, binding.bookId, binding.root);
-      return ok(`已删除伏笔：${selected.text}`, { action, hookId: selected.id });
+      return ok(`已删除伏笔：${selected.text}`, { action, bookId: binding.bookId, hookId: selected.id, title: selected.text });
     }
 
     return fail("invalid-action", `不支持的 action：${action}。`);
@@ -1047,7 +1061,7 @@ async function memorySettle(
 function createSettlementDispatcher(
   binding: TrustedRuntimeBookBinding,
   context: ToolExecutionContext,
-): PipelineWriteOptions["dispatchToolCall"] {
+): ChapterToolCallDispatcher {
   return async ({ toolName, input }) => {
     context.emitOutput?.(`正在执行章后结算（${toolName}）…`);
     const result = await executeRuntimeDomainTool(toolName, input, binding, context);
@@ -1071,7 +1085,7 @@ function resolveWorkflowRunCandidates(
   input: Readonly<Record<string, unknown>>,
   binding: TrustedRuntimeBookBinding,
   context: ToolExecutionContext,
-): { ok: true; input: Readonly<Record<string, unknown>> } | { ok: false; result: RuntimeToolResult } {
+): { ok: true; input: Readonly<Record<string, unknown>>; strictAcceptance: boolean } | { ok: false; result: RuntimeToolResult } {
   const narratorId = context.sessionId?.trim();
   const storage = narratorId ? getStorageDatabase() : null;
   const run = storage && narratorId ? getActiveWorkflowRunForNarrator(storage, narratorId) : null;
@@ -1082,12 +1096,25 @@ function resolveWorkflowRunCandidates(
   if (!prose) {
     return { ok: false, result: fail("prose-not-approved", "本运行还没有作者确认过的正文，不能落盘。等作者在「写作 › 工作流」确认正文后再调用。") };
   }
-  const sceneSpec = record(input.sceneSpec) ?? getApprovedSceneSpec(storage, run);
+  // 蓝图只取本运行里作者已确认的候选（服务端按叙述者定位的运行），模型不能另传一份。
+  const sceneSpec = getApprovedSceneSpec(storage, run);
   if (!sceneSpec) {
-    return { ok: false, result: fail("scene-spec-required", "本运行没有已落盘的镜头蓝图；请传入 sceneSpec。") };
+    return { ok: false, result: fail("scene-spec-required", "本运行没有作者已确认的镜头蓝图，不能落盘。等作者在「写作 › 工作流」确认蓝图后再调用。") };
   }
   const { fromWorkflowRun: _from, ...rest } = input;
-  return { ok: true, input: { ...rest, sceneSpec, content: prose.content } };
+  return { ok: true, input: { ...rest, sceneSpec, content: prose.content }, strictAcceptance: workflowCommitStrictAcceptance(run) };
+}
+
+/**
+ * 工作流落盘的严格验收：取本运行进行中的落盘工序（工具含 chapter.commit）的 strictAcceptance，缺省即打开；
+ * 找不到进行中的落盘工序时也按严格处理（工作流入库默认严格）。
+ */
+export function workflowCommitStrictAcceptance(run: Pick<WorkflowRunRecord, "recipe" | "state">): boolean {
+  const writing = run.state.steps.filter((step) => writesChapter(step));
+  const active = writing.find((step) => step.status === "running") ?? writing[0];
+  if (!active) return true;
+  const node = run.recipe.nodes.find((candidate) => candidate.id === active.stepId);
+  return !(node && node.type === "step" && node.strictAcceptance === false);
 }
 
 /**
@@ -1188,24 +1215,33 @@ async function readChapterContentFromDisk(
   };
 }
 
+/** 写章记录判定失败 → 工具失败结果（带三段式说明）。 */
+function writingRecordFailure(verdict: Extract<WritingSessionVerdict, { ok: false }>): RuntimeToolResult {
+  const summary = `${verdict.message} ${verdict.explanation.suggestedAction}`;
+  return fail(verdict.code, summary, { ok: false, code: verdict.code, error: summary, explanation: verdict.explanation });
+}
+
 async function chapterCommit(
   input: Readonly<Record<string, unknown>>,
   binding: TrustedRuntimeBookBinding,
   context: ToolExecutionContext,
 ): Promise<RuntimeToolResult> {
   const fromWorkflowRun = input.fromWorkflowRun === true;
+  let workflowStrictAcceptance: boolean | undefined;
   if (fromWorkflowRun) {
     const resolved = resolveWorkflowRunCandidates(input, binding, context);
     if (!resolved.ok) return resolved.result;
     input = resolved.input;
+    workflowStrictAcceptance = resolved.strictAcceptance;
   }
 
   const explicitMode = input.mode === "revision" ? "revision" : input.mode === "new" ? "new" : undefined;
   const mode = explicitMode ?? "new";
   let content = typeof input.content === "string" && input.content.trim() ? input.content : "";
   let needsDiskMatch = content.length === 0;
+  const workflowSceneSpec = fromWorkflowRun ? record(input.sceneSpec) as SceneSpec | undefined : undefined;
   let chapterNumber = positiveInteger(input.chapterNumber)
-    ?? positiveInteger(record(input.sceneSpec)?.chapter);
+    ?? positiveInteger(workflowSceneSpec?.chapter);
   let inferredTitle = typeof input.title === "string" && input.title.trim() ? input.title.trim() : undefined;
 
   if (!content) {
@@ -1220,16 +1256,39 @@ async function chapterCommit(
     return fail("content-required", "章节正文为空；请先用原生 Write/Edit 写入完整正文后再调用 chapter.commit。");
   }
 
-  const inlineSceneSpec = record(input.sceneSpec) as SceneSpec | undefined;
-  const sceneSpec = mode === "new"
-    ? inlineSceneSpec ?? (chapterNumber ? getCachedSceneSpec(binding.bookId, chapterNumber) ?? undefined : undefined)
-    : undefined;
-  if (sceneSpec && (!chapterNumber || positiveInteger(sceneSpec.chapter) !== chapterNumber)) {
-    return fail("invalid-input", "sceneSpec 必须对应提交的同一章节；请核对 chapterNumber、filePath 与蓝图章号。");
+  // mode=new 只认本会话写章记录里的蓝图（工作流落盘时，本运行作者已确认的蓝图先写进本会话记录），不跨会话读取。
+  let sceneSpec: SceneSpec | undefined;
+  let missingSession: Extract<WritingSessionVerdict, { ok: false }> | undefined;
+  if (mode === "new" && chapterNumber) {
+    if (workflowSceneSpec) {
+      if (positiveInteger(workflowSceneSpec.chapter) !== chapterNumber) {
+        return fail("invalid-input", "工作流已确认蓝图的章号与提交章节不一致；请核对 chapterNumber 与 filePath。");
+      }
+      const attached = attachWritingBlueprint({
+        sessionId: context.sessionId,
+        bookId: binding.bookId,
+        chapterNumber,
+        sceneSpec: workflowSceneSpec,
+        bookRoot: binding.root,
+      });
+      if (!attached.ok) return writingRecordFailure(attached);
+    }
+    const sessionRecord = readWritingSessionRecord({
+      sessionId: context.sessionId,
+      bookId: binding.bookId,
+      chapterNumber,
+      bookRoot: binding.root,
+      action: "新章入库",
+    });
+    // 缺会话身份先记下，等写章状态核对之后再报：已入库的章该提示改走 revision，而不是先报会话问题。
+    if (!sessionRecord.ok && sessionRecord.reason === "session-required") missingSession = sessionRecord;
+    if (sessionRecord.ok && sessionRecord.record.sceneSpec && sessionRecord.record.blueprintVersion > 0) {
+      sceneSpec = sessionRecord.record.sceneSpec;
+    }
   }
 
-  // 默认 new 通过合法缓存蓝图提交时，也要和显式 mode 一样检查，不得绕过改旧章保护。
-  if (chapterNumber && (explicitMode !== undefined || sceneSpec !== undefined)) {
+  // 无论是否显式给 mode，都按服务端推导的写章状态核对：已入库或已有手稿的章不能当空白新章提交。
+  if (chapterNumber) {
     const writingState = await resolveChapterWritingState({
       bookId: binding.bookId,
       bookRoot: binding.root,
@@ -1251,57 +1310,13 @@ async function chapterCommit(
     }
   }
 
-  // mode="revision"：已有章节改稿提交（校验长度/技能/高风险门禁、更新索引、自动重结算）
-  if (mode === "revision") {
-    if (!chapterNumber) {
-      return fail("invalid-input", "mode=revision 需要有效的 chapterNumber（或带章号的 filePath）。");
-    }
-    const written = await handleChapterWrite(
-      { bookId: binding.bookId, chapterNumber, content },
-      { bookRoot: binding.root, storage: getStorageDatabase(), purpose: "revision" },
-    );
-    if (!written.ok) return fail(written.error, written.summary, written.data);
-    const gitCommit = await autoCommitBookChapter({
-      bookRoot: binding.root,
-      chapterNumber,
-      title: inferredTitle ?? `第${chapterNumber}章`,
-      wordCount: written.data.wordCount,
-      mode: "revision",
-      fromWorkflowRun,
-      relativePaths: [
-        `${CHAPTERS_DIRECTORY}/${normalizeChapterRelativePath(written.data.fileName)}`,
-        `${CHAPTERS_DIRECTORY}/index.json`,
-      ],
-    });
-    const gitNote = gitCommit.status === "committed" && gitCommit.commitSha ? ` Git 已记录（${gitCommit.commitSha}）。` : "";
-    const settleResult = await memorySettle({ chapterNumber, ...(inferredTitle ? { title: inferredTitle } : {}) }, binding, context);
-    const settlementFailed = !settleResult.ok;
-    const summary = settlementFailed
-      ? `第 ${chapterNumber} 章改稿已提交入库（${written.data.wordCount} 字）。${gitNote}但章后重结算未完成，请重试 memory.settle。`
-      : `第 ${chapterNumber} 章改稿已提交入库（${written.data.wordCount} 字）。${gitNote}${settleResult.summary ?? ""}`;
-    const data = {
-      saved: true,
-      mode: "revision",
-      bookId: binding.bookId,
-      chapterNumber,
-      fileName: written.data.fileName,
-      title: inferredTitle ?? `第${chapterNumber}章`,
-      wordCount: written.data.wordCount,
-      length: written.data.length,
-      gitCommit,
-      settlementDispatch: {
-        toolName: "memory.settle",
-        ok: settleResult.ok,
-        ...(settleResult.summary ? { summary: settleResult.summary } : {}),
-        ...(settleResult.error ? { error: settleResult.error } : {}),
-      },
-      ...(settlementFailed ? { code: "settlement-pending", needsSettlementRetry: true } : {}),
-    };
-    return settlementFailed ? fail("settlement-pending", summary, data) : ok(summary, data);
-  }
+  if (missingSession) return writingRecordFailure(missingSession);
 
-  // mode="new"：同一份显式或缓存蓝图进入正式写章校验，不为磁盘手稿补造蓝图。
-  if (!sceneSpec) {
+  if (mode === "revision" && !chapterNumber) {
+    return fail("invalid-input", "mode=revision 需要有效的 chapterNumber（或带章号的 filePath）。");
+  }
+  // mode="new" 只认本会话写章记录里的蓝图，不为磁盘手稿补造蓝图。
+  if (mode === "new" && !sceneSpec) {
     const explanation = {
       whatHappened: "缺少本章蓝图（sceneSpec），没有执行新章入库。",
       whyItMatters: "新章必须使用实际写作蓝图校验，既有手稿或旧章则不需要补造蓝图。",
@@ -1311,40 +1326,31 @@ async function chapterCommit(
     return fail("scene-spec-required", summary, { ok: false, code: "scene-spec-required", error: summary, explanation });
   }
 
-  const expectedHash = (typeof input.expectedHash === "string" ? input.expectedHash.trim() : "")
-    || (typeof input.expectedChapterHash === "string" ? input.expectedChapterHash.trim() : "");
-  const draftHash = needsDiskMatch ? createHash("sha256").update(content, "utf8").digest("hex") : undefined;
-  if (draftHash && expectedHash && expectedHash !== draftHash) {
-    const explanation = {
-      whatHappened: "本次提交的正文与指定的预期版本不同，未保存。",
-      whyItMatters: "继续提交可能覆盖作者或其他写入方刚保存的内容。",
-      suggestedAction: "重新读取磁盘正文，再用 filePath 提交该章节。",
-    };
-    return fail("chapter-conflict", explanation.whatHappened, { code: "chapter-conflict", explanation });
-  }
-  // 复用管线的指纹门禁，把校验基线前移到 Runtime 读稿；同号手稿不能只凭蓝图被改写。
-  const saveHash = draftHash ?? expectedHash;
-  context.emitOutput?.("正在审计校验并正式入库章节正文…");
-  const llmExtractor = context.generateText ? createRuntimeChapterEventExtractor(context.generateText) : undefined;
-  const result = await executePipelineWrite(
+  // new 与 revision 走同一个入库服务（chapter-commit-service）：书锁、指纹、门禁、审计、技能、结算、Git 全部共用。
+  // 已有磁盘稿时把读到的正文指纹作为基线，同号手稿不能只凭蓝图被改写。
+  const saveHash = mode === "new" && needsDiskMatch ? createHash("sha256").update(content, "utf8").digest("hex") : undefined;
+  context.emitOutput?.(mode === "revision" ? "正在审计校验并提交改稿…" : "正在审计校验并正式入库章节正文…");
+  const result = await commitChapter(
     {
+      mode,
       bookId: binding.bookId,
-      sceneSpec,
+      ...(chapterNumber ? { chapterNumber } : {}),
+      ...(sceneSpec ? { sceneSpec } : {}),
       content,
-      ...(typeof input.jingweiContext === "string" ? { jingweiContext: input.jingweiContext } : {}),
-      ...(typeof input.previousChapterTail === "string" ? { previousChapterTail: input.previousChapterTail } : {}),
+      ...(inferredTitle ? { title: inferredTitle } : {}),
       ...(context.loadedSkills ? { loadedSkills: context.loadedSkills } : {}),
       ...(typeof input.requireFactCheckPass === "boolean" ? { requireFactCheckPass: input.requireFactCheckPass } : {}),
+      // 严格验收不经模型入参：工作流落盘取工序设置（缺省开），其余取本书设置。
+      ...(workflowStrictAcceptance !== undefined ? { strictAcceptance: workflowStrictAcceptance } : {}),
       ...(saveHash ? { expectedHash: saveHash } : {}),
-      ...(typeof input.expectedVersion === "number" ? { expectedVersion: input.expectedVersion } : {}),
-      ...(typeof input.expectedChapterVersion === "number" ? { expectedChapterVersion: input.expectedChapterVersion } : {}),
+      ...(fromWorkflowRun ? { fromWorkflowRun: true } : {}),
     },
     {
       root: context.projectRoot || binding.root,
       bookRoot: binding.root,
+      storage: getStorageDatabase(),
       ...(context.sessionId ? { sessionId: context.sessionId } : {}),
-      onStream: context.emitOutput,
-      llmExtractor,
+      ...(context.generateText ? { generateText: context.generateText } : {}),
       dispatchToolCall: createSettlementDispatcher(binding, context),
     },
   );
@@ -1355,40 +1361,25 @@ async function chapterCommit(
       error: result.error,
       ...(result.summary ? { summary: result.summary } : {}),
       ...(result.explanation ? { explanation: result.explanation } : {}),
+      ...(result.commitGates ? { commitGates: result.commitGates } : {}),
     });
   }
-  const stageRelativePaths: string[] = [`${CHAPTERS_DIRECTORY}/index.json`];
-  if (result.path) {
-    const normalizedPath = normalizeChapterRelativePath(result.path);
-    stageRelativePaths.unshift(
-      normalizedPath.startsWith(`${CHAPTERS_DIRECTORY}/`) ? normalizedPath : `${CHAPTERS_DIRECTORY}/${normalizedPath}`,
-    );
-  }
-  const gitCommit = await autoCommitBookChapter({
-    bookRoot: binding.root,
-    chapterNumber: result.chapterNumber,
-    title: result.title,
-    wordCount: result.wordCount,
-    mode: "new",
-    fromWorkflowRun,
-    relativePaths: stageRelativePaths,
-  });
-  const gitNote = gitCommit.status === "committed" && gitCommit.commitSha ? ` Git 已记录（${gitCommit.commitSha}）。` : "";
-  const settlementFailed = result.settlementDispatch !== undefined && !result.settlementDispatch.ok;
+  const gitNote = result.gitCommit?.status === "committed" && result.gitCommit.commitSha ? ` Git 已记录（${result.gitCommit.commitSha}）。` : "";
+  const settlementFailed = !result.settlementDispatch.ok;
   const settlementSummary = settlementFailed
     ? ` 章后结算未完成（${result.settlementDispatch.toolName}）：正文已保存，需重试结算。`
     : result.narrativeSettlement
       ? ` 叙事记忆：抽取 ${result.narrativeSettlement.extracted} 条，直接生效 ${result.narrativeSettlement.autoApplied} 条${result.narrativeSettlement.pending > 0 ? `，${result.narrativeSettlement.pending} 条置信度过低暂未生效` : ""}。${formatForeshadowSuggestionPrompt(result.narrativeSettlement.suggestedForeshadows, { convergence: result.narrativeSettlement.convergencePhase })}${formatStoryDecisionNoticePrompt(result.narrativeSettlement.storyDecisionNotices)}`
       : "";
   const auditCat = result.auditIssueCategories;
-  const auditSummary = auditCat
-    ? ` critical=${auditCat.critical} warning=${auditCat.warning}`
-    : "";
   const resultData = {
     saved: true,
+    mode: result.mode,
+    bookId: result.bookId,
     chapterNumber: result.chapterNumber,
     title: result.title,
     wordCount: result.wordCount,
+    length: result.length,
     ...(result.path ? { path: result.path } : {}),
     sha256: result.prose.sha256,
     bytes: result.prose.bytes,
@@ -1396,22 +1387,26 @@ async function chapterCommit(
     excerpt: { head: result.prose.head, tail: result.prose.tail },
     auditPassed: result.auditResult.passed,
     auditIssueCategories: result.auditIssueCategories,
-    factCheckRevised: result.factCheckRevised,
-    factCheckRound: result.factCheckRound,
-    revised: result.revised,
     chapterId: result.chapterId,
-    gitCommit,
+    gitCommit: result.gitCommit,
     narrativeSettlement: result.narrativeSettlement,
     settlementDispatch: result.settlementDispatch,
     publishHint: result.publishHint,
     needsHumanReview: result.needsHumanReview,
     settlementError: result.settlementError,
     contextSources: result.contextSources,
+    commitGates: result.commitGates,
+    ...(result.blueprintFulfillment ? { blueprintFulfillment: result.blueprintFulfillment } : {}),
+    strictAcceptance: result.strictAcceptance,
     pipelineStages: result.pipelineStages,
     artifact: result.artifact,
     ...(settlementFailed ? { code: "settlement-pending", needsSettlementRetry: true } : {}),
   };
-  const summary = `第${result.chapterNumber}章「${result.title}」入库完成（${result.wordCount}字）。审计：${result.auditResult.passed ? "通过" : "未通过"}${auditSummary}。${gitNote}${settlementSummary}`;
+  const kind = result.mode === "revision" ? "改稿提交" : "入库完成";
+  const fulfillmentNote = result.blueprintFulfillment
+    ? ` ${result.blueprintFulfillment.summary}${result.blueprintFulfillment.counts.unfulfilled + result.blueprintFulfillment.counts.violated > 0 ? "，逐项结论与证据见 blueprintFulfillment.items，建议修订后用 mode=\"revision\" 再提交" : ""}。`
+    : "";
+  const summary = `第${result.chapterNumber}章「${result.title}」${kind}（${result.wordCount}字）。审计：${result.auditResult.passed ? "通过" : "未通过"} critical=${auditCat.critical} warning=${auditCat.warning}。${fulfillmentNote}${gitNote}${settlementSummary}`;
   return settlementFailed
     ? fail("settlement-pending", summary, resultData)
     : ok(summary, resultData);
@@ -1433,11 +1428,23 @@ export async function executeRuntimeDomainTool(
     case "chapter_blueprint": {
       const sceneSpec = record(input.sceneSpec);
       if (!sceneSpec) return fail("scene-spec-required", "chapter.blueprint 必须接收当前 Runtime Agent 显式提交的 sceneSpec 蓝图；工具不会在内部调用模型生成。");
+      // 只取 schema 声明的字段：skipContextGate 等测试开关不能经模型入参打开；会话身份只取宿主注入。
+      const chapterNumber = positiveInteger(input.chapterNumber) ?? positiveInteger(sceneSpec.chapter);
+      if (!chapterNumber) return fail("invalid-input", "chapter.blueprint 需要 ≥1 的整数 chapterNumber。");
+      const stringList = (value: unknown) => Array.isArray(value)
+        ? value.filter((item): item is string => typeof item === "string")
+        : undefined;
       return okResult(await handleSceneSpec({
-        ...(input as unknown as Parameters<typeof handleSceneSpec>[0]),
-        sceneSpec,
         bookId: binding.bookId,
         bookRoot: binding.root,
+        chapterNumber,
+        userDirectives: typeof input.userDirectives === "string" ? input.userDirectives : "",
+        sceneSpec,
+        ...(typeof input.acceptFocusDefault === "boolean" ? { acceptFocusDefault: input.acceptFocusDefault } : {}),
+        ...(stringList(input.namedEntities) ? { namedEntities: stringList(input.namedEntities) } : {}),
+        ...(stringList(input.pinnedMechanismIds) ? { pinnedMechanismIds: stringList(input.pinnedMechanismIds) } : {}),
+        ...(stringList(input.infoAnchors) ? { infoAnchors: stringList(input.infoAnchors) } : {}),
+        ...(context.sessionId ? { sessionId: context.sessionId } : {}),
       }));
     }
     case "chapter_commit":
@@ -1454,6 +1461,17 @@ export async function executeRuntimeDomainTool(
       });
     case "jingwei_write": {
       const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+      if (action === "download_streets") {
+        try {
+          const area = await downloadStreetArea(binding.root, input.streetArea);
+          const result = area.installed ? "已由现有包覆盖，无需重复下载" : "已提交区域下载，请用 jingwei.read(scope=spatial, spatialAction=street_packs) 核对完成状态";
+          return ok(`已核实「${area.region.name}」附近，${result}。仅作现代地理参照，不代表故事年代的通行情况。来源：Photon / © OpenStreetMap 贡献者、Protomaps。`,
+            { renderer: "generic", ...area, untrusted: true });
+        } catch (error) {
+          const what = error instanceof StreetError ? error.message : "未能确认地图下载状态，请检查网络和本地资源列表。";
+          return fail("street-pack-unavailable", what, { explanation: { what, why: "只允许为本书下载核实过的局部街道。", next: "请检查地名或用 street_packs 查询本书下载状态。" } });
+        }
+      }
       if (action === "relate") {
         const result = await handleLoreRelate({
           ...(input as unknown as Parameters<typeof handleLoreRelate>[0]),
@@ -1568,10 +1586,11 @@ export async function executeRuntimeDomainTool(
         bookRoot: binding.root,
         ...(storage ? { storage } : {}),
         ...(context.generateText ? { generateText: context.generateText } : {}),
+        ...(context.sessionId ? { sessionId: context.sessionId } : {}),
       });
       return result.ok
-        ? ok(result.summary, { renderer: result.renderer, ...result.data })
-        : fail(result.error, result.summary, { renderer: result.renderer, ...(result.data ?? {}) });
+        ? ok(result.summary, { renderer: result.renderer, bookId: binding.bookId, ...result.data })
+        : fail(result.error, result.summary, { renderer: result.renderer, bookId: binding.bookId, ...(result.data ?? {}) });
     }
     default:
       return null;

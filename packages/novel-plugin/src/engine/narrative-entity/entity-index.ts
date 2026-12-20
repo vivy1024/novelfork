@@ -33,6 +33,7 @@ import {
   type EntityDictionary,
   type EntityDictionaryEntry,
 } from "../narrative-memory/entity-dictionary.js";
+import { ORDINARY_MEMORY_SQL } from "../narrative-memory/event-scope.js";
 import { ensureNarrativeMemorySchema } from "../narrative-memory/storage.js";
 import { normalizeStateFact } from "../narrative-memory/state-predicate.js";
 import {
@@ -759,7 +760,7 @@ function deriveFull(
     .prepare<EventSourceRow>(`
       SELECT ${EVENT_COLUMNS}
       FROM narrative_event
-      WHERE book_id = ? AND status != 'rejected'
+      WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND status != 'rejected'
       ORDER BY chapter_number ASC, id ASC
     `)
     .all(bookId)) {
@@ -774,7 +775,7 @@ function deriveFull(
   // 知情来源只取已确认事实：event 来源要求其来源事件已应用（待审 / 驳回不算）。
   const appliedEventIds = new Set(
     storage.sqlite.prepare<{ id: string }>(
-      "SELECT id FROM narrative_event WHERE book_id = ? AND status = 'applied'",
+      `SELECT id FROM narrative_event WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND status = 'applied'`,
     ).all(bookId).map((row) => row.id),
   );
   const facts = new Map<string, FactContribution>();
@@ -787,7 +788,7 @@ function deriveFull(
     .prepare<FactSourceRow>(`
       SELECT ${FACT_COLUMNS}
       FROM narrative_fact
-      WHERE book_id = ?
+      WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL}
       ORDER BY COALESCE(source_chapter, valid_from_chapter, 0) ASC, id ASC
     `)
     .all(bookId)) {
@@ -978,25 +979,25 @@ function deriveIncremental(
   const eventIds = [...changes.eventIds];
   const newEvents = selectInChunks<EventSourceRow>(storage, (in_) => `
     SELECT ${EVENT_COLUMNS} FROM narrative_event
-    WHERE book_id = ? AND status != 'rejected' AND id IN (${in_})
+    WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND status != 'rejected' AND id IN (${in_})
   `, bookId, eventIds);
   if (newEvents.some((row) => typeof row.chapter_number !== "number")) throw new IncrementalFallback("non-numeric-order");
 
   const factRows = new Map<string, FactSourceRow>();
-  for (const row of selectInChunks<FactSourceRow>(storage, (in_) => `SELECT ${FACT_COLUMNS} FROM narrative_fact WHERE book_id = ? AND id IN (${in_})`, bookId, [...changes.factIds])) {
+  for (const row of selectInChunks<FactSourceRow>(storage, (in_) => `SELECT ${FACT_COLUMNS} FROM narrative_fact WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND id IN (${in_})`, bookId, [...changes.factIds])) {
     factRows.set(row.id, row);
   }
   // 来源事件被写过（审批、驳回、删除、进出回收站）的事实也要重算：事件是否已应用决定知情账。
   // 这些事实本身没被写过，按 source_id 从库里找；事实被删或改了 source_id 时本身就在变更记录里。
   const factIds = new Set(changes.factIds);
-  for (const row of selectInChunks<FactSourceRow>(storage, (in_) => `SELECT ${FACT_COLUMNS} FROM narrative_fact WHERE book_id = ? AND source_id IN (${in_})`, bookId, eventIds)) {
+  for (const row of selectInChunks<FactSourceRow>(storage, (in_) => `SELECT ${FACT_COLUMNS} FROM narrative_fact WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND source_id IN (${in_})`, bookId, eventIds)) {
     factRows.set(row.id, row);
     factIds.add(row.id);
   }
   if ([...factRows.values()].some((row) => typeof row.sort_key !== "number")) throw new IncrementalFallback("non-numeric-order");
   const sourceIds = [...new Set([...factRows.values()].filter((row) => row.source_type === "event" && row.source_id !== null).map((row) => row.source_id!))];
   const appliedEventIds = new Set(selectInChunks<{ id: string }>(storage, (in_) => `
-    SELECT id FROM narrative_event WHERE book_id = ? AND status = 'applied' AND id IN (${in_})
+    SELECT id FROM narrative_event WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND status = 'applied' AND id IN (${in_})
   `, bookId, sourceIds).map((row) => row.id));
 
   const mentionReads = new Map<number, string[]>();

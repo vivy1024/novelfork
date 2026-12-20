@@ -42,6 +42,13 @@
   --xy-controls-box-shadow: var(--shadow-sm);
 
   --xy-attribution-background-color: color-mix(in srgb, var(--card) 50%, transparent);
+
+  /* 画布动效令牌（与 novel-plugin canvas-kit/motion.ts 的 CANVAS_MOTION_TOKENS 对应） */
+  --nf-canvas-motion-hover: 160ms;
+  --nf-canvas-motion-settle: 340ms;
+  --nf-canvas-motion-flash: 900ms;
+  --nf-canvas-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --nf-canvas-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 /* ── 无限画布高级动效系统（遵循 DESIGN.md 主题令牌，严禁写死色值，遵守 reduced-motion） ── */
@@ -101,7 +108,7 @@
 /* 节点物理微浮起与弹性过渡（非拖拽态启用坐标弹簧归位，拖拽中立即跟随手势零延迟） */
 .nf-canvas-animated .react-flow__node:not(.dragging) {
   transition:
-    transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform var(--nf-canvas-motion-settle) var(--nf-canvas-ease-out),
     opacity 220ms ease;
 }
 
@@ -204,7 +211,38 @@
   }
 }
 
+/* ── 画布临时高亮（canvas-kit/highlight.ts）：AI 改动闪示与差异审阅三色。纯 UI，不进文档。 ──
+   新增=success、修改=warning、删除=destructive（删除项半透明 + 虚线），指认=primary。 */
+.nf-canvas-hl {
+  --nf-hl-color: var(--primary);
+  border-radius: inherit;
+  outline: 2px solid var(--nf-hl-color);
+  outline-offset: 2px;
+  animation: nf-canvas-hl-pulse var(--nf-canvas-motion-flash) var(--nf-canvas-ease-spring) 2;
+}
+.nf-canvas-hl--created { --nf-hl-color: var(--success); }
+.nf-canvas-hl--changed { --nf-hl-color: var(--warning); }
+.nf-canvas-hl--removed {
+  --nf-hl-color: var(--destructive);
+  outline-style: dashed;
+  opacity: 0.6;
+}
+.nf-canvas-hl--focus { --nf-hl-color: var(--primary); }
+
+/* 连线高亮：React Flow 连线是 SVG path，用描边色区分 */
+.react-flow__edge.nf-canvas-hl { outline: none; animation: none; }
+.react-flow__edge.nf-canvas-hl .react-flow__edge-path { stroke: var(--nf-hl-color); stroke-width: 2.5; }
+.react-flow__edge.nf-canvas-hl--removed .react-flow__edge-path { stroke-dasharray: 6 4; }
+
+@keyframes nf-canvas-hl-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--nf-hl-color) 45%, transparent); }
+  100% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--nf-hl-color) 0%, transparent); }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .nf-canvas-hl {
+    animation: none !important;
+  }
   .nf-canvas-animated .react-flow__node:not(.dragging),
   .nf-canvas-node-card,
   .nf-magnetic-handle {

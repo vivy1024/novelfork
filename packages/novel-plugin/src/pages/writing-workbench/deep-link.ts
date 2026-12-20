@@ -17,6 +17,7 @@
  * - style-preset       → 04 拆书/文风 › 文风预设
  * - mechanism          → 04 拆书/文风 › 桥段套路卡
  * - dissect-doc:<path> → 04 拆书/文风 › 拆书库文档
+ * - workflow-proposal:<recipeId> → 工作流面板，打开该方案的 AI 提议差异审阅
  */
 
 export type WorkbenchDeepLinkTarget =
@@ -28,7 +29,8 @@ export type WorkbenchDeepLinkTarget =
   | { readonly type: "memory-chapter"; readonly chapterNumber?: number }
   | { readonly type: "style-preset"; readonly presetId?: string }
   | { readonly type: "mechanism"; readonly mechanismId?: string }
-  | { readonly type: "dissect-doc"; readonly path: string };
+  | { readonly type: "dissect-doc"; readonly path: string }
+  | { readonly type: "workflow-proposal"; readonly recipeId: string };
 
 export const WORKBENCH_DEEP_LINK_ARTIFACT_KIND = "workbench-deep-link";
 
@@ -95,6 +97,9 @@ export function parseWorkbenchDeepLinkId(id: unknown): WorkbenchDeepLinkTarget |
   const dissectDoc = /^dissect-doc:(.+)$/u.exec(trimmed);
   if (dissectDoc && dissectDoc[1]!.trim()) return { type: "dissect-doc", path: dissectDoc[1]!.trim() };
 
+  const workflowProposal = /^workflow-proposal:(.+)$/u.exec(trimmed);
+  if (workflowProposal && workflowProposal[1]!.trim()) return { type: "workflow-proposal", recipeId: workflowProposal[1]!.trim() };
+
   return null;
 }
 
@@ -110,6 +115,7 @@ export function formatWorkbenchDeepLinkId(target: WorkbenchDeepLinkTarget): stri
     case "style-preset": return target.presetId ? `style-preset:${target.presetId}` : "style-preset";
     case "mechanism": return target.mechanismId ? `mechanism:${target.mechanismId}` : "mechanism";
     case "dissect-doc": return `dissect-doc:${target.path}`;
+    case "workflow-proposal": return `workflow-proposal:${target.recipeId}`;
   }
 }
 
@@ -157,6 +163,9 @@ export function resolveWorkbenchDeepLink(artifact: DeepLinkArtifactInput | null 
     if (type === "mechanism") return { target: { type: "mechanism" }, ...(label ? { label } : {}) };
     if (type === "dissect-doc" && typeof record.path === "string" && record.path) {
       return { target: { type: "dissect-doc", path: record.path }, ...(label ? { label } : {}) };
+    }
+    if (type === "workflow-proposal" && typeof record.recipeId === "string" && record.recipeId.trim()) {
+      return { target: { type: "workflow-proposal", recipeId: record.recipeId.trim() }, ...(label ? { label } : {}) };
     }
   }
 

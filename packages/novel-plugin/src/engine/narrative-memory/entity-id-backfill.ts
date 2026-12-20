@@ -10,6 +10,7 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import { buildEntityDictionary, resolveEntity, type EntityDictionary } from "./entity-dictionary.js";
+import { ORDINARY_MEMORY_SQL } from "./event-scope.js";
 
 export interface EntityIdBackfillResult {
   /** 扫描到的缺失事件数（subject 或 object 至少一列为空）。 */
@@ -30,7 +31,7 @@ function loadPendingRows(storage: StorageDatabase, bookId: string): readonly Pen
   return storage.sqlite.prepare<{ id: string; subject: string; object: string | null }>(`
     SELECT id, subject, object
     FROM narrative_event
-    WHERE book_id = ?
+    WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL}
       AND (subject_entry_id IS NULL OR object_entry_id IS NULL)
     ORDER BY chapter_number ASC, created_at ASC
   `).all(bookId) as ReadonlyArray<PendingRow> & readonly PendingRow[];

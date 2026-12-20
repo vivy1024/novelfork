@@ -1,7 +1,24 @@
 import { randomBytes } from "node:crypto";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
+import {
+  CanvasAliasError,
+  checkBaseRevision,
+  checkDocumentSize,
+  checkOperationBatch,
+  createAliasRegistry,
+  invalidBaseRevisionFailure,
+  invalidCanvasFailure,
+  missingBaseRevisionFailure,
+  resolveBaseRevision,
+  type CanvasAliasRegistry,
+  type CanvasChangeSet,
+  type CanvasUpdatedBy,
+  type CanvasWriteFailure,
+} from "../engine/canvas-collab/index.js";
 import { getMediaAssetRecord, mediaAssetContentUrl } from "../engine/media-assets/index.js";
+import { readWorldMapCollab, worldMapSelectionStore, type WorldMapCollabLedger } from "../engine/world-map/collab-ledger.js";
+import { undoWorldMapAgentWrite } from "../engine/world-map/collab-undo.js";
 import {
   applyMapWriteOps,
   type CreateMapInput,
@@ -27,7 +44,9 @@ import {
   type StageCard,
   type WorldMapDocument,
 } from "../engine/world-map/types.js";
+import type { WorldBeliefInput } from "../engine/world-map/world-beliefs.js";
 import { handleJingweiWrite } from "./jingwei-write-handler.js";
+import { handleRecordBelief } from "./world-belief-write-handler.js";
 
 export type WorldMapWriteAction =
   | "upsert_location"
@@ -40,7 +59,31 @@ export type WorldMapWriteAction =
   | "upsert_stage"
   | "rebuild_layer"
   | "propose_cartography_plan"
-  | "save_map_version";
+  | "save_map_version"
+  | "record_belief"
+  /** 批量：ops 数组全成功或全失败，批内可用 `$别名` 引用刚建的地点/地图。 */
+  | "batch"
+  /** 撤销一次 AI 写入（versionId 取自那次写入返回的 data.versionId）。 */
+  | "undo_write";
+
+/** 可进批量的单步操作（与单步 mapAction 同名同参）。 */
+export type WorldMapBatchOpName =
+  | "upsert_location"
+  | "upsert_route"
+  | "set_parent"
+  | "create_map"
+  | "wrap_root_map"
+  | "place_location"
+  | "upsert_voyage"
+  | "upsert_stage"
+  | "rebuild_layer";
+
+export interface WorldMapBatchOpInput {
+  readonly op: WorldMapBatchOpName;
+  /** 给本步新建/命中的地点或地图起别名，后续步骤用 `$别名` 引用。 */
+  readonly alias?: string;
+  readonly [key: string]: unknown;
+}
 
 export interface CartographyPlanTokenRecord {
   readonly token: string;
@@ -119,6 +162,7 @@ export function clearCartographyPlanTokensForTest(): void {
 export interface WorldMapWriteInput {
   readonly bookId: string;
   readonly mapAction: WorldMapWriteAction;
+  readonly belief?: WorldBeliefInput;
   readonly location?: MapLocationUpsertInput;
   readonly route?: MapRouteUpsertInput;
   readonly child?: string;
@@ -145,7 +189,17 @@ export interface WorldMapWriteInput {
   readonly label?: string;
   readonly assetId?: string;
   readonly activate?: boolean;
+  /** 读取时拿到的协作修订号（jingwei.read(scope="spatial") 返回的 revision）。写操作必填。 */
+  readonly base_revision?: number | string;
+  readonly baseRevision?: number | string;
+  /** @deprecated 旧名：地图内容指纹（sha256）。只兼容一个版本，请改用 base_revision。 */
   readonly expectedRevision?: string | null;
+  /** mapAction="batch" 时的操作列表（单批上限 200 条）。 */
+  readonly ops?: readonly WorldMapBatchOpInput[];
+  /** 显式覆盖作者固定（pinned）的坐标或路线；仅在作者同意后使用。 */
+  readonly overridePinned?: boolean;
+  /** mapAction="undo_write" 时要撤销的版本 id。 */
+  readonly versionId?: string;
   readonly reason: string;
   readonly toolUseId?: string;
 }
@@ -155,13 +209,35 @@ export interface WorldMapWriteDeps {
   readonly storage?: StorageDatabase;
 }
 
+/** 地图写入成功后的协作信息（对齐 engine/canvas-collab 契约）。 */
+export interface WorldMapCollabResultData {
+  /** 写入后的协作修订号（单调加一），下次写入作为 base_revision。 */
+  readonly revision: number;
+  readonly previousRevision: number;
+  /** 地图内容指纹（sha256），仅供排查；旧字段 expectedRevision 用它。 */
+  readonly contentRevision: string | null;
+  readonly previousContentRevision: string | null;
+  readonly updatedBy: CanvasUpdatedBy;
+  readonly changes: CanvasChangeSet;
+  readonly changesTruncated?: boolean;
+  /** 本次 AI 写入追加的版本；聊天卡「撤销这次修改」用它。 */
+  readonly versionId?: string;
+  readonly writeBeforeRevisionId?: string;
+  readonly canvas: "world-map";
+  readonly undo?: { readonly kind: "world-map"; readonly versionId: string; readonly revision: number };
+  readonly aliases?: Readonly<Record<string, string>>;
+}
+
 export type WorldMapWriteResponse =
   | {
       readonly ok: true;
       readonly renderer: "generic";
       readonly summary: string;
       readonly data: {
-        readonly revision: string | null;
+        /** 制图类写入为协作修订号（number）；认知记录沿用地图内容指纹（string）。 */
+        readonly revision: number | string | null;
+        readonly previousRevision: number | string | null;
+        readonly eventId?: string;
         readonly applied: readonly string[];
         readonly rejected: readonly MapWriteRejection[];
         readonly touchedLocationIds?: readonly string[];
@@ -180,7 +256,7 @@ export type WorldMapWriteResponse =
         };
         readonly mapVersion?: MapVersion;
         readonly mapId?: string;
-      };
+      } & Partial<Omit<WorldMapCollabResultData, "revision" | "previousRevision">>;
     }
   | {
       readonly ok: false;
@@ -188,12 +264,89 @@ export type WorldMapWriteResponse =
       readonly error: string;
       readonly summary: string;
       readonly data?: {
-        readonly revision?: string | null;
+        readonly revision?: number | string | null;
+        /** canvas-collab 失败原因：stale / user_edited / invalid / not_found。 */
+        readonly reason?: CanvasWriteFailure["reason"];
+        readonly updatedBy?: CanvasUpdatedBy;
         readonly applied?: readonly string[];
         readonly rejected?: readonly MapWriteRejection[];
-        readonly explanation?: { readonly what: string; readonly why: string; readonly next: string };
+        readonly failedIndex?: number;
+        readonly explanation?: {
+          readonly what: string;
+          readonly why: string;
+          readonly next: string;
+          readonly whatHappened?: string;
+          readonly whyItMatters?: string;
+          readonly suggestedAction?: string;
+        };
       };
     };
+
+const MAP_REVISION_HINT = { canvasLabel: "世界地图", readHint: 'jingwei.read(scope="spatial")' } as const;
+
+/** 把 canvas-collab 失败转成工具结果（三段式说明两种字段名都给，前端与叙述者都能读）。 */
+function collabFailure(failure: CanvasWriteFailure, extra: { readonly failedIndex?: number; readonly rejected?: readonly MapWriteRejection[] } = {}): WorldMapWriteResponse {
+  const e = failure.explanation;
+  return {
+    ok: false,
+    renderer: "generic",
+    error: failure.reason,
+    summary: `${failure.error}${e.suggestedAction ? ` ${e.suggestedAction}` : ""}`,
+    data: {
+      reason: failure.reason,
+      ...(failure.revision !== undefined ? { revision: failure.revision } : {}),
+      ...(failure.updatedBy ? { updatedBy: failure.updatedBy } : {}),
+      ...(extra.failedIndex !== undefined ? { failedIndex: extra.failedIndex } : {}),
+      ...(extra.rejected ? { rejected: extra.rejected, applied: [] } : {}),
+      explanation: { what: e.whatHappened, why: e.whyItMatters, next: e.suggestedAction, ...e },
+    },
+  };
+}
+
+type RevisionGate =
+  | { readonly ok: true; readonly ledger: WorldMapCollabLedger }
+  | { readonly ok: false; readonly response: WorldMapWriteResponse };
+
+/**
+ * base_revision 闸门：
+ * - base_revision（协作修订号）不一致 → stale / user_edited；
+ * - 旧名 expectedRevision（内容指纹）只兼容一个版本：不一致同样按 stale / user_edited 拒绝；
+ * - required 时两者都没有 → 要求先读后写。
+ */
+async function gateRevision(
+  input: WorldMapWriteInput,
+  bookRoot: string,
+  contentRevision: string | null,
+  required: boolean,
+): Promise<RevisionGate> {
+  const ledger = await readWorldMapCollab(bookRoot, contentRevision);
+  const state = { revision: ledger.revision, updatedBy: ledger.updatedBy };
+  const resolved = resolveBaseRevision(input as unknown as Readonly<Record<string, unknown>>, ["expectedRevision"]);
+  if (resolved.kind === "base") {
+    const failure = checkBaseRevision(state, resolved.value, MAP_REVISION_HINT);
+    return failure ? { ok: false, response: collabFailure(failure) } : { ok: true, ledger };
+  }
+  if (resolved.kind === "legacy") {
+    if (resolved.value === contentRevision) return { ok: true, ledger };
+    const failure = checkBaseRevision(state, -1, MAP_REVISION_HINT)!;
+    return {
+      ok: false,
+      response: collabFailure({
+        ...failure,
+        error: `旧字段 expectedRevision 与当前地图不一致（地图已更新到修订 ${ledger.revision}）。`,
+        explanation: {
+          ...failure.explanation,
+          suggestedAction: `${failure.explanation.suggestedAction}（旧字段 expectedRevision 只兼容一个版本，请改用 base_revision。）`,
+        },
+      }),
+    };
+  }
+  if (resolved.kind === "invalid") {
+    return { ok: false, response: collabFailure(invalidBaseRevisionFailure(resolved.raw, state, MAP_REVISION_HINT)) };
+  }
+  if (required) return { ok: false, response: collabFailure(missingBaseRevisionFailure(state, MAP_REVISION_HINT)) };
+  return { ok: true, ledger };
+}
 
 function buildOp(input: WorldMapWriteInput): { op?: MapWriteOp; error?: string } {
   switch (input.mapAction) {
@@ -278,7 +431,7 @@ function buildOp(input: WorldMapWriteInput): { op?: MapWriteOp; error?: string }
       return { op: { kind: "rebuild_layer", rebuild: mergedRebuild } };
     }
     default:
-      return { error: `未知的 mapAction：${String(input.mapAction)}。支持 upsert_location | upsert_route | set_parent | create_map | wrap_root_map | place_location | upsert_voyage | upsert_stage | rebuild_layer | propose_cartography_plan | save_map_version。` };
+      return { error: `未知的 mapAction：${String(input.mapAction)}。支持 upsert_location | upsert_route | set_parent | create_map | wrap_root_map | place_location | upsert_voyage | upsert_stage | rebuild_layer | propose_cartography_plan | save_map_version | record_belief。` };
   }
 }
 
@@ -333,6 +486,9 @@ async function handleProposeCartographyPlan(
   deps: WorldMapWriteDeps,
 ): Promise<WorldMapWriteResponse> {
   const loaded = await loadWorldMap(deps.bookRoot);
+  // 签发令牌只读不写：base_revision 可省略，给了就必须一致。
+  const gate = await gateRevision(input, deps.bookRoot, loaded.revision, false);
+  if (!gate.ok) return gate.response;
   const scopeKey = input.mapId?.trim() || input.scopeLocationId?.trim() || "root";
   const resolved = resolveScopeLocations(loaded.map, scopeKey);
   if (!resolved.ok) {
@@ -381,7 +537,9 @@ async function handleProposeCartographyPlan(
     renderer: "generic",
     summary: `已为「${resolved.scopeName}」（图 ${resolved.targetMapId}）签发 15 分钟一次性制图令牌（含 ${expectedNames.length} 个授权地名）。请直接调用 media.manage(action="generate", planToken="${plan.token}") 生成底图，再调 save_map_version 落为版本；生成后严禁声称已视觉核验地名，地名核验清单会随版本留给作者随时查阅。`,
     data: {
-      revision: loaded.revision,
+      revision: gate.ledger.revision,
+      previousRevision: gate.ledger.revision,
+      contentRevision: loaded.revision,
       applied: [`签发制图方案令牌 ${plan.token}`],
       rejected: [],
       cartographyPlan: {
@@ -424,15 +582,8 @@ async function handleSaveMapVersion(
 
   return withWorldMapWrite(deps.bookRoot, async () => {
     const loaded = await loadWorldMap(deps.bookRoot);
-    if (input.expectedRevision !== undefined && input.expectedRevision !== loaded.revision) {
-      return {
-        ok: false as const,
-        renderer: "generic" as const,
-        error: "WORLD_MAP_REVISION_CONFLICT",
-        summary: "世界地图已在别处更新，请重新读取最新版本后再保存底图版本。",
-        data: { revision: loaded.revision },
-      };
-    }
+    const gate = await gateRevision(input, deps.bookRoot, loaded.revision, true);
+    if (!gate.ok) return gate.response;
 
     const scopeKey = input.mapId?.trim() || input.scopeLocationId?.trim() || "root";
     const resolved = resolveScopeLocations(loaded.map, scopeKey);
@@ -508,6 +659,7 @@ async function handleSaveMapVersion(
       expectedRevision: loaded.revision,
       enforceRevision: true,
       alreadyLocked: true,
+      collab: { updatedBy: "agent", appendVersion: { label: `保存底图版本「${nextVersion.label}」`, reason: input.reason, ...(input.toolUseId ? { toolUseId: input.toolUseId } : {}) } },
     });
 
     return {
@@ -515,7 +667,7 @@ async function handleSaveMapVersion(
       renderer: "generic" as const,
       summary: `已为「${resolved.scopeName}」（图 ${resolved.targetMapId}）保存并直接生效底图版本「${nextVersion.label}」（${mediaAssetContentUrl(input.bookId, asset.assetId)}），同时写入历史快照（作者可随时在地图版本或历史快照中撤销）；随版本生成 ${recognitions.length} 条不阻塞地名核验清单（状态均为 uncertain，请勿声称已视觉核验）。`,
       data: {
-        revision: saved.revision,
+        ...collabResultData(gate.ledger.revision, loaded.revision, saved),
         applied: [`保存底图版本 ${nextVersion.versionId}`],
         rejected: [],
         mapVersion: nextVersion,
@@ -525,24 +677,146 @@ async function handleSaveMapVersion(
   });
 }
 
+/** 保存结果 → 工具返回里的协作字段。 */
+function collabResultData(
+  previousRevision: number,
+  previousContentRevision: string | null,
+  saved: Awaited<ReturnType<typeof saveWorldMap>>,
+): WorldMapCollabResultData {
+  const commit = saved.collab;
+  const version = commit?.version;
+  return {
+    revision: commit?.state.revision ?? previousRevision,
+    previousRevision,
+    contentRevision: saved.revision,
+    previousContentRevision,
+    updatedBy: commit?.state.updatedBy ?? "agent",
+    changes: commit?.changes ?? { created: [], changed: [], removed: [] },
+    ...(commit?.changesTruncated ? { changesTruncated: true } : {}),
+    canvas: "world-map",
+    ...(version ? { versionId: version.id } : {}),
+    ...(version?.writeBeforeRevisionId ? {
+      writeBeforeRevisionId: version.writeBeforeRevisionId,
+      undo: { kind: "world-map" as const, versionId: version.id, revision: version.revision },
+    } : {}),
+  };
+}
+
+interface PreparedMapStep {
+  readonly index: number;
+  readonly source: WorldMapWriteInput;
+  readonly alias?: string;
+}
+
+/** 递归把 `$别名` 换成本批里已建元素的真实 id。 */
+function resolveAliasesDeep<T>(value: T, aliases: CanvasAliasRegistry): T {
+  if (typeof value === "string") return (aliases.isAliasRef(value) ? aliases.resolve(value) : value) as T;
+  if (Array.isArray(value)) return value.map((item) => resolveAliasesDeep(item, aliases)) as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) out[key] = resolveAliasesDeep(item, aliases);
+    return out as T;
+  }
+  return value;
+}
+
+const BATCHABLE_OPS: ReadonlySet<string> = new Set<WorldMapBatchOpName>([
+  "upsert_location", "upsert_route", "set_parent", "create_map", "wrap_root_map",
+  "place_location", "upsert_voyage", "upsert_stage", "rebuild_layer",
+]);
+
+/** 本步命中/新建的元素 id（供别名登记）。 */
+function aliasTargetOf(op: MapWriteOp, result: ReturnType<typeof applyMapWriteOps>, doc: WorldMapDocument): string | undefined {
+  switch (op.kind) {
+    case "upsert_location":
+    case "set_parent":
+    case "place_location":
+      return result.touchedLocationIds[0];
+    case "create_map":
+    case "wrap_root_map":
+    case "rebuild_layer":
+      return result.touchedMapIds[0];
+    case "upsert_stage":
+      return op.stage.id?.trim() || doc.stages.at(-1)?.id;
+    case "upsert_voyage":
+      return op.voyage.id?.trim() || doc.voyages.at(-1)?.id;
+    default:
+      return undefined;
+  }
+}
+
+function batchInvalid(index: number, error: string, what: string, next: string, ledger: WorldMapCollabLedger): WorldMapWriteResponse {
+  return collabFailure(invalidCanvasFailure(`第 ${index + 1} 步：${error}`, {
+    whatHappened: `批量第 ${index + 1} 步${what}，整批未执行（没有部分生效）。`,
+    whyItMatters: "批量操作全成功或全失败，避免地图停在谁都没想要的半套改动上。",
+    suggestedAction: next,
+  }, { revision: ledger.revision, updatedBy: ledger.updatedBy }), { failedIndex: index });
+}
+
+async function handleUndoWrite(input: WorldMapWriteInput, deps: WorldMapWriteDeps): Promise<WorldMapWriteResponse> {
+  const versionId = input.versionId?.trim() ?? "";
+  if (!versionId) {
+    return collabFailure(invalidCanvasFailure("undo_write 需要 versionId。", {
+      whatHappened: "撤销没有指明要撤哪一次写入。",
+      whyItMatters: "地图版本表里可能有多次 AI 写入，必须点名。",
+      suggestedAction: "传入那次写入返回的 data.versionId。",
+    }));
+  }
+  const result = await undoWorldMapAgentWrite(deps.bookRoot, versionId);
+  if (!result.ok) return collabFailure(result);
+  return {
+    ok: true,
+    renderer: "generic",
+    summary: `已撤销这次 AI 地图修改（恢复到写入前，生成新修订 ${result.revision}，可再次撤回）。`,
+    data: {
+      revision: result.revision,
+      previousRevision: result.revision - 1,
+      updatedBy: "restore",
+      changes: result.changes,
+      canvas: "world-map",
+      ...(result.versionId ? { versionId: result.versionId } : {}),
+      applied: [`撤销版本 ${result.undoneVersionId}`],
+      rejected: [],
+    },
+  };
+}
+
 /**
  * AI 地图写入处理器（通过 jingwei.write action="map" 调用）。
- * - 统一经 withWorldMapWrite 串行执行 loadWorldMap → applyMapWriteOps → saveWorldMap；
- * - 显式支持新建世界地图文件与乐观锁 expectedRevision；
- * - 可选同步创建 dynamic/needs-review 经纬地点条目并回填 jingweiEntryId。
+ * - 写操作必须带 base_revision（旧名 expectedRevision 兼容一个版本），失败返回 stale / user_edited；
+ * - 制图经 withWorldMapWrite 串行执行，批量全成功或全失败，批内可用 `$别名`；
+ * - 每次成功写入追加一个 AI 版本（记 writeBeforeRevisionId），聊天卡可「撤销这次修改」；
+ * - 作者固定（pinned）的坐标与路线 AI 不改，除非 overridePinned；
+ * - 认知只在同一把锁内校验地图引用并追加叙事事件，不改图集。
  */
 export async function handleWorldMapWrite(
   input: WorldMapWriteInput,
   deps: WorldMapWriteDeps,
 ): Promise<WorldMapWriteResponse> {
   const reason = typeof input.reason === "string" ? input.reason.trim() : "";
-  if (!reason) {
+  if (!reason && input.mapAction !== "undo_write") {
     return {
       ok: false,
       renderer: "generic",
       error: "missing-reason",
       summary: "修改世界地图时 reason 必填，请简述变更原因。",
+      data: { explanation: {
+        what: "本次操作没有说明原因。",
+        why: "缺少原因会让作者难以核对地图或认知变动。",
+        next: "请在 reason 中简述变更原因后重试。",
+      } },
     };
+  }
+  if (input.mapAction === "record_belief") {
+    const resolved = resolveBaseRevision(input as unknown as Readonly<Record<string, unknown>>, []);
+    if (resolved.kind === "base" || resolved.kind === "invalid") {
+      // 新契约：先按协作修订号校验，通过后把当前内容指纹交给认知写入（它在锁内再核一次）。
+      const loaded = await loadWorldMap(deps.bookRoot);
+      const gate = await gateRevision(input, deps.bookRoot, loaded.revision, true);
+      if (!gate.ok) return gate.response;
+      return handleRecordBelief({ ...input, expectedRevision: loaded.revision }, deps);
+    }
+    return handleRecordBelief(input, deps);
   }
   if (input.mapAction === "propose_cartography_plan") {
     return handleProposeCartographyPlan(input, deps);
@@ -550,121 +824,194 @@ export async function handleWorldMapWrite(
   if (input.mapAction === "save_map_version") {
     return handleSaveMapVersion(input, deps);
   }
-  const built = buildOp(input);
-  if (!built.op) {
-    return {
-      ok: false,
-      renderer: "generic",
-      error: "invalid-map-input",
-      summary: built.error ?? "世界地图写入参数无效。",
-    };
+  if (input.mapAction === "undo_write") {
+    try {
+      return await handleUndoWrite(input, deps);
+    } catch (error) {
+      return {
+        ok: false,
+        renderer: "generic",
+        error: error instanceof WorldMapError ? error.code : "map-undo-failed",
+        summary: error instanceof Error ? error.message : String(error),
+        ...(error instanceof WorldMapError && error.explanation ? { data: { explanation: error.explanation } } : {}),
+      };
+    }
   }
+
+  // 统一成步骤列表：单步 mapAction 等价于一条批量操作。
+  const isBatch = input.mapAction === "batch" || (input.ops !== undefined && input.mapAction === undefined);
+  const rawSteps: Array<{ readonly source: WorldMapWriteInput; readonly alias?: string }> = [];
+  if (isBatch) {
+    const batchCheck = checkOperationBatch(input.ops);
+    if (batchCheck) return collabFailure(batchCheck);
+    for (const [index, raw] of (input.ops as readonly WorldMapBatchOpInput[]).entries()) {
+      if (!raw || typeof raw !== "object" || typeof raw.op !== "string" || !BATCHABLE_OPS.has(raw.op)) {
+        return collabFailure(invalidCanvasFailure(`第 ${index + 1} 步的 op 不受支持：${String((raw as { op?: unknown } | null)?.op)}。`, {
+          whatHappened: `批量第 ${index + 1} 步的操作类型不在可批量的范围内，整批未执行。`,
+          whyItMatters: "制图令牌、底图版本、认知记录与撤销需要单独调用，不能混进批量。",
+          suggestedAction: `op 取 ${[...BATCHABLE_OPS].join(" | ")} 之一。`,
+        }), { failedIndex: index });
+      }
+      const { op, alias, ...rest } = raw;
+      rawSteps.push({
+        source: { ...(rest as Partial<WorldMapWriteInput>), bookId: input.bookId, reason, mapAction: op as WorldMapWriteAction } as WorldMapWriteInput,
+        ...(typeof alias === "string" && alias.trim() ? { alias: alias.trim() } : {}),
+      });
+    }
+  } else {
+    // 单步时先做一次结构校验，保留原有的报错文案。
+    const built = buildOp(input);
+    if (!built.op) {
+      return { ok: false, renderer: "generic", error: "invalid-map-input", summary: built.error ?? "世界地图写入参数无效。" };
+    }
+    rawSteps.push({ source: input });
+  }
+  const steps: PreparedMapStep[] = rawSteps.map((step, index) => ({ index, ...step }));
 
   try {
     return await withWorldMapWrite(deps.bookRoot, async () => {
       const loaded = await loadWorldMap(deps.bookRoot);
-      if (input.expectedRevision !== undefined && input.expectedRevision !== loaded.revision) {
-        return {
-          ok: false as const,
-          renderer: "generic" as const,
-          error: "WORLD_MAP_REVISION_CONFLICT",
-          summary: "世界地图已在别处更新，请先通过 jingwei.read(scope=\"spatial\") 获取最新版本后再提交。",
-          data: { revision: loaded.revision },
-        };
-      }
+      const gate = await gateRevision(input, deps.bookRoot, loaded.revision, true);
+      if (!gate.ok) return gate.response;
+      const ledger = gate.ledger;
 
-      const appliedResult = applyMapWriteOps(loaded.map, [built.op!], {
-        ...(input.toolUseId ? { toolUseId: input.toolUseId } : {}),
-        reason,
-      });
+      const aliases = createAliasRegistry();
+      let finalMap = loaded.map;
+      const applied: string[] = [];
+      const touchedLocationIds = new Set<string>();
+      const touchedMapIds = new Set<string>();
+      const jingweiRequests: string[] = [];
 
-      if (appliedResult.applied.length === 0) {
-        const firstReason = appliedResult.rejected[0]?.explanation.whatHappened ?? "未应用任何变更。";
-        return {
-          ok: false as const,
-          renderer: "generic" as const,
-          error: appliedResult.rejected[0]?.code ?? "map-write-rejected",
-          summary: `地图写入被拒绝：${firstReason}`,
-          data: {
-            revision: loaded.revision,
-            applied: appliedResult.applied,
-            rejected: appliedResult.rejected,
-          },
-        };
-      }
-
-      let finalMap = appliedResult.map;
-      let createdJingweiEntryId: string | undefined;
-
-      // upsert_stage：应用莲花图 role/hubStageId 字段，并经 validateStageCard 校验（防环/防悬空引用）。
-      if (built.op!.kind === "upsert_stage" && input.stage && appliedResult.rejected.length === 0) {
-        const targetStage = input.stage.id
-          ? finalMap.stages.find((s) => s.id === input.stage!.id)
-          : finalMap.stages.at(-1);
-        if (targetStage) {
-          const patchedStage: StageCard = {
-            ...targetStage,
-            ...(input.stage.role ? { role: input.stage.role } : {}),
-            ...(input.stage.hubStageId !== undefined
-              ? (input.stage.hubStageId.trim() ? { hubStageId: input.stage.hubStageId.trim() } : { hubStageId: undefined })
-              : {}),
-          };
-          if (patchedStage.hubStageId === undefined) delete patchedStage.hubStageId;
-          const validation = validateStageCard(finalMap, patchedStage);
-          if (!validation.valid) {
-            const first = validation.issues[0]!;
+      for (const step of steps) {
+        let source: WorldMapWriteInput;
+        try {
+          source = resolveAliasesDeep(step.source, aliases);
+        } catch (error) {
+          if (error instanceof CanvasAliasError) {
+            return batchInvalid(step.index, error.message, "引用了无效的别名", "检查别名拼写，并确保定义别名的那一步排在引用它的步骤之前。", ledger);
+          }
+          throw error;
+        }
+        const built = buildOp(source);
+        if (!built.op) {
+          return batchInvalid(step.index, built.error ?? "参数无效", "参数不完整", built.error ?? "按工具说明补齐参数后重试。", ledger);
+        }
+        const result = applyMapWriteOps(finalMap, [built.op], {
+          ...(input.toolUseId ? { toolUseId: input.toolUseId } : {}),
+          reason,
+          ...(input.overridePinned === true ? { overridePinned: true } : {}),
+        });
+        if (result.rejected.length > 0 || result.applied.length === 0) {
+          const first = result.rejected[0];
+          if (!isBatch) {
             return {
               ok: false as const,
               renderer: "generic" as const,
-              error: first.code,
-              summary: `舞台卡校验未通过：${first.message}`,
+              error: first?.code ?? "map-write-rejected",
+              summary: `地图写入被拒绝：${first?.explanation.whatHappened ?? "未应用任何变更。"}`,
               data: {
-                revision: loaded.revision,
+                revision: ledger.revision,
                 applied: [],
-                rejected: [],
-                explanation: first.explanation,
+                rejected: result.rejected,
+                ...(first ? { explanation: {
+                  what: first.explanation.whatHappened, why: first.explanation.whyItMatters, next: first.explanation.suggestedAction, ...first.explanation,
+                } } : {}),
               },
             };
           }
-          finalMap = {
-            ...finalMap,
-            stages: finalMap.stages.map((s) => (s.id === targetStage.id ? patchedStage : s)),
-          };
+          const failure = invalidCanvasFailure(`第 ${step.index + 1} 步被拒绝：${first?.explanation.whatHappened ?? "未应用任何变更。"}`, {
+            whatHappened: `批量第 ${step.index + 1} 步被拒绝（${first?.explanation.whatHappened ?? "未应用任何变更"}），整批未执行。`,
+            whyItMatters: first?.explanation.whyItMatters ?? "批量操作全成功或全失败。",
+            suggestedAction: first?.explanation.suggestedAction ?? "修正这一步后重新提交整批。",
+          }, { revision: ledger.revision, updatedBy: ledger.updatedBy });
+          return collabFailure(failure, { failedIndex: step.index, rejected: result.rejected });
         }
+        let stepMap = result.map;
+
+        // upsert_stage：应用莲花图 role/hubStageId 字段，并经 validateStageCard 校验（防环/防悬空引用）。
+        if (built.op.kind === "upsert_stage" && source.stage) {
+          const stageInput = source.stage;
+          const targetStage = stageInput.id
+            ? stepMap.stages.find((st) => st.id === stageInput.id)
+            : stepMap.stages.at(-1);
+          if (targetStage) {
+            const patchedStage: StageCard = {
+              ...targetStage,
+              ...(stageInput.role ? { role: stageInput.role } : {}),
+              ...(stageInput.hubStageId !== undefined
+                ? (stageInput.hubStageId.trim() ? { hubStageId: stageInput.hubStageId.trim() } : { hubStageId: undefined })
+                : {}),
+            };
+            if (patchedStage.hubStageId === undefined) delete patchedStage.hubStageId;
+            const validation = validateStageCard(stepMap, patchedStage);
+            if (!validation.valid) {
+              const firstIssue = validation.issues[0]!;
+              if (!isBatch) {
+                return {
+                  ok: false as const,
+                  renderer: "generic" as const,
+                  error: firstIssue.code,
+                  summary: `舞台卡校验未通过：${firstIssue.message}`,
+                  data: { revision: ledger.revision, applied: [], rejected: [], explanation: firstIssue.explanation },
+                };
+              }
+              return batchInvalid(step.index, firstIssue.message, "舞台卡校验未通过", firstIssue.explanation.next, ledger);
+            }
+            stepMap = { ...stepMap, stages: stepMap.stages.map((st) => (st.id === targetStage.id ? patchedStage : st)) };
+          }
+        }
+
+        if (step.alias) {
+          const target = aliasTargetOf(built.op, result, stepMap);
+          try {
+            if (!target) throw new CanvasAliasError(`这一步没有产生可引用的元素，不能定义别名「${step.alias}」。`, step.alias);
+            aliases.define(step.alias, target);
+          } catch (error) {
+            if (error instanceof CanvasAliasError) {
+              return batchInvalid(step.index, error.message, "别名定义无效", "别名只能挂在新建/命中地点、地图、舞台卡或航程的步骤上，且本批内不可重名。", ledger);
+            }
+            throw error;
+          }
+        }
+
+        if (built.op.kind === "upsert_location" && built.op.location.createJingweiEntry && result.touchedLocationIds.length === 1) {
+          jingweiRequests.push(result.touchedLocationIds[0]!);
+        }
+        finalMap = stepMap;
+        applied.push(...result.applied);
+        for (const id of result.touchedLocationIds) touchedLocationIds.add(id);
+        for (const id of result.touchedMapIds) touchedMapIds.add(id);
       }
 
+      const sizeFailure = checkDocumentSize(JSON.stringify(finalMap), "世界地图", { revision: ledger.revision, updatedBy: ledger.updatedBy });
+      if (sizeFailure) return collabFailure(sizeFailure);
+
       // 可选同步创建经纬 locations 条目（直接生效 layer=dynamic + status=confirmed，可回滚）
-      if (
-        built.op!.kind === "upsert_location"
-        && built.op!.location.createJingweiEntry
-        && appliedResult.touchedLocationIds.length === 1
-      ) {
-        const targetId = appliedResult.touchedLocationIds[0]!;
-        const targetLoc = finalMap.locations.find((loc) => loc.id === targetId);
-        if (targetLoc && !targetLoc.jingweiEntryId) {
-          const jwResult = await handleJingweiWrite(
-            {
-              bookId: input.bookId,
-              action: "create",
-              category: "locations",
-              title: targetLoc.name,
-              contentMd: targetLoc.summary ?? `由世界地图自动登记的地点「${targetLoc.name}」。`,
-              layer: "dynamic",
-              status: "confirmed",
-              reason,
-              ...(targetLoc.tags?.length ? { tags: [...targetLoc.tags] } : {}),
-            },
-            deps.storage ? { storage: deps.storage } : {},
-          );
-          if (jwResult.ok && jwResult.data.entryId) {
-            createdJingweiEntryId = jwResult.data.entryId;
-            finalMap = {
-              ...finalMap,
-              locations: finalMap.locations.map((loc) =>
-                loc.id === targetId ? { ...loc, jingweiEntryId: createdJingweiEntryId } : loc,
-              ),
-            };
-          }
+      const createdJingweiEntryIds: string[] = [];
+      for (const locationId of jingweiRequests) {
+        const targetLoc = finalMap.locations.find((loc) => loc.id === locationId);
+        if (!targetLoc || targetLoc.jingweiEntryId) continue;
+        const jwResult = await handleJingweiWrite(
+          {
+            bookId: input.bookId,
+            action: "create",
+            category: "locations",
+            title: targetLoc.name,
+            contentMd: targetLoc.summary ?? `由世界地图自动登记的地点「${targetLoc.name}」。`,
+            layer: "dynamic",
+            status: "confirmed",
+            reason,
+            ...(targetLoc.tags?.length ? { tags: [...targetLoc.tags] } : {}),
+          },
+          deps.storage ? { storage: deps.storage } : {},
+        );
+        if (jwResult.ok && jwResult.data.entryId) {
+          const entryId = jwResult.data.entryId;
+          createdJingweiEntryIds.push(entryId);
+          finalMap = {
+            ...finalMap,
+            locations: finalMap.locations.map((loc) => (loc.id === locationId ? { ...loc, jingweiEntryId: entryId } : loc)),
+          };
         }
       }
 
@@ -673,22 +1020,37 @@ export async function handleWorldMapWrite(
         expectedRevision: loaded.revision,
         enforceRevision: true,
         alreadyLocked: true,
+        collab: {
+          updatedBy: "agent",
+          appendVersion: {
+            label: applied.length === 1 ? applied[0]! : `${applied[0] ?? "AI 修改"} 等 ${applied.length} 项`,
+            reason,
+            ...(input.toolUseId ? { toolUseId: input.toolUseId } : {}),
+          },
+        },
       });
+      // 重建图层会归档地图：选区里已不存在的元素同步摘掉。
+      const removedIds = saved.collab?.changes.removed ?? [];
+      if (removedIds.length > 0) worldMapSelectionStore.removeIds(input.bookId, removedIds);
 
-      const jwSuffix = createdJingweiEntryId
-        ? `；并已创建经纬地点条目（${createdJingweiEntryId}）`
+      const collabData = collabResultData(ledger.revision, loaded.revision, saved);
+      const jwSuffix = createdJingweiEntryIds.length > 0
+        ? `；并已创建经纬地点条目（${createdJingweiEntryIds.join("、")}）`
         : "";
+      const undoHint = collabData.undo ? "作者可在聊天卡上一键撤销这次修改" : "已落盘快照，可在历史快照中恢复";
+      const aliasEntries = aliases.entries();
       return {
         ok: true as const,
         renderer: "generic" as const,
-        summary: `${appliedResult.applied.join("；")}${jwSuffix}（已直接生效并落盘快照，可随时撤销）。`,
+        summary: `${applied.join("；")}${jwSuffix}（已生效，修订 ${collabData.revision}；${undoHint}）。`,
         data: {
-          revision: saved.revision,
-          applied: appliedResult.applied,
-          rejected: appliedResult.rejected,
-          touchedLocationIds: appliedResult.touchedLocationIds,
-          touchedMapIds: appliedResult.touchedMapIds,
-          ...(createdJingweiEntryId ? { createdJingweiEntryId } : {}),
+          ...collabData,
+          applied,
+          rejected: [],
+          touchedLocationIds: [...touchedLocationIds],
+          touchedMapIds: [...touchedMapIds],
+          ...(createdJingweiEntryIds[0] ? { createdJingweiEntryId: createdJingweiEntryIds[0] } : {}),
+          ...(aliasEntries.length > 0 ? { aliases: Object.fromEntries(aliasEntries) } : {}),
         },
       };
     });
@@ -699,7 +1061,7 @@ export async function handleWorldMapWrite(
         renderer: "generic",
         error: error.code,
         summary: error.message,
-        data: { explanation: error.explanation },
+        ...(error.explanation ? { data: { explanation: error.explanation } } : {}),
       };
     }
     return {

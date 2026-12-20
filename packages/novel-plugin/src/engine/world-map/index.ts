@@ -120,6 +120,7 @@ export {
   deleteMapNode,
   listWorldMapHistory,
   loadWorldMap,
+  loadWorldMapWithCollab,
   parseWorldMapDocument,
   rebuildMapLayer,
   restoreArchivedMap,
@@ -141,6 +142,19 @@ export {
   type WorldMapHistoryEntry,
   type WrapRootMapSpec,
 } from "./store.js";
+
+export {
+  commitWorldMapCollab,
+  diffWorldMapDocuments,
+  readWorldMapCollab,
+  worldMapSelectionStore,
+  WORLD_MAP_COLLAB_RELATIVE_PATH,
+  type WorldMapCollabCommit,
+  type WorldMapCollabLedger,
+  type WorldMapCollabVersion,
+  type WorldMapCollabWrite,
+} from "./collab-ledger.js";
+export { undoWorldMapAgentWrite, type WorldMapUndoResult } from "./collab-undo.js";
 
 export {
   buildLocationBreadcrumb,

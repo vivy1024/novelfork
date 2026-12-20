@@ -19,25 +19,19 @@ export { createStoryJingweiEntryRepository } from "./repositories/entry-repo.js"
 export { createStoryJingweiSectionRepository } from "./repositories/section-repo.js";
 
 // Legacy Jingwei context
-export { createAliasMatcher, matchTrackedByAliases, AliasMatcher, type AliasMatchEntry } from "./context/alias-matcher.js";
 export { buildJingweiLegacyContext, injectCharacterArcs, injectConflicts, injectPremise, injectWorldModel, type BuildJingweiLegacyContextOptions } from "./context/build-jingwei-context.js";
 export { composeJingweiContext, formatJingweiContextItem, type ComposableJingweiContextItem, type ComposeJingweiContextOptions } from "./context/compose-context.js";
 export { resolveNestedRefs, type NestedRefEntry, type ResolveNestedRefsOptions } from "./context/nested-resolver.js";
-export { formatJingweiContextForPrompt, mergeJingweiContextWithExternalContext } from "./context/pipeline-bridge.js";
-export { formatDescriptor, hasDescriptorContent, safeParseDescriptor } from "./context/format-descriptor.js";
 
 export { applyTokenBudget, estimateTokens, sortByContextPriority, type BudgetedJingweiContextItem, type TokenBudgetResult } from "./context/token-budget.js";
 export { filterEntriesVisibleAtChapter, getVisibilityRule, isVisibleAtChapter, parseVisibilityRule, type VisibilityRuleEntry } from "./context/visibility-filter.js";
 
 // Core shift
-export { acceptCoreShift, proposeCoreShift, rejectCoreShift, type ProposeCoreShiftInput } from "./core-shift/core-shift-service.js";
 export { analyzeCoreShiftImpact, type AnalyzeCoreShiftImpactInput, type CoreShiftImpactAnalysis } from "./core-shift/impact-analysis.js";
 
 // Long-novel coherence
-export { buildChangeExtractionPrompt, applyChapterChanges, type ChapterChange } from "./context/auto-update.js";
 
 // Preset reflection
-export { buildPresetReflectionPrompt, parsePresetSuggestions, type PresetSuggestion } from "./context/preset-reflection.js";
 
 // Merge suggestions (read-only duplicate detection)
 export {
@@ -55,16 +49,13 @@ export {
 // Associative layer
 export { extractChapterEntities, updateCooccurrence, type CooccurrenceEdge } from "./associative/cooccurrence.js";
 export { propagateSpikes, type SpikeResult } from "./associative/spike-routing.js";
-export { buildDreamPrompt, parseDreamDiscoveries, type DreamDiscovery } from "./associative/dream-system.js";
 
 // Jingwei repositories
 export { createBookRepository } from "./repositories/book-repo.js";
 export { createJingweiCharacterArcRepository } from "./repositories/character-arc-repo.js";
 export { createJingweiCharacterRepository } from "./repositories/character-repo.js";
-export { createJingweiConflictRepository } from "./repositories/conflict-repo.js";
 export { createCoreShiftRepository } from "./repositories/core-shift-repo.js";
 export { createJingweiEventRepository } from "./repositories/event-repo.js";
 export { createJingweiPremiseRepository } from "./repositories/premise-repo.js";
 export { createJingweiSettingRepository } from "./repositories/setting-repo.js";
-export { createJingweiWorldModelRepository } from "./repositories/world-model-repo.js";
 export { createJingweiChapterSummaryRepository } from "./repositories/chapter-summary-repo.js";

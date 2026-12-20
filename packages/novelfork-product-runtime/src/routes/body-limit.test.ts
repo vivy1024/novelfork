@@ -78,6 +78,8 @@ describe("product body limit policy (T-11)", () => {
 		expect(PRODUCT_BODY_LIMIT_BYTES).toBe(2 * MiB);
 		for (const path of [
 			"/api/novelfork/books",
+			"/api/novelfork/study/practice/sessions",
+			"/api/novelfork/study/dissect-library/build/other",
 			"/api/books/b1/chapters/c1",
 			"/api/books/b1",
 			"/api/novel/runtime-bindings",
@@ -104,6 +106,9 @@ describe("product body limit policy (T-11)", () => {
 			"/api/books/b1/style-distillations/index",
 			"/api/books/b1/style/distill",
 			"/api/books/b1/jingwei/import",
+			"/api/novelfork/study/dissect-library/build",
+			"/api/novelfork/study/dissect-library/preview",
+			"/api/novelfork/study/dissect-library/doc",
 			"/api/writing-skills/import",
 			"/api/works/import",
 		]) {
@@ -127,7 +132,9 @@ describe("product body limit policy (T-11)", () => {
 		expect(IMAGE_UPLOAD_BODY_LIMIT_BYTES).toBeLessThan(LONG_TEXT_BODY_LIMIT_BYTES);
 	});
 
-	test("media-assets 列表路径没有上传路由，不再放宽", () => {
+	test("仅封面图片上传放宽，版本更新和媒体生成仍用默认上限", () => {
+		expect(resolveProductBodyLimit("/api/books/b1/cover/upload")).toBe(IMAGE_UPLOAD_BODY_LIMIT_BYTES);
+		expect(resolveProductBodyLimit("/api/books/b1/cover")).toBe(PRODUCT_BODY_LIMIT_BYTES);
 		expect(resolveProductBodyLimit("/api/books/b1/media-assets")).toBe(PRODUCT_BODY_LIMIT_BYTES);
 		expect(resolveProductBodyLimit("/api/books/b1/media-assets/generate")).toBe(PRODUCT_BODY_LIMIT_BYTES);
 	});

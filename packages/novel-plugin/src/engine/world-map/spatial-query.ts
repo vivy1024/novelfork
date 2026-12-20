@@ -13,6 +13,7 @@
  *   航速未设则航程检查整体跳过，绝不虚构默认数字。
  */
 
+import { futureEarthNotice } from "./geo-registration.js";
 import {
   FACTION_STANCE_LABELS,
   getChildMaps,
@@ -21,6 +22,7 @@ import {
   getStackSiblingMaps,
   TERRAIN_LABELS,
   TRAVEL_MODE_LABELS,
+  type CharacterLocationPin,
   type MapNode,
   type Pos,
   type TravelMode,
@@ -189,7 +191,8 @@ export const PORTAL_TRAVEL_HOURS = 0.1;
  */
 export const BLOCKED_OVERRIDE_SPEED_FACTOR = 0.25;
 
-function edgeVisibleAt(edge: WorldRouteEdge, asOfChapter: number | undefined): boolean {
+/** 生效窗包含首末两章；不指定截止章时保留全书制图视图。 */
+export function edgeVisibleAt(edge: WorldRouteEdge, asOfChapter: number | undefined): boolean {
   if (asOfChapter === undefined) return true;
   if (edge.validFromChapter !== undefined && asOfChapter < edge.validFromChapter) return false;
   if (edge.validUntilChapter !== undefined && asOfChapter > edge.validUntilChapter) return false;
@@ -216,15 +219,42 @@ const ALL_MODE_HOURS = (hours: number) => ({
   ship: hours,
 });
 
-/**
- * 收集地图上全部（父 ↔ 子）层级虚拟边，双向。
- */
+function stackGroups(map: WorldMapDocument): MapNode[][] {
+  const groups = new Map<string, MapNode[]>();
+  for (const node of map.maps) {
+    if (!node.stack) continue;
+    const key = JSON.stringify([node.parentMapId, node.representsLocationId]);
+    const list = groups.get(key) ?? [];
+    list.push(node);
+    groups.set(key, list);
+  }
+  return [...groups.values()];
+}
+
+/** 登记过通道的两端不补虚拟边，即使通道尚未启用、已截止或只能单行。 */
+function undirectedPair(a: string, b: string): string {
+  return JSON.stringify(a < b ? [a, b] : [b, a]);
+}
+
+/** 未登记进出路线的父子地点，默认可沿包含树双向通行。 */
 export function collectHierarchyEdges(map: WorldMapDocument): WorldRouteEdge[] {
+  if (!map.locations.some((loc) => loc.parentLocationId)) return [];
   const locationIds = new Set(map.locations.map((loc) => loc.id));
+  const registered = new Set(map.edges.map((edge) => undirectedPair(edge.fromLocationId, edge.toLocationId)));
+  // 叠层只从地表（或距地表最近的开放层）连接父地点，否则两段父子边就能绕过层间限制。
+  const noImplicitEntry = new Set<string>();
+  const occupied = new Set(map.locations.map((loc) => loc.placement?.mapId));
+  for (const siblings of stackGroups(map)) {
+    const entry = siblings.filter((node) => !node.stack!.sealed && occupied.has(node.id))
+      .sort((a, b) => Math.abs(a.stack!.order) - Math.abs(b.stack!.order) || a.id.localeCompare(b.id))[0];
+    for (const node of siblings) if (node !== entry) noImplicitEntry.add(node.id);
+  }
   const edges: WorldRouteEdge[] = [];
   for (const loc of map.locations) {
     const parentId = loc.parentLocationId;
     if (!parentId || parentId === loc.id || !locationIds.has(parentId)) continue;
+    if (registered.has(undirectedPair(parentId, loc.id))) continue;
+    if (loc.placement && noImplicitEntry.has(loc.placement.mapId)) continue;
     edges.push({
       id: `__hierarchy__:${parentId}:${loc.id}`,
       fromLocationId: parentId,
@@ -253,23 +283,23 @@ const STACK_VIRTUAL_MESH_LIMIT = 60;
  * 层内落点数超过 STACK_VIRTUAL_MESH_LIMIT 时整层跳过，防止 O(N²) 边网。
  */
 export function collectStackLayerVirtualEdges(map: WorldMapDocument): WorldRouteEdge[] {
-  // 叠层组：同 parentMapId 且同 representsLocationId 且都带 stack。
-  const groups = new Map<string, MapNode[]>();
-  for (const mapNode of map.maps) {
-    if (!mapNode.stack) continue;
-    const key = `${mapNode.parentMapId ?? ""}${mapNode.representsLocationId ?? ""}`;
-    const list = groups.get(key) ?? [];
-    list.push(mapNode);
-    groups.set(key, list);
+  const groups = stackGroups(map).filter((siblings) => siblings.length > 1);
+  if (!groups.length) return [];
+  const mapByLocation = new Map(map.locations.map((loc) => [loc.id, loc.placement?.mapId]));
+  const registered = new Set<string>();
+  for (const edge of map.edges) {
+    const from = mapByLocation.get(edge.fromLocationId);
+    const to = mapByLocation.get(edge.toLocationId);
+    if (from && to && from !== to) registered.add(undirectedPair(from, to));
   }
 
   const edges: WorldRouteEdge[] = [];
-  for (const siblings of groups.values()) {
+  for (const siblings of groups) {
     const sorted = [...siblings].sort((a, b) => (a.stack!.order - b.stack!.order) || a.id.localeCompare(b.id));
     for (let i = 1; i < sorted.length; i += 1) {
       const lower = sorted[i - 1]!;
       const upper = sorted[i]!;
-      if (lower.stack?.sealed || upper.stack?.sealed) continue;
+      if (lower.stack?.sealed || upper.stack?.sealed || registered.has(undirectedPair(lower.id, upper.id))) continue;
       const lowerLocations = getLocationsOnMap(map, lower.id);
       const upperLocations = getLocationsOnMap(map, upper.id);
       if (lowerLocations.length === 0 || upperLocations.length === 0) continue;
@@ -305,12 +335,12 @@ export function travelHoursForEdge(
   mode: TravelMode,
   options: { readonly allowBlocked?: boolean } = {},
 ): number {
+  const blocked = edgeBlocked(edge);
+  if (blocked && !options.allowBlocked) return Number.POSITIVE_INFINITY;
   const explicit = edge.travelHoursByMode?.[mode];
   if (typeof explicit === "number" && explicit > 0) return explicit;
   if (edge.terrain === "portal") return PORTAL_TRAVEL_HOURS;
   if (edge.terrain === "jump") return Number.POSITIVE_INFINITY;
-  const blocked = edgeBlocked(edge);
-  if (blocked && !options.allowBlocked) return Number.POSITIVE_INFINITY;
   const distance = normalizeDistance(edge.distance, edge.distanceUnit, map.scale);
   const terrainFactor = blocked
     ? BLOCKED_OVERRIDE_SPEED_FACTOR
@@ -375,14 +405,54 @@ export interface ShortestPathResult {
   readonly blockedNotes: readonly string[];
 }
 
-export interface FindShortestPathInput {
-  readonly fromLocationId: string;
-  readonly toLocationId: string;
+interface RouteQueryOptions {
   readonly mode?: TravelMode;
   readonly asOfChapter?: number;
+  /** 受限视角不能凭地图包含关系猜测通路。 */
+  readonly explicitRoutesOnly?: boolean;
+}
+
+export interface FindShortestPathInput extends RouteQueryOptions {
+  readonly fromLocationId: string;
+  readonly toLocationId: string;
   /** 显式允许走封锁路线（默认 false）。 */
   readonly allowBlocked?: boolean;
 }
+
+interface AdjacentArc {
+  readonly edge: WorldRouteEdge;
+  readonly neighborId: string;
+  /** null 只用于提示已封锁的方向，不能参与可达性计算。 */
+  readonly hours: number | null;
+}
+
+/** 先裁定时点和交通方式，再展开方向。地点、简报和最短路共享同一张有向图。 */
+function buildRouteGraph(map: WorldMapDocument, options: RouteQueryOptions, allowBlocked = false) {
+  const mode = options.mode ?? "walk";
+  const locationById = new Map(map.locations.map((loc) => [loc.id, loc]));
+  const adjacency = new Map<string, AdjacentArc[]>();
+  const addArc = (from: string, arc: AdjacentArc) => {
+    const list = adjacency.get(from) ?? [];
+    list.push(arc);
+    adjacency.set(from, list);
+  };
+  const edges = options.explicitRoutesOnly ? map.edges : [...map.edges, ...collectHierarchyEdges(map), ...collectStackLayerVirtualEdges(map)];
+  for (const edge of edges) {
+    if (!edgeVisibleAt(edge, options.asOfChapter)) continue;
+    const { fromLocationId: from, toLocationId: to } = edge;
+    if (!locationById.has(from) || !locationById.has(to)) continue;
+    const hours = edgeBlocked(edge) && !allowBlocked ? null : travelHoursForEdge(map, edge, mode, { allowBlocked });
+    if (hours !== null && !Number.isFinite(hours)) continue;
+    addArc(from, { edge, neighborId: to, hours });
+    if (edge.bidirectional) addArc(to, { edge, neighborId: from, hours });
+  }
+  for (const list of adjacency.values()) {
+    list.sort((a, b) => a.edge.id.localeCompare(b.edge.id) || a.neighborId.localeCompare(b.neighborId));
+  }
+  return { locationById, adjacency };
+}
+
+type RouteGraph = ReturnType<typeof buildRouteGraph>;
 
 /**
  * Dijkstra 最短路径。确定性细节：
@@ -395,8 +465,14 @@ export function findShortestPath(
   map: WorldMapDocument,
   input: FindShortestPathInput,
 ): ShortestPathResult {
-  const mode: TravelMode = input.mode ?? "walk";
-  const locationById = new Map(map.locations.map((loc) => [loc.id, loc]));
+  return shortestPathOnGraph(map, input, buildRouteGraph(map, input, input.allowBlocked));
+}
+
+function shortestPathOnGraph(
+  map: WorldMapDocument,
+  input: FindShortestPathInput,
+  { locationById, adjacency }: RouteGraph,
+): ShortestPathResult {
   const fromName = locationById.get(input.fromLocationId)?.name ?? input.fromLocationId;
   const toName = locationById.get(input.toLocationId)?.name ?? input.toLocationId;
 
@@ -428,32 +504,6 @@ export function findShortestPath(
     };
   }
 
-  interface AdjacentArc {
-    readonly edge: WorldRouteEdge;
-    readonly neighborId: string;
-    readonly hours: number;
-  }
-
-  const adjacency = new Map<string, AdjacentArc[]>();
-  // 显式路线（可跨图）+ 包含树层级虚拟边 + 叠层虚拟边。
-  for (const edge of [...map.edges, ...collectHierarchyEdges(map), ...collectStackLayerVirtualEdges(map)]) {
-    if (!edgeVisibleAt(edge, input.asOfChapter)) continue;
-    if (edgeBlocked(edge) && !input.allowBlocked) {
-      continue;
-    }
-    const hours = travelHoursForEdge(map, edge, mode, { allowBlocked: input.allowBlocked === true });
-    const arcs: Array<[string, string]> = [[edge.fromLocationId, edge.toLocationId]];
-    if (edge.bidirectional) arcs.push([edge.toLocationId, edge.fromLocationId]);
-    for (const [from, to] of arcs) {
-      const list = adjacency.get(from) ?? [];
-      list.push({ edge, neighborId: to, hours });
-      adjacency.set(from, list);
-    }
-  }
-  for (const list of adjacency.values()) {
-    list.sort((a, b) => a.edge.id.localeCompare(b.edge.id) || a.neighborId.localeCompare(b.neighborId));
-  }
-
   const dist = new Map<string, number>([[input.fromLocationId, 0]]);
   const prev = new Map<string, { nodeId: string; edge: WorldRouteEdge; hours: number }>();
   const queue: Array<{ nodeId: string; cost: number }> = [{ nodeId: input.fromLocationId, cost: 0 }];
@@ -466,8 +516,9 @@ export function findShortestPath(
     settled.add(current.nodeId);
     if (current.nodeId === input.toLocationId) break;
     for (const arc of adjacency.get(current.nodeId) ?? []) {
-      if (settled.has(arc.neighborId)) continue;
+      if (arc.hours === null || settled.has(arc.neighborId)) continue;
       const nextCost = current.cost + arc.hours;
+      if (!Number.isFinite(nextCost)) continue;
       const known = dist.get(arc.neighborId);
       if (known === undefined || nextCost < known - 1e-12) {
         dist.set(arc.neighborId, nextCost);
@@ -731,7 +782,7 @@ export interface LocationContextResult {
     readonly locationId: string;
     readonly name: string;
     readonly terrain: string;
-    /** 步行耗时（小时）；封锁路线为 null（不输出 Infinity，保证 JSON 可序列化）。 */
+    /** 指定出行方式耗时（小时，默认步行）；封锁路线为 null。 */
     readonly hours: number | null;
     readonly blocked: boolean;
   }>;
@@ -749,15 +800,21 @@ export interface LocationContextResult {
   };
 }
 
-/**
- * 某地点的区域/势力/邻接全景。邻接与可达圈按步行（walk）基准、无视封锁（只标注），
- * 因为这里回答的是「地图结构上的邻居是谁」，不是「现在走不走得通」。
- */
+/** 邻接只列指定章与交通方式下的出发方向；封锁方向仅标注，不计入一、二跳可达圈。 */
 export function queryRegionAndFactionContext(
   map: WorldMapDocument,
   locationId: string,
+  options: RouteQueryOptions = {},
 ): LocationContextResult | null {
-  const location = map.locations.find((loc) => loc.id === locationId);
+  return locationContextOnGraph(map, locationId, buildRouteGraph(map, options));
+}
+
+function locationContextOnGraph(
+  map: WorldMapDocument,
+  locationId: string,
+  { locationById, adjacency }: RouteGraph,
+): LocationContextResult | null {
+  const location = locationById.get(locationId);
   if (!location) return null;
 
   const region = location.regionId ? map.regions.find((r) => r.id === location.regionId) ?? null : null;
@@ -771,30 +828,18 @@ export function queryRegionAndFactionContext(
     controlling = map.factions.find((f) => f.controlledLocationIds.includes(locationId)) ?? null;
   }
 
-  const adjacency = new Map<string, Array<{ edge: WorldRouteEdge; neighborId: string }>>();
-  for (const edge of map.edges) {
-    const pairs: Array<[string, string]> = [[edge.fromLocationId, edge.toLocationId]];
-    if (edge.bidirectional) pairs.push([edge.toLocationId, edge.fromLocationId]);
-    for (const [from, to] of pairs) {
-      const list = adjacency.get(from) ?? [];
-      list.push({ edge, neighborId: to });
-      adjacency.set(from, list);
-    }
-  }
-
-  const locationName = (id: string) => map.locations.find((loc) => loc.id === id)?.name ?? id;
-
-  const adjacentLocations = (adjacency.get(locationId) ?? []).map(({ edge, neighborId }) => ({
+  const locationName = (id: string) => locationById.get(id)?.name ?? id;
+  const adjacentLocations = (adjacency.get(locationId) ?? []).map(({ edge, neighborId, hours }) => ({
     locationId: neighborId,
     name: locationName(neighborId),
     terrain: edge.terrain,
-    hours: edgeBlocked(edge) ? null : travelHoursForEdge(map, edge, "walk"),
+    hours,
     blocked: edgeBlocked(edge),
   }));
 
   const oneHopMap = new Map<string, ReachableRingEntry>();
   for (const adj of adjacentLocations) {
-    if (adj.blocked || adj.hours === null || !Number.isFinite(adj.hours)) continue;
+    if (adj.hours === null) continue;
     const existing = oneHopMap.get(adj.locationId);
     if (!existing || adj.hours < existing.hours) {
       oneHopMap.set(adj.locationId, { locationId: adj.locationId, name: adj.name, hours: adj.hours, hops: 1 });
@@ -804,10 +849,9 @@ export function queryRegionAndFactionContext(
   for (const first of oneHopMap.values()) {
     for (const secondAdj of adjacency.get(first.locationId) ?? []) {
       if (secondAdj.neighborId === locationId || oneHopMap.has(secondAdj.neighborId)) continue;
-      if (edgeBlocked(secondAdj.edge)) continue;
-      const hours = travelHoursForEdge(map, secondAdj.edge, "walk");
-      if (!Number.isFinite(hours)) continue;
-      const total = first.hours + hours;
+      if (secondAdj.hours === null) continue;
+      const total = first.hours + secondAdj.hours;
+      if (!Number.isFinite(total)) continue;
       const existing = twoHopMap.get(secondAdj.neighborId);
       if (!existing || total < existing.hours) {
         twoHopMap.set(secondAdj.neighborId, {
@@ -946,9 +990,48 @@ function registeredSpaceRouteHours(
   return usesSpaceLeg ? path.totalHours : null;
 }
 
+/** 已投影的锚点逐章唯一；直接查询原图时同章也只取手标优先的一个落点。 */
+function pinsByCharacterAt(
+  map: WorldMapDocument,
+  asOfChapter: number | undefined,
+  names?: ReadonlySet<string>,
+) {
+  const byCharacter = new Map<string, Map<number, CharacterLocationPin>>();
+  for (const pin of map.characterPins) {
+    if (asOfChapter !== undefined && pin.chapterNumber > asOfChapter) continue;
+    if (names && !names.has(pin.characterName)) continue;
+    const chapters = byCharacter.get(pin.characterName) ?? new Map<number, CharacterLocationPin>();
+    const current = chapters.get(pin.chapterNumber);
+    if (!current || (pin.source === "author" && current.source !== "author")) chapters.set(pin.chapterNumber, pin);
+    byCharacter.set(pin.characterName, chapters);
+  }
+  return byCharacter;
+}
+
+/** 只用来区分「未登记路线」与「有路线但当前不能走」，不据此判定可达或给出耗时。 */
+function indexRouteNetworks(map: WorldMapDocument) {
+  const parent = new Map<string, string>();
+  const root = (id: string) => {
+    while (parent.has(id)) {
+      const next = parent.get(id)!;
+      parent.set(id, parent.get(next) ?? next);
+      id = next;
+    }
+    return id;
+  };
+  const join = (a: string, b: string) => {
+    const from = root(a);
+    const to = root(b);
+    if (from !== to) parent.set(from, to);
+  };
+  for (const edge of map.edges) join(edge.fromLocationId, edge.toLocationId);
+  for (const loc of map.locations) if (loc.parentLocationId) join(loc.id, loc.parentLocationId);
+  return (a: string, b: string) => root(a) === root(b);
+}
+
 /**
  * 按章号排序检查角色相邻锚点：
- * - 不可达 → unreachable-travel（硬矛盾）；但两地间能直线估算时降级为 info 级估算提示，不硬拦；
+ * - 不可达 → unreachable-travel（硬矛盾）；无登记路线且能直线估算时降级为 info 级估算提示，不硬拦；
  * - 提供 storyTimeHours / 故事日推导时：最短耗时 > 剧情时间差 × multiplier → impossible-travel-speed；
  * - 进入敌对交战势力控制区 → hostile-territory-entry（软提醒）；
  * - 跨星体移动（§6.2 航程专项）：无对应航程或时间差不足 → spatial-voyage-mismatch；
@@ -958,6 +1041,10 @@ export function detectSpatialContinuityIssues(
   map: WorldMapDocument,
   input: {
     readonly characterName?: string;
+    /** 仅检查截止章内的锚点；沿途道路是否开放以每次到达章为准。 */
+    readonly asOfChapter?: number;
+    /** 作者体检按每次移动的到达章重放道路事件，不能用今天的断桥解释昨天的通行。 */
+    readonly routesAt?: (chapter: number) => WorldMapDocument;
     /** 合理速度放大系数：剧情时间 × 该系数 < 最短耗时即判瞬移。默认 1.5。 */
     readonly maxReasonableSpeedMultiplier?: number;
     /** 每个角色最多检查的锚点对数（防爆）。 */
@@ -984,13 +1071,12 @@ export function detectSpatialContinuityIssues(
     return map.factions.find((f) => f.controlledLocationIds.includes(locationId)) ?? null;
   };
 
-  const pinsByCharacter = new Map<string, typeof map.characterPins>();
-  for (const pin of map.characterPins) {
-    if (input.characterName && pin.characterName !== input.characterName) continue;
-    const list = pinsByCharacter.get(pin.characterName) ?? [];
-    list.push(pin);
-    pinsByCharacter.set(pin.characterName, list);
-  }
+  const pinsByCharacter = pinsByCharacterAt(map, input.asOfChapter, input.characterName ? new Set([input.characterName]) : undefined);
+  const sameNetwork = indexRouteNetworks(map);
+  // 一次体检内复用静态路网。只要存在起止窗口或按章事件，仍按每次到达章重建。
+  const fixedNetwork = !input.routesAt && !map.edges.some((edge) =>
+    edge.validFromChapter !== undefined || edge.validUntilChapter !== undefined);
+  let graph: RouteGraph | undefined;
 
   const issues: SpatialContinuityIssue[] = [];
   const notes: string[] = [];
@@ -1004,7 +1090,7 @@ export function detectSpatialContinuityIssues(
   };
 
   for (const [characterName, pins] of pinsByCharacter) {
-    const sorted = [...pins].sort((a, b) => a.chapterNumber - b.chapterNumber || a.id.localeCompare(b.id));
+    const sorted = [...pins.values()].sort((a, b) => a.chapterNumber - b.chapterNumber);
     for (let i = 1; i < sorted.length && checkedPairs < maxPairs; i += 1) {
       const prev = sorted[i - 1]!;
       const next = sorted[i]!;
@@ -1014,12 +1100,11 @@ export function detectSpatialContinuityIssues(
       const fromName = locationById.get(prev.locationId)?.name ?? prev.locationId;
       const toName = locationById.get(next.locationId)?.name ?? next.locationId;
 
-      const path = findShortestPath(map, {
-        fromLocationId: prev.locationId,
-        toLocationId: next.locationId,
-        mode,
-        asOfChapter: next.chapterNumber,
-      });
+      const atArrival = input.routesAt?.(next.chapterNumber) ?? map;
+      const query = { fromLocationId: prev.locationId, toLocationId: next.locationId, mode, asOfChapter: next.chapterNumber };
+      const path = fixedNetwork
+        ? shortestPathOnGraph(map, query, graph ??= buildRouteGraph(map, query))
+        : findShortestPath(atArrival, query);
 
       const hasBothTimes = typeof prev.storyTimeHours === "number" && typeof next.storyTimeHours === "number";
       let deltaHours = hasBothTimes ? next.storyTimeHours! - prev.storyTimeHours! : undefined;
@@ -1040,9 +1125,8 @@ export function detectSpatialContinuityIssues(
       }
 
       if (!path.reachable) {
-        // 直线估算兜底（§3.6/§6.2）：没有登记路线但图上有实际尺寸时，
-        // 不可达不硬拦——改用估算耗时做 info 级瞬移提示。
-        const estimate = estimateStraightLineTravel(map, {
+        // 只在缺少路线资料时估算。不能用图上直线绕过封锁、单行或交通方式限制。
+        const estimate = sameNetwork(prev.locationId, next.locationId) ? null : estimateStraightLineTravel(map, {
           fromLocationId: prev.locationId,
           toLocationId: next.locationId,
           mode,
@@ -1113,7 +1197,7 @@ export function detectSpatialContinuityIssues(
         );
         if (voyages.length === 0) {
           // 没有对应航程：估算所需耗时（登记航线显式耗时 > ship 直线估算）。
-          const registeredHours = registeredSpaceRouteHours(map, prev.locationId, next.locationId, next.chapterNumber);
+          const registeredHours = registeredSpaceRouteHours(atArrival, prev.locationId, next.locationId, next.chapterNumber);
           let requiredHours = registeredHours;
           let basisText = registeredHours !== null ? "来源：登记航线" : "";
           if (requiredHours === null) {
@@ -1269,10 +1353,19 @@ export function buildSpatialBriefForChapter(
   const uniqueLocationIds = [...new Set(input.locationIds)].filter((id) => map.locations.some((loc) => loc.id === id));
   if (uniqueLocationIds.length === 0) return "";
 
+  const graph = buildRouteGraph(map, input);
+  const latestPins: CharacterLocationPin[] = [];
+  if (input.characterNames?.length && input.asOfChapter !== undefined) {
+    const byCharacter = pinsByCharacterAt(map, input.asOfChapter, new Set(input.characterNames));
+    for (const chapters of byCharacter.values()) {
+      latestPins.push([...chapters.values()].reduce((a, b) => a.chapterNumber > b.chapterNumber ? a : b));
+    }
+  }
   lines.push("## 空间上下文");
+  if (map.futureEarthYear) lines.push(`- ${futureEarthNotice(map.futureEarthYear)}`);
 
   for (const locationId of uniqueLocationIds) {
-    const context = queryRegionAndFactionContext(map, locationId);
+    const context = locationContextOnGraph(map, locationId, graph);
     if (!context) continue;
     const pieces: string[] = [];
     pieces.push(`### ${context.location.name}`);
@@ -1294,19 +1387,16 @@ export function buildSpatialBriefForChapter(
     }
     if (context.location.summary) pieces.push(`- 地点简介：${context.location.summary}`);
 
-    const neighbors: Array<{ name: string; hours: number | null; blocked: boolean; terrain: string }> = [];
+    // 平行路线保留最快可用的一条；有路可走时不能把整个方向写成封锁。
+    const neighbors = new Map<string, LocationContextResult["adjacentLocations"][number]>();
     for (const adj of context.adjacentLocations) {
-      const edge = map.edges.find((e) =>
-        (e.fromLocationId === locationId && e.toLocationId === adj.locationId)
-        || (e.bidirectional && e.toLocationId === locationId && e.fromLocationId === adj.locationId),
-      );
-      if (edge && !edgeVisibleAt(edge, input.asOfChapter)) continue;
-      neighbors.push({ name: adj.name, hours: adj.hours, blocked: adj.blocked, terrain: adj.terrain });
+      const best = neighbors.get(adj.locationId);
+      if (!best || (adj.hours !== null && (best.hours === null || adj.hours < best.hours))) {
+        neighbors.set(adj.locationId, adj);
+      }
     }
-    const hoursRank = (value: number | null) => value ?? Number.MAX_SAFE_INTEGER;
-    neighbors.sort((a, b) => hoursRank(a.hours) - hoursRank(b.hours) || a.name.localeCompare(b.name));
-    const openNeighbors = neighbors.filter((n) => !n.blocked).slice(0, 6);
-    const blockedNeighbors = neighbors.filter((n) => n.blocked).slice(0, 3);
+    const openNeighbors = context.reachability.oneHop.slice(0, 6).map((n) => neighbors.get(n.locationId)!);
+    const blockedNeighbors = [...neighbors.values()].filter((n) => n.blocked).slice(0, 3);
     if (openNeighbors.length > 0) {
       pieces.push(
         `- 周边可达：${openNeighbors.map((n) => `${n.name}（${TERRAIN_LABELS[n.terrain as keyof typeof TERRAIN_LABELS] ?? n.terrain}，${formatDuration(n.hours)}）`).join("、")}`,
@@ -1316,23 +1406,11 @@ export function buildSpatialBriefForChapter(
       pieces.push(`- 已封锁方向：${blockedNeighbors.map((n) => n.name).join("、")}`);
     }
 
-    if (input.characterNames && input.characterNames.length > 0 && input.asOfChapter !== undefined) {
-      const latest = new Map<string, (typeof map.characterPins)[number]>();
-      for (const pin of map.characterPins) {
-        if (!input.characterNames.includes(pin.characterName)) continue;
-        if (pin.chapterNumber > input.asOfChapter) continue;
-        const existing = latest.get(pin.characterName);
-        if (!existing || pin.chapterNumber > existing.chapterNumber
-          || (pin.chapterNumber === existing.chapterNumber && pin.id.localeCompare(existing.id) > 0)) {
-          latest.set(pin.characterName, pin);
-        }
-      }
-      const names = [...latest.entries()]
-        .filter(([, pin]) => isLocationInside(map, pin.locationId, locationId))
-        .map(([name]) => name)
-        .sort();
-      if (names.length > 0) pieces.push(`- 在场角色：${names.join("、")}`);
-    }
+    const names = latestPins
+      .filter((pin) => isLocationInside(map, pin.locationId, locationId))
+      .map((pin) => pin.characterName)
+      .sort();
+    if (names.length > 0) pieces.push(`- 在场角色：${names.join("、")}`);
 
     lines.push(...pieces);
   }
@@ -1341,18 +1419,15 @@ export function buildSpatialBriefForChapter(
     const pairLines: string[] = [];
     for (let i = 0; i < uniqueLocationIds.length && pairLines.length < 3; i += 1) {
       for (let j = i + 1; j < uniqueLocationIds.length && pairLines.length < 3; j += 1) {
-        const result = findShortestPath(map, {
-          fromLocationId: uniqueLocationIds[i]!,
-          toLocationId: uniqueLocationIds[j]!,
-          mode,
-          asOfChapter: input.asOfChapter,
-        });
-        const fromName = map.locations.find((loc) => loc.id === uniqueLocationIds[i])?.name ?? uniqueLocationIds[i];
-        const toName = map.locations.find((loc) => loc.id === uniqueLocationIds[j])?.name ?? uniqueLocationIds[j];
+        const fromLocationId = uniqueLocationIds[i]!;
+        const toLocationId = uniqueLocationIds[j]!;
+        const result = shortestPathOnGraph(map, { fromLocationId, toLocationId, mode, asOfChapter: input.asOfChapter }, graph);
+        const fromName = graph.locationById.get(fromLocationId)!.name;
+        const toName = graph.locationById.get(toLocationId)!.name;
         pairLines.push(
           result.reachable
-            ? `- ${fromName} ↔ ${toName}：${formatDuration(result.totalHours)}（${TRAVEL_MODE_LABELS[mode]}）`
-            : `- ${fromName} ↔ ${toName}：当前无可通行路线`,
+            ? `- ${fromName} → ${toName}：${formatDuration(result.totalHours)}（${TRAVEL_MODE_LABELS[mode]}）`
+            : `- ${fromName} → ${toName}：当前无可通行路线`,
         );
       }
     }

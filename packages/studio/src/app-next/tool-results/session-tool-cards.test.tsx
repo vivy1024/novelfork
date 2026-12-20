@@ -7,10 +7,6 @@ import { renderToolResult, resolveToolResultRendererKey } from "./registry";
 afterEach(() => cleanup());
 
 describe("renderer key 错配修正", () => {
-  it("memory.read_line 声明的 renderer 命中 NarrativeLineCard", () => {
-    expect(resolveToolResultRendererKey({ toolName: "memory.read_line", result: { renderer: "narrative.line" } })).toBe("narrative");
-  });
-
   it("chapter.blueprint / chapter.audit / memory.* 各自命中专属卡", () => {
     expect(resolveToolResultRendererKey({ toolName: "chapter.blueprint", result: { renderer: "scene.spec" } })).toBe("scene-spec");
     expect(resolveToolResultRendererKey({ toolName: "chapter.audit", result: { renderer: "chapter.audit" } })).toBe("chapter-audit");
@@ -21,36 +17,6 @@ describe("renderer key 错配修正", () => {
 
   it("narrative.mutationPreview 仍显式走 generic（无差异预览卡）", () => {
     expect(resolveToolResultRendererKey({ toolName: "memory.propose_change", result: { renderer: "narrative.mutationPreview" } })).toBe("generic");
-  });
-});
-
-describe("memory.read_line 叙事线卡", () => {
-  it("展示结构规模、未回收伏笔与告警", () => {
-    render(<>{renderToolResult({
-      toolName: "memory.read_line",
-      result: {
-        renderer: "narrative.line",
-        data: {
-          lines: [{ title: "主叙事线", nodeIds: [], edgeIds: [] }],
-          nodes: [{ id: "a" }, { id: "b" }],
-          edges: [{ id: "e1" }],
-          beats: [{ id: "beat1" }],
-          foreshadowThreads: [
-            { id: "f1", title: "旧伤来历", status: "due" },
-            { id: "f2", title: "已兑现线索", status: "paid-off" },
-          ],
-          conflictThreads: [{ id: "c1", title: "主角与宗门", status: "escalating" }],
-          warnings: [{ severity: "warning", summary: "伏笔已到回收窗口：旧伤来历" }],
-        },
-      },
-    })}</>);
-
-    expect(screen.getByTestId("tool-result-narrative")).toBeTruthy();
-    expect(screen.getByText("主叙事线")).toBeTruthy();
-    expect(screen.getByText("节点 2")).toBeTruthy();
-    expect(screen.getByText("伏笔已到回收窗口：旧伤来历")).toBeTruthy();
-    // 未回收伏笔只算 open/due，paid-off 不计入
-    expect(screen.getByText("未回收伏笔 1")).toBeTruthy();
   });
 });
 
@@ -152,7 +118,7 @@ describe("chapter.audit 审计卡", () => {
 });
 
 describe("chapter.commit 结果卡", () => {
-  it("按真实结果字段展示审计、修订、结算与内部模型调用", () => {
+  it("按真实结果字段展示审计、结算与内部模型调用", () => {
     render(<>{renderToolResult({
       toolName: "chapter.commit",
       result: {
@@ -163,10 +129,6 @@ describe("chapter.commit 结果卡", () => {
           wordCount: 3120,
           auditPassed: false,
           auditIssueCategories: { critical: 1, warning: 2, info: 0, byType: { continuity: 1, rhythm: 2 } },
-          revised: true,
-          reviseRounds: 1,
-          factCheckRevised: true,
-          factCheckRound: 1,
           needsHumanReview: true,
           narrativeSettlement: { extracted: 5, autoApplied: 3, pending: 2 },
           publishHint: { status: "has-warnings", warnings: ["建议抽查关键事实。"] },
@@ -198,7 +160,6 @@ describe("chapter.commit 结果卡", () => {
 
     expect(screen.getByTestId("tool-result-pipeline")).toBeTruthy();
     expect(screen.getByText("第4章 铃声之后")).toBeTruthy();
-    expect(screen.getByText("自动修订 1 轮")).toBeTruthy();
     expect(screen.getByText("需要人工复核")).toBeTruthy();
     expect(screen.getByText("章后事实")).toBeTruthy();
     expect(screen.getByText("2 次")).toBeTruthy();
@@ -230,7 +191,7 @@ describe("chapter.commit 结果卡", () => {
     })}</>);
 
     expect(screen.getByTestId("pipeline-context-sources")).toBeTruthy();
-    expect(screen.getByText("本章实际注入的上下文（2 项）")).toBeTruthy();
+    expect(screen.getByText("写这一章时的写前召回（2 项）")).toBeTruthy();
     expect(screen.getByText("chapter.blueprint")).toBeTruthy();
     expect(screen.getByText("角色当前状态与位置")).toBeTruthy();
     expect(screen.getByText("812 字")).toBeTruthy();

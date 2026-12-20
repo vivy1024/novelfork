@@ -102,15 +102,83 @@ export function WorkflowProgressCard({ title, steps, status, completedCount, tot
 // WorkflowProgressRenderer — ToolResultRenderer 适配
 // ---------------------------------------------------------------------------
 
-import { asRecord, getToolResultData, type ToolResultRendererContext } from "./types";
+import { asRecord, getToolResultArtifact, getToolResultData, type ToolResultArtifact, type ToolResultRendererContext } from "./types";
+import { Button } from "@/components/ui/button";
 
 function getStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
 
-export function WorkflowProgressRenderer({ result }: ToolResultRendererContext) {
+function count(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+export interface WorkflowProposalCardProps {
+  readonly title: string;
+  readonly created: number;
+  readonly changed: number;
+  readonly removed: number;
+  readonly stale: boolean;
+  readonly note?: string;
+  readonly onOpen?: () => void;
+}
+
+/** workflow.manage 对已发布方案的修改：只生成提议，作者接受后才生效。 */
+export function WorkflowProposalCard({ title, created, changed, removed, stale, note, onOpen }: WorkflowProposalCardProps) {
+  return (
+    <section data-testid="workflow-proposal-card" className="space-y-2 rounded-lg border border-border p-3">
+      <div className="flex items-center justify-between gap-2">
+        <h4 className="truncate text-sm font-semibold">{title}</h4>
+        <span className="shrink-0 text-2xs font-medium text-warning">待作者审阅</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5 text-2xs tabular-nums">
+        <span className="rounded bg-success/10 px-1.5 py-0.5 text-success">新增 {created}</span>
+        <span className="rounded bg-warning/10 px-1.5 py-0.5 text-warning">修改 {changed}</span>
+        <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-destructive">删除 {removed}</span>
+      </div>
+      {note ? <p className="line-clamp-2 text-xs text-muted-foreground">{note}</p> : null}
+      <p className="text-2xs text-muted-foreground">
+        {stale ? "方案已更新，这份提议已过期，请在工作流面板全部拒绝后让叙述者重做。" : "方案尚未改变，在工作流面板接受后才生效。"}
+      </p>
+      {onOpen ? (
+        <Button type="button" variant="outline" size="sm" className="h-8" onClick={onOpen} data-testid="workflow-proposal-open">
+          打开差异预览
+        </Button>
+      ) : null}
+    </section>
+  );
+}
+
+function proposalArtifact(result: unknown, recipeId: string, title: string): ToolResultArtifact {
+  return getToolResultArtifact(result) ?? {
+    kind: "workbench-deep-link",
+    id: `workflow-proposal:${recipeId}`,
+    title,
+    metadata: { label: "打开差异预览", target: { type: "workflow-proposal", recipeId } },
+  };
+}
+
+export function WorkflowProgressRenderer({ result, onOpenArtifact }: ToolResultRendererContext) {
   const data = asRecord(getToolResultData(result));
   if (!data) return null;
+
+  const proposal = asRecord(data.proposal);
+  if (proposal) {
+    const recipeId = typeof proposal.recipeId === "string" ? proposal.recipeId : typeof data.recipeId === "string" ? data.recipeId : "";
+    const counts = asRecord(proposal.counts);
+    const title = typeof data.title === "string" ? data.title : `「${recipeId}」的修改提议`;
+    return (
+      <WorkflowProposalCard
+        title={title}
+        created={count(counts?.created)}
+        changed={count(counts?.changed) + count(counts?.meta)}
+        removed={count(counts?.removed)}
+        stale={proposal.stale === true}
+        {...(typeof proposal.note === "string" && proposal.note ? { note: proposal.note } : {})}
+        {...(onOpenArtifact && recipeId ? { onOpen: () => onOpenArtifact(proposalArtifact(result, recipeId, title)) } : {})}
+      />
+    );
+  }
 
   const title = typeof data.title === "string" ? data.title : typeof data.recipeId === "string" ? data.recipeId : "写作管线";
   const rawSteps = Array.isArray(data.steps) ? data.steps : [];

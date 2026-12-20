@@ -194,6 +194,7 @@ describe("Slice 2C: cartography closed-loop + media.manage security guards", () 
         includeLocationIds: ["loc-hall", "loc-tower"],
         assetId,
         label: "霜月城 v1",
+        base_revision: goodPlan.ok ? goodPlan.data.revision as number : 0,
         reason: "作者确认采用生成的舆图底图",
       },
       { bookRoot, storage },

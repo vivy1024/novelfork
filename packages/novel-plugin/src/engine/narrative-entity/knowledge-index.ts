@@ -22,7 +22,10 @@ import { createHash } from "node:crypto";
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core";
 
-import { ensureNarrativeMemorySchema } from "../narrative-memory/storage.js";
+import { buildEntityDictionary } from "../narrative-memory/entity-dictionary.js";
+import { ORDINARY_MEMORY_SQL } from "../narrative-memory/event-scope.js";
+import { narrativeFactSlotKey } from "../narrative-memory/slot-key.js";
+import { factReplayFilter } from "../narrative-memory/storage.js";
 
 /** object 一侧是实体的记忆类别；其余类别的 object 是状态值，不当知情人。 */
 export const OBJECT_IS_ENTITY_FACT_CATEGORIES: ReadonlySet<string> = new Set(["relationship", "location"]);
@@ -120,8 +123,18 @@ export interface KnowledgeEntity {
   readonly lastChapter: number | null;
 }
 
-export interface KnowledgeKnownFact {
+/** 仅来源章可以回查原文，不能以知情章或生效章代替。 */
+interface KnowledgeSource {
+  readonly sourceChapter?: number;
+}
+
+function knowledgeSource(chapter: number | null): KnowledgeSource {
+  return chapter !== null && chapter > 0 && Number.isSafeInteger(chapter) ? { sourceChapter: chapter } : {};
+}
+
+export interface KnowledgeKnownFact extends KnowledgeSource {
   readonly factId: string;
+  readonly objectEntryId?: string;
   readonly subject: string;
   readonly predicate: string;
   readonly object: string;
@@ -132,7 +145,15 @@ export interface KnowledgeKnownFact {
   readonly confidence: number;
 }
 
-export interface KnowledgeUnawareFact {
+/** 作者回看的知情账；两种截止章均不含当章，且只显示截至查询章已发生的明确截止。 */
+export interface KnowledgeHistoryFact extends KnowledgeKnownFact {
+  /** 是否仍在当前 knows 中；退出当前集合不等于角色遗忘或改口。 */
+  readonly current: boolean;
+  readonly knowsUntil?: number;
+  readonly validUntilChapter?: number;
+}
+
+export interface KnowledgeUnawareFact extends KnowledgeSource {
   readonly factId: string;
   readonly subject: string;
   readonly predicate: string;
@@ -148,6 +169,8 @@ export interface KnowledgeStateValue {
   readonly fluent: string;
   readonly value: string;
   readonly chapter: number;
+  /** 后续变更已过期时，chapter 仅表示上次确认。 */
+  readonly staleSinceChapter?: number;
 }
 
 export interface EntityKnowledgeAnswer {
@@ -158,6 +181,8 @@ export interface EntityKnowledgeAnswer {
   readonly chapter: number | null;
   /** 截至该章他知道（且仍有效）的事实，按知情章升序。 */
   readonly knows: readonly KnowledgeKnownFact[];
+  /** 仅作者显式请求时返回；按知情章升序，不推断记录之间的因果。 */
+  readonly history?: readonly KnowledgeHistoryFact[];
   /** 截至该章已发生、仍有效、但他不在场的关键事实（他不该知道），按章号降序限量。 */
   readonly unaware: readonly KnowledgeUnawareFact[];
   /** 现状：每个方面（fluent）取该章之前最后一条状态流水值。 */
@@ -241,16 +266,15 @@ export function findKnowledgeEntity(
   bookId: string,
   lookup: { entityId?: string; entryId?: string },
 ): KnowledgeEntity | null {
-  const row = lookup.entityId
-    ? storage.sqlite.prepare<{ id: string; entry_id: string | null; canonical_name: string; entity_type: string; first_chapter: number | null; last_chapter: number | null }>(
-      "SELECT id, entry_id, canonical_name, entity_type, first_chapter, last_chapter FROM narrative_entity WHERE book_id = ? AND id = ?",
-    ).get(bookId, lookup.entityId)
-    : lookup.entryId
-      ? storage.sqlite.prepare<{ id: string; entry_id: string | null; canonical_name: string; entity_type: string; first_chapter: number | null; last_chapter: number | null }>(
-        "SELECT id, entry_id, canonical_name, entity_type, first_chapter, last_chapter FROM narrative_entity WHERE book_id = ? AND entry_id = ? ORDER BY canonical_name ASC LIMIT 1",
-      ).get(bookId, lookup.entryId)
-      : undefined;
-  if (!row) return null;
+  if (!lookup.entityId && !lookup.entryId) return null;
+  const rows = storage.sqlite.prepare<{
+    id: string; entry_id: string | null; canonical_name: string; entity_type: string; first_chapter: number | null; last_chapter: number | null;
+  }>(`
+    SELECT id, entry_id, canonical_name, entity_type, first_chapter, last_chapter FROM narrative_entity
+    WHERE book_id = ? AND ${lookup.entityId ? "id" : "entry_id"} = ? LIMIT 2
+  `).all(bookId, lookup.entityId || lookup.entryId);
+  const row = rows[0];
+  if (rows.length !== 1 || !row) return null;
   return {
     id: row.id,
     entryId: row.entry_id,
@@ -261,36 +285,57 @@ export function findKnowledgeEntity(
   };
 }
 
-/**
- * 实体别名 / 规范名 → 实体 id（写作注入把出场名单按名字归并到实体）。
- * 只查实体索引自己的别名摊平表，不按文本模糊匹配；返回顺序与输入名单一致、按实体去重。
- */
+/** 同名对应多个 ID 时保留歧义标记，不能让后续同名记录覆盖。 */
+function mergeIdentity(index: Map<string, string | null>, key: string, id: string): void {
+  const previous = index.get(key);
+  index.set(key, previous === undefined || previous === id ? id : null);
+}
+
+/** 出场名单优先按实体 ID、经纬条目 ID 解析，再看无歧义的正名和别名；按输入顺序去重。 */
 export function resolveKnowledgeEntitiesByNames(storage: StorageDatabase, bookId: string, names: readonly string[]): KnowledgeEntity[] {
   const wanted = [...new Set(names.map((name) => name.trim()).filter(Boolean))];
-  if (wanted.length === 0) return [];
+  if (!wanted.length || !tableExists(storage, "narrative_entity")) return [];
   const placeholders = wanted.map(() => "?").join(", ");
-  const byAlias = new Map<string, string>();
-  for (const row of storage.sqlite.prepare<{ alias: string; entity_id: string }>(`
-    SELECT alias, entity_id FROM narrative_entity_alias
-    WHERE book_id = ? AND alias IN (${placeholders})
-  `).all(bookId, ...wanted) as Array<{ alias: string; entity_id: string }>) {
-    byAlias.set(row.alias, row.entity_id);
+  const ids = new Set<string>();
+  const byEntry = new Map<string, string | null>();
+  const byName = new Map<string, string | null>();
+  for (const row of storage.sqlite.prepare<{ id: string; entry_id: string | null; canonical_name: string }>(`
+    SELECT id, entry_id, canonical_name FROM narrative_entity
+    WHERE book_id = ? AND (id IN (${placeholders}) OR entry_id IN (${placeholders}) OR canonical_name IN (${placeholders}))
+  `).all(bookId, ...wanted, ...wanted, ...wanted)) {
+    ids.add(row.id);
+    if (row.entry_id) mergeIdentity(byEntry, row.entry_id, row.id);
+    mergeIdentity(byName, row.canonical_name, row.id);
   }
-  const byCanonical = new Map<string, string>();
-  for (const row of storage.sqlite.prepare<{ canonical_name: string; id: string }>(`
-    SELECT canonical_name, id FROM narrative_entity
-    WHERE book_id = ? AND canonical_name IN (${placeholders})
-  `).all(bookId, ...wanted) as Array<{ canonical_name: string; id: string }>) {
-    byCanonical.set(row.canonical_name, row.id);
+  if (tableExists(storage, "narrative_entity_alias")) {
+    for (const row of storage.sqlite.prepare<{ alias: string; entity_id: string }>(`
+      SELECT alias, entity_id FROM narrative_entity_alias WHERE book_id = ? AND alias IN (${placeholders})
+    `).all(bookId, ...wanted)) {
+      mergeIdentity(byName, row.alias, row.entity_id);
+    }
+  }
+  // 两张索引都按书内名称唯一化，重建时可能只留下重名者之一。字典仅作冲突核验，不补造无索引实体。
+  const owners = new Map<string, string | null>();
+  if (wanted.some((name) => !ids.has(name) && !byEntry.has(name) && byName.get(name))) {
+    for (const entry of buildEntityDictionary(storage, bookId).entries) {
+      if (entry.category === "foreshadowing") continue;
+      for (const key of entry.lookupKeys) {
+        if (byName.has(key)) mergeIdentity(owners, key, entry.entryId);
+      }
+    }
   }
   const seen = new Set<string>();
   const result: KnowledgeEntity[] = [];
   for (const name of wanted) {
-    const entityId = byAlias.get(name) ?? byCanonical.get(name);
+    const explicit = ids.has(name) || byEntry.has(name);
+    const entityId = ids.has(name) ? name : byEntry.has(name) ? byEntry.get(name) : byName.get(name);
     if (!entityId || seen.has(entityId)) continue;
-    seen.add(entityId);
     const entity = findKnowledgeEntity(storage, bookId, { entityId });
-    if (entity) result.push(entity);
+    if (!entity) continue;
+    const owner = owners.get(name);
+    if (!explicit && (owner === null || (owner !== undefined && owner !== entity.entryId))) continue;
+    seen.add(entityId);
+    result.push(entity);
   }
   return result;
 }
@@ -298,78 +343,188 @@ export function resolveKnowledgeEntitiesByNames(storage: StorageDatabase, bookId
 export interface QueryEntityKnowledgeOptions {
   readonly entityId?: string;
   readonly entryId?: string;
-  /** 基准章；缺省表示「至今」（不过滤上限）。 */
+  /** 基准章；0 表示没有前情，缺省表示「至今」。 */
   readonly chapter?: number;
+  /** 已失效的结算章，查询时过滤，不改写派生索引。 */
+  readonly staleChapters?: readonly number[];
   readonly unawareLimit?: number;
   readonly stateLimit?: number;
+  /** 只在作者查询中生效。 */
+  readonly includeHistory?: boolean;
 }
 
-/**
- * 「第 N 章时这个角色知道什么 / 还不知道什么」。
- * - 知道：narrative_knowledge 里 knows_from ≤ N 且事实截至第 N 章仍有效（valid_until 为空或 > N）；
- * - 不知道：截至第 N 章已发生、仍有效的关键类别事实里，知情账上没有他的——他不在场，不该知道；
- * - 现状：状态流水按方面取第 N 章（含）之前最后一条。
- */
+const KNOWLEDGE_TABLES = ["narrative_entity", "narrative_knowledge", "narrative_fact", "narrative_event"];
+
+// 按 reducer 的事件归约类别授权：hook、timeline 是作者结构信息，未知自定义类别不默认开放。
+const POV_FACT_CATEGORIES = ["character_state", "relationship", "location", "world_fact"];
+
+/** 与 queryNarrativeFactSlotHeads 排序一致；该通用入口会补表并写回旧槽位，GET 只在内存归并。 */
+function readKnowledgeFacts(
+  storage: StorageDatabase, bookId: string, entityId: string, chapter: number | null,
+  stale: ReadonlySet<number>, perspective: "author" | "pov", includeHistory = false,
+) {
+  const chapterCap = chapter ?? Number.MAX_SAFE_INTEGER;
+  const replay = factReplayFilter(chapter ?? undefined, [...stale], {
+    exclusiveEnd: true, includeStaleClosures: perspective === "author",
+  });
+  const excludeTrash = tableExists(storage, "narrative_event_trash")
+    ? "AND NOT EXISTS (SELECT 1 FROM narrative_event_trash t WHERE t.book_id = f.book_id AND t.id = e.id)" : "";
+  const confirmedEvent = `(f.source_type != 'event' OR (e.status = 'applied' AND e.${ORDINARY_MEMORY_SQL}
+    AND e.chapter_number BETWEEN 1 AND ? ${excludeTrash}))`;
+  const rows = storage.sqlite.prepare<{
+    id: string; subject: string; predicate: string; object: string; category: string;
+    event_chapter: number | null;
+  }>(`
+    SELECT f.id, f.subject, f.predicate, f.object, f.category, e.chapter_number AS event_chapter
+    FROM narrative_fact f
+    LEFT JOIN narrative_event e ON e.id = f.source_id AND e.book_id = f.book_id AND f.source_type = 'event'
+    WHERE f.book_id = ? AND ${replay.sql} AND ${confirmedEvent}
+    ORDER BY COALESCE(f.valid_from_chapter, f.source_chapter, -1) DESC,
+             CASE WHEN f.valid_until_chapter IS NULL THEN 0 ELSE 1 END ASC,
+             f.confidence DESC, f.updated_at DESC, f.id ASC
+  `).all(bookId, ...replay.params, chapterCap);
+  const slots = new Set<string>();
+  const activeHeadIds = new Set<string>();
+  for (const row of rows) {
+    if (row.event_chapter !== null && stale.has(row.event_chapter)) continue;
+    const slot = narrativeFactSlotKey({ ...row, bookId });
+    if (slots.has(slot)) continue;
+    slots.add(slot);
+    activeHeadIds.add(row.id);
+  }
+  // 现状必须命中上述槽首。回看另取已截止、已被覆盖的真实知情行，不能拿当前槽首倒推历史。
+  const characterFact = `f.category IN (${POV_FACT_CATEGORIES.map(() => "?").join(", ")})
+    AND f.layer IN ('canon', 'dynamic') AND f.source_type IN ('manual', 'import', 'event')
+    AND (f.source_type != 'event' OR f.source_chapter IS NULL OR f.source_chapter = e.chapter_number)
+    AND COALESCE(f.source_chapter, e.chapter_number, f.valid_from_chapter, 0) BETWEEN 1 AND k.knows_from`;
+  const withHistory = includeHistory && perspective === "author";
+  const scope = withHistory
+    ? {
+      sql: `f.${ORDINARY_MEMORY_SQL} AND ${confirmedEvent}
+        AND (f.source_chapter IS NULL OR f.source_chapter <= ?) AND (f.valid_from_chapter IS NULL OR f.valid_from_chapter <= ?)`,
+      params: [chapterCap, chapterCap, chapterCap],
+    }
+    : {
+      sql: `(k.knows_until IS NULL OR k.knows_until > ?) AND ${replay.sql}`,
+      params: [chapterCap, ...replay.params],
+    };
+  const knownRows = storage.sqlite.prepare<{
+    fact_ref: string; knows_from: number; subject: string; predicate: string; object: string; category: string; evidence: string | null; confidence: number | null;
+    source_type: string; object_entry_id: string | null; source_chapter: number | null;
+    knows_until: number | null; valid_until_chapter: number | null; character_fact: number;
+  }>(`
+    SELECT k.fact_ref, k.knows_from, f.subject, f.predicate, f.object, f.category, k.evidence_text AS evidence, f.confidence,
+           f.source_type, f.object_entry_id, COALESCE(e.chapter_number, f.source_chapter) AS source_chapter,
+           k.knows_until, f.valid_until_chapter, (${withHistory ? characterFact : "0"}) AS character_fact
+    FROM narrative_knowledge k
+    JOIN narrative_fact f ON f.id = k.fact_ref AND f.book_id = k.book_id
+    LEFT JOIN narrative_event e ON e.id = f.source_id AND e.book_id = f.book_id AND f.source_type = 'event'
+    WHERE k.book_id = ? AND k.knower_id = ? AND k.fact_kind = 'fact' AND k.certainty = 'knows'
+      AND k.knows_from BETWEEN 1 AND ? AND ${scope.sql}
+      ${perspective === "pov" ? `AND ${characterFact}` : ""}
+    ORDER BY k.knows_from ASC, k.fact_ref ASC, k.id ASC
+  `).all(...(withHistory ? POV_FACT_CATEGORIES : []), bookId, entityId, chapterCap, ...scope.params,
+    ...(perspective === "pov" ? POV_FACT_CATEGORIES : []))
+    .filter((row) => row.source_type === "manual" || row.source_type === "import"
+      || (!stale.has(row.knows_from) && !stale.has(row.source_chapter ?? 0)));
+  const knownFact = (row: typeof knownRows[number]): KnowledgeKnownFact => ({
+    factId: row.fact_ref,
+    ...knowledgeSource(row.source_chapter),
+    ...(row.object_entry_id ? { objectEntryId: row.object_entry_id } : {}),
+    subject: row.subject,
+    predicate: row.predicate,
+    object: row.object,
+    category: row.category,
+    chapter: row.knows_from,
+    evidence: row.evidence,
+    confidence: typeof row.confidence === "number" ? row.confidence : 1,
+  });
+  const current = (row: typeof knownRows[number]) => activeHeadIds.has(row.fact_ref)
+    && (row.knows_until === null || row.knows_until > chapterCap);
+  const knows = knownRows.filter(current).map(knownFact);
+  if (!withHistory) return { knows, activeHeadIds };
+
+  const history = knownRows.filter((row) => row.character_fact
+    && (row.knows_until === null || row.knows_until > row.knows_from)
+    && (row.valid_until_chapter === null || row.valid_until_chapter > row.knows_from))
+    .map((row): KnowledgeHistoryFact => ({
+      ...knownFact(row), current: current(row),
+      ...(row.knows_until !== null && row.knows_until <= chapterCap && !stale.has(row.knows_until)
+        ? { knowsUntil: row.knows_until } : {}),
+      ...(row.valid_until_chapter !== null && row.valid_until_chapter <= chapterCap && !stale.has(row.valid_until_chapter)
+        ? { validUntilChapter: row.valid_until_chapter } : {}),
+    }));
+  return { knows, activeHeadIds, history };
+}
+
+export type PovKnownFact = Pick<KnowledgeKnownFact, "factId" | "subject" | "predicate" | "object" | "category" | "chapter" | "sourceChapter">;
+
+/** 不读取角色当前资料、全书统计、禁忌与独立状态流水。null 表示缺表；身份不唯一、无可见事实均为空。 */
+export function queryPovKnowledge(
+  storage: StorageDatabase, bookId: string, options: QueryEntityKnowledgeOptions & { chapter: number },
+): PovKnownFact[] | null {
+  const { chapter, entityId, entryId } = options;
+  if (!Number.isSafeInteger(chapter) || chapter < 1 || Boolean(entityId) === Boolean(entryId)) return [];
+  if (!KNOWLEDGE_TABLES.every((table) => tableExists(storage, table))) return null;
+  const matches = storage.sqlite.prepare<{ id: string; entity_type: string; first_chapter: number | null }>(`
+    SELECT id, entity_type, first_chapter FROM narrative_entity WHERE book_id = ? AND ${entityId ? "id" : "entry_id"} = ? LIMIT 2
+  `).all(bookId, entityId ?? entryId);
+  const entity = matches[0];
+  if (matches.length !== 1 || entity?.entity_type !== "character" || (entity.first_chapter ?? 0) > chapter) return [];
+  const stale = new Set(options.staleChapters?.filter((n) => n > 0 && n <= chapter));
+  const { knows } = readKnowledgeFacts(storage, bookId, entity.id, chapter, stale, "pov");
+  // 知情账只授权事实，未授权旁白、作者备注或前往其他条目的绑定。显式列出可返回字段。
+  return knows.map(({ factId, subject, predicate, object, category, chapter, sourceChapter }) => ({
+    factId, subject, predicate, object, category, chapter, ...(sourceChapter ? { sourceChapter } : {}),
+  }));
+}
+
+/** 作者回看：已知、未参与的关键事实、截至基准章的状态流水。 */
 export function queryEntityKnowledge(storage: StorageDatabase, bookId: string, options: QueryEntityKnowledgeOptions): EntityKnowledgeAnswer {
-  ensureNarrativeMemorySchema(storage);
-  const chapter = options.chapter !== undefined && Number.isSafeInteger(options.chapter) && options.chapter > 0 ? options.chapter : null;
+  const chapter = options.chapter === undefined ? null : toChapter(options.chapter) ?? 0;
   const chapterCap = chapter ?? Number.MAX_SAFE_INTEGER;
   const unawareLimit = Math.max(1, Math.min(options.unawareLimit ?? DEFAULT_UNAWARE_LIMIT, 50));
   const stateLimit = Math.max(1, Math.min(options.stateLimit ?? 12, 50));
 
-  if (!["narrative_entity", "narrative_knowledge", "narrative_state_change"].every((table) => tableExists(storage, table))) {
+  if (![...KNOWLEDGE_TABLES, "narrative_state_change"].every((table) => tableExists(storage, table))) {
     return emptyAnswer(bookId, chapter, true);
   }
   const stats = loadStats(storage, bookId);
   const entity = findKnowledgeEntity(storage, bookId, { entityId: options.entityId, entryId: options.entryId });
-  if (!entity) return { ...emptyAnswer(bookId, chapter, false, stats), entity: null };
+  if (!entity || (options.includeHistory && (entity.firstChapter ?? 0) > chapterCap)) {
+    return emptyAnswer(bookId, chapter, false, stats);
+  }
 
-  const knows = storage.sqlite.prepare<{
-    fact_ref: string; knows_from: number; subject: string; predicate: string; object: string; category: string; evidence: string | null; confidence: number | null;
-  }>(`
-    SELECT k.fact_ref, k.knows_from, f.subject, f.predicate, f.object, f.category, k.evidence_text AS evidence, f.confidence
-    FROM narrative_knowledge k
-    JOIN narrative_fact f ON f.id = k.fact_ref
-    WHERE k.book_id = ? AND k.knower_id = ? AND k.fact_kind = 'fact'
-      AND k.knows_from <= ?
-      AND (f.valid_until_chapter IS NULL OR f.valid_until_chapter > ?)
-    ORDER BY k.knows_from ASC, k.fact_ref ASC
-  `).all(bookId, entity.id, chapterCap, chapterCap)
-    .map((row): KnowledgeKnownFact => ({
-      factId: row.fact_ref,
-      subject: row.subject,
-      predicate: row.predicate,
-      object: row.object,
-      category: row.category,
-      chapter: row.knows_from,
-      evidence: row.evidence,
-      confidence: typeof row.confidence === "number" ? row.confidence : 1,
-    }));
-
+  if (chapter === 0) return { ...emptyAnswer(bookId, chapter, false, stats), entity, ...(options.includeHistory ? { history: [] } : {}) };
+  const stale = new Set(options.staleChapters?.filter((n) => n > 0 && n <= chapterCap));
+  const { knows, activeHeadIds, history } = readKnowledgeFacts(storage, bookId, entity.id, chapter, stale, "author", options.includeHistory);
   const categoryPlaceholders = UNAWARE_FACT_CATEGORIES.map(() => "?").join(", ");
+  const taboo = factReplayFilter(chapter ?? undefined, [...stale], { exclusiveEnd: true, includeStaleClosures: false });
   const unaware = storage.sqlite.prepare<{
-    id: string; subject: string; predicate: string; object: string; category: string; chapter: number; evidence_text: string | null; confidence: number | null;
+    id: string; subject: string; predicate: string; object: string; category: string; chapter: number; source_chapter: number | null; evidence_text: string | null; confidence: number | null;
   }>(`
     SELECT f.id, f.subject, f.predicate, f.object, f.category,
            COALESCE(f.source_chapter, f.valid_from_chapter) AS chapter,
-           f.evidence_text, f.confidence
+           COALESCE(e.chapter_number, f.source_chapter) AS source_chapter, f.evidence_text, f.confidence
     FROM narrative_fact f
-    LEFT JOIN narrative_event e ON e.id = f.source_id
+    LEFT JOIN narrative_event e ON e.id = f.source_id AND e.book_id = f.book_id AND f.source_type = 'event'
     WHERE f.book_id = ?
       AND f.category IN (${categoryPlaceholders})
       AND COALESCE(f.source_chapter, f.valid_from_chapter) IS NOT NULL
-      AND COALESCE(f.source_chapter, f.valid_from_chapter) <= ?
-      AND (f.valid_until_chapter IS NULL OR f.valid_until_chapter > ?)
-      AND (f.source_type != 'event' OR e.status = 'applied')
+      AND ${taboo.sql}
+      AND (f.source_type != 'event' OR (e.status = 'applied' AND e.${ORDINARY_MEMORY_SQL}))
       AND f.id NOT IN (
         SELECT fact_ref FROM narrative_knowledge
         WHERE book_id = ? AND knower_id = ? AND fact_kind = 'fact'
+        AND knows_from <= ?
       )
     ORDER BY chapter DESC, f.confidence DESC, f.id ASC
-    LIMIT ?
-  `).all(bookId, ...UNAWARE_FACT_CATEGORIES, chapterCap, chapterCap, bookId, entity.id, unawareLimit)
+  `).all(bookId, ...UNAWARE_FACT_CATEGORIES, ...taboo.params, bookId, entity.id, chapterCap)
+    .filter((row) => activeHeadIds.has(row.id))
+    .slice(0, unawareLimit)
     .map((row): KnowledgeUnawareFact => ({
       factId: row.id,
+      ...knowledgeSource(row.source_chapter),
       subject: row.subject,
       predicate: row.predicate,
       object: row.object,
@@ -379,14 +534,26 @@ export function queryEntityKnowledge(storage: StorageDatabase, bookId: string, o
       confidence: typeof row.confidence === "number" ? row.confidence : 1,
     }));
 
-  const stateRows = storage.sqlite.prepare<{ fluent: string; new_value: string; chapter_number: number }>(`
-    SELECT fluent, new_value, chapter_number
+  // 流水没有 fact_ref；按建索引时的同一规则重建行 ID（含长 ID 摘要），不靠地点名或证据文本猜来源。
+  const confirmedStateIds = new Set(knows
+    .filter((row) => row.category === "character_state" || row.category === "location")
+    .map((row) => derivedRowId(`st:${row.factId}:${entity.entryId}`)));
+  const stateRows = storage.sqlite.prepare<{ id: string; fluent: string; new_value: string; chapter_number: number }>(`
+    SELECT id, fluent, new_value, chapter_number
     FROM narrative_state_change
     WHERE book_id = ? AND entity_id = ? AND chapter_number <= ?
     ORDER BY chapter_number ASC, id ASC
   `).all(bookId, entity.id, chapterCap);
   const latestByFluent = new Map<string, KnowledgeStateValue>();
   for (const row of stateRows) {
+    // 旧版独立流水没有派生 ID，仍按流水来源章裁剪；机器流水必须有可用的事实依据。
+    if (row.id.startsWith("st:") ? !confirmedStateIds.has(row.id) : stale.has(row.chapter_number)) {
+      const previous = latestByFluent.get(row.fluent);
+      if (previous && previous.chapter < row.chapter_number && !previous.staleSinceChapter && stale.has(row.chapter_number)) {
+        latestByFluent.set(row.fluent, { ...previous, staleSinceChapter: row.chapter_number });
+      }
+      continue;
+    }
     const value = String(row.new_value ?? "");
     if (!value.trim()) continue;
     latestByFluent.set(row.fluent, { fluent: row.fluent, value, chapter: row.chapter_number });
@@ -401,6 +568,7 @@ export function queryEntityKnowledge(storage: StorageDatabase, bookId: string, o
     entity,
     chapter,
     knows,
+    ...(history ? { history } : {}),
     unaware,
     state,
     stats,

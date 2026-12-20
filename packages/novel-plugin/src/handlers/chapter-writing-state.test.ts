@@ -5,13 +5,10 @@ import { join } from "node:path";
 import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { chapterContentFingerprint, ensureSettlementLedgerSchema } from "../engine/narrative-memory/settlement-idempotency.js";
+import { chapterContentFingerprint, ensureSettlementLedgerSchema, startChapterSettlementAttempt } from "../engine/narrative-memory/settlement-idempotency.js";
 import { chapterRelativePath, writeChapterIndex } from "../engine/writing-resource/chapter-layout.js";
-import { cacheValidatedSceneSpec, clearCachedSceneSpecs } from "./scene-spec-handler.js";
+import { resetWritingSessionRecordsForTest, seedWritingSessionRecordForTest } from "./writing-session-record.js";
 import {
-  clearChapterSettlementTransient,
-  markChapterSettlementFailed,
-  markChapterSettlementStarted,
   renderNarratorDispatchMessage,
   resolveBookWritingStateSummary,
   resolveChapterWritingState,
@@ -49,13 +46,11 @@ beforeEach(async () => {
   );
   storage = createStorageDatabase({ databasePath: join(tempDir, "novelfork.db") });
   runStorageMigrations(storage, { migrationsDir: join(process.cwd(), "../core/src/storage/migrations") });
-  clearCachedSceneSpecs();
-  clearChapterSettlementTransient("book-1");
+  resetWritingSessionRecordsForTest();
 });
 
 afterEach(async () => {
-  clearCachedSceneSpecs();
-  clearChapterSettlementTransient("book-1");
+  resetWritingSessionRecordsForTest();
   storage.close();
   await rm(tempDir, { recursive: true, force: true });
 });
@@ -77,11 +72,16 @@ describe("chapter-writing-state（服务端唯一写章状态机）", () => {
     expect(state.requiresConfirmation).toBe(true);
     expect(state.readyPrompt).toContain("mode=new");
 
-    // 蓝图已缓存后进入 blueprint-pending / blueprint-approved
-    cacheValidatedSceneSpec("book-1", {
-      chapter: 1,
-      scenes: [{ characters: ["沈砚"], location: "北门", conflict: "盘查", mood: "冷峻", goal: "入城", outcome: "潜入" }],
-    } as never);
+    // 某会话写章记录里有蓝图后进入 blueprint-pending（无会话视图只作显示）
+    seedWritingSessionRecordForTest({
+      sessionId: "narrator-a",
+      bookId: "book-1",
+      chapterNumber: 1,
+      sceneSpec: {
+        chapter: 1,
+        scenes: [{ characters: ["沈砚"], location: "北门", conflict: "盘查", mood: "冷峻", goal: "入城", outcome: "潜入" }],
+      } as never,
+    });
     const afterBlueprint = await resolveChapterWritingState({
       bookId: "book-1",
       bookRoot,
@@ -89,6 +89,25 @@ describe("chapter-writing-state（服务端唯一写章状态机）", () => {
       storage,
     });
     expect(afterBlueprint.stage).toBe("blueprint-pending");
+    expect(afterBlueprint.blueprintSource).toBe("some-session");
+    // 带会话时只看本会话：别的会话的蓝图不算。
+    const otherSession = await resolveChapterWritingState({
+      bookId: "book-1",
+      bookRoot,
+      chapterNumber: 1,
+      storage,
+      sessionId: "narrator-b",
+    });
+    expect(otherSession.stage).toBe("prep");
+    expect(otherSession.blueprintSource).toBeUndefined();
+    const sameSession = await resolveChapterWritingState({
+      bookId: "book-1",
+      bookRoot,
+      chapterNumber: 1,
+      storage,
+      sessionId: "narrator-a",
+    });
+    expect(sameSession).toMatchObject({ stage: "blueprint-pending", blueprintSource: "this-session" });
   });
 
   it("磁盘已有 600 字残稿（未达目标字数 45%）推导为 intent=continue，提示词禁止从头覆盖", async () => {
@@ -201,7 +220,7 @@ describe("chapter-writing-state（服务端唯一写章状态机）", () => {
       { number: 5, title: "淬剑", fileName: rel, wordCount: prose.length, updatedAt: "2026-09-29T00:00:00.000Z" },
     ]);
 
-    markChapterSettlementStarted("book-1", 5);
+    const attempt = startChapterSettlementAttempt(storage, "book-1", 5);
     const settling = await resolveChapterWritingState({
       bookId: "book-1",
       bookRoot,
@@ -211,7 +230,7 @@ describe("chapter-writing-state（服务端唯一写章状态机）", () => {
     expect(settling.stage).toBe("settling");
     expect(settling.settlementStatus).toBe("settling");
 
-    markChapterSettlementFailed("book-1", 5, {
+    attempt.fail({
       step: "事件抽取",
       code: "MODEL_NOT_CONFIGURED",
       message: "未配置可用文本模型，无法抽取章后事件。",
@@ -226,6 +245,24 @@ describe("chapter-writing-state（服务端唯一写章状态机）", () => {
     expect(failed.settlementStatus).toBe("settle-failed");
     expect(failed.settlementError?.step).toBe("事件抽取");
     expect(failed.settlementError?.code).toBe("MODEL_NOT_CONFIGURED");
+  });
+
+  it("旧尝试清理不影响新尝试；台账另行更新后，迟到的失败不再生效", async () => {
+    const content = "雨水打湿了来信。";
+    await writeDiskChapter(1, "来信", content);
+    const state = () => resolveChapterWritingState({ bookId: "book-1", bookRoot, storage, chapterNumber: 1 });
+    const older = startChapterSettlementAttempt(storage, "book-1", 1);
+    const newer = startChapterSettlementAttempt(storage, "book-1", 1);
+    older.clear();
+    expect((await state()).settlementStatus).toBe("settling");
+    recordSettlement(1, content);
+    newer.fail({ step: "事件抽取", code: "late", message: "迟到的错误。" });
+    expect(await state()).toMatchObject({ settlementStatus: "settled", settlementError: null });
+    const failedBeforeReading = startChapterSettlementAttempt(storage, "book-1", 1);
+    failedBeforeReading.fail({ step: "检查模型", code: "unavailable", message: "模型不可用。" });
+    expect((await state()).settlementStatus).toBe("settle-failed");
+    await writeDiskChapter(1, "来信", `${content}封口也湿透了。`);
+    expect(await state()).toMatchObject({ settlementStatus: "stale", settlementError: null });
   });
 
   it("chapter.commit 模式门禁：已有成稿传 mode=new 或空章传 mode=revision 均拒绝并返回三段式解释", async () => {

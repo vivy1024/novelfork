@@ -89,25 +89,4 @@ describe("写法记忆 HTTP 契约", () => {
     expect(preset.preset.sources[0].rules).toHaveLength(1);
   });
 
-  it("一键生成本书技能：无确认规则返回 422，确认后 200 并落盘 SKILL.md", async () => {
-    const { app } = await setup();
-    const empty = await app.request("/api/books/book-a/style/skill-export", post({}));
-    expect(empty.status).toBe(422);
-    expect(await empty.json()).toMatchObject({ code: "STYLE_SKILL_EXPORT_EMPTY", explanation: { what: expect.any(String), why: expect.any(String), next: expect.any(String) } });
-
-    const confirmed = await app.request("/api/books/book-a/style/memories/confirm", post({
-      expectedRevision: null,
-      note: "短句收得住",
-      rules: [{ text: "句子以短句为主。", evidence: "门开了。" }],
-    }));
-    expect(confirmed.status).toBe(200);
-    const exported = await app.request("/api/books/book-a/style/skill-export", post({}));
-    expect(exported.status).toBe(200);
-    const body = await exported.json();
-    expect(body.slug).toBe("book-style-memory");
-    expect(body.ruleCount).toBe(1);
-    expect(body.sourceTitles).toEqual(["手动写法记忆"]);
-    expect(body.content).toContain("句子以短句为主。（来源：手动写法记忆）");
-    expect(body.skill).toMatchObject({ slug: "book-style-memory", kind: "prose", mode: "manual" });
-  });
 });

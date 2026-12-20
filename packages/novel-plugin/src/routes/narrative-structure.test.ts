@@ -15,9 +15,11 @@ import { join } from "node:path";
 import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { buildCausalGraph } from "../engine/narrative-taxonomy/causal-graph.js";
 import { buildCarrierTree } from "../engine/narrative-taxonomy/scene-trees.js";
 import { createScene, createStoryline, mountSceneToStoryline } from "../engine/narrative-memory/scene-store.js";
+import { ensureNarrativeMemorySchema } from "../engine/narrative-memory/storage.js";
+import { chapterContentFingerprint, recordChapterSettlement } from "../engine/narrative-memory/settlement-idempotency.js";
+import { createEmptyWorldMap } from "../engine/world-map/types.js";
 import { createNarrativeStructureRouter } from "./narrative-structure.js";
 
 const tempDirs: string[] = [];
@@ -190,16 +192,6 @@ describe("GET /api/books/:bookId/narrative-structure", () => {
       expect(body.entities.length).toBe(1);
       expect(body.entities[0].canonicalName).toBe("萧炎");
 
-      // 验证单次请求返回的数据可直接驱动因果图装配（场景只出现一次，住在主线泳道）
-      const causal = buildCausalGraph({
-        storylines: body.storylines,
-        scenes: body.scenes,
-        mounts: body.mounts,
-        foreshadows: body.foreshadows,
-        currentChapter: body.currentChapter,
-      });
-      expect(causal.lanes.some((lane) => lane.label.includes("主线：复仇"))).toBe(true);
-      expect(causal.scenes.every((node) => node.laneId !== "unmounted")).toBe(true);
     } finally {
       storage.close();
     }
@@ -324,6 +316,230 @@ describe("GET /api/books/:bookId/narrative-structure 伏笔阈值按书设置", 
         expect(body.foreshadowThresholds).toEqual({ watchChapters: 4, overdueChapters: 10, dueWindowChapters: 2 });
         expect(body.foreshadows[0].urgency).toBe("ok");
       }
+    } finally {
+      storage.close();
+    }
+  });
+});
+
+describe("GET /api/books/:bookId/narrative-structure/foreshadowing/:entryId/evidence", () => {
+  const url = (bookId = "book-a", entryId = "hook") =>
+    `/api/books/${bookId}/narrative-structure/foreshadowing/${entryId}/evidence`;
+
+  async function fixture(storage: StorageDatabase, map?: ReturnType<typeof createEmptyWorldMap>) {
+    const bookRoot = join(tmpdir(), `novelfork-hook-${crypto.randomUUID()}`);
+    if (map) {
+      await mkdir(join(bookRoot, "story"), { recursive: true });
+      await writeFile(join(bookRoot, "story", "world-map.json"), JSON.stringify(map));
+    }
+    tempDirs.push(bookRoot);
+    const chapters = join(bookRoot, "chapters");
+    await mkdir(chapters, { recursive: true });
+    const index = [];
+    for (const [i, text] of ["钟停了。", "水滴。水滴。", "灯暗了。", "钟声再起。"].entries()) {
+      const fileName = `000${i + 1}_雨.md`;
+      await writeFile(join(chapters, fileName), text, "utf8");
+      index.push({ number: i + 1, fileName, title: "雨", wordCount: text.length, updatedAt: new Date().toISOString() });
+    }
+    await writeFile(join(chapters, "index.json"), JSON.stringify(index), "utf8");
+    storage.sqlite.exec(`
+      INSERT INTO book (id, name, created_at, updated_at) VALUES ('book-a', '甲', 1, 1), ('book-b', '乙', 1, 1);
+      INSERT INTO story_jingwei_section (id, book_id, key, name, "order", created_at, updated_at)
+        VALUES ('a', 'book-a', 'foreshadowing', '甲', 1, 1, 1), ('b', 'book-b', 'foreshadowing', '乙', 1, 1, 1);
+      INSERT INTO story_jingwei_entry (id, section_id, book_id, category, title, created_at, updated_at) VALUES
+        ('hook', 'a', 'book-a', 'foreshadowing', '钟的最终真相', 1, 1),
+        ('empty', 'a', 'book-a', 'foreshadow', '第九章', 1, 1),
+        ('actor', 'a', 'book-a', 'character', '后来的名字', 1, 1),
+        ('place', 'a', 'book-a', 'locations', '钟楼', 1, 1),
+        ('later', 'a', 'book-a', 'locations', '未来地点', 1, 1),
+        ('static', 'a', 'book-a', 'characters', '无日期关联', 1, 1),
+        ('deleted', 'a', 'book-a', 'characters', '已删', 1, 1),
+        ('unlinked', 'a', 'book-a', 'locations', '钟楼', 1, 1),
+        ('foreign', 'b', 'book-b', 'characters', '后来的名字', 1, 1);
+      UPDATE story_jingwei_entry SET deleted_at = 2 WHERE id = 'deleted';
+      UPDATE story_jingwei_entry SET fields_json = '{"status":"已回收","plantedChapter":1,"triggerChapter":3,"payoffChapter":4,"targetChapter":2}',
+        source_refs_json = '[{"chapterNumber":1,"excerpt":"钟停了。"},{"chapterNumber":5,"excerpt":"未来原句"}]',
+        related_chapter_numbers_json = '[1,5,6,6,0]', related_entry_ids_json = '["static","deleted","missing","foreign"]' WHERE id = 'hook';
+    `);
+    return createNarrativeStructureRouter({ storage, loadBookConfig: async (id) => ({ id }), resolveBookRoot: () => bookRoot });
+  }
+
+  function addEvents(storage: StorageDatabase) {
+    ensureNarrativeMemorySchema(storage);
+    storage.sqlite.exec(`
+      INSERT INTO narrative_event (id, book_id, chapter_number, event_type, subject_entry_id, object_entry_id, evidence_text, status,
+        subject, predicate, object, confidence, source, risk_level, created_at) VALUES
+        ('progress', 'book-a', 2, 'hook_progressed', 'hook', 'actor', '水滴。', 'applied', '原名', '提及', '钟楼', 1, 'settle', 'low', '1'),
+        ('trigger', 'book-a', 3, 'hook_triggered', 'hook', 'foreign', '手写摘要', 'applied', '原名', '触发', '钟楼', 1, 'settle', 'low', '2'),
+        ('payoff', 'book-a', 4, 'hook_resolved', 'hook', 'later', '钟声再起。', 'applied', '原名', '回收', '钟楼', 1, 'settle', 'low', '3'),
+        ('same-name', 'book-a', 1, 'hook_planted', NULL, 'later', '钟停了。', 'applied', '钟的最终真相', '埋设', '钟楼', 1, 'settle', 'low', '4'),
+        ('pending', 'book-a', 1, 'hook_resolved', 'hook', 'later', '钟停了。', 'pending', '原名', '回收', '钟楼', 1, 'settle', 'low', '5'),
+        ('other', 'book-b', 1, 'hook_planted', 'hook', 'later', '钟停了。', 'applied', '原名', '埋设', '钟楼', 1, 'settle', 'low', '6');
+      INSERT INTO narrative_entity (id, book_id, canonical_name, entity_type, entry_id, created_at, updated_at)
+        VALUES ('entity', 'book-a', '原地名', 'location', 'place', 1, 1);
+      INSERT INTO narrative_event_participant (event_id, book_id, entity_id) VALUES ('progress', 'book-a', 'entity');
+    `);
+  }
+
+  it("只返回同书明示关联；原句须唯一匹配，不将摘要、重复句、缺失章节当成可定位原文", async () => {
+    const storage = await createStorage();
+    try {
+      const app = await fixture(storage);
+      addEvents(storage);
+      storage.sqlite.exec("PRAGMA query_only = ON");
+      const response = await app.request(url());
+      expect(response.status).toBe(200);
+      const body = await response.json() as { relatedEntries: unknown[] };
+      expect(body).toMatchObject({ ok: true, bookId: "book-a", entryId: "hook", chapter: null });
+      expect(body).toHaveProperty("evidence", [
+        { source: "jingwei", stage: "planted", chapterNumber: 1, chapterAvailable: true, quote: "钟停了。" },
+        { source: "event", stage: "progressed", eventId: "progress", chapterNumber: 2, chapterAvailable: true },
+        { source: "jingwei", stage: "triggered", chapterNumber: 3, chapterAvailable: true },
+        { source: "event", stage: "triggered", eventId: "trigger", chapterNumber: 3, chapterAvailable: true },
+        { source: "jingwei", stage: "resolved", chapterNumber: 4, chapterAvailable: true },
+        { source: "event", stage: "resolved", eventId: "payoff", chapterNumber: 4, chapterAvailable: true, quote: "钟声再起。" },
+        { source: "jingwei", stage: "reference", chapterNumber: 5, chapterAvailable: false },
+        { source: "jingwei", stage: "reference", chapterNumber: 6, chapterAvailable: false },
+      ]);
+      expect(body.relatedEntries).toHaveLength(4);
+      expect(body.relatedEntries).toEqual(expect.arrayContaining([
+        { entryId: "static", category: "characters", title: "无日期关联" },
+        { entryId: "actor", category: "characters", title: "后来的名字" },
+        { entryId: "place", category: "locations", title: "钟楼" },
+        { entryId: "later", category: "locations", title: "未来地点" },
+      ]));
+    } finally {
+      storage.close();
+    }
+  });
+
+  it.each([false, true])("显式请求关联才解析地图，角色只取有效 ID；重复绑定不猜目标（重复：%s）", async duplicate => {
+    const storage = await createStorage();
+    try {
+      const map = createEmptyWorldMap();
+      map.locations.push(
+        { id: "tower", name: "旧称", kind: "city", jingweiEntryId: "place" },
+        { id: "same-name", name: "钟楼", kind: "city", jingweiEntryId: "unlinked" },
+        { id: "pending", name: "待确认", kind: "city", jingweiEntryId: "place", provenance: { source: "ai", status: "needs-review" } },
+      );
+      if (duplicate) map.locations.push({ id: "duplicate", name: "城", kind: "city", jingweiEntryId: "place" });
+      const app = await fixture(storage, map);
+      addEvents(storage);
+      const linked = `${url()}?includeLinks=1`;
+      expect(await (await app.request(linked)).json()).not.toHaveProperty("worldLocationId"); // 两个地点条目
+      storage.sqlite.exec("UPDATE narrative_event SET status='pending' WHERE id='payoff'; PRAGMA query_only = ON");
+      const result = await (await app.request(linked)).json();
+      expect(result).toHaveProperty("relatedCharacterEntryIds", ["actor", "static"]);
+      if (duplicate) expect(result).not.toHaveProperty("worldLocationId");
+      else expect(result).toHaveProperty("worldLocationId", "tower");
+      const history = await (await app.request(`${linked}&chapter=2`)).json();
+      expect(history).toHaveProperty("relatedCharacterEntryIds", ["actor"]);
+      expect(history).not.toHaveProperty("worldLocationId");
+      const plain = await (await app.request(url())).json();
+      expect(plain).not.toHaveProperty("relatedCharacterEntryIds");
+      expect(plain).not.toHaveProperty("worldLocationId");
+      for (const query of ["includeLinks=0", "includeLinks=1&includeLinks=1", "includeLinks=1&perspective=pov"]) {
+        expect((await app.request(`${url()}?${query}`)).status).toBe(400);
+      }
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("历史截止章含本章；不返回今天的状态、标题、无日期关联、未来证据或失效结算的关联", async () => {
+    const storage = await createStorage();
+    try {
+      const app = await fixture(storage);
+      addEvents(storage);
+      const res = await app.request(`${url()}?chapter=2`);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      const body = await res.json() as { relatedEntries: unknown[] };
+      expect(body.relatedEntries).toHaveLength(2);
+      expect(body).toEqual({
+        ok: true, bookId: "book-a", entryId: "hook", chapter: 2,
+        evidence: [
+          { source: "jingwei", stage: "planted", chapterNumber: 1, chapterAvailable: true, quote: "钟停了。" },
+          { source: "event", stage: "progressed", eventId: "progress", chapterNumber: 2, chapterAvailable: true },
+        ],
+        relatedEntries: expect.arrayContaining([{ entryId: "actor", category: "characters" }, { entryId: "place", category: "locations" }]),
+      });
+      recordChapterSettlement(storage, {
+        bookId: "book-a", chapterNumber: 2, contentFingerprint: chapterContentFingerprint("改稿前"),
+        eventIds: ["progress"], settledAt: new Date().toISOString(),
+      });
+      const stale = await app.request(`${url()}?chapter=2`);
+      expect(await stale.json()).toEqual({
+        ok: true, bookId: "book-a", entryId: "hook", chapter: 2,
+        evidence: [{ source: "jingwei", stage: "planted", chapterNumber: 1, chapterAvailable: true, quote: "钟停了。" }], relatedEntries: [],
+      });
+    } finally {
+      storage.close();
+    }
+  });
+
+  it.each(["narrative_event_participant", "narrative_entity"])("旧库缺 %s 时保留直连；仅提及和排期都不能充当回收", async (table) => {
+    const storage = await createStorage();
+    try {
+      const app = await fixture(storage);
+      addEvents(storage);
+      storage.sqlite.exec(`
+        ALTER TABLE ${table} RENAME TO legacy_index;
+        UPDATE story_jingwei_entry SET fields_json = '{"status":"planted","targetChapter":2}',
+          related_chapter_numbers_json = '[2]', source_refs_json = '[]' WHERE id = 'hook';
+        UPDATE narrative_event SET event_type = 'foreshadow_scheduled' WHERE id IN ('trigger','payoff');
+        PRAGMA query_only = ON;
+      `);
+      const response = await app.request(url());
+      expect(response.status).toBe(200);
+      const body = await response.json() as { relatedEntries: unknown[] };
+      expect(body.relatedEntries).toHaveLength(2);
+      expect(body.relatedEntries).toEqual(expect.arrayContaining([
+        { entryId: "actor", category: "characters", title: "后来的名字" },
+        { entryId: "static", category: "characters", title: "无日期关联" },
+      ]));
+      expect(body).toHaveProperty("evidence", [
+        { source: "jingwei", stage: "reference", chapterNumber: 2, chapterAvailable: true },
+        { source: "event", stage: "progressed", eventId: "progress", chapterNumber: 2, chapterAvailable: true },
+      ]);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("旧书没有记忆表也不建表，空伏笔不从标题猜章节；跨书、已删和非伏笔统一 404", async () => {
+    const storage = await createStorage();
+    try {
+      const app = await fixture(storage);
+      storage.sqlite.exec("PRAGMA query_only = ON");
+      const res = await app.request(url("book-a", "empty"));
+      expect(await res.json()).toEqual({ ok: true, bookId: "book-a", entryId: "empty", chapter: null, evidence: [], relatedEntries: [] });
+      for (const path of [url("book-b"), url("book-a", "deleted"), url("book-a", "actor"), url("book-a", "missing")]) {
+        const response = await app.request(path);
+        expect(response.status).toBe(404);
+        expect(await response.json()).toMatchObject({ error: "foreshadow-not-found", explanation: expect.any(String) });
+      }
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("非法参数及错配、缺失的服务端配置不回落到整书数据", async () => {
+    const storage = await createStorage();
+    try {
+      const app = createNarrativeStructureRouter({ storage });
+      for (const query of ["", "0", "-1", "2.3", "2e2", "9007199254740992", "1&chapter=2"]) {
+        expect((await app.request(`${url()}?chapter=${query}`)).status).toBe(400);
+      }
+      for (const path of [url("%20"), url("book-a", "%20"), url("book-a", "bad%2Fid"), `${url()}?perspective=reader`]) {
+        expect((await app.request(path)).status).toBe(400);
+      }
+      expect((await app.request(url())).status).toBe(503);
+      const wrongBook = createNarrativeStructureRouter({ storage, loadBookConfig: async () => ({ id: "book-b" }), resolveBookRoot: () => "" });
+      expect((await wrongBook.request(url())).status).toBe(404);
+      const missing = createNarrativeStructureRouter({ storage, resolveBookRoot: () => "", loadBookConfig: async () => {
+        throw Object.assign(new Error("缺失"), { code: "ENOENT" });
+      } });
+      expect((await missing.request(url())).status).toBe(404);
     } finally {
       storage.close();
     }

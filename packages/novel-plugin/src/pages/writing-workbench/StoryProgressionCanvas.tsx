@@ -24,6 +24,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 
 import { ForeshadowCenterPanel } from "./ForeshadowCenterPanel";
+import type { WorkbenchResourceNode } from "./useWorkbenchResources";
 
 const OutlineOverviewPanel = lazy(() =>
   import("./OutlineOverviewPanel").then((m) => ({ default: m.OutlineOverviewPanel })),
@@ -82,9 +83,11 @@ export interface StoryProgressionCanvasProps {
    */
   readonly initialView?: StoryProgressionView | string | { readonly view: StoryProgressionView | string; readonly seq?: number };
   readonly currentChapter?: number;
-  readonly onOpenChapter?: (chapterNumber: number) => void;
+  readonly loreEntries?: readonly WorkbenchResourceNode[];
+  readonly onOpenChapter?: (chapterNumber: number, quote?: string) => void;
   readonly onOpenWriteView?: () => void;
   readonly onOpenEntityDetail?: (entity: string, entryId?: string) => void;
+  readonly onOpenWorldMap?: (entryId?: string | null) => void;
   readonly onSendToNarrator?: (message: string) => Promise<void> | void;
   /**
    * 宿主接管「全屏编排」（如工作台中栏浮层）。传入后全屏按钮改走宿主，
@@ -102,8 +105,10 @@ export function StoryProgressionCanvas({
   bookId,
   initialView = "overview",
   currentChapter,
+  loreEntries,
   onOpenChapter,
   onOpenEntityDetail,
+  onOpenWorldMap,
   onSendToNarrator,
   onRequestFullscreen,
 }: StoryProgressionCanvasProps) {
@@ -185,7 +190,7 @@ export function StoryProgressionCanvas({
                 title={def.description}
                 onClick={() => setView(def.id)}
                 className={
-                  "flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2.5 text-xs transition-colors "
+                  "flex min-h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2.5 text-xs transition-colors motion-reduce:transition-none "
                   + (active ? "bg-background font-medium shadow-sm text-foreground" : "text-muted-foreground hover:text-foreground")
                 }
               >
@@ -199,7 +204,7 @@ export function StoryProgressionCanvas({
         <Button
           size="xs"
           variant={fullscreen ? "default" : "outline"}
-          className="ml-auto h-7 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs"
+          className="ml-auto h-8 shrink-0 gap-1 whitespace-nowrap px-2.5 text-xs"
           title={fullscreen ? "退出全屏（Esc）" : "全屏查看"}
           data-testid="story-progression-fullscreen"
           onClick={() => (onRequestFullscreen ? onRequestFullscreen() : setFullscreen((v) => !v))}
@@ -228,8 +233,10 @@ export function StoryProgressionCanvas({
             <ForeshadowCenterPanel
               bookId={bookId}
               {...(currentChapter !== undefined ? { currentChapter } : {})}
+              {...(loreEntries ? { loreEntries } : {})}
               {...(onOpenChapter ? { onOpenChapter } : {})}
               {...(onOpenEntityDetail ? { onOpenEntityDetail: openEntityDetail } : {})}
+              {...(onOpenWorldMap ? { onOpenWorldMap } : {})}
               {...(onSendToNarrator ? { onSendToNarrator } : {})}
             />
           </div>

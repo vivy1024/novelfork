@@ -349,6 +349,36 @@ describe("Runtime product contract", () => {
     expect(narrator).toMatchObject({ id: "narrator-2", bookId: "book/1", title: "第二个会话" });
   });
 
+  it("只在明确请求时读取章节目录，保留账号、对账游标与文件标识，不填充空正文", async () => {
+    const chapterCursor = { epoch: "e1", revision: 0, workspaceStamp: "config:1" };
+    const chapter = { id: "chapter:1", kind: "chapter", title: "启程", path: "chapters/0001_启程.md",
+      metadata: { chapterNumber: 1, chapterStamp: "stamp:1" }, capabilities: { read: true } };
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => response({
+      book: bootstrap.books[0],
+      draftOwnerId: "user-1",
+      chapterCursor,
+      resources: String(input).endsWith("?chapters=metadata") ? [chapter] : [{ ...chapter, content: "正文" }],
+    }));
+    const client = createRuntimeProductClient({ fetch: { fetchImpl } });
+    const signal = new AbortController().signal;
+    const summary = await client.getWorkspace("book 1", { chapters: "metadata", signal });
+    expect(fetchImpl).toHaveBeenCalledWith("/api/books/book%201/workspace?chapters=metadata", expect.objectContaining({ signal }));
+    expect(summary).toMatchObject({ draftOwnerId: "user-1", chapterCursor, resources: [chapter] });
+    expect(summary.resources[0]).not.toHaveProperty("content");
+    await expect(client.getWorkspace("book 1")).resolves.toMatchObject({ resources: [{ content: "正文" }] });
+    expect(fetchImpl.mock.calls[1]?.[0]).toBe("/api/books/book%201/workspace");
+  });
+
+  it("不把不完整的游标和空账号传给工作台", async () => {
+    const fetchImpl = vi.fn(async () => response({
+      book: bootstrap.books[0], draftOwnerId: "  ", resources: [],
+      chapterCursor: { epoch: "e", revision: -1, workspaceStamp: "stamp" },
+    }));
+    const snapshot = await createRuntimeProductClient({ fetch: { fetchImpl } }).getWorkspace("book 1");
+    expect(snapshot).not.toHaveProperty("draftOwnerId");
+    expect(snapshot).not.toHaveProperty("chapterCursor");
+  });
+
   it("透传可选 AbortSignal 到叙述者和工作区变更请求", async () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const path = String(input);
@@ -377,8 +407,8 @@ describe("Runtime product contract", () => {
 
     await client.listNarrators("book-1", { signal: controller.signal });
     await client.getWorkspace("book-1", { signal: controller.signal });
-    await client.saveWorkspaceResource("book-1", "chapter:1", "新正文", { signal: controller.signal, expectedHash: "chapter-base" });
-    expect(JSON.parse(String(fetchImpl.mock.calls[2]?.[1]?.body))).toEqual({ content: "新正文", expectedHash: "chapter-base" });
+    await client.saveWorkspaceResource("book-1", "chapter:1", "新正文", { signal: controller.signal, expectedHash: "chapter-base", expectedManuscriptId: null });
+    expect(JSON.parse(String(fetchImpl.mock.calls[2]?.[1]?.body))).toEqual({ content: "新正文", expectedHash: "chapter-base", expectedManuscriptId: null });
 
     expect(fetchImpl.mock.calls.map(([, init]) => init?.signal)).toEqual([
       controller.signal,

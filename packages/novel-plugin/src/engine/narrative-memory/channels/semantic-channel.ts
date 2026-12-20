@@ -1,8 +1,19 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
+import { createStoryJingweiEntryRepository } from "../../jingwei/repositories/entry-repo.js";
+import { disclosureAtChapter } from "../../jingwei/context/visibility-filter.js";
+import type { StoryJingweiEntryRecord } from "../../jingwei/types.js";
 import type { ChannelRunResult, NarrativeRetrievalChannel } from "../channels.js";
-import { queryNarrativeContextVectors } from "../storage.js";
-import { DEFAULT_SEMANTIC_MIN_SIMILARITY, SemanticChannelConfigSchema, type NarrativeContextCard, type SemanticChannelConfig } from "../types.js";
+import { factToContextCard } from "../facts.js";
+import { queryNarrativeContextVectors, queryNarrativeFactSlotHeads } from "../storage.js";
+import {
+  DEFAULT_SEMANTIC_MIN_SIMILARITY,
+  SemanticChannelConfigSchema,
+  type NarrativeContextCard,
+  type NarrativeContextVector,
+  type NarrativeFact,
+  type SemanticChannelConfig,
+} from "../types.js";
 
 export interface NarrativeEmbeddingProvider {
   readonly modelId: string;
@@ -14,6 +25,7 @@ export type SemanticChannelInput = Readonly<{
   storage: StorageDatabase;
   bookId: string;
   currentChapter?: number;
+  staleChapters?: readonly number[];
   queryText?: string;
   entities?: readonly string[];
   categories?: readonly string[];
@@ -66,6 +78,51 @@ function withSemanticScore(card: NarrativeContextCard, similarity: number): Narr
   };
 }
 
+function tableExists(storage: StorageDatabase, tableName: string): boolean {
+  return Boolean(
+    storage.sqlite
+      .prepare<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(tableName),
+  );
+}
+
+function factIdOfCard(card: NarrativeContextCard): string {
+  return card.id.startsWith("fact:") ? card.id.slice("fact:".length) : card.sourceId;
+}
+
+async function loadBookJingweiIndex(
+  storage: StorageDatabase,
+  bookId: string,
+): Promise<{ entriesById: ReadonlyMap<string, StoryJingweiEntryRecord>; deletedIds: ReadonlySet<string> }> {
+  if (!tableExists(storage, "story_jingwei_entry")) {
+    return { entriesById: new Map(), deletedIds: new Set() };
+  }
+  const entries = await createStoryJingweiEntryRepository(storage).listByBook(bookId);
+  const entriesById = new Map(entries.map((entry) => [entry.id, entry]));
+  const deletedRows = storage.sqlite
+    .prepare<{ id: string }>("SELECT id FROM story_jingwei_entry WHERE book_id = ? AND deleted_at IS NOT NULL")
+    .all(bookId);
+  return { entriesById, deletedIds: new Set(deletedRows.map((row) => row.id)) };
+}
+
+function isJingweiCardStillActive(
+  entryId: string,
+  currentChapter: number | undefined,
+  index: { entriesById: ReadonlyMap<string, StoryJingweiEntryRecord>; deletedIds: ReadonlySet<string> },
+): boolean {
+  if (index.deletedIds.has(entryId)) return false;
+  const entry = index.entriesById.get(entryId);
+  // 未落库虚拟向量（单测或外部注入）保持兼容放行；已落库经纬条目则严格按当前确认态与披露窗口核验。
+  if (!entry) return true;
+  if (!entry.participatesInAi || entry.status !== "confirmed") return false;
+  if (entry.lifecycle && entry.lifecycle !== "active") return false;
+  if (currentChapter !== undefined) {
+    const disclosure = disclosureAtChapter(entry, currentChapter);
+    if (disclosure.retired || disclosure.state === "hidden") return false;
+  }
+  return true;
+}
+
 export function createSemanticChannel(): NarrativeRetrievalChannel<SemanticChannelInput> {
   return {
     name: "semantic",
@@ -116,21 +173,73 @@ export function createSemanticChannel(): NarrativeRetrievalChannel<SemanticChann
         };
       }
 
-      const candidates = queryNarrativeContextVectors(input.storage, {
-        bookId: input.bookId,
-        embeddingModelId: input.provider.modelId,
-        embeddingDim: input.provider.dim,
-        currentChapter: input.currentChapter,
-        entities: input.entities,
-        categories: input.categories,
-        limit: config.maxCandidates,
-      });
-      const hits = candidates.vectors
-        .map((item) => ({ item, similarity: exactCosineSimilarity(queryVector, item.vector) }))
+      const visibleChapter = input.currentChapter === undefined ? undefined : Math.max(0, input.currentChapter - 1);
+      let activeFactsById: ReadonlyMap<string, NarrativeFact> | null = null;
+      let jingweiIndex: { entriesById: ReadonlyMap<string, StoryJingweiEntryRecord>; deletedIds: ReadonlySet<string> } | null = null;
+
+      const getActiveFacts = (): ReadonlyMap<string, NarrativeFact> => {
+        if (!activeFactsById) {
+          const heads = queryNarrativeFactSlotHeads(input.storage, {
+            bookId: input.bookId,
+            asOfChapter: visibleChapter,
+            staleChapters: input.staleChapters,
+          });
+          activeFactsById = new Map(heads.map((fact) => [fact.id, fact]));
+        }
+        return activeFactsById;
+      };
+
+      const validVectors: Array<{ vector: NarrativeContextVector; liveCard: NarrativeContextCard }> = [];
+      const dimensionMismatchCardIds = new Set<string>();
+      const pageSize = Math.min(Math.max(config.maxCandidates, 16), 200);
+      let cursor: string | undefined;
+
+      while (validVectors.length < config.maxCandidates) {
+        const page = queryNarrativeContextVectors(input.storage, {
+          bookId: input.bookId,
+          embeddingModelId: input.provider.modelId,
+          embeddingDim: input.provider.dim,
+          currentChapter: input.currentChapter,
+          entities: input.entities,
+          categories: input.categories,
+          limit: pageSize,
+          ...(cursor ? { cursor } : {}),
+        });
+        for (const id of page.dimensionMismatchCardIds) dimensionMismatchCardIds.add(id);
+        if (page.vectors.length === 0) break;
+
+        for (const item of page.vectors) {
+          const card = item.sourceCard;
+          if (card.sourceType === "fact") {
+            const liveFact = getActiveFacts().get(factIdOfCard(card));
+            // 已被关闭、被同槽新事实（含跨层）覆盖、来自过期结算章或已删除的事实，不得经向量快照重新召回。
+            if (!liveFact) continue;
+            validVectors.push({
+              vector: item,
+              liveCard: factToContextCard(liveFact, card.reason, input.staleChapters),
+            });
+          } else if (card.sourceType === "jingwei") {
+            if (!jingweiIndex) {
+              jingweiIndex = await loadBookJingweiIndex(input.storage, input.bookId);
+            }
+            if (!isJingweiCardStillActive(card.sourceId, input.currentChapter, jingweiIndex)) continue;
+            validVectors.push({ vector: item, liveCard: card });
+          } else {
+            validVectors.push({ vector: item, liveCard: card });
+          }
+          if (validVectors.length >= config.maxCandidates) break;
+        }
+
+        if (!page.nextCursor || page.vectors.length < pageSize || validVectors.length >= config.maxCandidates) break;
+        cursor = page.nextCursor;
+      }
+
+      const hits = validVectors
+        .map(({ vector: item, liveCard }) => ({ item, liveCard, similarity: exactCosineSimilarity(queryVector, item.vector) }))
         .filter((item) => item.similarity >= config.minSimilarity)
         .sort((a, b) => b.similarity - a.similarity || a.item.cardId.localeCompare(b.item.cardId))
         .slice(0, config.topK);
-      const cards = hits.map((hit) => withSemanticScore(hit.item.sourceCard, hit.similarity));
+      const cards = hits.map((hit) => withSemanticScore(hit.liveCard, hit.similarity));
 
       return {
         status: cards.length > 0 ? "ok" : "skipped",
@@ -138,9 +247,9 @@ export function createSemanticChannel(): NarrativeRetrievalChannel<SemanticChann
         warnings: cards.length > 0 ? [] : ["semantic channel found no hits"],
         diagnostics: {
           embeddingLatencyMs,
-          candidateCount: candidates.vectors.length,
+          candidateCount: validVectors.length,
           hitCount: cards.length,
-          dimensionMismatchCount: candidates.dimensionMismatchCardIds.length,
+          dimensionMismatchCount: dimensionMismatchCardIds.size,
         },
       };
     },

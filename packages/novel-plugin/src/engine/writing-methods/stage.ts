@@ -35,6 +35,8 @@ export interface ResolveWritingMethodStageInput {
   readonly currentChapter: number;
   /** 本书节奏档案：锚点按其中的每章字数、全书目标章数与当前卷换算。 */
   readonly profile: PacingProfile;
+  /** 叙述者会话 id：给了只看本会话写章记录里的蓝图；不给时看任一会话（仅用于显示阶段）。 */
+  readonly sessionId?: string;
 }
 
 /**
@@ -145,12 +147,18 @@ async function hasVolumes(storage: StorageDatabase, bookId: string): Promise<boo
   }
 }
 
-async function hasChapterOutline(storage: StorageDatabase | undefined, bookId: string, chapter: number): Promise<boolean> {
+async function hasChapterOutline(input: ResolveWritingMethodStageInput, chapter: number): Promise<boolean> {
+  const { storage, bookId, bookRoot } = input;
   try {
-    const { getCachedSceneSpec } = await import("../../handlers/scene-spec-handler.js");
-    if (getCachedSceneSpec(bookId, chapter)) return true;
+    const { hasBlueprintInAnySession, readWritingSessionRecord } = await import("../../handlers/writing-session-record.js");
+    if (input.sessionId?.trim()) {
+      const verdict = readWritingSessionRecord({ sessionId: input.sessionId, bookId, chapterNumber: chapter, bookRoot });
+      if (verdict.ok && verdict.record.sceneSpec && verdict.record.blueprintVersion > 0) return true;
+    } else if (hasBlueprintInAnySession({ bookId, chapterNumber: chapter, bookRoot })) {
+      return true;
+    }
   } catch {
-    // 蓝图缓存不可用时只看章纲条目
+    // 写章记录不可用时只看章纲条目
   }
   if (!storage) return false;
   return outlineTitles(storage, bookId).some((entry) => chapterOfOutlineEntry(entry) === chapter);
@@ -161,7 +169,7 @@ async function layerTargetDone(
   input: ResolveWritingMethodStageInput,
 ): Promise<boolean> {
   const { storage, bookId } = input;
-  if (target === "chapter-outline") return hasChapterOutline(storage, bookId, input.currentChapter);
+  if (target === "chapter-outline") return hasChapterOutline(input, input.currentChapter);
   if (!storage) return false;
   switch (target) {
     case "premise":

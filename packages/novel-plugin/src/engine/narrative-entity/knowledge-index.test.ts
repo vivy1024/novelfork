@@ -195,6 +195,86 @@ describe("queryEntityKnowledge", () => {
     return { xueId: `ent:book-1:${xue}`, fangId: `ent:book-1:${fang}`, shenId: `ent:book-1:${shen}` };
   }
 
+  it("先排除过期结算再回放状态和限量禁忌；作者证据保留，恢复后无需重建索引", async () => {
+    const entryId = await character("许穗");
+    await character("沈遥");
+    event("e1", 1, "许穗", "南港");
+    event("e3", 3, "许穗", "新南港");
+    event("secret", 3, "沈遥", "桥断");
+    fact("south", "许穗", "位置", "南港", { category: "location", sourceType: "event", sourceId: "e1", chapter: 1, validUntil: 3 });
+    fact("north", "许穗", "位置", "新南港", { category: "location", sourceType: "event", sourceId: "e3", chapter: 3 });
+    storage.sqlite.prepare("UPDATE narrative_fact SET object_entry_id = 'port' WHERE id = 'north'").run();
+    fact("truth", "沈遥", "见闻", "桥断", { category: "world_fact", sourceType: "event", sourceId: "secret", chapter: 3 });
+    fact("letter", "沈遥", "收信", "平安", { category: "world_fact", chapter: 2 });
+    fact("manual", "许穗", "境界", "筑基", { chapter: 3 });
+    fact("future", "许穗", "位置", "北港", { category: "location", chapter: 5 });
+    rebuildNarrativeEntityIndex(storage, "book-1");
+    const options = { entryId, chapter: 4, unawareLimit: 1 };
+    const stale = queryEntityKnowledge(storage, "book-1", { ...options, staleChapters: [3] });
+    expect(stale.knows.map((item) => item.factId)).not.toContain("north");
+    expect(stale.knows.map((item) => item.factId)).toContain("manual");
+    expect(stale.unaware.map((item) => item.factId)).toEqual(["letter"]);
+    expect(stale.state.map((item) => [item.value, item.chapter])).toEqual([["筑基", 3], ["南港", 1]]);
+    const restored = queryEntityKnowledge(storage, "book-1", { ...options, staleChapters: [] });
+    expect(restored.knows).toContainEqual(expect.objectContaining({ factId: "north", objectEntryId: "port" }));
+    expect(restored.unaware.map((item) => item.factId)).toEqual(["truth"]);
+    expect(restored.state.map((item) => item.value)).toContain("新南港");
+    const later = queryEntityKnowledge(storage, "book-1", { entryId, chapter: 5, staleChapters: [3] });
+    expect(later.knows.filter((row) => row.category === "location").map((row) => row.object)).toEqual(["北港"]);
+    expect(later.state.find((item) => item.fluent === "所在")).toEqual({ fluent: "所在", chapter: 5, value: "北港" });
+    const beforeBook = queryEntityKnowledge(storage, "book-1", { entryId, chapter: 0 });
+    expect(beforeBook).toMatchObject({ chapter: 0, knows: [], unaware: [], state: [] });
+    expect(queryEntityKnowledge(storage, "book-1", { entryId: "不存在", staleChapters: [3] }))
+      .toMatchObject({ entity: null, knows: [], unaware: [], state: [] });
+  });
+
+  it("知情章和来源章都不得越界，事件未应用时残留流水不生效", async () => {
+    const entryId = await character("许穗");
+    event("ev", 2, "许穗", "南港");
+    event("revoked", 3, "许穗", "码头");
+    fact("visit", "许穗", "位置", "南港", { category: "location", sourceType: "event", sourceId: "ev", chapter: 2 });
+    fact("revoked", "许穗", "位置", "码头", { category: "location", sourceType: "event", sourceId: "revoked", chapter: 3 });
+    rebuildNarrativeEntityIndex(storage, "book-1");
+    storage.sqlite.prepare("UPDATE narrative_event SET status = 'rejected' WHERE id = 'revoked'").run();
+    storage.sqlite.prepare("UPDATE narrative_knowledge SET knows_from = 4 WHERE fact_ref = 'visit'").run();
+    const query = (chapter: number, staleChapters: number[]) => queryEntityKnowledge(storage, "book-1", { entryId, chapter, staleChapters });
+    expect(query(3, []).knows).toEqual([]);
+    expect(query(3, []).unaware.map((item) => item.factId)).toEqual(["visit"]);
+    expect(query(4, []).unaware).toEqual([]);
+    expect(query(4, [4]).knows).toEqual([]);
+    expect(query(4, [2]).knows).toEqual([]);
+    expect(query(4, []).knows.map((item) => item.factId)).toEqual(["visit"]);
+    expect(query(4, []).state.map((item) => item.value)).toEqual(["南港"]);
+  });
+
+  it("按知情章保留已截止与被覆盖的记录，只有明确的截止章才能出现在历史中", async () => {
+    const { xueId } = await seedBook();
+    fact("later", "薛行之", "境界", "金丹", { chapter: 12 });
+    rebuildNarrativeEntityIndex(storage, "book-1");
+    storage.sqlite.exec("UPDATE narrative_knowledge SET knows_from = 5, knows_until = 8 WHERE fact_ref = 'f-state-xue'");
+    const query = (chapter?: number, staleChapters?: number[]) => queryEntityKnowledge(storage, "book-1", {
+      entityId: xueId, chapter, staleChapters, includeHistory: true,
+    });
+    expect(query(4).history).toEqual([]);
+    const first = query(5);
+    expect(first.history).toEqual([{ ...first.knows[0], current: true }]);
+    expect(first.history?.[0]).toMatchObject({ factId: "f-state-xue", chapter: 5, sourceChapter: 3 });
+    expect(query(8).knows).toEqual([]);
+    expect(query(8).history).toEqual([{ ...first.knows[0], current: false, knowsUntil: 8 }]);
+    expect(query(9).history).toEqual([
+      { ...first.knows[0], current: false, knowsUntil: 8, validUntilChapter: 9 },
+      { ...query(9).knows[0], current: true },
+    ]);
+    const latest = query();
+    expect(latest.history?.map(({ factId, current }) => [factId, current])).toEqual([
+      ["f-state-xue", false], ["f-state-xue-2", false], ["later", true],
+    ]);
+    expect(latest.history?.[1]).not.toHaveProperty("validUntilChapter");
+    expect(query(8, [3]).history).toEqual([]);
+    expect(query(8, [5]).history).toEqual([]);
+    expect(queryEntityKnowledge(storage, "book-1", { entityId: xueId })).not.toHaveProperty("history");
+  });
+
   it("「他知道」按章截断并过滤已作废事实；关系事实双方在账", async () => {
     const { xueId, fangId, shenId } = await seedBook();
 
@@ -246,13 +326,29 @@ describe("queryEntityKnowledge", () => {
     expect(resolved.map((row) => row.id)).toContain(shenId);
   });
 
+  it("名称解析优先实体或条目 ID；正名与别名冲突、多人同名或同别名都不猜", async () => {
+    const lin = await character("林舟", ["阿舟", "师兄"]);
+    const gu = await character("顾川", ["林舟", "师兄", `ent:book-1:${lin}`, lin]);
+    await character("沈青（长兄）");
+    await character("沈青（幼弟）");
+    rebuildNarrativeEntityIndex(storage, "book-1");
+    const resolve = (...names: string[]) => resolveKnowledgeEntitiesByNames(storage, "book-1", names).map((entity) => entity.entryId);
+    expect(resolve("林舟", "师兄", "沈青")).toEqual([]);
+    expect(resolve(`ent:book-1:${lin}`)).toEqual([lin]);
+    expect(resolve(lin)).toEqual([lin]);
+    expect(resolve("顾川", "阿舟", "林舟", gu)).toEqual([gu, lin]);
+  });
+
   it("空态分层解释：schema 缺失 / 索引为空 / 实体不存在 / 无知情记录", async () => {
-    const bare = createStorageDatabase({ databasePath: join(tempDir, "bare.db") });
-    ensureNarrativeMemorySchema(bare);
-    const missing = queryEntityKnowledge(bare, "book-1", { entityId: "ent:book-1:x" });
-    expect(missing.schemaMissing).toBe(true);
-    expect(explainKnowledgeEmpty("schema-missing").suggestedAction).toContain("迁移");
-    bare.close();
+    const bare = createStorageDatabase({ databasePath: ":memory:" });
+    try {
+      const missing = queryEntityKnowledge(bare, "book-1", { entityId: "ent:book-1:x" });
+      expect(missing.schemaMissing).toBe(true);
+      expect(bare.sqlite.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'narrative_%'").all()).toEqual([]);
+      expect(explainKnowledgeEmpty("schema-missing").suggestedAction).toContain("迁移");
+    } finally {
+      bare.close();
+    }
 
     await character("林舟");
     rebuildNarrativeEntityIndex(storage, "book-1");
@@ -282,5 +378,28 @@ describe("queryEntityKnowledge", () => {
     const fangAnswer = queryEntityKnowledge(storage, "book-1", { entityId: `ent:book-1:${fang}` });
     expect(fangAnswer.unaware).toHaveLength(0);
     expect(fangAnswer.knows).toHaveLength(12);
+  });
+
+  it("跨层未设 valid_until_chapter 的旧状态被后续章新状态取代后，不进入 knows 也不冒充 unaware 禁忌", async () => {
+    const lin = await character("林岚");
+    const su = await character("苏晚");
+    // 第 1 章 canon 层旧位置（未写 valid_until_chapter），苏晚在东栈桥，林岚不在场
+    storage.sqlite.prepare(`
+      INSERT INTO narrative_fact (id, book_id, subject, predicate, object, category, layer, confidence, source_type,
+        source_id, source_chapter, evidence_text, valid_from_chapter, valid_until_chapter, created_at, updated_at)
+      VALUES ('f-canon-old', 'book-1', '苏晚', '当前位置', '东栈桥', 'location', 'canon', 0.9, 'import',
+        NULL, 1, '旧位置', 1, NULL, ?, ?)
+    `).run(iso, iso);
+    // 第 3 章 dynamic 层新位置：苏晚在雾港灯塔，林岚也不在场（或后续共同在场）
+    fact("f-dyn-new", "苏晚", "所在", "雾港灯塔", { category: "location", sourceType: "manual", chapter: 3 });
+    rebuildNarrativeEntityIndex(storage, "book-1");
+
+    const linAt4 = queryEntityKnowledge(storage, "book-1", { entityId: `ent:book-1:${lin}`, chapter: 3 });
+    expect(linAt4.unaware.map((row) => row.factId)).toEqual(["f-dyn-new"]);
+    expect(linAt4.unaware.map((row) => row.object)).not.toContain("东栈桥");
+
+    const suAt4 = queryEntityKnowledge(storage, "book-1", { entityId: `ent:book-1:${su}`, chapter: 3 });
+    expect(suAt4.knows.map((row) => row.factId)).toEqual(["f-dyn-new"]);
+    expect(suAt4.knows.map((row) => row.object)).not.toContain("东栈桥");
   });
 });

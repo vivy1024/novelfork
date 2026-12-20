@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { LengthCountingMode, StorageDatabase } from "@vivy1024/novelfork-core";
 import { createWritingResourceFileStore, type WritingResourceFileStore } from "./file-store.js";
 import { applyChapterContentChange } from "./chapter-change-effects.js";
+import { withChapterIndexLock } from "./chapter-index-lock.js";
 import { ChapterStoreError, volumeDirectoryName, type ChapterVolumeDirectoryResolver } from "./chapter-layout.js";
 import { reconcileChapterFiles, type ReconciledChapterFile } from "./chapter-reconcile.js";
 import { createWritingResourceRepository, type WritingResourceRepository } from "./repository.js";
@@ -88,16 +89,41 @@ export function createWritingResourceService(input: {
     return changes;
   }
 
-  async function list(bookId: string, filter: ListWritingResourcesFilter = {}): Promise<WritingResource[]> {
-    const databaseResources = repository.list(bookId, filter);
-    const formalDatabaseResources = fileStore
-      ? await Promise.all(databaseResources.map((resource) => materializeAcceptedChapter(bookId, resource)))
-      : databaseResources;
-    // 索引读不到 / 已损坏（ChapterStoreError）必须报给作者，不能当成「没有章节」返回空列表。
-    const fileResources = fileStore
-      ? await fileStore.list(bookId, filter).catch(rethrowChapterStoreError(() => []))
-      : [];
-    return mergeResources(formalDatabaseResources, fileResources, filter);
+  // 读取遗留行和首次物化不能跨过回收事务，否则排队期间已退役的快照仍会被写回。
+  function locked<T>(bookId: string, task: () => Promise<T>): Promise<T> {
+    return input.resolveBookDir ? withChapterIndexLock(input.resolveBookDir(bookId), task) : task();
+  }
+
+  async function filterRecycled(bookId: string, rows: WritingResource[]): Promise<WritingResource[]> {
+    if (!input.resolveBookDir || !rows.some(isLiveChapter)) return rows;
+    // 旧版本只移动文件，升级后先读回收记录排除，不能在列表读取时回填数据库。
+    const { listTrashedChapters } = await import("../chapter-trash/trash-store.js");
+    const numbers = new Set((await listTrashedChapters(input.resolveBookDir(bookId))).map((entry) => entry.chapterNumber));
+    return rows.filter((row) => !isLiveChapter(row) || !numbers.has(row.chapterNumber));
+  }
+
+  async function activeById(bookId: string, id: string): Promise<WritingResource | null> {
+    const row = repository.getById(bookId, id);
+    if (!row || row.deletedAt !== null) return null;
+    return (await filterRecycled(bookId, [row]))[0] ?? null;
+  }
+
+  function list(bookId: string, filter: ListWritingResourcesFilter = {}): Promise<WritingResource[]> {
+    return locked(bookId, async () => {
+      const databaseResources = await filterRecycled(bookId, repository.list(bookId, filter));
+      if (!fileStore) return mergeResources(databaseResources, [], filter);
+      // 先读磁盘，避免为每个旧副本重新扫描整书；只有尚未物化的章号才走首次写入。
+      const fileResources = await fileStore.list(bookId, filter).catch(rethrowChapterStoreError<WritingResource[]>(() => []));
+      const onDisk = new Set(fileResources.map((row) => row.chapterNumber));
+      const pending = new Map<number, WritingResource>();
+      for (const row of databaseResources) {
+        if (!isLiveChapter(row) || onDisk.has(row.chapterNumber)) continue;
+        const prior = pending.get(row.chapterNumber);
+        if (!prior || prior.version < row.version) pending.set(row.chapterNumber, row);
+      }
+      for (const row of pending.values()) fileResources.push(await materializeAcceptedChapter(bookId, row));
+      return mergeResources(databaseResources.filter((row) => !isLiveChapter(row)), fileResources, filter);
+    });
   }
 
   async function materializeAcceptedChapter(
@@ -118,19 +144,24 @@ export function createWritingResourceService(input: {
     });
   }
 
-  async function getById(bookId: string, id: string): Promise<WritingResource | null> {
-    const databaseResource = repository.getById(bookId, id);
-    if (databaseResource) return materializeAcceptedChapter(bookId, databaseResource);
-    return fileStore ? fileStore.getById(bookId, id) : null;
+  function getById(bookId: string, id: string): Promise<WritingResource | null> {
+    return locked(bookId, async () => {
+      const databaseResource = await activeById(bookId, id);
+      if (databaseResource) return materializeAcceptedChapter(bookId, databaseResource);
+      return fileStore ? fileStore.getById(bookId, id) : null;
+    });
   }
 
-  async function findAcceptedChapter(bookId: string, chapterNumber: number): Promise<WritingResource | null> {
-    const fileResource = fileStore
-      ? await fileStore.findAcceptedChapter(bookId, chapterNumber).catch(rethrowChapterStoreError(() => null))
-      : null;
-    if (fileResource) return fileResource;
-    const databaseResource = repository.findAcceptedChapter(bookId, chapterNumber);
-    return databaseResource ? materializeAcceptedChapter(bookId, databaseResource) : null;
+  function findAcceptedChapter(bookId: string, chapterNumber: number): Promise<WritingResource | null> {
+    return locked(bookId, async () => {
+      const fileResource = fileStore
+        ? await fileStore.findAcceptedChapter(bookId, chapterNumber).catch(rethrowChapterStoreError(() => null))
+        : null;
+      if (fileResource) return fileResource;
+      const row = repository.findAcceptedChapter(bookId, chapterNumber);
+      if (!row || !(await filterRecycled(bookId, [row])).length) return null;
+      return materializeAcceptedChapter(bookId, row);
+    });
   }
 
   return {
@@ -169,8 +200,8 @@ export function createWritingResourceService(input: {
       return created;
     },
 
-    async update(bookId, id, patch) {
-      const databaseResource = repository.getById(bookId, id);
+    update: (bookId, id, patch) => locked(bookId, async () => {
+      const databaseResource = await activeById(bookId, id);
       if (databaseResource?.type === "chapter" && databaseResource.status === "accepted" && fileStore) {
         const formal = await materializeAcceptedChapter(bookId, databaseResource);
         const updated = await fileStore.update(bookId, formal.id, { ...patch, updatedAt: patch.updatedAt ?? now() });
@@ -195,26 +226,28 @@ export function createWritingResourceService(input: {
         }
       }
       throw new Error(`Writing resource not found: ${id}`);
-    },
+    }),
 
-    async softDelete(bookId, id) {
-      if (repository.getById(bookId, id)) {
+    softDelete: (bookId, id) => locked(bookId, async () => {
+      if (await activeById(bookId, id)) {
         const deleted = repository.softDelete(bookId, id, now());
-        if (!deleted) throw new Error(`Writing resource not found: ${id}`);
-        return deleted;
-      }
-      if (fileStore) {
+        if (deleted) return deleted;
+      } else if (fileStore) {
         const deleted = await fileStore.softDelete(bookId, id);
         if (deleted) return deleted;
       }
       throw new Error(`Writing resource not found: ${id}`);
-    },
+    }),
 
     async getHistory(bookId, id) {
       if (repository.getById(bookId, id)) return repository.getHistory(bookId, id);
       return fileStore ? fileStore.getHistory(bookId, id) : [];
     },
   };
+}
+
+function isLiveChapter(row: WritingResource): row is WritingResource & { chapterNumber: number } {
+  return row.type === "chapter" && row.status === "accepted" && row.deletedAt === null && row.chapterNumber !== null && row.chapterNumber > 0;
 }
 
 /** 其它读错误维持原来的兜底；章节索引不可读 / 损坏的错误原样抛出，由 HTTP 层带 explanation 返回。 */

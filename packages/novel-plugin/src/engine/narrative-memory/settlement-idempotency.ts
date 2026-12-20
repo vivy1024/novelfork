@@ -27,7 +27,68 @@ import { createHash } from "node:crypto";
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
+import type { ChapterSettlementErrorInfo } from "../../handlers/writing-state-shared.js";
 import type { NarrativeEventStatus } from "./types.js";
+
+/** 只取结算版本，不反序列化事件；读路径不能为未结算过的书初始化表。 */
+export type SettlementVersion = Pick<ChapterSettlementRecord, "chapterNumber" | "contentFingerprint" | "settledAt" | "settlementCount">;
+
+export function readSettlementVersions(
+  storage: StorageDatabase, bookId: string, chapterNumber?: number,
+): ReadonlyMap<number, SettlementVersion> {
+  if (!tableExists(storage, "narrative_chapter_settlement")) return new Map();
+  const rows = storage.sqlite.prepare<SettlementVersion>(`
+    SELECT chapter_number AS chapterNumber, content_fingerprint AS contentFingerprint,
+           settled_at AS settledAt, settlement_count AS settlementCount
+    FROM narrative_chapter_settlement
+    WHERE book_id = ?${chapterNumber === undefined ? "" : " AND chapter_number = ?"}
+  `).all(bookId, ...(chapterNumber === undefined ? [] : [chapterNumber]));
+  return new Map(rows.map((row) => [row.chapterNumber, row]));
+}
+
+interface SettlementTransient {
+  readonly previous?: SettlementVersion;
+  contentFingerprint?: string | null;
+  error?: ChapterSettlementErrorInfo;
+}
+
+const latestAttempts = new WeakMap<StorageDatabase, Map<string, SettlementTransient>>();
+
+export interface ChapterSettlementAttempt {
+  bindContent(fingerprint: string | null): void;
+  fail(info: Omit<ChapterSettlementErrorInfo, "failedAt">): void;
+  clear(): void;
+}
+
+/** 在异步读正文/检查模型前占位。旧请求只能更改自己持有的对象，不能重新挂回或清除新尝试。 */
+export function startChapterSettlementAttempt(
+  storage: StorageDatabase, bookId: string, chapterNumber: number,
+): ChapterSettlementAttempt {
+  const key = JSON.stringify([bookId, chapterNumber]);
+  let byChapter = latestAttempts.get(storage);
+  if (!byChapter) latestAttempts.set(storage, byChapter = new Map());
+  const current: SettlementTransient = { previous: readSettlementVersions(storage, bookId, chapterNumber).get(chapterNumber) };
+  byChapter.set(key, current);
+  return {
+    bindContent(fingerprint) { current.contentFingerprint = fingerprint; },
+    fail(info) { current.error ??= { ...info, failedAt: new Date().toISOString() }; },
+    clear() { if (byChapter.get(key) === current) byChapter.delete(key); },
+  };
+}
+
+export function readChapterSettlementTransient(
+  storage: StorageDatabase, bookId: string, chapterNumber: number, fingerprint: string | null, record?: SettlementVersion,
+): SettlementTransient | undefined {
+  const current = latestAttempts.get(storage)?.get(JSON.stringify([bookId, chapterNumber]));
+  if (!current) return undefined;
+  if (current.contentFingerprint !== undefined && current.contentFingerprint !== fingerprint) return undefined;
+  // 模型检查失败时还没读正文，不能用未绑定稿件的旧错误遮住改稿后的过期标记。
+  if (current.error && current.contentFingerprint === undefined && record && record.contentFingerprint !== fingerprint) return undefined;
+  // 另一连接或并发结算已更新台账：旧失败失效。不能仅按有无台账判定，否则会吞掉强制重算的新失败。
+  if (current.error && (record?.settlementCount !== current.previous?.settlementCount
+    || record?.settledAt !== current.previous?.settledAt || record?.contentFingerprint !== current.previous?.contentFingerprint)) return undefined;
+  return current;
+}
 
 // 只记录进程内尚未结束的尝试；章位清空后，同指纹恢复也不能让正在抽取的旧任务继续写入。
 const activeAttempts = new WeakMap<StorageDatabase, Map<string, Set<AbortController>>>();
@@ -51,7 +112,9 @@ export async function withChapterSettlementAttempt<T>(
 }
 
 export function invalidateChapterSettlementAttempts(storage: StorageDatabase, bookId: string, chapterNumber: number): void {
-  for (const attempt of activeAttempts.get(storage)?.get(JSON.stringify([bookId, chapterNumber])) ?? []) attempt.abort();
+  const key = JSON.stringify([bookId, chapterNumber]);
+  latestAttempts.get(storage)?.delete(key);
+  for (const attempt of activeAttempts.get(storage)?.get(key) ?? []) attempt.abort();
 }
 
 /** 结算台账表；与 narrative_* 家族一致，走运行时 ensure schema，不进 drizzle 迁移。 */

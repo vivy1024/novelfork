@@ -16,6 +16,7 @@ import {
 } from "../../engine/chapter-annotations/record";
 
 export {
+  annotationManuscriptId,
   normalizeAnnotationList,
   normalizeAnnotationRecord,
   type AnnotationKind,
@@ -49,6 +50,84 @@ export function clearLegacyChapterAnnotations(bookId: string, chapterNumber: num
     window.localStorage.removeItem(annotationScopeKey(bookId, chapterNumber));
   } catch {
     // localStorage 被禁：旧键删不掉也无妨，服务端已有数据时不会再次迁移。
+  }
+}
+
+export interface AnnotationRecovery {
+  readonly text: string;
+  readonly discard: () => void;
+}
+
+// 仅供作者查看、复制，绝不作为 PUT 的输入。不同窗口的副本互不覆盖。
+const memoryCopies = new Map<string, string>();
+
+export class AnnotationRecoveryStore {
+  private readonly prefix: string;
+  private readonly instance = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  private readonly fallback: Map<string, string>;
+  private currentKey: string | null = null;
+
+  constructor(private readonly accountId: string | undefined, bookId: string, chapterNumber: number) {
+    this.fallback = accountId ? memoryCopies : new Map();
+    this.prefix = `novelfork:annotation-recovery:v1:${encodeURIComponent(accountId || this.instance)}:${encodeURIComponent(bookId)}:${chapterNumber}:`;
+  }
+
+  save(annotations: readonly ChapterAnnotation[], manuscriptId: string | null): boolean {
+    const key = this.currentKey ??= `${this.prefix}${manuscriptId ?? "original"}:${this.instance}`;
+    const text = JSON.stringify(annotations, null, 2);
+    if (this.accountId) {
+      try {
+        window.localStorage.setItem(key, text);
+        this.fallback.delete(key);
+        return true;
+      } catch { /* 无存储权限或配额不足时仍可手工复制。 */ }
+    }
+    this.fallback.set(key, text);
+    return false;
+  }
+
+  clearCurrent(): void {
+    if (!this.currentKey) return;
+    this.fallback.delete(this.currentKey);
+    try { window.localStorage.removeItem(this.currentKey); } catch { /* 副本不会自动写回书目录。 */ }
+    this.currentKey = null;
+  }
+
+  snapshot(onDiscard: () => void, legacyKey?: string): AnnotationRecovery | null {
+    const copies = new Map<string, string>();
+    // 没有稿件身份的 v1 数据只提供人工取回，不迁到换过稿的章位。
+    if (legacyKey) {
+      try {
+        const text = window.localStorage.getItem(legacyKey);
+        if (text) copies.set(legacyKey, text);
+      } catch { /* 浏览器未开放旧存储。 */ }
+    }
+    if (this.accountId) {
+      try {
+        const storage = window.localStorage;
+        for (let i = 0; i < storage.length; i++) {
+          const key = storage.key(i);
+          if (!key?.startsWith(this.prefix)) continue;
+          const text = storage.getItem(key);
+          if (text) copies.set(key, text);
+        }
+      } catch { /* 只展示当前页面的副本。 */ }
+    }
+    for (const [key, text] of this.fallback) if (key.startsWith(this.prefix)) copies.set(key, text);
+    if (copies.size === 0) return null;
+    return {
+      text: [...copies.values()].join("\n\n"),
+      discard: () => {
+        // 作者只能放弃自己看过的版本，不能删掉另一窗口随后写入的内容。
+        for (const [key, text] of copies) {
+          if (this.fallback.get(key) === text) this.fallback.delete(key);
+          try {
+            if (window.localStorage.getItem(key) === text) window.localStorage.removeItem(key);
+          } catch { /* 不可访问时保留副本。 */ }
+        }
+        onDiscard();
+      },
+    };
   }
 }
 

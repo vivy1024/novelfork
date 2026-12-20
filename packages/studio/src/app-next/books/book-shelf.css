@@ -1,0 +1,157 @@
+/* 书架与真实书封扩展样式：全部基于 DESIGN.md 五套书房主题语义令牌，不硬编码主题色。 */
+
+.nf-book-cover[data-size="lg"] {
+  width: 7.5rem;
+}
+
+.nf-book-cover--image {
+  padding-top: 0;
+  background-image: none;
+  background-color: var(--muted);
+}
+
+/* 图片书封保留极轻的装帧书脊高光，维持实体书质感 */
+.nf-book-cover--image::before {
+  z-index: 2;
+  left: 0;
+  width: 7%;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.22) 0%,
+    rgba(255, 255, 255, 0.14) 55%,
+    transparent 100%
+  );
+  pointer-events: none;
+}
+
+.nf-book-cover__overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 0.15rem;
+  padding: 0.5rem 0.45rem 0.45rem 0.65rem;
+  background: linear-gradient(
+    to top,
+    rgba(12, 12, 14, 0.84) 0%,
+    rgba(12, 12, 14, 0.44) 48%,
+    rgba(12, 12, 14, 0.04) 100%
+  );
+  color: #faf9f5;
+  text-align: left;
+  pointer-events: none;
+}
+
+.nf-book-cover[data-size="lg"] .nf-book-cover__overlay {
+  padding: 0.75rem 0.65rem 0.65rem 0.85rem;
+  gap: 0.2rem;
+}
+
+.nf-book-cover__overlay-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-family: var(--font-cover, var(--font-display));
+  font-weight: var(--font-cover-weight, 600);
+  font-size: 0.72rem;
+  line-height: 1.25;
+  letter-spacing: 0.02em;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+}
+
+.nf-book-cover[data-size="lg"] .nf-book-cover__overlay-title {
+  font-size: 0.92rem;
+  line-height: 1.28;
+}
+
+.nf-book-cover__overlay-author {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.6rem;
+  line-height: 1.2;
+  opacity: 0.88;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+}
+
+.nf-book-cover[data-size="lg"] .nf-book-cover__overlay-author {
+  font-size: 0.72rem;
+}
+
+/* 书架容器与卡片动效 */
+.nf-shelf-hero {
+  background-color: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  transition: border-color 160ms ease-out, box-shadow 160ms ease-out;
+}
+
+.nf-shelf-hero:hover {
+  border-color: color-mix(in oklab, var(--primary) 30%, var(--border));
+}
+
+.nf-shelf-card {
+  background-color: var(--card);
+  border: 1px solid var(--border);
+  transition: transform 160ms ease-out, border-color 160ms ease-out, box-shadow 160ms ease-out;
+}
+
+.nf-shelf-card:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in oklab, var(--primary) 28%, var(--border));
+  box-shadow: var(--shadow-md, var(--shadow-sm));
+}
+
+.nf-shelf-cover-trigger {
+  position: relative;
+  display: inline-flex;
+  border-radius: var(--radius-sm);
+}
+
+.nf-shelf-cover-trigger:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.nf-shelf-cover-badge {
+  position: absolute;
+  inset-inline: 0.25rem;
+  bottom: 0.25rem;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.2rem;
+  padding: 0.2rem 0.35rem;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: rgba(15, 17, 20, 0.74);
+  color: #f8f8f5;
+  font-size: 0.68rem;
+  line-height: 1.1;
+  opacity: 0;
+  transition: opacity 150ms ease-out;
+}
+
+.nf-shelf-cover-trigger:hover .nf-shelf-cover-badge,
+.nf-shelf-cover-trigger:focus-visible .nf-shelf-cover-badge {
+  opacity: 1;
+}
+
+.nf-shelf-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nf-shelf-hero,
+  .nf-shelf-card,
+  .nf-shelf-cover-badge {
+    transition: none;
+  }
+
+  .nf-shelf-card:hover {
+    transform: none;
+  }
+}

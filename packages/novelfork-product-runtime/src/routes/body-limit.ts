@@ -56,12 +56,15 @@ const LONG_TEXT_PATHS: readonly RegExp[] = [
 	/^\/api\/books\/[^/]+\/jingwei\/import$/u,
 	// 旧稿导入（T4.2）：只有建任务这一次上传原文（multipart），其余步骤都是小 JSON。
 	/^\/api\/books\/[^/]+\/manuscript-import\/jobs$/u,
+	// 个人库原文上传、预览与文档保存均支持 60 MiB，其他练笔接口不放宽。
+	/^\/api\/novelfork\/study\/dissect-library\/(?:preview|build|doc)$/u,
 	/^\/api\/writing-skills\/import$/u,
 	/^\/api\/works\/import$/u,
 ];
 
 /** 放宽到 10 MiB 的图片上传入口（只匹配上传本身，读取等子路径仍按默认上限）。 */
 const IMAGE_UPLOAD_PATHS: readonly RegExp[] = [
+	/^\/api\/books\/[^/]+\/cover\/upload$/u,
 	/^\/api\/books\/[^/]+\/world-map\/basemap-assets$/u,
 ];
 

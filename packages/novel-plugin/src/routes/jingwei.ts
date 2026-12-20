@@ -975,8 +975,6 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
       });
     }
     const mdFiles = allFiles.filter((f) => f.endsWith(".md"));
-    const { ensureLayerAuthorityMigrated } = await import("../engine/writing-layers/layer-authority.js");
-    await ensureLayerAuthorityMigrated({ storage, bookId, bookRoot });
 
     let imported = 0;
     let updated = 0;
@@ -1248,13 +1246,21 @@ export function createJingweiRouter(options: CreateJingweiRouterOptions = {}): H
     const bookId = c.req.param("bookId");
     const entryId = c.req.param("entryId");
     const storage = await resolveStorage(options);
-    const body = await c.req.json<{ revisionId: string }>();
+    const body = await c.req.json<{ revisionId: string; expectedVersion?: unknown; manualExpectedVersion?: unknown }>();
+    if (typeof body?.revisionId !== "string" || !body.revisionId.trim()) {
+      throw new ApiError(400, "JINGWEI_REVISION_INVALID", "恢复记录缺少修订编号，请重新打开修订历史。");
+    }
     const { createStoryJingweiEntryRepository } = await loadEngine();
     const repo = createStoryJingweiEntryRepository(storage);
     const before = await repo.getById(bookId, entryId);
     const beforeCanonical = canonicalVolumeContent(storage, bookId);
+    if (body.manualExpectedVersion !== undefined && body.expectedVersion !== undefined) {
+      throw new ApiError(400, "JINGWEI_REVISION_INVALID", "手动恢复与一键撤销不能同时指定，请重新核对版本。");
+    }
     const entry = await repo.revertToRevision(bookId, entryId, body.revisionId, {
       changedBy: "user",
+      ...(body.expectedVersion !== undefined ? { expectedVersion: parseExpectedVersion(body.expectedVersion) } : {}),
+      ...(body.manualExpectedVersion !== undefined ? { manualExpectedVersion: parseExpectedVersion(body.manualExpectedVersion) } : {}),
       reason: "revert",
       updatedAt: new Date(),
     });

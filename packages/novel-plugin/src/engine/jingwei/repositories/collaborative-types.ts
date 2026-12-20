@@ -10,6 +10,8 @@ export interface EntryRevision {
 }
 
 export interface JingweiRevisionSnapshot {
+  /** 写入前版本。旧快照仍可人工恢复，但不作自动撤销凭据。 */
+  version?: number;
   title: string;
   contentMd: string;
   summaryMd: string | null;

@@ -309,7 +309,7 @@ describe("syncCharacterPinsFromEvents", () => {
     expect(linzhou1!.chapterNumber).toBe(12);
   });
 
-  it("地点匹配不到时不落 pin；唯一包含匹配可以命中", async () => {
+  it("地点匹配要求精确且唯一，城外客栈不等于城内", async () => {
     const bookRoot = await makeBookRoot();
     await saveTestMap(bookRoot);
     const noMatch = await syncCharacterPinsFromEvents(bookRoot, {
@@ -321,9 +321,9 @@ describe("syncCharacterPinsFromEvents", () => {
       chapterNumber: 5,
       events: [moveEvent({ subject: "林舟", object: "白帝城外的客栈", chapterNumber: 5 })],
     });
-    expect(contained.updated).toBe(true);
-    const loaded = await loadWorldMap(bookRoot);
-    expect(loaded.map.characterPins[0]!.locationId).toBe("B");
+    expect(contained.updated).toBe(false);
+    expect(contained.unresolvedLocations).toHaveLength(1);
+    expect((await loadWorldMap(bookRoot)).map.characterPins).toHaveLength(0);
   });
 
   it("同步后返回最新空间体检：不可达被检出（苍澜港→黑水沼泽唯一通路封锁）", async () => {
@@ -394,6 +394,19 @@ describe("buildPreflightSpatialSummary", () => {
     expect(await buildPreflightSpatialSummary(bookRoot, { chapterNumber: 10 })).toBeNull();
   });
 
+  it("地球背景首章即生效，不因未来年份推测真实通行或泄露本章位置", async () => {
+    const bookRoot = await makeBookRoot();
+    await saveTestMap(bookRoot, (map) => {
+      map.futureEarthYear = 2077;
+      map.characterPins.push({ id: "late", characterName: "林舟", locationId: "A", chapterNumber: 1, source: "author" });
+    });
+    const summary = await buildPreflightSpatialSummary(bookRoot, { chapterNumber: 1 });
+    expect(summary?.earthReference).toContain("2077 年");
+    expect(summary?.briefingText).toContain("现代街道与建筑只供定位");
+    expect(summary?.characterLocations).toEqual([]);
+    expect(summary?.briefingText).not.toContain("林舟");
+  });
+
   it("汇总当前角色位置（含区域/势力/邻近）并生成 ≤600 字简报", async () => {
     const bookRoot = await makeBookRoot();
     await saveTestMap(bookRoot, (map) => {
@@ -460,6 +473,40 @@ describe("buildPreflightSpatialSummary", () => {
     expect(lin.sinceChapter).toBe(3);
   });
 
+  it("写前只读到前一章，不重放待改章；第 1 章没有前情", async () => {
+    const bookRoot = await makeBookRoot();
+    await saveTestMap(bookRoot, (map) => {
+      map.characterPins.push(
+        { id: "first", characterName: "林舟", locationId: "A", chapterNumber: 1, source: "author" },
+        { id: "draft", characterName: "林舟", locationId: "C", chapterNumber: 3, source: "derived" },
+      );
+    });
+    expect(await buildPreflightSpatialSummary(bookRoot, { chapterNumber: 1 })).toBeNull();
+    const before = await buildPreflightSpatialSummary(bookRoot, { chapterNumber: 3 });
+    expect(before?.characterLocations.map((p) => p.locationId)).toEqual(["A"]);
+    const after = await buildPreflightSpatialSummary(bookRoot, { chapterNumber: 4 });
+    expect(after?.characterLocations.map((p) => p.locationId)).toEqual(["C"]);
+  });
+  it("第一章只注入本章已确认的舞台规则；旧稿失效的位置不附当下可达圈", async () => {
+    const bookRoot = await makeBookRoot();
+    await saveTestMap(bookRoot, (map) => {
+      map.characterPins.push(
+        { id: "first", characterName: "林舟", locationId: "A", chapterNumber: 1, source: "author" },
+        { id: "obsolete", characterName: "林舟", locationId: "C", chapterNumber: 3, source: "derived" },
+      );
+      map.stages.push({ id: "s1", name: "初入青云", status: "confirmed", source: "author", role: "main",
+        mapIds: [map.rootMapId], chapterRange: { from: 1, to: 1 }, factions: [], resources: [], rivals: [], coreEvents: [], evidenceChapters: [] });
+      map.stages.push({ ...map.stages[0]!, id: "s2", status: "candidate", name: "尚未确认" });
+      map.stages.push({ ...map.stages[0]!, id: "s3", chapterRange: { from: 9 }, name: "未来计划" });
+    });
+    const opening = await buildPreflightSpatialSummary(bookRoot, { chapterNumber: 1 });
+    expect(opening?.stagePlans?.map((s) => s.id)).toEqual(["s1"]);
+    expect(opening?.characterLocations).toEqual([]);
+    expect(opening?.briefingText).not.toMatch(/林舟|苍澜港|尚未确认|未来计划/);
+    const rewritten = await buildPreflightSpatialSummary(bookRoot, { chapterNumber: 4, staleChapters: [3, 9] });
+    expect(rewritten).toMatchObject({ staleChapters: [3], characterLocations: [{ locationId: "A", sinceChapter: 1, staleSinceChapter: 3, adjacentLandmarks: [] }] });
+    expect(rewritten?.briefingText).not.toMatch(/苍澜港|仍在|未来计划/);
+  });
   it("写前瞬移矛盾进摘要（impossible-travel-speed）", async () => {
     const bookRoot = await makeBookRoot();
     await saveTestMap(bookRoot, (map) => {

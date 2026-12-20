@@ -30,7 +30,6 @@ describe("tool-results registry", () => {
     expect(resolveToolResultRendererKey({ toolName: "chapter.audit", result: { data: {} } })).toBe("chapter-audit");
     expect(resolveToolResultRendererKey({ toolName: "chapter.propose_selection", result: { data: {} } })).toBe("selection-candidate");
     expect(resolveToolResultRendererKey({ toolName: "custom.tool", result: { renderer: "chapter.selection-candidate" } })).toBe("selection-candidate");
-    expect(resolveToolResultRendererKey({ toolName: "memory.read", result: { renderer: "narrative.line" } })).toBe("narrative");
   });
 
   it("result.renderer 优先于 toolName 且不会按前缀误匹配", () => {

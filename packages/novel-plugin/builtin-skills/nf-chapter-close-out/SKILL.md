@@ -26,10 +26,11 @@ tags:
 
 用原生 `Write` / `Edit` 写好正文后，**不要停下来汇报**，直接继续：
 
-1. **校验与入库** —— 调 `chapter_commit`（改稿用 mode=revision），确认本章入库结果；有阻断项就修正再提交，不要留成待办。
-2. **更新状态** —— 本章新增或回收的伏笔记入台账，设定变化用 `jingwei_write` 写回。不另存旁路文件。
-3. **确认结算** —— 查看 `chapter_commit` 的结算结果；失败或改动剧情事实后仍需补结算，用 `memory_settle` 传 chapterNumber 重结算本章。
-4. **准备续写** —— 连写时调 `chapter_preflight` 确认下一章可写。
+1. **校验与入库** —— 调 `chapter_commit`（改稿用 mode=revision；新章不传 sceneSpec，蓝图由工具从本会话写章记录取），确认本章入库结果；有阻断项就修正再提交，不要留成待办。`recall-outdated` 表示写作期间前文被改稿或重结算，先重新 `chapter_preflight` 再提交。
+2. **核对蓝图兑现** —— 看结果里的 `blueprintFulfillment`：「触犯禁区」必须改掉；「未兑现」按建议补写后用 mode=revision 再提交，确属有意改走向就向作者说明。本书开了严格验收（或在工作流落盘工序里）时，触犯禁区与其余严重审计问题会直接拒存。
+3. **更新状态** —— 本章新增或回收的伏笔记入台账，设定变化用 `jingwei_write` 写回。不另存旁路文件。
+4. **确认结算** —— 查看 `chapter_commit` 的结算结果；失败或改动剧情事实后仍需补结算，用 `memory_settle` 传 chapterNumber 重结算本章。
+5. **准备续写** —— 连写时调 `chapter_preflight` 确认下一章可写。
 
 以上全部完成后，才输出这一章的完成汇报。
 

@@ -6,7 +6,7 @@
  * 历史上前端伏笔看板写 30 章、叙事记忆伏笔板写 20 章、驾驶舱 open-hooks 写
  * 15 章，三套阈值互相打架；现在判定统一委托 narrative-taxonomy/foreshadow-debts。
  *
- * 阈值来自本书节奏档案（作者覆写 book.json pacingOverrides / 旧字段 foreshadowDebtThresholds > 写作法锚点 > 规则默认）：
+ * 阈值来自本书节奏档案（作者覆写 book.json pacingOverrides > 写作法锚点 > 规则默认）：
  * 服务端调用方用 narrative-taxonomy/foreshadow-debts-load 的 loadForeshadowDebtThresholds 解析后经 `thresholds` 传入，
  * 前端用 foreshadowDebtThresholdsFromProfile(usePacingProfile 拿到的档案)；不传时用规则默认（每章 3000 字下 4 / 10 章）。
  *
@@ -15,18 +15,10 @@
  */
 
 import {
-  DEBT_OVERDUE_CHAPTERS,
-  DEBT_WATCH_CHAPTERS,
   DEFAULT_FORESHADOW_DEBT_THRESHOLDS,
   debtUrgency,
   type ForeshadowDebtThresholds,
 } from "../narrative-taxonomy/foreshadow-debts.js";
-
-/** @deprecated 规则默认派生的超期阈值（作者未设置时）；按书取值用 foreshadowDebtThresholdsFromProfile。 */
-export const FORESHADOWING_DEBT_THRESHOLD = DEBT_OVERDUE_CHAPTERS;
-
-/** @deprecated 规则默认派生的临近到期阈值（作者未设置时）；按书取值用 foreshadowDebtThresholdsFromProfile。 */
-export const FORESHADOWING_DUE_SOON_THRESHOLD = DEBT_WATCH_CHAPTERS;
 
 export type ForeshadowingDebtLevel = "unknown" | "fresh" | "due-soon" | "overdue" | "settled";
 

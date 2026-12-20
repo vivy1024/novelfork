@@ -161,6 +161,21 @@ afterEach(async () => {
 });
 
 describe("实体索引增量推导与整本推导逐行一致", () => {
+  it("追加认知记录时，增量和整本重建都不会把该记录算作角色出场", async () => {
+    const person = await entry("许穗", "characters");
+    refreshNarrativeEntityIndex(storage, BOOK);
+    const before = indexRows(storage);
+    storage.sqlite.prepare(`
+      INSERT INTO narrative_event (id,book_id,chapter_number,event_type,subject,predicate,object,evidence_text,
+        confidence,source,status,risk_level,subject_entry_id,created_at)
+      VALUES ('belief', ?, 3, 'world_fact_introduced', 'observer:reader', 'world-belief:v1', '{}', '来信',
+        1, 'manual', 'applied', 'high', ?, ?)
+    `).run(BOOK, person.id, new Date().toISOString());
+    refreshNarrativeEntityIndex(storage, BOOK);
+    await expectEquivalent("追加角色认知", "incremental");
+    expect(indexRows(storage)).toEqual(before);
+  });
+
   it("逐章结算覆盖：新实体出现、别名归并、关系有效期截断、状态流水、复合主体、未归并只报告、同名条目、伏笔草稿", async () => {
     await entry("薛行之（主角）", "characters", ["薛小爷"]);
     await entry("方工", "characters");

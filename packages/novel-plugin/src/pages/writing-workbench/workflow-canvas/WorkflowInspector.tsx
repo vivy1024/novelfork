@@ -807,6 +807,21 @@ function StepFields({
       {stepWritesChapter(step.tools) ? (
         <p className="text-2xs text-muted-foreground" data-testid="persist-no-skip-note">这道工序负责把正文写进书里，失败不能跳过：跳过会让运行显示完成，正文却没进书。</p>
       ) : null}
+      {stepWritesChapter(step.tools) ? (
+        <label className="flex min-h-8 items-start gap-2 text-xs text-foreground" data-testid="persist-strict-acceptance">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={step.strictAcceptance !== false}
+            disabled={!editable}
+            onChange={(event) => update({ strictAcceptance: event.target.checked ? null : false })}
+          />
+          <span>
+            严格验收（默认开）
+            <span className="block text-2xs text-muted-foreground">正文触犯蓝图禁区、或仍有严重审计问题时不入库；关掉后只给修改建议。</span>
+          </span>
+        </label>
+      ) : null}
       {isAuditStepKind(step.kind) ? (
         <label className={labelClass}>
           最多自动打回重写轮数（0–5，不通过时沿打回线回到上游重写；用尽后停下来等你决定）

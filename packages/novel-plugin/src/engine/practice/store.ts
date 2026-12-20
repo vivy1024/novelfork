@@ -5,9 +5,10 @@
  * - 每次练笔完整保留：题目、作者初稿、两段看稿、那一件事、作者第二稿，支持前后稿对照。
  */
 
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import type { DissectBookKind } from "../dissect-library/dissect-library.js";
 import type { DualReviewResult } from "./review.js";
 
 export interface PracticePrompt {
@@ -15,10 +16,15 @@ export interface PracticePrompt {
   readonly prompt: string;
   readonly technique: string;
   readonly constraints: string;
+  /** 指定参考书开题时的结构依据及章号快照。 */
+  readonly source?: string;
+  readonly ordinal?: number;
   /** 出题时附的安全素材卡（已脱敏）。 */
   readonly referenceCard?: string;
   /** 素材卡来源书（拆书库书名）。 */
   readonly referenceBookTitle?: string;
+  /** 旧记录没有书种，不能用当前书架反推历史题源。 */
+  readonly referenceBookKind?: DissectBookKind;
 }
 
 export interface PracticeSession {
@@ -35,6 +41,8 @@ export interface PracticeSession {
   /** 看稿命中的学院派黑话提示（只提示不打回）。 */
   readonly reviewJargon?: readonly string[];
   readonly reviewAt?: string;
+  /** 最新看稿对应哪一稿，避免第二稿复检失败时把初稿意见当作本轮结果。 */
+  readonly reviewRound?: 1 | 2;
   /** 作者第二稿。 */
   readonly draft2?: string;
   readonly draft2At?: string;
@@ -51,6 +59,7 @@ export interface PracticeSessionSummary {
   readonly hasReview: boolean;
   readonly hasDraft2: boolean;
   readonly referenceBookTitle?: string;
+  readonly referenceBookKind?: DissectBookKind;
 }
 
 const SESSION_ID_RE = /^p-\d{8}t\d{6}-[a-z0-9]{4,12}$/u;
@@ -99,12 +108,7 @@ export async function listPracticeSessions(bookRoot: string): Promise<{ sessions
   const corruptFiles: string[] = [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-    let parsed: PracticeSession | null = null;
-    try {
-      parsed = parseSession(await readFile(join(sessionsDir(bookRoot), entry.name), "utf8"));
-    } catch {
-      parsed = null;
-    }
+    const parsed = await loadPracticeSession(bookRoot, entry.name.slice(0, -5));
     if (!parsed) {
       corruptFiles.push(entry.name);
       continue;
@@ -119,6 +123,7 @@ export async function listPracticeSessions(bookRoot: string): Promise<{ sessions
       hasReview: Boolean(parsed.review),
       hasDraft2: Boolean(parsed.draft2?.trim()),
       ...(parsed.prompt.referenceBookTitle ? { referenceBookTitle: parsed.prompt.referenceBookTitle } : {}),
+      ...(parsed.prompt.referenceBookKind ? { referenceBookKind: parsed.prompt.referenceBookKind } : {}),
     });
   }
   sessions.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -129,7 +134,11 @@ export async function listPracticeSessions(bookRoot: string): Promise<{ sessions
 export async function loadPracticeSession(bookRoot: string, id: string): Promise<PracticeSession | null> {
   if (!isValidSessionId(id)) return null;
   try {
-    return parseSession(await readFile(sessionPath(bookRoot, id), "utf8"));
+    const file = sessionPath(bookRoot, id);
+    const info = await lstat(file);
+    if (!info.isFile() || info.nlink !== 1) return null;
+    const session = parseSession(await readFile(file, "utf8"));
+    return session?.id === id ? session : null;
   } catch {
     return null;
   }

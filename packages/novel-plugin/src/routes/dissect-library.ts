@@ -14,13 +14,16 @@ import {
   type DissectBuildInput,
   type DissectPreviewInput,
 } from "../engine/dissect-library/dissect-library.js";
+import { searchDissectLibrary } from "../engine/dissect-library/search.js";
 import type { UploadedSourceInput } from "../engine/dissect-library/source-extractor.js";
 import type { HostTextGenerationAvailability } from "./context.js";
 
-export interface CreateDissectLibraryRouterOptions {
-  resolveBookRoot: (bookId: string) => string;
+export type CreateDissectLibraryRouterOptions = (
+  | { resolveBookRoot: (bookId: string) => string }
+  | { resolveRoot: (c: Context) => string }
+) & {
   resolveTextGeneration?: (c: Context) => Promise<HostTextGenerationAvailability>;
-}
+};
 
 const chapterSelectionSchema = z
   .object({
@@ -57,6 +60,11 @@ const previewSchema = z
   .strict();
 
 const docSchema = z.object({ path: z.string().max(2000), content: z.string() }).strict();
+const searchQuery = z.object({
+  q: z.string().trim().min(1).max(120),
+  kind: z.enum(["all", "novel", "knowledge"]).default("all"),
+  limit: z.string().regex(/^\d{1,3}$/).transform(Number).pipe(z.number().min(1).max(100)).default(30),
+}).strict();
 
 async function parseJson<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
   // Content-Length 不可信，读取流时同样限额，避免超大 JSON 先占满内存。
@@ -211,9 +219,19 @@ async function parseBuildPayload(c: Context): Promise<DissectBuildInput> {
   return parseJson(c, buildSchema);
 }
 
+function requestedBookKind(c: Context) {
+  const values = c.req.queries("kind");
+  if (!values?.length) return undefined;
+  const kind = values[0];
+  if (values.length !== 1 || (kind !== "novel" && kind !== "knowledge")) {
+    throw new DissectLibraryError("请只指定一种参考书类型：小说（novel）或知识书（knowledge）。");
+  }
+  return kind;
+}
+
 export function createDissectLibraryRouter(options: CreateDissectLibraryRouterOptions): Hono {
   const app = new Hono();
-  const base = "/api/books/:bookId/dissect-library";
+  const base = "resolveRoot" in options ? "/api/novelfork/study/dissect-library" : "/api/books/:bookId/dissect-library";
   app.onError((error, c) => {
     if (error instanceof DissectLibraryError) {
       return c.json(
@@ -235,8 +253,17 @@ export function createDissectLibraryRouter(options: CreateDissectLibraryRouterOp
     return c.json({ error: "拆书库操作失败，请稍后重试。" }, 500);
   });
 
-  const root = (c: Context) => options.resolveBookRoot(c.req.param("bookId")!);
+  const root = "resolveRoot" in options
+    ? options.resolveRoot
+    : (c: Context) => options.resolveBookRoot(c.req.param("bookId")!);
 
+  if ("resolveRoot" in options) {
+    app.get(`${base}/search`, async (c) => {
+      const query = searchQuery.safeParse(c.req.query());
+      if (!query.success) throw new DissectLibraryError("请输入 1–120 字关键词，选择全部、小说或知识书，结果条数须为 1–100。");
+      return c.json(await searchDissectLibrary(root(c), query.data, c.req.raw.signal));
+    });
+  }
   app.get(`${base}/tree`, async (c) => c.json(await getDissectLibraryTree(root(c))));
   app.get(`${base}/doc`, async (c) => c.json(await readDissectDocument(root(c), c.req.query("path") ?? "")));
   app.put(`${base}/doc`, async (c) => {
@@ -262,16 +289,16 @@ export function createDissectLibraryRouter(options: CreateDissectLibraryRouterOp
   });
 
   app.get(`${base}/books/:targetSlug/workspace`, async (c) => {
-    return c.json(await getDissectBookWorkspace(root(c), decodeURIComponent(c.req.param("targetSlug")!)));
+    return c.json(await getDissectBookWorkspace(root(c), c.req.param("targetSlug")!, requestedBookKind(c)));
   });
 
   app.get(`${base}/books/:targetSlug/chapters/:chapterNumber`, async (c) => {
     const ch = Number.parseInt(c.req.param("chapterNumber")!, 10);
-    return c.json(await getDissectChapterPair(root(c), decodeURIComponent(c.req.param("targetSlug")!), ch));
+    return c.json(await getDissectChapterPair(root(c), c.req.param("targetSlug")!, ch, requestedBookKind(c)));
   });
 
   app.delete(`${base}/books/:targetSlug`, async (c) => {
-    return c.json(await deleteDissectBook(root(c), decodeURIComponent(c.req.param("targetSlug")!)));
+    return c.json(await deleteDissectBook(root(c), c.req.param("targetSlug")!, requestedBookKind(c)));
   });
 
   return app;

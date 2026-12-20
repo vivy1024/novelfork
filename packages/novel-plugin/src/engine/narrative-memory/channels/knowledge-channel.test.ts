@@ -18,7 +18,10 @@ import { createBookRepository } from "../../jingwei/repositories/book-repo.js";
 import { createStoryJingweiEntryRepository } from "../../jingwei/repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "../../jingwei/repositories/section-repo.js";
 import { rebuildNarrativeEntityIndex } from "../../narrative-entity/entity-index.js";
+import { createWorldBeliefEvent } from "../../world-map/world-beliefs.js";
+import { persistNarrativeEvents } from "../events.js";
 import { packNarrativeContext } from "../budget.js";
+import { buildNarrativeContext } from "../build-narrative-context.js";
 import { ensureNarrativeMemorySchema } from "../storage.js";
 import type { NarrativeContextCard } from "../types.js";
 import { createKnowledgeChannel } from "./knowledge-channel.js";
@@ -96,6 +99,37 @@ async function runChannel(input: Parameters<ReturnType<typeof createKnowledgeCha
   return createKnowledgeChannel().run(input);
 }
 
+it("多人同场按人保留各自判断，写第16章不提前纠正，也不混入原句秘密", async () => {
+  await seed();
+  // 公用样书中沈遥的第一条独立事实在第20章；本例补上目击章并重建身份索引。
+  event("witness", 12, "沈遥", "在场");
+  fact("first-seen", "沈遥", "位置", "桥头", "location", 12, "witness");
+  rebuildNarrativeEntityIndex(storage, "book-1");
+  const id = (name: string) => storage.sqlite.prepare<{ id: string }>("SELECT id FROM narrative_entity WHERE book_id = 'book-1' AND canonical_name = ?").get(name)!.id;
+  const xu = { characterId: id("薛行之") };
+  const shen = { characterId: id("沈遥") };
+  const base = { bookId: "book-1", claim: { routeId: "bridge", passable: false }, evidenceText: "桥下的秘密", source: "witness" as const, action: "learn" as const };
+  persistNarrativeEvents(storage, [
+    createWorldBeliefEvent({ ...base, observer: shen, chapterNumber: 12 }),
+    createWorldBeliefEvent({ ...base, observer: xu, chapterNumber: 13, id: "letter", source: "letter", action: "misbelief", claim: { routeId: "bridge", passable: true } }),
+    createWorldBeliefEvent({ ...base, observer: xu, chapterNumber: 16, action: "correct", replacesEventId: "letter" }),
+  ]);
+  const read = async (currentChapter: number, staleChapters: number[] = []) => (await runChannel({ storage, bookId: "book-1", currentChapter, staleChapters, entities: ["薛小爷", "沈遥"] }))
+    .cards.filter((card) => card.tags.includes("character-belief"));
+  const before = await read(16);
+  expect(before).toHaveLength(2);
+  expect(before[0]?.content).toContain("可通行");
+  expect(before[0]?.content).not.toMatch(/桥下|误信|沈遥|不可通行|内鬼/);
+  expect(before[1]?.content).toContain("不可通行");
+  expect(before[1]?.content).not.toMatch(/来信|薛行之|桥下/);
+  const pack = await buildNarrativeContext({ storage, bookId: "book-1", purpose: "write_chapter", chapterNumber: 16,
+    entities: ["薛小爷", "沈遥"], persistRetrievalLog: false });
+  const beliefs = pack.cards.filter((card) => card.tags.includes("character-belief"));
+  expect(beliefs.map((card) => card.title)).toEqual(expect.arrayContaining(["个人所信：薛行之", "个人所信：沈遥"]));
+  expect(JSON.stringify(beliefs)).not.toMatch(/桥下|误信|misbelief|world-belief:v1/);
+  expect((await read(17))[0]?.content).toContain("不可通行");
+  expect((await read(17, [16]))[0]?.content).not.toContain("不可通行");
+});
 describe("knowledge channel 内容", () => {
   it("注入现状与禁忌；标注派生来源；别名归并为同一张卡", async () => {
     await seed();
@@ -116,6 +150,32 @@ describe("knowledge channel 内容", () => {
     expect(card.tags).toContain("derived");
     // 第 20 章的事实对第 10 章写作不可见
     expect(card.content).not.toContain("金丹");
+  });
+
+  it("旧稿位置只报上次确认，过期秘密不进禁忌，重结算后恢复", async () => {
+    await entry("许穗", "characters");
+    event("move", 3, "许穗", "新南港");
+    event("secret", 3, "沈掌柜", "桥断");
+    fact("old", "许穗", "位置", "南港", "location", 1);
+    fact("new", "许穗", "位置", "新南港", "location", 3, "move");
+    fact("secret", "沈掌柜", "目睹", "桥断", "world_fact", 3, "secret");
+    fact("future", "许穗", "位置", "北港", "location", 4);
+    rebuildNarrativeEntityIndex(storage, "book-1");
+    const input = { storage, bookId: "book-1", currentChapter: 4, entities: ["许穗"] };
+    const stale = await runChannel({ ...input, staleChapters: [3] });
+    expect(stale.cards[0]?.content).toContain("上次确认");
+    expect(stale.cards[0]?.content).toContain("南港");
+    expect(stale.cards[0]?.content).not.toMatch(/新南港|桥断|北港|写作禁忌/u);
+    const fresh = await runChannel({ ...input, staleChapters: [] });
+    expect(fresh.cards[0]?.content).toContain("新南港");
+    expect(fresh.cards[0]?.content).toContain("桥断");
+    expect(fresh.cards[0]?.content).not.toContain("北港");
+    const pack = await buildNarrativeContext({
+      storage, bookId: "book-1", purpose: "write_chapter", chapterNumber: 4, entities: ["许穗"],
+      staleSettlementChapters: [3], persistRetrievalLog: false,
+    });
+    expect(pack.cards.find((card) => card.channel === "knowledge")?.content).toContain("上次确认");
+    expect(JSON.stringify(pack)).not.toMatch(/新南港|桥断|北港/u);
   });
 
   it("可见章与 state 通道同规则：写第 N 章只看到第 N-1 章", async () => {

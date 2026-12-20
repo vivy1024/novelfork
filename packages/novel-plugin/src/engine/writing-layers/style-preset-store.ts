@@ -12,7 +12,6 @@ export const STYLE_PRESET_RELATIVE_PATH = join("story", "style_preset.json");
 export const LEGACY_STYLE_PROFILE_RELATIVE_PATH = join("story", "style_profile.json");
 const STYLE_PRESET_HISTORY_DIR = join("story", ".history", "style-preset");
 const MAX_STYLE_PRESET_HISTORY = 10;
-const HISTORY_ID_PATTERN = /^[a-zA-Z0-9._-]+$/u;
 
 export interface StylePresetHistoryEntry {
   readonly id: string;
@@ -31,7 +30,7 @@ export class StylePresetError extends Error {
 export interface LoadedStylePreset {
   readonly preset: StylePreset | null;
   readonly revision: string | null;
-  readonly source: "preset" | "legacy" | "none";
+  readonly source: "preset" | "none";
   readonly guideText: string;
 }
 
@@ -57,14 +56,7 @@ export async function loadStylePreset(bookRoot: string): Promise<LoadedStylePres
       throw new StylePresetError("本书文风预设损坏，已保留原文件；请恢复有效版本后重试。", "STYLE_PRESET_CORRUPTED");
     }
   }
-  const legacy = await readOptional(join(bookRoot, LEGACY_STYLE_PROFILE_RELATIVE_PATH));
-  if (legacy === null) return { preset: null, revision: null, source: "none", guideText: "" };
-  try {
-    const fingerprint = StyleFingerprintSchema.parse(JSON.parse(legacy));
-    return { preset: createStylePreset(fingerprint), revision: revision(legacy), source: "legacy", guideText: "" };
-  } catch {
-    throw new StylePresetError("旧文风指纹无法读取，已保留原文件；请检查或恢复后重试。", "STYLE_PRESET_CORRUPTED");
-  }
+  return { preset: null, revision: null, source: "none", guideText: "" };
 }
 
 // 同一服务进程内串行读改写，避免预设编辑与统计蒸馏互相覆盖。
@@ -105,6 +97,27 @@ async function snapshotExistingPreset(bookRoot: string, existingRaw: string): Pr
   }
 }
 
+/**
+ * 旧书的 story/style_profile.json（只有统计指纹）一次性升级为 story/style_preset.json。
+ * 已有预设时不动；旧文件保留原样不删（书目录可能被别的工具引用），之后所有读取只认预设。
+ * 旧指纹读不出时如实报错、不写预设，作者修好文件后下次启动或绑定再迁。
+ */
+export async function migrateLegacyStyleProfile(bookRoot: string): Promise<"migrated" | "skipped"> {
+  return withStyleWrite(bookRoot, async () => {
+    if (await readOptional(join(bookRoot, STYLE_PRESET_RELATIVE_PATH)) !== null) return "skipped";
+    const legacy = await readOptional(join(bookRoot, LEGACY_STYLE_PROFILE_RELATIVE_PATH));
+    if (legacy === null) return "skipped";
+    let fingerprint;
+    try {
+      fingerprint = StyleFingerprintSchema.parse(JSON.parse(legacy));
+    } catch {
+      throw new StylePresetError("旧文风指纹 story/style_profile.json 无法读取，未生成文风预设；请检查或恢复该文件。", "STYLE_PRESET_CORRUPTED");
+    }
+    await writePreset(bookRoot, createStylePreset(fingerprint));
+    return "migrated";
+  });
+}
+
 async function writePreset(bookRoot: string, preset: StylePreset): Promise<LoadedStylePreset> {
   const dir = join(bookRoot, "story");
   await mkdir(dir, { recursive: true });
@@ -141,29 +154,6 @@ export async function listStylePresetHistory(bookRoot: string): Promise<StylePre
     entries.push({ id, savedAt, revision: revision(raw), bytes: Buffer.byteLength(raw, "utf8") });
   }
   return entries;
-}
-
-export async function restoreStylePresetFromHistory(
-  bookRoot: string,
-  historyId: string,
-): Promise<LoadedStylePreset> {
-  const cleanId = historyId.trim();
-  if (!cleanId || !HISTORY_ID_PATTERN.test(cleanId)) {
-    throw new StylePresetError("历史快照 ID 不合法。", "STYLE_PRESET_INVALID");
-  }
-  return withStyleWrite(bookRoot, async () => {
-    const raw = await readOptional(join(bookRoot, STYLE_PRESET_HISTORY_DIR, `${cleanId}.json`));
-    if (raw === null) {
-      throw new StylePresetError(`找不到文风预设历史快照「${cleanId}」。`, "STYLE_PRESET_INVALID");
-    }
-    let parsed: StylePreset;
-    try {
-      parsed = StylePresetSchema.parse(JSON.parse(raw));
-    } catch {
-      throw new StylePresetError("目标历史快照格式无效，无法恢复。", "STYLE_PRESET_CORRUPTED");
-    }
-    return writePreset(bookRoot, parsed);
-  });
 }
 
 export async function saveStylePreset(bookRoot: string, value: unknown, expectedRevision: string | null): Promise<LoadedStylePreset> {

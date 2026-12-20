@@ -1,22 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ChapterRevisionCard } from "./ChapterRevisionCard";
 import { renderToolResult } from "./registry";
-
-const revisionArtifact = {
-  kind: "chapter-revision",
-  id: "rev-1",
-  bookId: "book-1",
-  chapterNumber: 3,
-  reason: "把冲突提前，让守擂失利落地",
-  originalHash: "a".repeat(64),
-  originalExists: true,
-  originalPreview: "原来的第 3 章正文……",
-  newPreview: "改后的第 3 章正文……",
-  stats: { originalChars: 2400, newChars: 2600, unchangedParagraphs: 14, removedParagraphs: 2, addedParagraphs: 3 },
-  newText: "改后的第 3 章正文……（全文）",
-};
 
 const loreArtifact = {
   kind: "lore-update",
@@ -39,34 +24,6 @@ import { fetchJson } from "@/hooks/use-api";
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
-});
-
-describe("整章改动候选卡", () => {
-  it("显示原因、差异统计与前后预览，「采用」把 originalHash 与新正文发给 apply 接口", async () => {
-    render(
-      <ChapterRevisionCard
-        toolName="Edit"
-        result={{ renderer: "chapter.revision", data: { artifact: revisionArtifact } }}
-      />,
-    );
-
-    expect(screen.getByTestId("chapter-revision-reason").textContent).toContain("冲突提前");
-    expect(screen.getByTestId("chapter-revision-stats").textContent).toContain("2400");
-    expect(screen.getByTestId("chapter-revision-stats").textContent).toContain("删 2 段");
-    expect(screen.getByTestId("chapter-revision-original").textContent).toContain("原来的第 3 章正文");
-    expect(screen.getByTestId("chapter-revision-new").textContent).toContain("改后的第 3 章正文");
-
-    fireEvent.click(screen.getByTestId("chapter-revision-apply"));
-    await waitFor(() => expect(vi.mocked(fetchJson)).toHaveBeenCalledTimes(1));
-    const [url, init] = vi.mocked(fetchJson).mock.calls[0]!;
-    expect(url).toBe("/api/books/book-1/chapters/3/revision-apply");
-    expect((init as RequestInit).method).toBe("POST");
-    expect(JSON.parse((init as RequestInit).body as string)).toEqual({
-      originalHash: "a".repeat(64),
-      content: revisionArtifact.newText,
-    });
-    await waitFor(() => expect(screen.getByTestId("chapter-revision-applied")).toBeTruthy());
-  });
 });
 
 describe("设定改动候选卡", () => {

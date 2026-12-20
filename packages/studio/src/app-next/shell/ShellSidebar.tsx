@@ -77,7 +77,7 @@ const PLATFORM_SHORT_LABELS: Readonly<Record<string, string>> = {
 
 /**
  * 单书次级入口：单书内部导航由工作台自身承担（稿纸 + 右栏 Tab），
- * 顶层左栏只保留「漫剧工坊」（节点画布）与「本书设置」两个轻量入口；
+ * 顶层左栏只保留「工作流」（节点画布）与「本书设置」两个轻量入口；
  * lore / outline / write / dissect 的 URL 仍然合法，但不再在左栏露出。
  */
 interface BookSubEntry {
@@ -90,7 +90,7 @@ interface BookSubEntry {
 const BOOK_SUB_ENTRIES: readonly BookSubEntry[] = [
   {
     zone: "workflow",
-    label: "漫剧工坊",
+    label: "工作流",
     description: "节点画布：小说 → 剧本 → 生图/漫剧流水线",
     icon: Workflow,
   },
@@ -466,7 +466,7 @@ export function ShellSidebar({
             isCollapsed ? "items-center gap-1.5 overflow-x-hidden py-2" : "gap-3 px-2 py-2.5",
           )}
         >
-          {/* 1. 作品书架：一级入口 + 每本书卡片；点开的书展开「漫剧工坊 / 本书设置」两个次级入口 */}
+          {/* 1. 作品书架：一级入口 + 每本书卡片；点开的书展开「工作流 / 本书设置」两个次级入口 */}
           <section className={cn("flex flex-col", isCollapsed ? "items-center gap-1" : "gap-1.5")} aria-label="作品书架">
             {isCollapsed ? (
               <>
@@ -481,7 +481,7 @@ export function ShellSidebar({
                   return (
                     <ShellRailItem
                       key={book.id}
-                      icon={<BookCover title={book.title} size="xs" />}
+                      icon={<BookCover bookId={book.id} title={book.title} size="xs" />}
                       label={book.title}
                       active={isBookActive}
                       onClick={() => onNavigate({ kind: "book", bookId: book.id })}
@@ -546,7 +546,7 @@ export function ShellSidebar({
                             onClick={() => onNavigate({ kind: "book", bookId: book.id })}
                             className="flex min-h-8 w-full items-center gap-2 text-left"
                           >
-                            <BookCover title={book.title} size="xs" />
+                            <BookCover bookId={book.id} title={book.title} size="xs" />
                             <div className="min-w-0 flex-1">
                               <div className={cn("truncate text-xs", isBookActive ? "font-bold text-foreground" : "font-medium text-foreground/90")}>
                                 {book.title}

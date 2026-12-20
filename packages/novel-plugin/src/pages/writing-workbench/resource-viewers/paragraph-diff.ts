@@ -35,6 +35,11 @@ export function computeParagraphDiffHunks(original: string, revised: string): Pa
   };
   const rows = beforeEnd - start;
   const columns = afterEnd - start;
+  // 长章整篇换稿时不分配无界的二次方内存；保留相同首尾，中间作为一处供手动合并。
+  if ((rows + 1) * (columns + 1) > 2_000_000) {
+    addHunk(start, beforeEnd, start, afterEnd);
+    return hunks;
+  }
   const width = columns + 1;
   const lcs = new Uint32Array((rows + 1) * width);
   for (let i = rows - 1; i >= 0; i--) {

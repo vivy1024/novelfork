@@ -206,7 +206,6 @@ function StylePresetSection({ bookId }: { bookId: string }) {
             <Button size="sm" variant="outline" className={STYLE_ACTION_CLASS} onClick={reload}>重新载入文风预设</Button>
           </div>
         )}
-        {loaded?.source === "legacy" && <p className="text-xs text-muted-foreground">当前使用旧版文风基线（只读）。显式保存后会写入本书当前预设，不改动旧文件。</p>}
         {loaded?.source === "none" && <p className="text-xs text-muted-foreground">本书尚未保存文风预设。</p>}
         {loaded?.source === "preset" && loaded.preset && (
           <details className="rounded-md bg-muted/30 px-3 py-1.5">

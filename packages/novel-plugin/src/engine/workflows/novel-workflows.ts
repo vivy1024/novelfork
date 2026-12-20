@@ -103,6 +103,11 @@ export interface NovelWorkflowStep {
   readonly onFailure?: NovelWorkflowStepOnFailure;
   /** 审校工序：不通过时沿打回线自动打回的最大轮数（0–5），缺省 MAX_AUDIT_AUTO_RETURNS。 */
   readonly maxAutoReturns?: number;
+  /**
+   * 落盘工序（工具含 chapter.commit）的严格验收：缺省即打开——触犯蓝图禁区或仍有严重审计问题时不入库。
+   * 显式 false 才退回普通入库（只给建议）。对不落盘的工序无效。
+   */
+  readonly strictAcceptance?: boolean;
 }
 
 /** 工作流方案：图结构（节点 + 连线 + 草稿 / 发布状态）。 */

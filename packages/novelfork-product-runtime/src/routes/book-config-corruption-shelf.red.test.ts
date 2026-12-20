@@ -130,17 +130,17 @@ describe("book.json 损坏时书架不丢书（T-17 红测）", () => {
 			const before = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
 			expect(before).toMatchObject({ id: ownBookId });
 
-			// 触发一次真实的 book.json 覆盖写：PUT /api/books/:bookId 写入 foreshadowDebtThresholds。
+			// 触发一次真实的 book.json 覆盖写：PUT /api/books/:bookId 写入 arcTrackingMode。
 			const save = await app.request(`/api/books/${ownBookId}`, {
 				method: "PUT",
 				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ foreshadowDebtThresholds: { watchChapters: 8, overdueChapters: 30 } }),
+				body: JSON.stringify({ arcTrackingMode: "rule" }),
 			});
 			// 只接受真实成功码：404/405 说明路由不存在，不能被当作通过。
 			expect(save.status).toBe(200);
 
 			const after = JSON.parse(await readFile(configPath, "utf8")) as Record<string, unknown>;
-			expect(after).toMatchObject({ id: ownBookId, foreshadowDebtThresholds: { watchChapters: 8, overdueChapters: 30 } });
+			expect(after).toMatchObject({ id: ownBookId, arcTrackingMode: "rule" });
 			const shelf = (await (await app.request("/api/novelfork/books")).json()) as { books: Array<{ id: string }> };
 			expect(shelf.books.some((book) => book.id === ownBookId)).toBe(true);
 			await Promise.resolve(app.request(`/api/novelfork/books/${ownBookId}`, { method: "DELETE" })).catch(() => undefined);

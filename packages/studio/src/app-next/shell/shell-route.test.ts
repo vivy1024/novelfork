@@ -109,6 +109,12 @@ describe("Agent Shell route parsing", () => {
     }
   });
 
+  it("过期的全局书籍运行环境链接回设置首页，不从查询参数选书", () => {
+    const route = parseShellRoute("/next/settings/host/book-runtime?bookId=book-1#tools");
+    expect(route).toEqual({ kind: "settings" });
+    expect(toShellPath(route)).toBe("/next/settings");
+  });
+
   it("falls back to the shell home for unknown routes", () => {
     expect(parseShellRoute("/next/dashboard")).toEqual({ kind: "home" });
     expect(parseShellRoute("/other/path")).toEqual({ kind: "home" });

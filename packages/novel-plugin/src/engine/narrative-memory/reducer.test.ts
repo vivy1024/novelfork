@@ -44,6 +44,25 @@ function event(input: Partial<NarrativeEvent> & Pick<NarrativeEvent, "id" | "eve
 }
 
 describe("NarrativeEvent reducer", () => {
+  it("认知事件保留原始证据，重复回放也不能生成客观事实；普通世界事件照常生效", async () => {
+    const storage = await createStorage();
+    try {
+      const world = { eventType: "world_fact_introduced", source: "manual", status: "applied", riskLevel: "high" } as const;
+      const events = persistNarrativeEvents(storage, [
+        event({ ...world, id: "belief", subject: "observer:reader", predicate: "world-belief:v1", object: '{"claim":{"state":"舟可渡"}}' }),
+        event({ ...world, id: "ordinary", subject: "南港", predicate: "航道", object: "停航" }),
+      ]);
+      const result = applyNarrativeEvents(storage, "book-1", events);
+      expect(result.skippedEventIds).toEqual(["belief"]);
+      expect(result.appliedEventIds).toEqual(["ordinary"]);
+      applyNarrativeEvents(storage, "book-1", events);
+      expect(storage.sqlite.prepare("SELECT object FROM narrative_event WHERE id = 'belief'").get()).toEqual({ object: events[0]!.object });
+      expect(storage.sqlite.prepare("SELECT object FROM narrative_fact").all()).toEqual([{ object: "停航" }]);
+    } finally {
+      storage.close();
+    }
+  });
+
   it("applies low-risk events into narrative facts", async () => {
     const storage = await createStorage();
     try {

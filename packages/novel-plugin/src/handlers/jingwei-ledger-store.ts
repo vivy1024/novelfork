@@ -105,6 +105,8 @@ export interface LedgerEntry {
   readonly updatedAt: number;
   /** 乐观并发版本（T-24）：读到的这一版必须原样回传 expectedVersion。 */
   readonly version: number;
+  /** 本次更新覆盖前写入 jingwei_revision 的快照 ID（新建或冲突跳过时不存在）。 */
+  readonly writeBeforeRevisionId?: string;
 }
 
 /**
@@ -219,7 +221,11 @@ function recordLedgerRevision(
       return [];
     }
   };
+  const currentVersion = typeof row.version === "number" && Number.isFinite(row.version) ? row.version : 1;
+  const parsedVisibility = parseFields(row.visibility_rule_json);
+  const visibilityRule = typeof parsedVisibility.type === "string" ? parsedVisibility : { type: "tracked" };
   const snapshot = {
+    version: currentVersion,
     title: String(row.title ?? ""),
     contentMd: String(row.content_md ?? ""),
     summaryMd: typeof row.summary_md === "string" ? row.summary_md : null,
@@ -229,9 +235,11 @@ function recordLedgerRevision(
     fields: parseFields(row.fields_json),
     tags: parseArray(row.tags_json),
     aliases: parseArray(row.aliases_json),
+    entryKey: typeof row.entry_key === "string" && row.entry_key.trim() ? row.entry_key.trim() : null,
+    sourceRefs: parseArray(row.source_refs_json),
     relatedChapterNumbers: parseArray(row.related_chapter_numbers_json),
     relatedEntryIds: parseArray(row.related_entry_ids_json),
-    visibilityRule: parseFields(row.visibility_rule_json),
+    visibilityRule,
     participatesInAi: row.participates_in_ai !== 0,
     tokenBudget: typeof row.token_budget === "number" ? row.token_budget : null,
     priorityTier: typeof row.priority_tier === "string" ? row.priority_tier : "auto",
@@ -242,13 +250,14 @@ function recordLedgerRevision(
     sortOrder: typeof row.sort_order === "number" ? row.sort_order : 0,
     lifecycle: typeof row.lifecycle === "string" ? row.lifecycle : "active",
   };
+  const revisionId = crypto.randomUUID();
   if (tableHasColumn(storage, "jingwei_revision", "snapshot_json")) {
     storage.sqlite.prepare(`
       INSERT INTO jingwei_revision (
         id, entry_id, book_id, content_md, category, layer, snapshot_json, reason, changed_by, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      crypto.randomUUID(),
+      revisionId,
       entryId,
       bookId,
       snapshot.contentMd,
@@ -259,14 +268,14 @@ function recordLedgerRevision(
       input.changedBy,
       input.createdAt,
     );
-    return;
+    return revisionId;
   }
   storage.sqlite.prepare(`
     INSERT INTO jingwei_revision (
       id, entry_id, book_id, content_md, category, layer, reason, changed_by, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    crypto.randomUUID(),
+    revisionId,
     entryId,
     bookId,
     snapshot.contentMd,
@@ -276,6 +285,7 @@ function recordLedgerRevision(
     input.changedBy,
     input.createdAt,
   );
+  return revisionId;
 }
 
 /** 读取某分类下的全部账本条目（未删除），支持 category 兼容别名。 */
@@ -474,7 +484,8 @@ export function upsertLedgerEntry(
       updateClauses.push("source = ?");
       updateValues.push(input.changedBy ?? "auto-settle");
     }
-    if (tableHasColumn(storage, "story_jingwei_entry", "version")) {
+    const hasVersionColumn = tableHasColumn(storage, "story_jingwei_entry", "version");
+    if (hasVersionColumn) {
       updateClauses.push("version = COALESCE(version, 1) + 1");
     }
     if (tableHasColumn(storage, "story_jingwei_entry", "entry_key")) {
@@ -490,28 +501,42 @@ export function upsertLedgerEntry(
       updateValues.push(JSON.stringify(nextSourceRefs));
     }
     const run = storage.sqlite.transaction(() => {
-      if (input.expectedVersion !== undefined) {
-        const current = storage.sqlite.prepare<{ version: number | null }>(
-          `SELECT COALESCE(version, 1) AS version FROM story_jingwei_entry WHERE id = ? AND book_id = ?`,
-        ).get(existing.id, bookId);
-        const currentVersion = current?.version ?? 1;
-        if (currentVersion !== input.expectedVersion) {
-          throw new EntryVersionConflictError(existing.id, input.expectedVersion, currentVersion);
-        }
+      const current = storage.sqlite.prepare<{ version: number | null }>(
+        `SELECT ${hasVersionColumn ? "COALESCE(version, 1)" : "1"} AS version FROM story_jingwei_entry WHERE id = ? AND book_id = ? AND deleted_at IS NULL`,
+      ).get(existing.id, bookId);
+      const currentVersion = current?.version ?? 1;
+      const expectedVersion = input.expectedVersion ?? existing.version;
+      if (!current || currentVersion !== expectedVersion) {
+        throw new EntryVersionConflictError(existing.id, expectedVersion, currentVersion);
       }
-      recordLedgerRevision(storage, bookId, existing.id, {
+      const writeBeforeRevisionId = recordLedgerRevision(storage, bookId, existing.id, {
         reason: input.reason ?? "ledger-upsert",
         changedBy: input.changedBy ?? "auto-settle",
         createdAt: now,
       });
-      storage.sqlite.prepare(`
+      const whereArgs: unknown[] = [...updateValues, existing.id, bookId];
+      if (hasVersionColumn) whereArgs.push(expectedVersion);
+      const result = storage.sqlite.prepare(`
         UPDATE story_jingwei_entry
         SET ${updateClauses.join(", ")}
-        WHERE id = ? AND book_id = ?
-      `).run(...updateValues, existing.id, bookId);
+        WHERE id = ? AND book_id = ? AND deleted_at IS NULL${hasVersionColumn ? " AND COALESCE(version, 1) = ?" : ""}
+      `).run(...whereArgs);
+      if (result.changes === 0) {
+        throw new EntryVersionConflictError(existing.id, expectedVersion, currentVersion);
+      }
+      return { nextVersion: currentVersion + 1, writeBeforeRevisionId };
     });
-    run();
-    return { ...existing, title: input.title ?? existing.title, contentMd: input.contentMd, fields: input.fields, status, updatedAt: now, version: existing.version + 1 };
+    const txResult = run();
+    return {
+      ...existing,
+      title: input.title ?? existing.title,
+      contentMd: input.contentMd,
+      fields: input.fields,
+      status,
+      updatedAt: now,
+      version: txResult.nextVersion,
+      ...(txResult.writeBeforeRevisionId ? { writeBeforeRevisionId: txResult.writeBeforeRevisionId } : {}),
+    };
   }
 
   // 机器读到「还没有这条」时才新建：作者已经在库里建了同名条目说明两边都在动同一条，

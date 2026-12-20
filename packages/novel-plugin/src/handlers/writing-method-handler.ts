@@ -11,7 +11,7 @@ import { join } from "node:path";
 import type { RuntimeTextGenerator } from "@vivy1024/novelfork-core/plugins";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
-import { BookConfigUnreadableError, updateBookConfig } from "../engine/book-config/book-config-lock.js";
+import { BookConfigUnreadableError, updateBookConfig, withBookConfigLock } from "../engine/book-config/book-config-lock.js";
 import { loadDueForeshadows } from "../engine/narrative-memory/foreshadow-due.js";
 import { foreshadowPhase, selectDormantHooks } from "../engine/narrative-memory/foreshadow-phase.js";
 import { loadForeshadowStates } from "../engine/narrative-taxonomy/foreshadow-states.js";
@@ -51,6 +51,8 @@ export interface WritingMethodToolDeps {
   readonly storage?: StorageDatabase;
   /** 当前会话模型；没有时 suggest / inspire 退回规则化引导。 */
   readonly generateText?: RuntimeTextGenerator;
+  /** 叙述者会话 id：写作法阶段判断「本章是否已有蓝图」时只看本会话写章记录。 */
+  readonly sessionId?: string;
 }
 
 export type WritingMethodToolResult =
@@ -128,6 +130,7 @@ async function loadBookContext(input: Readonly<Record<string, unknown>>, deps: W
     ...(deps.storage ? { storage: deps.storage } : {}),
     currentChapter,
     profile,
+    ...(deps.sessionId ? { sessionId: deps.sessionId } : {}),
   });
   return { method, fallback, requestedId, currentChapter, profile, stage };
 }
@@ -252,8 +255,11 @@ async function actionSet(input: Readonly<Record<string, unknown>>, deps: Writing
   if (!methodId) return fail("method-id-required", "set 需要 methodId；先用 list 看可选写作法。");
   const method = await getWritingMethod(methodId, deps.bookRoot);
   if (!method) return fail("unknown-writing-method", `没有 id 为「${methodId}」的写作法；先用 list 看可选写作法。`);
-  // 切换前先记下原写作法：结果卡据此提供「撤销本次修改」（切回去），不用作者自己回忆。
+  // 读取切换前的方法与写入使用同一把可重入锁，避免结果卡记录到另一笔操作的前值。
   const previous = await getBookWritingMethod(deps.bookRoot);
+  if (input.expectedMethodId !== undefined && input.expectedMethodId !== previous.method.id) {
+    return fail("writing-method-conflict", "本书写作法已变更。为免覆盖后续选择，本次未切换，请重新打开写作法核对。");
+  }
   try {
     const written = await updateBookConfig(deps.bookRoot, (current) => {
       if (!current) return null;
@@ -536,7 +542,7 @@ export async function handleWritingMethod(
     case "get":
       return actionGet(input, deps);
     case "set":
-      return actionSet(input, deps);
+      return withBookConfigLock(deps.bookRoot, () => actionSet(input, deps));
     case "pace":
       return actionPace(input, deps);
     case "suggest":

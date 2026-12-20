@@ -55,7 +55,8 @@ export interface VolumeGroupMeta {
   readonly goal?: string;
 }
 
-export type ChapterStageStatus = "uncommitted" | "unsettled" | "stale" | "fresh" | "unknown";
+import { getChapterStageDisplay, type ChapterStageStatus } from "./chapter-stage-display";
+export type { ChapterStageStatus };
 
 export interface ChapterDirectorySidebarProps {
   readonly bookId?: string;
@@ -498,14 +499,9 @@ function ChapterDirectory({
     const pct = chapterWordTarget > 0 && wordCount != null
       ? Math.min(100, Math.round((wordCount / chapterWordTarget) * 100))
       : null;
-    const stagePill = !isLiveStreaming
-      ? stage === "uncommitted"
-        ? { label: "草稿未入库", className: "bg-warning/15 text-warning" }
-        : stage === "unsettled"
-          ? { label: "未结算", className: "bg-info/15 text-info" }
-          : stage === "stale"
-            ? { label: "记忆过期", className: "bg-warning/15 text-warning" }
-            : null
+    const stageDisplay = !isLiveStreaming ? getChapterStageDisplay(stage) : null;
+    const stagePill = stageDisplay?.pillLabel && stageDisplay.pillClassName
+      ? { label: stageDisplay.pillLabel, className: stageDisplay.pillClassName }
       : null;
 
     const canTrash = trashPath !== undefined
@@ -689,7 +685,7 @@ function ChapterDirectory({
               onClick={onOpenOutline}
               data-testid="sidebar-open-outline"
               className={cn(
-                "flex h-7 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                "flex min-h-8 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
                 activeStage === "outline"
                   ? "bg-primary/10 text-primary font-semibold"
                   : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -705,7 +701,7 @@ function ChapterDirectory({
               onClick={onOpenLore}
               data-testid="sidebar-open-lore"
               className={cn(
-                "flex h-7 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                "flex min-h-8 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
                 activeStage === "lore"
                   ? "bg-primary/10 text-primary font-semibold"
                   : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -924,7 +920,7 @@ function ChapterDirectory({
         ) : null}
       </div>
 
-      {/* 底部：漫剧工坊 + 本书设置 + 可折叠书籍原始文件 */}
+      {/* 底部：工作流 + 本书设置 + 可折叠书籍原始文件 */}
       {(onOpenWorkflow || onOpenSettings) ? (
         <div className="grid shrink-0 grid-cols-2 gap-1 border-t border-border bg-secondary/40 px-2 py-1.5" data-testid="sidebar-book-tools">
           {onOpenWorkflow ? (
@@ -940,7 +936,7 @@ function ChapterDirectory({
               )}
             >
               <Workflow className="size-3.5 shrink-0" strokeWidth={1.7} />
-              <span className="truncate">漫剧工坊</span>
+              <span className="truncate">工作流</span>
             </button>
           ) : null}
           {onOpenSettings ? (

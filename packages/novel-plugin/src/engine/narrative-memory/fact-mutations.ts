@@ -1,5 +1,6 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
+import { buildEntityDictionary, resolveUniqueEntityEntryId } from "./entity-dictionary.js";
 import { closeSupersededNarrativeFacts, narrativeFactSlotKey, queryCurrentNarrativeLedger } from "./ledger.js";
 import { ensureNarrativeMemorySchema, getNarrativeFactById, queryNarrativeFacts } from "./storage.js";
 import { upsertNarrativeFact } from "./facts.js";
@@ -101,12 +102,15 @@ export function createManualNarrativeFact(storage: StorageDatabase, input: Creat
     return fail("invalid-input", "category 不能为空。");
   }
   const now = nowIso();
+  const dictionary = buildEntityDictionary(storage, input.bookId, { confirmedOnly: true });
   const fact: NarrativeFact = {
     id: manualFactId(input.bookId),
     bookId: input.bookId,
     subject: input.subject.trim(),
     predicate: input.predicate.trim(),
     object: input.object.trim(),
+    subjectEntryId: resolveUniqueEntityEntryId(dictionary, input.subject),
+    objectEntryId: resolveUniqueEntityEntryId(dictionary, input.object),
     category: input.category.trim(),
     layer: "dynamic",
     confidence: input.confidence ?? 1,
@@ -144,6 +148,7 @@ export function correctNarrativeFact(storage: StorageDatabase, input: CorrectFac
     return fail("no-change", "新值与当前值一致，无需纠正。");
   }
 
+  const dictionary = buildEntityDictionary(storage, input.bookId, { confirmedOnly: true });
   const closeAt = latestChapter(storage, input.bookId);
   const now = nowIso();
   // 先关闭旧值，再写新值；新值继承旧值的生效起点语义，从当前章节起生效。
@@ -156,6 +161,11 @@ export function correctNarrativeFact(storage: StorageDatabase, input: CorrectFac
     subject: nextSubject,
     predicate: nextPredicate,
     object: nextObject,
+    // 未改称呼保留原绑定；改名或缺 ID 时只看本书唯一匹配，未命中也要覆盖旧 ID。
+    subjectEntryId: nextSubject === existing.subject && existing.subjectEntryId
+      ? existing.subjectEntryId : resolveUniqueEntityEntryId(dictionary, nextSubject),
+    objectEntryId: nextObject === existing.object && existing.objectEntryId
+      ? existing.objectEntryId : resolveUniqueEntityEntryId(dictionary, nextObject),
     category: nextCategory,
     confidence: input.confidence ?? 1,
     sourceType: "manual",

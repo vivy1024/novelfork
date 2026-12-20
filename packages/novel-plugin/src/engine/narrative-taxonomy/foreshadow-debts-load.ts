@@ -11,7 +11,6 @@ import { loadPacingProfile } from "../pacing-profile/resolve.js";
 import {
   foreshadowDebtThresholdsForBook,
   foreshadowDebtThresholdsFromProfile,
-  sanitizeLegacyForeshadowThresholds,
   type ForeshadowDebtThresholds,
 } from "./foreshadow-debts.js";
 
@@ -22,7 +21,7 @@ export interface LoadForeshadowDebtThresholdsOptions {
 }
 
 /**
- * 本书伏笔债务阈值（含写作法锚点层）。旧字段 foreshadowDebtThresholds 不合法时整组忽略；
+ * 本书伏笔债务阈值（含写作法锚点层）。
  * 读档案失败时退回同步口径（只看 book.json），再失败按规则默认，不阻断调用方。
  */
 export async function loadForeshadowDebtThresholds(
@@ -37,7 +36,7 @@ export async function loadForeshadowDebtThresholds(
     const profile = await loadPacingProfile({
       bookId,
       bookRoot,
-      bookConfig: sanitizeLegacyForeshadowThresholds(bookConfig),
+      bookConfig: bookConfig as Record<string, unknown> | null,
       ...(storage ? { storage } : {}),
       ...(options.currentChapter !== undefined ? { currentChapter: options.currentChapter } : {}),
     });

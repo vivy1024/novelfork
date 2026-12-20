@@ -120,6 +120,25 @@ afterAll(async () => {
 });
 
 describe("章节对账轮询免锁", () => {
+	test("目录只回传章节元数据；文件另读带原文基准，新增和移除附注触发增量刷新", async () => {
+		const app = productApp(owner);
+		const base = `/api/books/${bookId}`;
+		const workspace = await (await app.request(`${base}/workspace?chapters=metadata`)).json();
+		expect(workspace.draftOwnerId).toBe(owner.sub);
+		const chapter = workspace.resources.find((r: {id: string}) => r.id === "chapter:1");
+		expect(chapter).not.toHaveProperty("content");
+		expect(chapter.metadata).not.toHaveProperty("chapterContentHash");
+		expect(chapter.metadata.chapterStamp).toBeTruthy();
+		const detail = await (await app.request(`${base}/files/read?path=${encodeURIComponent(chapter.path)}`)).json();
+		expect(detail.chapterContentHash).toBe(createHash("sha256").update(detail.content).digest("hex"));
+		const stamp = async () => (await (await app.request(`${base}/chapters/reconcile?workspace=1&since=${workspace.chapterCursor.revision}`, {method:"POST"})).json()).workspaceStamp;
+		expect(await stamp()).toBe(workspace.chapterCursor.workspaceStamp);
+		const note = join(bookRoot, "chapters", "作者说.md");
+		await writeFile(note, "卷首");
+		expect(await stamp()).not.toBe(workspace.chapterCursor.workspaceStamp);
+		await rm(note);
+		expect(await stamp()).toBe(workspace.chapterCursor.workspaceStamp);
+	});
 	test("无差异时连续轮询不加书籍写锁、不建锁文件，书根修改时间与全部文件不变", async () => {
 		const app = productApp(owner);
 		const baseline = await reconcile(app);

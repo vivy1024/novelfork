@@ -1,6 +1,7 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { z } from "zod";
 
+import { ORDINARY_MEMORY_SQL, WORLD_BELIEF_PREDICATE } from "./event-scope.js";
 import { ensureStoryTimeSchema } from "./story-time.js";
 import { ensureAuthorRejectionSchema } from "./author-rejections.js";
 
@@ -28,12 +29,18 @@ import type { ChapterMention } from "./chapter-mention.js";
 import { parseCausedBy } from "./causal-resolve.js";
 import { narrativeFactSlotKey, normalizeSlotPart } from "./slot-key.js";
 
-export function backfillNarrativeFactSlotKeys(storage: StorageDatabase): void {
-  const pending = storage.sqlite.prepare<{ id: string; bookId: string; category: string; subject: string; predicate: string; object: string }>(`
-    SELECT id, book_id AS bookId, category, subject, predicate, object
-    FROM narrative_fact
-    WHERE slot_key IS NULL OR subject_key IS NULL OR object_key IS NULL
-  `).all();
+export function backfillNarrativeFactSlotKeys(storage: StorageDatabase, bookId?: string): void {
+  const pending = bookId
+    ? storage.sqlite.prepare<{ id: string; bookId: string; category: string; subject: string; predicate: string; object: string }>(`
+        SELECT id, book_id AS bookId, category, subject, predicate, object
+        FROM narrative_fact
+        WHERE book_id = ? AND (slot_key IS NULL OR subject_key IS NULL OR object_key IS NULL)
+      `).all(bookId)
+    : storage.sqlite.prepare<{ id: string; bookId: string; category: string; subject: string; predicate: string; object: string }>(`
+        SELECT id, book_id AS bookId, category, subject, predicate, object
+        FROM narrative_fact
+        WHERE slot_key IS NULL OR subject_key IS NULL OR object_key IS NULL
+      `).all();
   if (pending.length === 0) return;
   const update = storage.sqlite.prepare(`UPDATE narrative_fact SET slot_key = ?, subject_key = ?, object_key = ? WHERE id = ?`);
   storage.sqlite.transaction(() => {
@@ -894,14 +901,14 @@ export function insertNarrativeFact(storage: StorageDatabase, fact: NarrativeFac
 
 export function getNarrativeFactById(storage: StorageDatabase, bookId: string, factId: string): NarrativeFact | undefined {
   ensureNarrativeMemorySchema(storage);
-  const row = storage.sqlite.prepare<NarrativeFactRow>(`${FACT_SELECT} WHERE id = ? AND book_id = ?`).get(factId, bookId);
+  const row = storage.sqlite.prepare<NarrativeFactRow>(`${FACT_SELECT} WHERE id = ? AND book_id = ? AND ${ORDINARY_MEMORY_SQL}`).get(factId, bookId);
   return row ? factRowToRecord(row) : undefined;
 }
 
 export function queryNarrativeFacts(storage: StorageDatabase, input: QueryNarrativeFactsInput): NarrativeFact[] {
   ensureNarrativeMemorySchema(storage);
   const parsed = QueryNarrativeFactsInputSchema.parse(input);
-  const clauses = [`book_id = ?`];
+  const clauses = [`book_id = ?`, ORDINARY_MEMORY_SQL];
   const params: unknown[] = [parsed.bookId];
 
   if (parsed.entities && parsed.entities.length > 0) {
@@ -956,8 +963,61 @@ export function queryNarrativeFacts(storage: StorageDatabase, input: QueryNarrat
   return rows.map(factRowToRecord);
 }
 
+/**
+ * 叙事回放统一在排序、限量前过滤（事实表别名 f）。来源与生效时间都不能越界。
+ * 人工作者记录不随结算改稿失效。若旧值恰被失效章关闭，允许它作为上次确认的证据参与回放，
+ * 但不改写库中的截止章；反推禁忌时不能把这类历史值当成新的剧情事实。
+ */
+export function factReplayFilter(
+  asOfChapter: number | undefined,
+  staleChapters: readonly number[] = [],
+  options: { exclusiveEnd?: boolean; includeStaleClosures?: boolean } = {},
+): { sql: string; params: number[] } {
+  if (asOfChapter === 0) return { sql: "0", params: [] };
+  const clauses: string[] = [`f.${ORDINARY_MEMORY_SQL}`];
+  const params: number[] = [];
+  const stale = staleChapters.filter((chapter) => chapter > 0 && (asOfChapter === undefined || chapter <= asOfChapter));
+  if (asOfChapter !== undefined) {
+    clauses.push("(f.source_chapter IS NULL OR f.source_chapter <= ?)", "(f.valid_from_chapter IS NULL OR f.valid_from_chapter <= ?)");
+    params.push(asOfChapter, asOfChapter);
+  }
+  if (stale.length) {
+    clauses.push(`(f.source_type IN ('manual', 'import') OR COALESCE(f.source_chapter, f.valid_from_chapter, 0) NOT IN (${placeholders(stale.length)}))`);
+    params.push(...stale);
+  }
+  const active = ["f.valid_until_chapter IS NULL"];
+  if (asOfChapter !== undefined) {
+    active.push(`f.valid_until_chapter ${options.exclusiveEnd ? ">" : ">="} ?`);
+    params.push(asOfChapter);
+  }
+  if (stale.length && options.includeStaleClosures !== false) {
+    active.push(`f.valid_until_chapter IN (${placeholders(stale.length)})`);
+    params.push(...stale);
+  }
+  clauses.push(`(${active.join(" OR ")})`);
+  return { sql: clauses.join(" AND "), params };
+}
+
+/**
+ * 拦截来源事件已被否决/挂起（status != 'applied'）或已移入回收站的机器事件派生事实。
+ * 仅在对应事件记录实际处于非 applied 或在 trash 表中时排除，兼容直接写入无事件行的测试或历史事实。
+ */
+export function activeEventSourceFilter(factAlias = "f"): string {
+  return `(${factAlias}.source_type != 'event' OR ${factAlias}.source_id IS NULL OR (
+    NOT EXISTS (
+      SELECT 1 FROM narrative_event e
+      WHERE e.book_id = ${factAlias}.book_id AND e.id = ${factAlias}.source_id AND e.status != 'applied'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM narrative_event_trash t
+      WHERE t.book_id = ${factAlias}.book_id AND t.id = ${factAlias}.source_id
+    )
+  ))`;
+}
+
 export function queryNarrativeFactSlotHeads(storage: StorageDatabase, input: {
   bookId: string;
+  staleChapters?: readonly number[];
   categories?: readonly string[];
   entities?: readonly string[];
   entryIds?: readonly string[];
@@ -965,66 +1025,92 @@ export function queryNarrativeFactSlotHeads(storage: StorageDatabase, input: {
   asOfChapter?: number;
 }): NarrativeFact[] {
   ensureNarrativeMemorySchema(storage);
-  const clauses = [`book_id = ?`];
-  const params: unknown[] = [input.bookId];
-  if (input.entities && input.entities.length > 0) {
-    const keys = [...new Set(input.entities.map(normalizeSlotPart))];
-    clauses.push(`(subject_key IN (${placeholders(keys.length)}) OR object_key IN (${placeholders(keys.length)}))`);
-    params.push(...keys, ...keys);
+  backfillNarrativeFactSlotKeys(storage, input.bookId);
+  const entityKeys = input.entities && input.entities.length > 0
+    ? [...new Set(input.entities.map(normalizeSlotPart).filter(Boolean))]
+    : [];
+  const entryIds = input.entryIds && input.entryIds.length > 0 ? [...new Set(input.entryIds)] : [];
+  const categories = input.categories && input.categories.length > 0 ? [...new Set(input.categories)] : [];
+  const predicates = input.predicates && input.predicates.length > 0 ? [...new Set(input.predicates)] : [];
+
+  // 先用索引找出命中查询条件的候选 slot_key，再对整个槽位的全部有效历史跑 PARTITION BY slot_key，
+  // 最后在 rank = 1 的当前槽位头上复核匹配条件——防止按旧客体/旧同义谓词/跨层旧行查询时把已被新值取代的旧事实复活。
+  const candidateClauses: string[] = [];
+  const candidateParams: unknown[] = [];
+  const outerClauses = ["rank = 1"];
+  const outerParams: unknown[] = [];
+
+  if (entityKeys.length > 0) {
+    candidateClauses.push(`(c.subject_key IN (${placeholders(entityKeys.length)}) OR c.object_key IN (${placeholders(entityKeys.length)}))`);
+    candidateParams.push(...entityKeys, ...entityKeys);
+    outerClauses.push(`(subjectKey IN (${placeholders(entityKeys.length)}) OR objectKey IN (${placeholders(entityKeys.length)}))`);
+    outerParams.push(...entityKeys, ...entityKeys);
   }
-  if (input.entryIds && input.entryIds.length > 0) {
-    clauses.push(`(subject_entry_id IN (${placeholders(input.entryIds.length)}) OR object_entry_id IN (${placeholders(input.entryIds.length)}))`);
-    params.push(...input.entryIds, ...input.entryIds);
+  if (entryIds.length > 0) {
+    candidateClauses.push(`(c.subject_entry_id IN (${placeholders(entryIds.length)}) OR c.object_entry_id IN (${placeholders(entryIds.length)}))`);
+    candidateParams.push(...entryIds, ...entryIds);
+    outerClauses.push(`(subjectEntryId IN (${placeholders(entryIds.length)}) OR objectEntryId IN (${placeholders(entryIds.length)}))`);
+    outerParams.push(...entryIds, ...entryIds);
   }
-  if (input.categories && input.categories.length > 0) {
-    clauses.push(`category IN (${placeholders(input.categories.length)})`);
-    params.push(...input.categories);
+  if (categories.length > 0) {
+    candidateClauses.push(`c.category IN (${placeholders(categories.length)})`);
+    candidateParams.push(...categories);
+    outerClauses.push(`category IN (${placeholders(categories.length)})`);
+    outerParams.push(...categories);
   }
-  if (input.predicates && input.predicates.length > 0) {
-    clauses.push(`predicate IN (${placeholders(input.predicates.length)})`);
-    params.push(...input.predicates);
+  if (predicates.length > 0) {
+    candidateClauses.push(`c.predicate IN (${placeholders(predicates.length)})`);
+    candidateParams.push(...predicates);
+    outerClauses.push(`predicate IN (${placeholders(predicates.length)})`);
+    outerParams.push(...predicates);
   }
-  if (input.asOfChapter === undefined) {
-    clauses.push(`valid_until_chapter IS NULL`);
-  } else {
-    clauses.push(`(source_chapter IS NULL OR source_chapter <= ?)`);
-    clauses.push(`(valid_from_chapter IS NULL OR valid_from_chapter <= ?)`);
-    clauses.push(`(valid_until_chapter IS NULL OR valid_until_chapter >= ?)`);
-    params.push(input.asOfChapter, input.asOfChapter, input.asOfChapter);
+
+  const innerClauses = [`f.book_id = ?`];
+  const innerParams: unknown[] = [input.bookId];
+  if (candidateClauses.length > 0) {
+    innerClauses.push(`f.slot_key IN (SELECT DISTINCT c.slot_key FROM narrative_fact c WHERE c.book_id = ? AND ${candidateClauses.join(" AND ")})`);
+    innerParams.push(input.bookId, ...candidateParams);
   }
-  const rows = storage.sqlite.prepare<NarrativeFactRow & { rank: number }>(`
+  const replay = factReplayFilter(input.asOfChapter, input.staleChapters, { exclusiveEnd: true });
+  innerClauses.push(replay.sql, activeEventSourceFilter("f"));
+  innerParams.push(...replay.params);
+
+  const rows = storage.sqlite.prepare<NarrativeFactRow & { rank: number; subjectKey: string | null; objectKey: string | null }>(`
     SELECT * FROM (
       SELECT
-        id,
-        book_id AS bookId,
-        subject,
-        predicate,
-        object,
-        category,
-        layer,
-        confidence,
-        source_type AS sourceType,
-        source_id AS sourceId,
-        source_chapter AS sourceChapter,
-        evidence_text AS evidenceText,
-        valid_from_chapter AS validFromChapter,
-        valid_until_chapter AS validUntilChapter,
-        subject_entry_id AS subjectEntryId,
-        object_entry_id AS objectEntryId,
-        created_at AS createdAt,
-        updated_at AS updatedAt,
+        f.id,
+        f.book_id AS bookId,
+        f.subject,
+        f.predicate,
+        f.object,
+        f.category,
+        f.layer,
+        f.confidence,
+        f.source_type AS sourceType,
+        f.source_id AS sourceId,
+        f.source_chapter AS sourceChapter,
+        f.evidence_text AS evidenceText,
+        f.valid_from_chapter AS validFromChapter,
+        f.valid_until_chapter AS validUntilChapter,
+        f.subject_entry_id AS subjectEntryId,
+        f.object_entry_id AS objectEntryId,
+        f.subject_key AS subjectKey,
+        f.object_key AS objectKey,
+        f.created_at AS createdAt,
+        f.updated_at AS updatedAt,
         ROW_NUMBER() OVER (
-          PARTITION BY slot_key
-          ORDER BY COALESCE(valid_from_chapter, source_chapter, -1) DESC,
-                   confidence DESC,
-                   updated_at DESC,
-                   id ASC
+          PARTITION BY f.slot_key
+          ORDER BY COALESCE(f.valid_from_chapter, f.source_chapter, -1) DESC,
+                   CASE WHEN f.valid_until_chapter IS NULL THEN 0 ELSE 1 END ASC,
+                   f.confidence DESC,
+                   f.updated_at DESC,
+                   f.id ASC
         ) AS rank
-      FROM narrative_fact
-      WHERE ${clauses.join(" AND ")}
+      FROM narrative_fact f
+      WHERE ${innerClauses.join(" AND ")}
     )
-    WHERE rank = 1
-  `).all(...params);
+    WHERE ${outerClauses.join(" AND ")}
+  `).all(...innerParams, ...outerParams);
   return rows.map(factRowToRecord);
 }
 
@@ -1085,7 +1171,7 @@ export function updateNarrativeEventStatus(storage: StorageDatabase, input: Upda
   const result = storage.sqlite.prepare(`
     UPDATE narrative_event
     SET status = ?, applied_at = ?
-    WHERE id = ?
+    WHERE id = ? AND ${ORDINARY_MEMORY_SQL}
   `).run(parsed.status, appliedAt ?? null, parsed.id);
   if (result.changes === 0) return undefined;
   const row = storage.sqlite.prepare<NarrativeEventRow>(`${EVENT_SELECT} WHERE id = ?`).get(parsed.id);
@@ -1094,7 +1180,7 @@ export function updateNarrativeEventStatus(storage: StorageDatabase, input: Upda
 
 export function getNarrativeEventById(storage: StorageDatabase, bookId: string, eventId: string): NarrativeEvent | undefined {
   ensureNarrativeMemorySchema(storage);
-  const row = storage.sqlite.prepare<NarrativeEventRow>(`${EVENT_SELECT} WHERE book_id = ? AND id = ?`).get(bookId, eventId);
+  const row = storage.sqlite.prepare<NarrativeEventRow>(`${EVENT_SELECT} WHERE book_id = ? AND id = ? AND ${ORDINARY_MEMORY_SQL}`).get(bookId, eventId);
   return row ? eventRowToRecord(row) : undefined;
 }
 
@@ -1106,6 +1192,7 @@ export function getNarrativeEventById(storage: StorageDatabase, bookId: string, 
 export function updateNarrativeEvent(storage: StorageDatabase, event: NarrativeEvent): NarrativeEvent | undefined {
   ensureNarrativeMemorySchema(storage);
   const parsed = NarrativeEventSchema.parse(event);
+  if (parsed.predicate === WORLD_BELIEF_PREDICATE) return undefined;
   const result = storage.sqlite.prepare(`
     UPDATE narrative_event
     SET chapter_number = ?,
@@ -1124,7 +1211,7 @@ export function updateNarrativeEvent(storage: StorageDatabase, event: NarrativeE
         tier = ?,
         story_decision = ?,
         applied_at = ?
-    WHERE book_id = ? AND id = ?
+    WHERE book_id = ? AND id = ? AND ${ORDINARY_MEMORY_SQL}
   `).run(
     parsed.chapterNumber,
     parsed.eventType,
@@ -1651,7 +1738,7 @@ export function listPendingNarrativeEvents(storage: StorageDatabase, input: List
   const parsed = ListPendingNarrativeEventsInputSchema.parse(input);
   const rows = storage.sqlite.prepare<NarrativeEventRow>(`
     ${EVENT_SELECT}
-    WHERE book_id = ? AND status = 'pending'
+    WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND status = 'pending'
     ORDER BY chapter_number DESC, created_at DESC, id ASC
     LIMIT ? OFFSET ?
   `).all(parsed.bookId, Math.max(1, Math.min(parsed.limit ?? 50, 200)), parsed.offset ?? 0);
@@ -1663,7 +1750,7 @@ export function countPendingNarrativeEvents(storage: StorageDatabase, bookId: st
   const row = storage.sqlite.prepare<{ count: number }>(`
     SELECT COUNT(*) AS count
     FROM narrative_event
-    WHERE book_id = ? AND status = 'pending'
+    WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND status = 'pending'
   `).get(bookId);
   return row?.count ?? 0;
 }
@@ -1673,7 +1760,7 @@ export function listHighRiskPendingNarrativeEvents(storage: StorageDatabase, inp
   const parsed = ListPendingNarrativeEventsInputSchema.parse(input);
   const rows = storage.sqlite.prepare<NarrativeEventRow>(`
     ${EVENT_SELECT}
-    WHERE book_id = ? AND status = 'pending' AND risk_level = 'high'
+    WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND status = 'pending' AND risk_level = 'high'
     ORDER BY chapter_number DESC, created_at DESC, id ASC
     LIMIT ?
   `).all(parsed.bookId, Math.max(1, Math.min(parsed.limit ?? 50, 200)));
@@ -1685,11 +1772,12 @@ export function listHighRiskPendingNarrativeEvents(storage: StorageDatabase, inp
  * 但直接 COUNT(*) 取真实总数：列表有 limit，超过上限时拿列表长度报数会少报。
  */
 export function countHighRiskPendingNarrativeEvents(storage: StorageDatabase, bookId: string): number {
-  ensureNarrativeMemorySchema(storage);
+  // 写章状态 GET 也会读取此计数。首次写记忆前表不存在，不为了读数创建表或迁移旧表。
+  if (!storage.sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'narrative_event'").get()) return 0;
   const row = storage.sqlite.prepare<{ count: number }>(`
     SELECT COUNT(*) AS count
     FROM narrative_event
-    WHERE book_id = ? AND status = 'pending' AND risk_level = 'high'
+    WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL} AND status = 'pending' AND risk_level = 'high'
   `).get(bookId);
   return row?.count ?? 0;
 }
@@ -1744,7 +1832,12 @@ export function queryNarrativeContextVectors(storage: StorageDatabase, input: Qu
       const card = record.sourceCard;
       if (visibleChapter !== undefined) {
         if (card.validFromChapter !== undefined && card.validFromChapter > visibleChapter) continue;
-        if (card.validUntilChapter !== undefined && card.validUntilChapter < visibleChapter) continue;
+        if (card.validUntilChapter !== undefined) {
+          const expired = card.sourceType === "fact"
+            ? card.validUntilChapter <= visibleChapter
+            : card.validUntilChapter < visibleChapter;
+          if (expired) continue;
+        }
       }
       if (requestedEntities.size > 0 && !card.entities.some((entity) => requestedEntities.has(entity))) continue;
       if (requestedCategories.size > 0 && !card.tags.some((tag) => requestedCategories.has(tag))) continue;
@@ -1843,11 +1936,17 @@ export function getCharacterKernel(
 
 export function listCharacterKernels(
   storage: StorageDatabase,
-  input: { bookId: string; characterIds?: readonly string[]; includeArchived?: boolean },
+  input: { bookId: string; characterIds?: readonly string[]; includeArchived?: boolean; asOfChapter?: number },
 ): CharacterKernel[] {
-  ensureNarrativeMemorySchema(storage);
+  if (input.asOfChapter === undefined) ensureNarrativeMemorySchema(storage);
+  else if (!storage.sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'character_kernel'").get()) return [];
   const clauses: string[] = ["book_id = ?"];
   const params: unknown[] = [input.bookId];
+  // 每个角色仅存一行。覆盖过的旧版本不可恢复；不能把无有效章号或未来版本当成章末状态。
+  if (input.asOfChapter !== undefined) {
+    clauses.push("typeof(updated_chapter) = 'integer' AND updated_chapter BETWEEN 1 AND ?");
+    params.push(input.asOfChapter);
+  }
   if (!input.includeArchived) clauses.push("entry_status = 'active'");
   if (input.characterIds && input.characterIds.length > 0) {
     clauses.push(`character_id IN (${input.characterIds.map(() => "?").join(",")})`);

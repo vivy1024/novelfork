@@ -11,14 +11,12 @@ import { Hono } from "hono";
 import { getStorageDatabase, isSafeBookId, type StorageDatabase } from "@vivy1024/novelfork-core";
 
 import { BookConfigUnreadableError, updateBookConfig } from "../engine/book-config/book-config-lock.js";
-import { DEFAULT_CHAPTER_WORD_COUNT } from "../engine/pacing-profile/convert.js";
 import { pacingProfileToPayload } from "../engine/pacing-profile/payload.js";
 import { PACING_PRESETS, PACING_PRESET_IDS, isPacingPresetSelection } from "../engine/pacing-profile/presets.js";
-import { restoreInactivePacingCustom } from "../engine/pacing-profile/profile.js";
+import { normalizeLegacyPacingConfig, restoreInactivePacingCustom } from "../engine/pacing-profile/profile.js";
 import { loadPacingProfile } from "../engine/pacing-profile/resolve.js";
 import { savePacingPreset } from "../engine/pacing-profile/save.js";
 import { PACING_RULES, isPacingRuleId } from "../engine/pacing-profile/rules.js";
-import type { PacingRuleId } from "../engine/pacing-profile/types.js";
 import type { RouterContext } from "./context.js";
 
 export interface CreatePacingProfileRouterOptions {
@@ -57,45 +55,6 @@ export function checkPacingOverrides(raw: unknown): OverrideCheck {
   }
   if (problems.length > 0) return { ok: false, explanation: `${problems.join("；")}。本次没有写入。` };
   return { ok: true, set, clear };
-}
-
-/** 旧字段 foreshadowDebtThresholds（章）的两半与节奏规则的对应。 */
-const LEGACY_FORESHADOW_HALVES: ReadonlyArray<{ readonly field: "watchChapters" | "overdueChapters"; readonly rule: PacingRuleId }> = [
-  { field: "watchChapters", rule: "foreshadowWatchWords" },
-  { field: "overdueChapters", rule: "foreshadowOverdueWords" },
-];
-
-function chapterWordCountOf(bookConfig: Record<string, unknown>): number {
-  const value = bookConfig.chapterWordCount;
-  return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : DEFAULT_CHAPTER_WORD_COUNT;
-}
-
-/**
- * 旧字段 foreshadowDebtThresholds 会被节奏档案读成「伏笔留意线 / 逾期线」的作者覆写。本次 PUT 动到这两条规则时
- * 返回 true，并把旧字段并入 next：被本次写入或清除的那一半直接丢弃（否则「恢复默认」后旧字段仍冒充作者覆写），
- * 另一半若仍在生效（pacingOverrides 没有同名项、换算后在规则范围内）就按每章字数换成字数覆写保留。
- * 调用方随后删掉整个旧字段——它的 schema 要求两半同时存在，不能只删一半。换算口径与 profile.ts 的 readAuthorOverrides 一致。
- */
-export function foldLegacyForeshadowThresholds(
-  bookConfig: Record<string, unknown>,
-  next: Record<string, unknown>,
-  touched: ReadonlySet<string>,
-): boolean {
-  const legacy = bookConfig.foreshadowDebtThresholds;
-  if (legacy === undefined) return false;
-  if (!LEGACY_FORESHADOW_HALVES.some(({ rule }) => touched.has(rule))) return false;
-  if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) {
-    const chapterWordCount = chapterWordCountOf(bookConfig);
-    for (const { field, rule } of LEGACY_FORESHADOW_HALVES) {
-      if (touched.has(rule) || Object.prototype.hasOwnProperty.call(next, rule)) continue;
-      const chapters = (legacy as Record<string, unknown>)[field];
-      if (typeof chapters !== "number" || !Number.isInteger(chapters) || chapters < 1) continue;
-      const words = chapters * chapterWordCount;
-      const { min, max } = PACING_RULES[rule];
-      if (words >= min && words <= max) next[rule] = words;
-    }
-  }
-  return true;
 }
 
 /** 拦截统一带 explanation（发生了什么 + 怎么办），前端直接展示，不按 code 自造文案。 */
@@ -157,8 +116,10 @@ export function createPacingProfileRouter(ctx: RouterContext, options: CreatePac
     if (!checked.ok) return c.json(failure("invalid-pacing-overrides", checked.explanation), 400);
     const touched = new Set<string>([...Object.keys(checked.set), ...checked.clear]);
     try {
-      const written = await updateBookConfig(bookRootOf(bookId), (current) => {
-        if (!current) return null;
+      const written = await updateBookConfig(bookRootOf(bookId), (raw) => {
+        if (!raw) return null;
+        // 启动后才导入的书可能还带旧伏笔阈值字段：先按同一规则折进 pacingOverrides，再套用本次修改。
+        const current = normalizeLegacyPacingConfig(raw);
         // 显式编辑自定义时先还原原值再应用修改，避免产生一份活跃覆写和另一份停用覆写。
         const config = touched.size > 0 ? (restoreInactivePacingCustom(current) ?? current) : current;
         const previous = config.pacingOverrides && typeof config.pacingOverrides === "object" && !Array.isArray(config.pacingOverrides)
@@ -167,8 +128,6 @@ export function createPacingProfileRouter(ctx: RouterContext, options: CreatePac
         const next: Record<string, unknown> = { ...previous, ...checked.set };
         for (const id of checked.clear) delete next[id];
         const { pacingOverrides: _old, ...rest } = config;
-        // 动到伏笔两条规则时，旧字段并入 pacingOverrides 后删除，避免它在「恢复默认」后继续冒充作者覆写。
-        if (foldLegacyForeshadowThresholds(config, next, touched)) delete rest.foreshadowDebtThresholds;
         return {
           ...rest,
           ...(Object.keys(next).length > 0 ? { pacingOverrides: next } : {}),

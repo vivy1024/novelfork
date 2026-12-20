@@ -8,12 +8,16 @@ import { disclosureAtChapter, rumoredLineOf } from "../engine/jingwei/context/vi
 import { describeDefaultReadChapter, resolveDefaultReadChapter } from "../engine/jingwei/context/default-read-chapter.js";
 import {
   buildLocationBreadcrumb,
-  detectSpatialContinuityIssues,
+  edgeVisibleAt,
   findShortestPath,
   queryRegionAndFactionContext,
 } from "../engine/world-map/spatial-query.js";
-import { loadWorldMap } from "../engine/world-map/store.js";
-import { resolveWorldProjection } from "../engine/world-map/world-projection.js";
+import { readWorldMapCollab, worldMapSelectionStore } from "../engine/world-map/collab-ledger.js";
+import { loadWorldMap, WorldMapError } from "../engine/world-map/store.js";
+import { confirmedWorldMap, readWorldSnapshot, type WorldSnapshot } from "../engine/world-map/world-snapshot.js";
+import { parseWorldObserver } from "../engine/world-map/world-observer.js";
+import { readInvalidSettlementChapters } from "../engine/narrative-memory/settlement-freshness.js";
+import { buildLocationMemoryProjection } from "../engine/world-map/location-memory-projection.js";
 import {
   getChildMaps,
   getLocationsOnMap,
@@ -21,6 +25,7 @@ import {
   getStackSiblingMaps,
   getTrayLocations,
   MAP_KIND_LABELS,
+  stageAppliesAt,
   SCALE_TIER_LABELS,
   TRAVEL_MODE_LABELS,
   TERRAIN_LABELS,
@@ -61,7 +66,11 @@ export interface JingweiReadInput {
   /** 可信宿主注入的书籍目录；scope=spatial 时据此读取世界地图。 */
   bookRoot?: string;
   /** scope=spatial：动作（默认 overview）。 */
-  spatialAction?: "overview" | "tree" | "path" | "location" | "audit" | "read_scope";
+  spatialAction?: "street_packs" | "overview" | "tree" | "path" | "location" | "audit" | "read_scope" | "scene" | "evidence" | "changes";
+  observer?: "author" | "reader" | "character";
+  povCharacter?: string;
+  compareChapter?: number;
+  routeId?: string;
   /** scope=spatial action=read_scope：地图 ID、"root" 或父地点 ID。 */
   scopeLocationId?: string;
   /** scope=spatial action=read_scope：目标地图 ID（优先于 scopeLocationId）。 */
@@ -178,10 +187,21 @@ export type JingweiReadSpatialResponse =
       ok: true;
       summary: string;
       data: {
-        action: "overview" | "tree" | "path" | "location" | "audit" | "read_scope";
+        action: NonNullable<JingweiReadInput["spatialAction"]>;
+        observer?: JingweiReadInput["observer"];
+        povCharacter?: string;
+        asOfChapter?: number;
+        streetPacks?: Record<string, unknown>;
+        scene?: Record<string, unknown>;
+        evidence?: Record<string, unknown>;
+        changes?: Record<string, unknown>;
         empty?: boolean;
         untrusted?: boolean;
         revision?: string | null;
+        /** 地图协作修订号：写地图时作为 jingwei.write(action="map") 的 base_revision。 */
+        baseRevision?: number;
+        /** 作者在地图面板上的当前选区（5 分钟内有效，仅作者视角）。 */
+        selection?: { ids: readonly string[]; at: number };
         scope?: Record<string, unknown>;
         tree?: {
           rootMapId: string;
@@ -199,15 +219,15 @@ export type JingweiReadSpatialResponse =
           roots: readonly SpatialMapTreeNodeSummary[];
         };
         overview?: {
-          regionCount: number;
+          regionCount?: number;
           locationCount: number;
           edgeCount: number;
-          factionCount: number;
-          characterPinCount: number;
-          distanceUnit: string;
-          travelSpeeds: Record<string, number>;
-          issueCount: number;
-          issuePreview: Array<{ characterName: string; detail: string }>;
+          factionCount?: number;
+          characterPinCount?: number;
+          distanceUnit?: string;
+          travelSpeeds?: Record<string, number>;
+          issueCount?: number;
+          issuePreview?: Array<{ characterName: string; detail: string }>;
           /** v2：地图树规模（当前在用图张数）。 */
           mapCount?: number;
           /** v2：已归档（重建/删除撤销快照）图张数。 */
@@ -389,10 +409,13 @@ function resolveLocationRef(
 ): { status: "found"; locationId: string; name: string } | { status: "missing" } | { status: "ambiguous"; candidates: string[] } {
   const needle = ref.trim();
   if (!needle) return { status: "missing" };
-  const exact = map.locations.find((loc) => loc.id === needle || loc.name === needle);
-  if (exact) return { status: "found", locationId: exact.id, name: exact.name };
+  const byId = map.locations.find((loc) => loc.id === needle);
+  if (byId) return { status: "found", locationId: byId.id, name: byId.name };
+  const exact = map.locations.filter((loc) => loc.name === needle);
+  if (exact.length > 1) return { status: "ambiguous", candidates: exact.slice(0, 8).map((loc) => `${loc.name}（${loc.id}）`) };
+  if (exact.length === 1) return { status: "found", locationId: exact[0]!.id, name: exact[0]!.name };
   const contained = [...new Map(
-    map.locations.filter((loc) => needle.includes(loc.name) || loc.name.includes(needle)).map((loc) => [loc.id, loc]),
+    map.locations.filter((loc) => loc.name.includes(needle)).map((loc) => [loc.id, loc]),
   ).values()];
   if (contained.length === 1) return { status: "found", locationId: contained[0]!.id, name: contained[0]!.name };
   if (contained.length > 1) return { status: "ambiguous", candidates: contained.map((loc) => loc.name).slice(0, 8) };
@@ -416,53 +439,137 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
     };
   }
 
+  const asOfChapter = input.chapterNumber;
+  if (asOfChapter !== undefined && (!Number.isSafeInteger(asOfChapter) || asOfChapter < 1)) {
+    return spatialFailure("查询截止章必须是正整数，请核对章节号。", "invalid-chapter");
+  }
+  const detailed = action === "scene" || action === "evidence" || action === "changes";
+  if (detailed && (!input.observer || !asOfChapter)) {
+    return spatialFailure("请指定截止章和观察者，避免把全书规划当成本章所见。", "missing-world-scope");
+  }
+  let view;
+  try {
+    view = parseWorldObserver(input.observer, input.povCharacter, asOfChapter);
+  } catch {
+    return spatialFailure("视角不明确。请指定截止章；角色视角请提供唯一姓名或实体 ID。", "invalid-observer");
+  }
+  const restricted = view.kind !== "author";
+  if (action === "street_packs") {
+    if (restricted) return spatialFailure("仅作者可读取本书地图资源。", "restricted-action");
+    try {
+      const { streetLibraryFor } = await import("../engine/world-map/street-library.js");
+      const { installed, job } = await streetLibraryFor(bookRoot).status();
+      const packs = installed.map(({ id, region, invalid, build, bytes }) => ({ id, region, available: !invalid, version: build.key, bytes }));
+      const task = job && { id: job.id, phase: job.phase, region: job.region, downloaded: job.downloaded, bytes: job.bytes, error: job.error };
+      return {
+        ok: true, summary: `本书可用离线街道包 ${packs.filter((p) => p.available).length} 个；${job ? `任务 ${job.id}：${job.phase}，尚未安装完成。` : "当前无下载任务。"}地名仅作现代参考，不是剧情事实。`,
+        data: { action, observer: "author", untrusted: true, streetPacks: { installed: packs, job: task ?? null } },
+      };
+    } catch { return spatialFailure("无法读取本书街道资源，请检查本地存储配置。", "street-library-unavailable"); }
+  }
+  if (restricted && (action === "audit" || action === "read_scope")) {
+    return spatialFailure("当前视角不能读取作者体检和底图版本，请改查场景或地点。", "restricted-action");
+  }
+  if (action === "changes" && (!Number.isSafeInteger(input.compareChapter) || input.compareChapter! < 1 || input.compareChapter! >= asOfChapter!)) {
+    return spatialFailure("请提供早于截止章的正整数 compareChapter。", "invalid-comparison");
+  }
   let loaded;
   try {
     loaded = await loadWorldMap(bookRoot);
   } catch (error) {
+    if (restricted) return spatialFailure("此视角暂时无法读取地图，请核对章节和角色后重试。", "world-map-unavailable");
     return spatialFailure(
       `世界地图文件损坏，无法读取：${error instanceof Error ? error.message : String(error)}。可从 story/.history/world-map/ 历史快照恢复。`,
       "world-map-corrupted",
     );
   }
-  if (loaded.revision === null || (action !== "tree" && loaded.map.locations.length === 0)) {
+  const baseRevision = restricted ? undefined : (await readWorldMapCollab(bookRoot, loaded.revision)).revision;
+  // 作者选区只给作者视角：读者/角色视角下选中的可能是未披露地点。
+  const selection = restricted ? undefined : worldMapSelectionStore.get(input.bookId);
+  if (!restricted && (loaded.revision === null || (action !== "tree" && loaded.map.locations.length === 0))) {
     return {
       ok: true,
       summary: "本书还没有世界地图（或地图上没有任何地点）。先在写作台「世界地图」画布创建地点与路线，或从经纬 locations 分类同步入图后再用 spatial 查询；写前校验与章后自愈会自动使用它。",
-      data: { action, empty: true },
+      data: { action, observer: view.kind, asOfChapter, revision: loaded.revision, ...(baseRevision !== undefined ? { baseRevision } : {}), empty: true },
     };
   }
-  // 三源合流投影：有 storage + bookId 时，overview/location/audit/path 全部吃到
-  // 经纬实时改名、叙事记忆角色位置流、故事日历瞬移判定与势力动态外交；投影失败静默回退磁盘地图。
-  let map = loaded.map;
-  let projectionResult: Awaited<ReturnType<typeof resolveWorldProjection>> | null = null;
-  // 仅在宿主显式注入 storage 时走投影：不碰全局库，保证纯文件调用（含测试）行为完全不变。
-  if (input.storage) {
-    try {
-      projectionResult = await resolveWorldProjection({
-        storage: input.storage,
-        bookId: input.bookId,
-        map: loaded.map,
-        ...(typeof input.chapterNumber === "number" ? { asOfChapter: input.chapterNumber } : {}),
-      });
-      map = projectionResult.map;
-    } catch {
-      map = loaded.map;
-      projectionResult = null;
-    }
+  // 原始地图不包含实时位置，投影失败不能把旧稿或未来手标当作当前事实。
+  let projectionResult: WorldSnapshot;
+  let previous: WorldSnapshot | undefined;
+  try {
+    const shared = {
+      bookRoot, storage: input.storage, bookId: input.bookId, map: loaded.map,
+      observer: view.kind, povCharacter: input.povCharacter,
+      ...(action === "changes" && input.storage ? { staleChapters: await readInvalidSettlementChapters(input.storage, input.bookId, bookRoot) } : {}),
+    };
+    projectionResult = await readWorldSnapshot({
+      ...shared, asOfChapter, includeHistory: action === "evidence",
+      ...(action === "audit" && (input.travelMode || input.characterName) ? { audit: {
+        characterName: input.characterName?.trim(), mode: input.travelMode ? resolveTravelMode(input.travelMode) : undefined,
+      } } : {}),
+    });
+    if (action === "changes") previous = await readWorldSnapshot({ ...shared, asOfChapter: input.compareChapter });
+  } catch (error) {
+    if (error instanceof WorldMapError && error.code === "WORLD_MAP_INVALID_INPUT") return spatialFailure(error.message, "invalid-observer");
+    return spatialFailure("无法核实地图所用的章节和记忆，未返回未校验的位置。请检查章节索引后重试。", "world-projection-failed");
   }
-  const projectedContinuity = projectionResult?.continuity ?? null;
+  const { continuity: projectedContinuity } = projectionResult;
+  const confirmed = confirmedWorldMap(projectionResult);
+  const map = asOfChapter === undefined ? confirmed : { ...confirmed,
+    stages: confirmed.stages.filter((stage) => stageAppliesAt(stage, asOfChapter)) };
+  const scope = { observer: view.kind, asOfChapter, ...(view.kind === "character" ? { povCharacter: view.ref } : {}),
+    ...(!restricted ? { revision: loaded.revision, baseRevision } : {}),
+    ...(selection ? { selection } : {}) };
 
   switch (action) {
+    case "scene":
+    case "evidence":
+    case "changes": {
+      const ref = input.location?.trim();
+      const loc = ref ? resolveLocationRef(map, ref) : undefined;
+      if (loc && loc.status !== "found") return spatialFailure("当前视角下无法唯一定位，请核对地点 ID。", "location-not-found");
+      const locationId = loc?.locationId;
+      const routeId = input.routeId?.trim();
+      const limit = Number.isSafeInteger(input.limit) ? Math.max(1, Math.min(10, input.limit!)) : 5;
+      const offset = Number.isSafeInteger(input.offset) ? Math.max(0, input.offset!) : 0;
+      const slice = (snapshot: WorldSnapshot) => {
+        const routes = new Set(snapshot.map.edges.filter((edge) => !locationId || edge.fromLocationId === locationId || edge.toLocationId === locationId).map((edge) => edge.id));
+        const items = (snapshot.beliefs?.[action === "evidence" ? "history" : "current"] ?? []).filter(({ claim }) =>
+          "routeId" in claim ? (!routeId || claim.routeId === routeId) && (!locationId || routes.has(claim.routeId))
+            : !routeId && (!locationId || claim.locationId === locationId));
+        const records = items.slice(offset, offset + limit).map(({ evidenceText, ...item }) => ({
+          ...item, ...(action === "evidence" && evidenceText ? { evidenceText: evidenceText.slice(0, 300) } : {}),
+        }));
+        const positions = snapshot.characterPositions.filter((pin) => !routeId && (!locationId || pin.locationId === locationId))
+          .slice(0, 8).map(({ characterName, locationId, locationName, chapterNumber, staleSinceChapter }) => ({
+            characterName, locationId, locationName, chapterNumber, staleSinceChapter,
+          }));
+        return { chapter: snapshot.asOfChapter, records, positions, offset, limit, total: items.length,
+          nextOffset: offset + limit < items.length ? offset + limit : null, staleChapters: snapshot.staleChapters ?? [] };
+      };
+      const after = slice(projectionResult);
+      const before = previous && slice(previous);
+      const answer = after.records[0]?.summary ?? (after.positions[0] ? `上次记录：${after.positions[0].characterName}在${after.positions[0].locationName}。` : "此视角暂无可核实的记录。");
+      return { ok: true, summary: `截至第${asOfChapter}章，${answer}`, data: { action, ...scope,
+        [action]: before ? { before, after } : after } };
+    }
     case "overview": {
-      const report = projectedContinuity ?? detectSpatialContinuityIssues(map);
+      const report = projectedContinuity;
+      const edgeCount = map.edges.filter((edge) => edgeVisibleAt(edge, asOfChapter)).length;
+      if (restricted) {
+        return {
+          ok: true,
+          summary: `截至第${asOfChapter}章，本视角已知 ${map.locations.length} 个地点、${edgeCount} 条有明确说法的路线。`,
+          data: { action, ...scope, overview: { locationCount: map.locations.length, edgeCount, mapCount: map.maps.length } },
+        };
+      }
       const speeds = map.scale.travelSpeeds;
       const trayCount = map.locations.filter((loc) => !loc.placement).length;
       return {
         ok: true,
-        summary: `世界地图总览：${map.maps.length} 张图（${map.archivedMaps.length} 张已归档）、${map.regions.length} 个区域、${map.locations.length} 个地点（${trayCount} 个在待放置托盘）、${map.edges.length} 条路线、${map.factions.length} 个势力、${map.characterPins.length} 枚角色锚点、${map.voyages.length} 段航程、${map.stages.length} 张舞台卡；空间体检发现 ${report.issues.length} 处跨章矛盾。`,
+        summary: `世界地图总览：${map.maps.length} 张图（${map.archivedMaps.length} 张已归档）、${map.regions.length} 个区域、${map.locations.length} 个地点（${trayCount} 个在待放置托盘）、${edgeCount} 条路线、${map.factions.length} 个势力、${map.characterPins.length} 枚角色锚点、${map.voyages.length} 段航程、${map.stages.length} 张舞台卡；空间体检发现 ${report.issues.length} 处跨章矛盾。`,
         data: {
-          action,
+          action, ...scope,
           overview: {
             schemaVersion: map.schemaVersion,
             rootMapId: map.rootMapId,
@@ -483,7 +590,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
             stageCount: map.stages.length,
             regionCount: map.regions.length,
             locationCount: map.locations.length,
-            edgeCount: map.edges.length,
+            edgeCount,
             factionCount: map.factions.length,
             characterPinCount: map.characterPins.length,
             distanceUnit: map.scale.unit,
@@ -537,7 +644,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
         summary: `分层地图树：共 ${map.maps.length} 张图（已归档 ${map.archivedMaps.length} 张），待放置托盘 ${trayLocations.length} 个地点。\n${lines.slice(0, 20).join("\n")}`,
         data: {
           action,
-          revision: loaded.revision,
+          ...scope,
           tree: {
             rootMapId: map.rootMapId,
             mapCount: map.maps.length,
@@ -578,6 +685,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
       const result = findShortestPath(map, {
         fromLocationId: (from as { locationId: string }).locationId,
         toLocationId: (to as { locationId: string }).locationId,
+        explicitRoutesOnly: restricted,
         mode,
         ...(typeof input.chapterNumber === "number" ? { asOfChapter: input.chapterNumber } : {}),
       });
@@ -591,9 +699,9 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
       const toNode = locById.get(toId);
       return {
         ok: true,
-        summary,
+        summary: restricted ? (result.reachable ? `按本视角所知，${summary}实际通行情况请另行核实。` : "当前情报下没有已知可走的路线，实际通行情况未核实。") : summary,
         data: {
-          action,
+          action, ...scope,
           path: {
             from: {
               locationId: fromId,
@@ -649,19 +757,41 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
       if (resolved.status === "missing") {
         return spatialFailure(`「${ref}」在世界地图上找不到。`, "location-not-found");
       }
-      const context = queryRegionAndFactionContext(map, resolved.locationId);
+      const context = queryRegionAndFactionContext(map, resolved.locationId, { asOfChapter, explicitRoutesOnly: restricted, mode: resolveTravelMode(input.travelMode) });
       if (!context) {
         return spatialFailure(`「${ref}」在世界地图上找不到。`, "location-not-found");
       }
       const factionText = context.controllingFaction
         ? `由「${context.controllingFaction.name}」控制${context.controllingFaction.isCapital ? "（都城所在）" : ""}`
-        : "无势力控制";
+        : restricted ? "势力归属未知" : "无势力控制";
       const breadcrumb = buildLocationBreadcrumb(map, resolved.locationId);
       const breadcrumbText = breadcrumb.length > 1 ? `（空间路径：${breadcrumb.join(" / ")}）` : "";
+      const positions = projectionResult.characterPositions.filter((p) => p.locationId === resolved.locationId);
+      const toLastKnown = (rows: typeof positions) => rows.map(({ characterName, chapterNumber, source, staleSinceChapter }) => ({
+        characterName, chapterNumber, source, ...(staleSinceChapter !== undefined ? { staleSinceChapter } : {}),
+      }));
+      const memory = !restricted && input.storage ? buildLocationMemoryProjection({
+        storage: input.storage, bookId: input.bookId, locationId: resolved.locationId,
+        map: { ...loaded.map, characterPins: projectionResult.map.characterPins }, asOfChapter, staleChapters: projectionResult.staleChapters,
+      })[0] : undefined;
+      const recent = memory && { lastConfirmedChapter: memory.lastConfirmedChapter, latestStateSummary: memory.latestStateSummary,
+        openChanges: memory.openChanges.slice(0, 3) };
+      // 地点摘要使用同一游标分别截取各列表，避免交通枢纽把整张地图带入上下文。
+      const offset = Number.isSafeInteger(input.offset) ? Math.max(0, input.offset!) : 0;
+      const limit = Number.isSafeInteger(input.limit) ? Math.max(1, Math.min(10, input.limit!)) : 5;
+      const page = <T,>(rows: readonly T[]) => rows.slice(offset, offset + limit);
+      const { adjacentLocations, factionRelations, reachability: { oneHop, twoHop } } = context;
+      const counts = { adjacentLocations: adjacentLocations.length, factionRelations: factionRelations.length,
+        oneHop: oneHop.length, twoHop: twoHop.length, lastKnown: positions.length };
+      const nextOffset = Object.values(counts).some((n) => n > offset + limit) ? offset + limit : null;
       return {
         ok: true,
-        summary: `「${context.location.name}」${breadcrumbText}：${context.region ? `属${context.parentRegion ? `${context.parentRegion.name} › ` : ""}${context.region.name}，` : ""}${factionText}；1 跳可达 ${context.reachability.oneHop.length} 地、2 跳可达 ${context.reachability.twoHop.length} 地。`,
-        data: { action, location: { ...context, breadcrumb } },
+        summary: `「${context.location.name}」${breadcrumbText}：${context.region ? `属${context.parentRegion ? `${context.parentRegion.name} › ` : ""}${context.region.name}，` : ""}${factionText}；1 跳可达 ${oneHop.length} 地、2 跳可达 ${twoHop.length} 地。`,
+        data: { action, ...scope, location: { ...context, recent, breadcrumb, asOfChapter, lastKnown: toLastKnown(page(positions)),
+          adjacentLocations: page(adjacentLocations), factionRelations: page(factionRelations),
+          reachability: { oneHop: page(oneHop), twoHop: page(twoHop) },
+          offset, limit, counts, nextOffset, totalLastKnown: positions.length,
+          ...(!restricted ? { staleChapters: projectionResult.staleChapters ?? [] } : {}) } },
       };
     }
 
@@ -699,7 +829,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
         data: {
           action,
           untrusted: true,
-          revision: loaded.revision,
+          ...scope,
           scope: {
             scopeLocationId: scopeKey,
             scopeName,
@@ -740,17 +870,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
 
     case "audit": {
       const characterName = input.characterName?.trim();
-      // 无角色过滤时投影内体检直出；带角色过滤时用投影的 continuityContext 重放同一上下文重算。
-      const report = !characterName && projectedContinuity
-        ? projectedContinuity
-        : detectSpatialContinuityIssues(map, {
-          ...(characterName ? { characterName } : {}),
-          ...(projectionResult ? {
-            chapterStoryDays: new Map(Object.entries(projectionResult.continuityContext.chapterStoryDays).map(([k, v]) => [Number(k), v])),
-            simultaneousChapters: new Set(projectionResult.continuityContext.simultaneousChapterPairs),
-            characterFactions: new Map(Object.entries(projectionResult.continuityContext.characterFactions)),
-          } : {}),
-        });
+      const report = projectedContinuity;
       const auditLocById = new Map(map.locations.map((loc) => [loc.id, loc]));
       return {
         ok: true,
@@ -758,7 +878,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
           ? `空间连续性体检通过：已检查 ${report.checkedCharacters.length} 名角色、${report.checkedPairs} 段跨章移动，未发现不可达/瞬移/敌对领地矛盾。`
           : `空间连续性体检发现 ${report.issues.length} 处跨章矛盾（检查 ${report.checkedCharacters.length} 名角色、${report.checkedPairs} 段移动）。请在世界地图核对相关角色锚点或在正文补足行程交代。`,
         data: {
-          action,
+          action, ...scope,
           audit: {
             ...(characterName ? { characterName } : {}),
             checkedCharacters: [...report.checkedCharacters],
@@ -783,7 +903,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
     }
 
     default:
-      return spatialFailure(`未知的 spatialAction：${String(action)}。支持 overview | tree | path | location | audit | read_scope。`, "invalid-spatial-action");
+      return spatialFailure(`未知的 spatialAction：${String(action)}。支持 street_packs | overview | tree | path | location | audit | read_scope | scene | evidence | changes。`, "invalid-spatial-action");
   }
 }
 
@@ -797,6 +917,9 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
  */
 export async function handleJingweiRead(input: JingweiReadInput): Promise<JingweiReadResult> {
   const scope = input.scope ?? "brief";
+if (scope !== "spatial" && (input.observer !== undefined || input.povCharacter !== undefined)) {
+  return spatialFailure("指定视角只能使用空间查询，请改为 scope=spatial。", "invalid-observer-scope");
+}
 
   switch (scope) {
     case "brief": {

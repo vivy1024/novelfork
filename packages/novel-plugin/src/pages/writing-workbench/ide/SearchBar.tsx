@@ -19,11 +19,12 @@ type SearchMode = "search" | "replace";
 interface SearchBarProps {
   editor: Editor;
   mode: SearchMode;
+  initialQuery?: string;
   onClose: () => void;
 }
 
-export function SearchBar({ editor, mode, onClose }: SearchBarProps) {
-  const [query, setQuery] = useState("");
+export function SearchBar({ editor, mode, initialQuery = "", onClose }: SearchBarProps) {
+  const [query, setQuery] = useState(initialQuery);
   const [replacement, setReplacement] = useState("");
   const [currentIdx, setCurrentIdx] = useState(0);
   const [matchCount, setMatchCount] = useState(0);
@@ -52,9 +53,10 @@ export function SearchBar({ editor, mode, onClose }: SearchBarProps) {
     if (matchCount === 0) return;
     const container = editor.view.dom.closest(".chapter-editor");
     if (container) {
-      requestAnimationFrame(() => {
-        scrollToCurrentMatch(editor, container as HTMLElement);
+      const frame = requestAnimationFrame(() => {
+        if (!editor.isDestroyed) scrollToCurrentMatch(editor, container as HTMLElement);
       });
+      return () => cancelAnimationFrame(frame);
     }
   }, [editor, currentIdx, matchCount]);
 
@@ -66,7 +68,7 @@ export function SearchBar({ editor, mode, onClose }: SearchBarProps) {
   // Cleanup on unmount
   useEffect(() => {
     return () => {
-      editor.chain().clearSearch().run();
+      if (!editor.isDestroyed) editor.chain().clearSearch().run();
       if (replaceResultTimer.current) clearTimeout(replaceResultTimer.current);
     };
   }, [editor]);

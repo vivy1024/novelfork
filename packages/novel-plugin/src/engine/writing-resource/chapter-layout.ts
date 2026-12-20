@@ -198,7 +198,15 @@ async function quarantineCorruptIndex(indexPath: string, reason: string): Promis
   });
 }
 
-export async function readChapterIndex(bookRoot: string): Promise<ChapterIndexRecord[]> {
+export async function readChapterIndex(bookRoot: string, options?: { readOnly?: boolean }): Promise<ChapterIndexRecord[]> {
+  function invalidIndex(reason: string): Promise<never> {
+    if (!options?.readOnly) return quarantineCorruptIndex(indexPath, reason);
+    throw new ChapterStoreError("CHAPTER_INDEX_CORRUPT", 409, {
+      whatHappened: "章节索引无法解析，已停止读取，原文件未改动。",
+      whyItMatters: "无法核对正文与结算记录，不能确认此时的剧情状态。",
+      suggestedAction: "请先备份并修复章节索引，再重新读取。",
+    });
+  }
   const indexPath = join(bookRoot, CHAPTERS_DIRECTORY, CHAPTER_INDEX_FILE);
   let raw: string;
   try {
@@ -216,9 +224,9 @@ export async function readChapterIndex(bookRoot: string): Promise<ChapterIndexRe
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
-    return quarantineCorruptIndex(indexPath, `JSON 解析失败：${error instanceof Error ? error.message : String(error)}`);
+    return invalidIndex(`JSON 解析失败：${error instanceof Error ? error.message : String(error)}`);
   }
-  if (!Array.isArray(parsed)) return quarantineCorruptIndex(indexPath, "顶层不是数组");
+  if (!Array.isArray(parsed)) return invalidIndex("顶层不是数组");
   // S1.1：fileName 越出章节目录的条目视为无效，既不读也不写回（见 chapter-path-guard.ts）。
   // 整份索引共用一个解析器：章节目录的 realpath 只算一次，不随条目数重复同步 IO（T-01）。
   const resolveChapterFile = createChapterFileResolver(join(bookRoot, CHAPTERS_DIRECTORY));

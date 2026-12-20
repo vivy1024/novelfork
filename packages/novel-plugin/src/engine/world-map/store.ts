@@ -17,6 +17,13 @@ import { mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { writeFileAtomic } from "../writing-resource/atomic-write.js";
+import {
+  commitWorldMapCollab,
+  readWorldMapCollab,
+  type WorldMapCollabCommit,
+  type WorldMapCollabLedger,
+  type WorldMapCollabWrite,
+} from "./collab-ledger.js";
 import { migrateV1ToV2, WorldMapV1DocumentSchema } from "./legacy-v1.js";
 import { assertKindAllowed, familyOfKind, migratePositions } from "./map-kinds.js";
 import {
@@ -74,6 +81,15 @@ export interface LoadedWorldMap {
   readonly map: WorldMapDocument;
   /** sha256 内容指纹（磁盘原文的哈希；v1 文件未迁移时也是 v1 原文的哈希）。文件不存在时为 null。 */
   readonly revision: string | null;
+  /** 仅保存结果带：本次写入的协作台账记账结果（revision 单调加一、updatedBy、增删改）。 */
+  readonly collab?: WorldMapCollabCommit;
+}
+
+/** 读取地图并附带协作台账（叙述者可见的单调 revision、updatedBy 与 AI/恢复版本表）。 */
+export async function loadWorldMapWithCollab(bookRoot: string): Promise<LoadedWorldMap & { readonly ledger: WorldMapCollabLedger }> {
+  const loaded = await loadWorldMap(bookRoot);
+  const ledger = await readWorldMapCollab(bookRoot, loaded.revision);
+  return { ...loaded, ledger };
 }
 
 function revisionOf(raw: string): string {
@@ -169,14 +185,15 @@ function isV1MigrationBackup(fileName: string): boolean {
   return fileName.startsWith(V1_MIGRATION_BACKUP_PREFIX);
 }
 
-async function snapshotExistingWorldMap(bookRoot: string, existingRaw: string): Promise<void> {
+async function snapshotExistingWorldMap(bookRoot: string, existingRaw: string): Promise<string> {
   const historyDir = join(bookRoot, WORLD_MAP_HISTORY_DIR);
   await mkdir(historyDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
   const shortRev = revisionOf(existingRaw).slice(0, 8);
   // 同毫秒连写时时间戳相同：追加短随机后缀防止文件名碰撞导致快照被互相覆盖丢失。
   const suffix = randomUUID().slice(0, 6);
-  await writeFileAtomic(join(historyDir, `${stamp}_${shortRev}_${suffix}.json`), existingRaw);
+  const snapshotId = `${stamp}_${shortRev}_${suffix}`;
+  await writeFileAtomic(join(historyDir, `${snapshotId}.json`), existingRaw);
   const files = (await readdir(historyDir).catch(() => []))
     .filter((name) => name.endsWith(".json") && !isV1MigrationBackup(name))
     .sort()
@@ -184,6 +201,7 @@ async function snapshotExistingWorldMap(bookRoot: string, existingRaw: string): 
   for (const stale of files.slice(MAX_WORLD_MAP_HISTORY)) {
     await unlink(join(historyDir, stale)).catch(() => {});
   }
+  return snapshotId;
 }
 
 /**
@@ -290,6 +308,7 @@ async function saveWorldMapLocked(
     readonly expectedRevision?: string | null;
     readonly enforceRevision?: boolean;
     readonly allowHistoryRestore?: boolean;
+    readonly collab?: WorldMapCollabWrite;
   },
 ): Promise<LoadedWorldMap> {
   await mkdir(join(bookRoot, "story"), { recursive: true });
@@ -312,8 +331,15 @@ async function saveWorldMapLocked(
     }
   }
 
+  let previousDoc: WorldMapDocument | null = null;
+  if (previousRaw !== null && input.allowHistoryRestore) {
+    try {
+      previousDoc = normalizeWorldMap(previousRaw);
+    } catch {
+      previousDoc = null;
+    }
+  }
   if (previousRaw !== null && !input.allowHistoryRestore) {
-    let previousDoc: WorldMapDocument;
     try {
       previousDoc = normalizeWorldMap(previousRaw);
     } catch {
@@ -327,9 +353,10 @@ async function saveWorldMapLocked(
         },
       );
     }
-    assertExistingMapsNotMutatedInPlace(previousDoc, normalized);
+    assertExistingMapsNotMutatedInPlace(previousDoc!, normalized);
   }
 
+  let writeBeforeRevisionId: string | undefined;
   if (previousRaw !== null && previousRaw !== payload) {
     // v1 → v2 首次落盘前必须先成功写好永久原文备份；备份失败则拒绝覆盖，绝不抹掉最后一份 v1 原文。
     try {
@@ -347,12 +374,21 @@ async function saveWorldMapLocked(
     }
     // 快照失败不阻断保存（地图本身是可追溯的权威文件，快照是撤回网），
     // 但绝不静默吞掉：留 warn 便于发现撤回网破洞。
-    await snapshotExistingWorldMap(bookRoot, previousRaw).catch((err: unknown) => {
+    writeBeforeRevisionId = await snapshotExistingWorldMap(bookRoot, previousRaw).catch((err: unknown) => {
       console.warn("[world-map] snapshot write failed:", err);
+      return undefined;
     });
   }
   await writeFileAtomic(targetPath, payload);
-  return { map: normalized, revision: revisionOf(payload) };
+  const collab = await commitWorldMapCollab(bookRoot, {
+    previousRaw,
+    previousDoc,
+    payload,
+    nextDoc: normalized,
+    ...(writeBeforeRevisionId ? { writeBeforeRevisionId } : {}),
+    ...(input.collab ? { collab: input.collab } : {}),
+  });
+  return { map: normalized, revision: revisionOf(payload), collab };
 }
 
 /**
@@ -369,6 +405,8 @@ export async function saveWorldMap(
     readonly expectedRevision?: string | null;
     readonly enforceRevision?: boolean;
     readonly alreadyLocked?: boolean;
+    /** 协作台账：谁写的、是否追加版本。缺省按作者手改记（updatedBy=user，不追加版本）。 */
+    readonly collab?: WorldMapCollabWrite;
   },
 ): Promise<LoadedWorldMap> {
   let normalized: WorldMapDocument;
@@ -450,6 +488,8 @@ export async function listWorldMapHistory(bookRoot: string): Promise<WorldMapHis
 export async function restoreWorldMapFromHistory(
   bookRoot: string,
   historyId: string,
+  expectedRevision?: string | null,
+  options: { readonly label?: string; readonly alreadyLocked?: boolean } = {},
 ): Promise<LoadedWorldMap> {
   const cleanId = historyId.trim();
   if (!cleanId || !WORLD_MAP_HISTORY_ID_PATTERN.test(cleanId)) {
@@ -465,10 +505,16 @@ export async function restoreWorldMapFromHistory(
   } catch {
     throw new WorldMapError("目标世界地图历史快照损坏，无法恢复。", "WORLD_MAP_CORRUPTED");
   }
-  // 恢复不带 optimistic 检查，且允许回滚到过去任意合法快照：这本身就是一次显式的「回到过去」操作。
-  return withWorldMapWrite(bookRoot, () =>
-    saveWorldMapLocked(bookRoot, normalized, { allowHistoryRestore: true }),
-  );
+  // 版本检查与恢复写入在同一把锁内。旧调用方仍可显式恢复损坏地图。
+  // 恢复记为 restore 并追加版本（恢复前的当前状态已由保存流程落进历史快照，可再撤回）。
+  const run = () =>
+    saveWorldMapLocked(bookRoot, normalized, {
+      allowHistoryRestore: true,
+      expectedRevision,
+      enforceRevision: expectedRevision !== undefined,
+      collab: { updatedBy: "restore", appendVersion: { label: options.label ?? `恢复历史快照 ${cleanId}` } },
+    });
+  return options.alreadyLocked ? run() : withWorldMapWrite(bookRoot, run);
 }
 
 // ---------------------------------------------------------------------------

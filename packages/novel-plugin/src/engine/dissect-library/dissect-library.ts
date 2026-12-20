@@ -1,4 +1,5 @@
-import { mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { extractParagraphs } from "../dissect-reading/paragraphs.js";
 import { lstatSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -234,7 +235,7 @@ async function confined(root: string, path: string, createParents = false): Prom
     current = join(current, parts[i]!);
     try {
       const info = lstatSync(current);
-      if (info.isSymbolicLink() || !inside(base, await realpath(current))) {
+      if (info.isSymbolicLink() || (info.isFile() && info.nlink !== 1) || !inside(base, await realpath(current))) {
         throw new DissectLibraryError("不允许通过链接访问文件。");
       }
     } catch (error) {
@@ -251,6 +252,7 @@ async function atomic(root: string, path: string, value: string) {
   try {
     await writeFile(temp, value, "utf8");
     await rename(temp, target);
+    sourceCache.delete(target);
   } finally {
     await rm(temp, { force: true });
   }
@@ -278,9 +280,11 @@ export async function readDissectDocument(root: string, path: string) {
   }
 }
 
-export async function saveDissectDocument(root: string, path: string, content: string) {
+export async function saveDissectDocument(root: string, path: string, content: string, beforeWrite?: () => Promise<void>) {
   if (Buffer.byteLength(content) > MAX_DISSECT_BYTES) throw new DissectLibraryError("文档超过 60MB 上限。", 413);
   return exclusive(root, async () => {
+    // 在建库、删除共用的队列内复核素材，避免排队期间参考书被移除后又被笔记写回。
+    if (beforeWrite) await beforeWrite();
     await atomic(root, docPath(path), content);
     invalidateDissectLibraryTreeCache(root);
     return { saved: true };
@@ -421,8 +425,9 @@ function detectChapterAnomaly(title: string, text: string, words: number): "noti
   return undefined;
 }
 
-function enrichChapter(index: number, title: string, rawText: string): Chapter {
-  const text = cleanChapterBodyText(rawText, title);
+type SourceChapter = Readonly<Pick<Chapter, "number" | "title" | "text">>;
+
+function enrichChapter({ number, title, text }: SourceChapter): Chapter {
   const rawSentences =
     text
       .match(/[^。！？!?\n]+[。！？!?]?/g)
@@ -451,7 +456,7 @@ function enrichChapter(index: number, title: string, rawText: string): Chapter {
   const tensionScore = anomaly === "notice" ? 0 : analyzeTension(text);
   const dialogue = analyzeDialogue(text);
   return {
-    number: index + 1,
+    number,
     title,
     text,
     sentences,
@@ -468,8 +473,8 @@ function enrichChapter(index: number, title: string, rawText: string): Chapter {
 }
 
 /** 过滤因重复标题行产生的 0 字重名伪章（如连续两行 `第508章 诱入`）。 */
-function deduplicateEmptyHeadingSplits(rawChapters: readonly { title: string; content: string }[]): { title: string; content: string }[] {
-  const out: { title: string; content: string }[] = [];
+function cleanSourceChapters(rawChapters: readonly { title: string; content: string }[]): SourceChapter[] {
+  const out: SourceChapter[] = [];
   for (let i = 0; i < rawChapters.length; i++) {
     const cur = rawChapters[i]!;
     const next = rawChapters[i + 1];
@@ -481,29 +486,23 @@ function deduplicateEmptyHeadingSplits(rawChapters: readonly { title: string; co
         continue;
       }
     }
-    out.push(cur);
+    out.push({ number: out.length + 1, title: cur.title, text: cleaned });
   }
   return out;
 }
 
 export function splitDissectChapters(text: string, splitPattern?: string): Chapter[] {
+  return splitSourceChapters(text, splitPattern).map(enrichChapter);
+}
+
+function splitSourceChapters(text: string, splitPattern?: string): SourceChapter[] {
   const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   const cleanPattern = splitPattern?.trim() || undefined;
-  if (cleanPattern) {
-    try {
-      const split = splitChapters(normalized, cleanPattern);
-      if (split.length > 0) {
-        return deduplicateEmptyHeadingSplits(split).map((ch, idx) => enrichChapter(idx, ch.title, ch.content));
-      }
-    } catch (error) {
-      throw new DissectLibraryError(`分章规则无效：${error instanceof Error ? error.message : String(error)}`);
-    }
-  } else {
-    // 优先使用 @vivy1024/novelfork-core 的强健切章器（覆盖「第X章」「第X回」「Chapter N」「### 第N章」「1. 标题」等常见网文格式）
-    const coreSplit = splitChapters(normalized);
-    if (coreSplit.length > 0) {
-      return deduplicateEmptyHeadingSplits(coreSplit).map((ch, idx) => enrichChapter(idx, ch.title, ch.content));
-    }
+  try {
+    const split = splitChapters(normalized, cleanPattern);
+    if (split.length > 0) return cleanSourceChapters(split);
+  } catch (error) {
+    throw new DissectLibraryError(`分章规则无效：${error instanceof Error ? error.message : String(error)}`);
   }
 
   // 兜底匹配常见卷章行首，若完全无章号则保留整篇为一章
@@ -512,15 +511,12 @@ export function splitDissectChapters(text: string, splitPattern?: string): Chapt
       /^(?:#{1,4}\s*)?(?:第[零〇一二两三四五六七八九十百千万\d]+[章节回](?:[^\n]{0,100})|Chapter\s+\d+[^\n]{0,100})\s*$/gim,
     ),
   ];
-  const chunks = headings.length
-    ? deduplicateEmptyHeadingSplits(
-        headings.map((hit, index) => ({
-          title: hit[0]!.replace(/^#+\s*/, "").trim(),
-          content: normalized.slice(hit.index! + hit[0]!.length, headings[index + 1]?.index ?? normalized.length).trim(),
-        })),
-      )
-    : [{ title: "正文", content: normalized.trim() }];
-  return chunks.map((chunk, index) => enrichChapter(index, chunk.title, chunk.content));
+  return cleanSourceChapters(headings.length
+    ? headings.map((hit, index) => ({
+        title: hit[0]!.replace(/^#+\s*/, "").trim(),
+        content: normalized.slice(hit.index! + hit[0]!.length, headings[index + 1]?.index ?? normalized.length).trim(),
+      }))
+    : [{ title: "正文", content: normalized.trim() }]);
 }
 
 export function selectDissectChapters(total: number, selection: ChapterSelection = {}): { from: number; to: number } {
@@ -836,7 +832,14 @@ function makeReports(title: string, chapters: Chapter[]) {
 
 async function readMeta(root: string, path: string): Promise<DissectMeta | null> {
   try {
-    return JSON.parse(await readFile(await confined(root, path), "utf8")) as DissectMeta;
+    const target = await confined(root, path);
+    const info = await lstat(target);
+    if (!info.isFile() || info.nlink !== 1 || info.size > 1024 * 1024) throw new DissectLibraryError("书目元数据异常。", 422);
+    const meta = JSON.parse(await readFile(target, "utf8")) as DissectMeta;
+    if (meta?.splitPattern != null && (typeof meta.splitPattern !== "string" || meta.splitPattern.length > 2000)) {
+      throw new DissectLibraryError("书目分章规则异常。", 422);
+    }
+    return meta;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -871,9 +874,11 @@ function bookKindDir(kind: DissectBookKind): "小说" | "知识书" {
 async function resolveExistingBookLocation(
   root: string,
   slug: string,
+  requestedKind?: DissectBookKind,
 ): Promise<{ readonly folder: string; readonly kind: DissectBookKind; readonly meta: DissectMeta } | null> {
   const title = safeSegment(slug);
   for (const kind of ["novel", "knowledge"] as const) {
+    if (requestedKind && requestedKind !== kind) continue;
     const folder = `${LIBRARY}/${bookKindDir(kind)}/${title}`;
     const meta = await readMeta(root, `${folder}/_meta.json`);
     if (meta) {
@@ -881,6 +886,25 @@ async function resolveExistingBookLocation(
     }
   }
   return null;
+}
+
+// 个人研究复用单根书名校验和路径约束，不走跨作品发现逻辑。
+export { confined as resolveConfinedDissectPath, resolveExistingBookLocation, LIBRARY as DISSECT_LIBRARY };
+
+// 单书操作必须定位到唯一书目。兼容没有书种的旧请求，但不能按目录遍历顺序替用户选书。
+export async function requireDissectBook(root: string, slug: string, requestedKind?: DissectBookKind) {
+  const title = safeSegment(slug);
+  const book = await resolveExistingBookLocation(root, title, requestedKind);
+  if (!book || book.meta.bookTitle !== title) {
+    throw new DissectLibraryError(`拆书库中找不到《${title}》，请刷新后重新选择。`, 404);
+  }
+  if (book.folder !== `${LIBRARY}/${bookKindDir(book.kind)}/${title}` || (requestedKind && book.kind !== requestedKind)) {
+    throw new DissectLibraryError(`《${title}》的书种与目录不一致，请核对书目信息。`, 422);
+  }
+  if (!requestedKind && book.kind === "novel" && await resolveExistingBookLocation(root, title, "knowledge")) {
+    throw new DissectLibraryError(`《${title}》有同名小说和知识书，请指定类型后重试。`, 409);
+  }
+  return book;
 }
 
 async function updateIndex(root: string) {
@@ -916,6 +940,7 @@ async function resolveInputSource(
   root: string,
   input: {
     bookTitle?: string;
+    bookKind?: DissectBookKind;
     filePath?: string;
     text?: string;
     uploadedFiles?: readonly UploadedSourceInput[];
@@ -941,17 +966,14 @@ async function resolveInputSource(
     }
   }
   if (input.reuseStoredSource && input.bookTitle) {
-    const existing = await resolveExistingBookLocation(root, input.bookTitle);
-    const title = safeSegment(input.bookTitle);
-    const folder = existing?.folder ?? `${LIBRARY}/小说/${title}`;
+    const { folder, meta } = await requireDissectBook(root, input.bookTitle, input.bookKind);
     const storedPath = `${folder}/_source.txt`;
     try {
       const storedText = await readFile(await confined(root, storedPath), "utf8");
-      const meta = existing?.meta ?? (await readMeta(root, `${folder}/_meta.json`));
       return {
         text: storedText,
-        sourceFile: meta?.sourceFile ?? storedPath,
-        encoding: meta?.sourceEncoding && meta.sourceEncoding !== "obsidian" ? meta.sourceEncoding : "utf-8",
+        sourceFile: meta.sourceFile ?? storedPath,
+        encoding: meta.sourceEncoding && meta.sourceEncoding !== "obsidian" ? meta.sourceEncoding : "utf-8",
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -1319,7 +1341,7 @@ export async function buildDissectLibrary(root: string, input: DissectBuildInput
   return exclusive(root, async () => {
     const obsidianMode = Boolean(input.uploadedFiles && isObsidianKnowledgeUpload(input.uploadedFiles));
     const existingLoc = input.reuseStoredSource && input.bookTitle
-      ? await resolveExistingBookLocation(root, input.bookTitle)
+      ? await requireDissectBook(root, input.bookTitle, input.bookKind)
       : null;
     if (obsidianMode || input.bookKind === "knowledge" || existingLoc?.kind === "knowledge") {
       return buildKnowledgeDissectLibrary(root, input, generateText);
@@ -1559,11 +1581,9 @@ export async function buildDissectLibrary(root: string, input: DissectBuildInput
   });
 }
 
-export async function getDissectBookWorkspace(root: string, slug: string) {
-  const title = safeSegment(slug);
-  const located = await resolveExistingBookLocation(root, title);
-  if (!located) throw new DissectLibraryError(`拆书库中找不到《${title}》。`, 404);
-  const { folder, kind, meta } = located;
+export async function getDissectBookWorkspace(root: string, slug: string, requestedKind?: DissectBookKind) {
+  const { folder, kind, meta } = await requireDissectBook(root, slug, requestedKind);
+  const title = meta.bookTitle;
 
   let index = await readJsonFile<StoredChaptersIndex>(root, `${folder}/_chapters.json`);
   if (!index || index.version < 2) {
@@ -1625,18 +1645,77 @@ export async function getDissectBookWorkspace(root: string, slug: string) {
   };
 }
 
-export async function getDissectChapterPair(root: string, slug: string, chapterNumber: number) {
-  const title = safeSegment(slug);
+type LocatedBook = NonNullable<Awaited<ReturnType<typeof resolveExistingBookLocation>>>;
+
+// 仅缓存正文，不缓存每次可编辑的分析和笔记。每次命中前仍复查路径、链接与来源指纹。
+const sourceCache = new Map<string, { fingerprint: string; bytes: number; chapters: readonly SourceChapter[] }>();
+
+function storedSourceChapters(raw: string): SourceChapter[] {
+  const parsed = JSON.parse(raw) as StoredKnowledgeSectionsFile;
+  if (!Array.isArray(parsed?.sections)) throw new DissectLibraryError("知识书章节索引异常。", 422);
+  return parsed.sections.map(section => {
+    if (!Number.isSafeInteger(section?.ordinal) || section.ordinal < 1 || typeof section.title !== "string" || typeof section.text !== "string") {
+      throw new DissectLibraryError("知识书章节内容异常。", 422);
+    }
+    return { number: section.ordinal, title: section.title, text: section.text };
+  });
+}
+
+export async function readDissectChapters(
+  root: string,
+  book: LocatedBook,
+  budget?: { remaining: number; signal?: AbortSignal },
+): Promise<readonly SourceChapter[]> {
+  const knowledge = book.kind === "knowledge";
+  const target = await confined(root, `${book.folder}/${knowledge ? "_sections.json" : "_source.txt"}`);
+  try {
+    const info = await lstat(target);
+    if (!info.isFile() || info.nlink !== 1) throw new DissectLibraryError("原文文件不可用。");
+    // 知识书的结构化快照还包含 JSON 转义、标题及指纹。
+    if (info.size > MAX_DISSECT_BYTES * (knowledge ? 2 : 1) || (budget && info.size > budget.remaining)) {
+      throw new DissectLibraryError("原文超出读取上限。", 413);
+    }
+    if (budget) budget.remaining -= info.size;
+    const fingerprint = JSON.stringify([info.ino, info.size, info.mtimeMs, info.ctimeMs, book.meta.sourceHash, book.meta.splitPattern]);
+    const cached = sourceCache.get(target);
+    sourceCache.delete(target);
+    if (cached?.fingerprint === fingerprint) {
+      sourceCache.set(target, cached);
+      return cached.chapters;
+    }
+    const raw = await readFile(target, { encoding: "utf8", signal: budget?.signal });
+    const chapters = knowledge ? storedSourceChapters(raw) : splitSourceChapters(raw, book.meta.splitPattern);
+    let retained = info.size;
+    for (const entry of sourceCache.values()) retained += entry.bytes;
+    for (const [key, entry] of sourceCache) {
+      if (sourceCache.size < 8 && retained <= MAX_DISSECT_BYTES) break;
+      sourceCache.delete(key);
+      retained -= entry.bytes;
+    }
+    if (info.size <= MAX_DISSECT_BYTES) sourceCache.set(target, { fingerprint, bytes: info.size, chapters });
+    return chapters;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+export function dissectParagraphs(kind: DissectBookKind, text: string): string[] {
+  return kind === "knowledge" ? splitParagraphs(text) : extractParagraphs(text).map(p => p.text);
+}
+
+export async function getDissectChapterPair(root: string, slug: string, chapterNumber: number, requestedKind?: DissectBookKind) {
   if (!Number.isInteger(chapterNumber) || chapterNumber < 1) {
     throw new DissectLibraryError("章节号必须是正整数。");
   }
-  const located = await resolveExistingBookLocation(root, title);
-  if (!located) throw new DissectLibraryError(`拆书库中找不到《${title}》。`, 404);
-  const { folder, kind, meta } = located;
+  const located = await requireDissectBook(root, slug, requestedKind);
+  const title = located.meta.bookTitle;
+  const { folder, kind } = located;
+  const section = (await readDissectChapters(root, located)).find(ch => ch.number === chapterNumber);
+  const sourceText = section?.text ?? "";
+  const paragraphs = dissectParagraphs(kind, sourceText);
 
   if (kind === "knowledge") {
-    const sectionsFile = await readJsonFile<StoredKnowledgeSectionsFile>(root, `${folder}/_sections.json`);
-    const section = sectionsFile?.sections.find((s) => s.ordinal === chapterNumber) ?? null;
     const analysisPath = `${folder}/学习分析/第${chapterNumber}节.md`;
     let analysisContent = "";
     let knowledgeAnalysis: KnowledgeSectionAnalysis | null = null;
@@ -1647,7 +1726,7 @@ export async function getDissectChapterPair(root: string, slug: string, chapterN
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       if (section) {
         knowledgeAnalysis = buildLocalKnowledgeSectionAnalysis({
-          number: section.ordinal,
+          number: section.number,
           title: section.title,
           text: section.text,
           words: section.text.replace(/\s/g, "").length,
@@ -1655,8 +1734,6 @@ export async function getDissectChapterPair(root: string, slug: string, chapterN
         analysisContent = renderKnowledgeSectionAnalysisMarkdown(knowledgeAnalysis);
       }
     }
-    const sourceText = section?.text ?? "";
-    const paragraphs = splitParagraphs(sourceText);
     const words = sourceText.replace(/\s/g, "").length;
     return {
       slug: title,
@@ -1681,14 +1758,7 @@ export async function getDissectChapterPair(root: string, slug: string, chapterN
     };
   }
 
-  let sourceChapter: Chapter | null = null;
-  try {
-    const sourceText = await readFile(await confined(root, `${folder}/_source.txt`), "utf8");
-    const chapters = splitDissectChapters(sourceText, meta.splitPattern);
-    sourceChapter = chapters.find((c) => c.number === chapterNumber) ?? null;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  const sourceChapter = section ? enrichChapter(section) : null;
 
   const analysisPath = `${folder}/逐章拆解/第${chapterNumber}章.md`;
   let analysisContent = "";
@@ -1706,7 +1776,8 @@ export async function getDissectChapterPair(root: string, slug: string, chapterN
     bookKind: "novel" as const,
     chapterNumber,
     title: sourceChapter?.title ?? `第${chapterNumber}章`,
-    sourceText: sourceChapter?.text ?? "",
+    sourceText,
+    paragraphs,
     analysisPath,
     analysisContent,
     metrics: sourceChapter
@@ -1766,7 +1837,9 @@ const dissectTreeBuilds = new Map<string, Promise<DissectLibraryTreePayload>>();
 
 /** 写路径结束后调用：下一次目录树请求立刻重建，不等待 TTL。 */
 export function invalidateDissectLibraryTreeCache(root: string): void {
-  dissectTreeCache.delete(resolve(root));
+  const key = resolve(root);
+  dissectTreeCache.delete(key);
+  dissectTreeBuilds.delete(key);
 }
 
 /** 书目清单 + 每本书 `_meta.json` 的 mtime/size。建库以 `_meta.json` 收尾，新书/删书改变书目。 */
@@ -1827,22 +1900,19 @@ async function mapWithConcurrency<T, R>(
  */
 async function scanDissectLibraryTree(root: string): Promise<DissectNode> {
   const base = await scanBase(root);
-  const pendingFiles: { node: DissectNode; path: string }[] = [];
+  await confined(root, LIBRARY);
+  const pendingFiles: DissectNode[] = [];
+  const collator = new Intl.Collator("zh-CN", { numeric: true });
 
   async function walk(path: string, title: string): Promise<DissectNode | null> {
     const target = scanPath(base, path);
-    const info = await stat(target);
-    if (info.isFile()) {
-      const node: DissectNode = {
-        path,
-        title: title.replace(/\.md$/, ""),
-        kind: "document",
-        wordCount: 0,
-        updatedAt: info.mtime.toISOString(),
-      };
-      pendingFiles.push({ node, path });
-      return node;
-    }
+    const info = await lstat(target);
+    if (!info.isDirectory()) return null;
+    const isBookDir =
+      (path.startsWith(`${LIBRARY}/小说/`) || path.startsWith(`${LIBRARY}/知识书/`)) && path.split("/").length === 4;
+    const meta = isBookDir ? await readJsonFile<DissectMeta>(root, `${path}/_meta.json`) : null;
+    // 尚未写完元数据的书打不开，直接跳过整个子树。
+    if (isBookDir && !meta) return null;
     const children: DissectNode[] = [];
     const order: readonly string[] =
       title === "报告"
@@ -1851,17 +1921,18 @@ async function scanDissectLibraryTree(root: string): Promise<DissectNode> {
     for (const entry of (await readdir(target, { withFileTypes: true })).sort((a, b) => {
       const ai = order.indexOf(a.name);
       const bi = order.indexOf(b.name);
-      return (ai < 0 ? order.length : ai) - (bi < 0 ? order.length : bi) || a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+      return (ai < 0 ? order.length : ai) - (bi < 0 ? order.length : bi) || collator.compare(a.name, b.name);
     })) {
-      if (entry.isSymbolicLink() || (!entry.isDirectory() && extname(entry.name) !== ".md")) continue;
-      const child = await walk(`${path}/${entry.name}`, entry.name);
-      if (child) children.push(child);
+      const childPath = `${path}/${entry.name}`;
+      if (entry.isDirectory()) {
+        const child = await walk(childPath, entry.name);
+        if (child) children.push(child);
+      } else if (entry.isFile() && extname(entry.name) === ".md") {
+        const node: DissectNode = { path: childPath, title: entry.name.slice(0, -3), kind: "document", wordCount: 0, updatedAt: "" };
+        pendingFiles.push(node);
+        children.push(node);
+      }
     }
-    const isBookDir =
-      (path.startsWith(`${LIBRARY}/小说/`) || path.startsWith(`${LIBRARY}/知识书/`)) && path.split("/").length === 4;
-    const meta = isBookDir ? await readJsonFile<DissectMeta>(root, `${path}/_meta.json`) : null;
-    // 建库以写 `_meta.json` 收尾：还没有它的书目录是半成品，不进树（打不开的「0 章」残影）。
-    if (isBookDir && !meta) return null;
     return {
       path,
       title,
@@ -1880,15 +1951,22 @@ async function scanDissectLibraryTree(root: string): Promise<DissectNode> {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
-  await mapWithConcurrency(pendingFiles, DISSECT_TREE_FILE_READ_CONCURRENCY, async ({ node, path }) => {
-    const target = scanPath(base, path);
-    const [content, info] = await Promise.all([readFile(target, "utf8"), stat(target)]);
-    node.wordCount = content.replace(/\s/g, "").length;
-    node.updatedAt = info.mtime.toISOString();
+  await mapWithConcurrency(pendingFiles, DISSECT_TREE_FILE_READ_CONCURRENCY, async (node) => {
+    const target = scanPath(base, node.path);
+    try {
+      const info = await lstat(target);
+      if (!info.isFile() || info.nlink !== 1 || info.size > MAX_DISSECT_BYTES) return;
+      const content = await readFile(target, "utf8");
+      node.wordCount = content.replace(/\s/g, "").length;
+      node.updatedAt = info.mtime.toISOString();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   });
 
   const aggregate = (node: DissectNode): number => {
     if (node.kind === "document") return node.wordCount;
+    node.children = node.children?.filter(child => child.updatedAt);
     const total = (node.children ?? []).reduce((sum, child) => sum + aggregate(child), 0);
     node.wordCount = total;
     return total;
@@ -1968,39 +2046,31 @@ export async function getDissectLibraryTree(root: string) {
     return cached.payload;
   }
 
-  let build = dissectTreeBuilds.get(key);
-  if (!build) {
-    build = scanDissectLibraryTreePayload(root).then(
-      (payload) => {
-        // 扫描期间若已发生新写入（指纹变了），结果仍是有效快照但只按新指纹缓存；
-        // 下一次请求按新指纹比对会再触发重建，不会把旧内容长期钉在缓存里。
-        dissectTreeBuilds.delete(key);
-        return payload;
-      },
-      (error) => {
-        dissectTreeBuilds.delete(key);
-        throw error;
-      },
-    );
-    dissectTreeBuilds.set(key, build);
+  const pending = dissectTreeBuilds.get(key);
+  if (pending) return pending;
+  const build = scanDissectLibraryTreePayload(root);
+  dissectTreeBuilds.set(key, build);
+  try {
+    const payload = await build;
+    const freshFingerprint = await dissectLibraryFingerprint(root);
+    // 文档写入不一定改变元数据指纹；显式失效后，旧扫描不能覆盖新缓存。
+    if (freshFingerprint === fingerprint && dissectTreeBuilds.get(key) === build) {
+      dissectTreeCache.set(key, { fingerprint, payload, builtAt: Date.now() });
+    }
+    return payload;
+  } finally {
+    if (dissectTreeBuilds.get(key) === build) dissectTreeBuilds.delete(key);
   }
-  const payload = await build;
-  // 扫描前后指纹一致才落缓存：扫描期间发生的写入会让下一次请求再重建，
-  // 绝不把「半旧半新」的快照当成当时的真实状态缓存住。
-  const freshFingerprint = await dissectLibraryFingerprint(root);
-  if (freshFingerprint === fingerprint) {
-    dissectTreeCache.set(key, { fingerprint: freshFingerprint, payload, builtAt: Date.now() });
-  }
-  return payload;
 }
 
-export async function deleteDissectBook(root: string, slug: string) {
+export async function deleteDissectBook(root: string, slug: string, requestedKind?: DissectBookKind) {
   return exclusive(root, async () => {
-    const title = safeSegment(slug);
-    const located = await resolveExistingBookLocation(root, title);
-    const targetFolder = located?.folder ?? `${LIBRARY}/小说/${title}`;
-    const path = await confined(root, targetFolder);
-    await rm(path, { recursive: true, force: true });
+    // 在写队列内定位，禁止找不到目标时退回同名小说目录。
+    const { folder } = await requireDissectBook(root, slug, requestedKind);
+    const path = await confined(root, folder);
+    await rm(path, { recursive: true });
+    sourceCache.delete(join(path, "_source.txt"));
+    sourceCache.delete(join(path, "_sections.json"));
     await updateIndex(root);
     invalidateDissectLibraryTreeCache(root);
     return { deleted: true };

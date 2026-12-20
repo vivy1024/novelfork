@@ -6,7 +6,6 @@ import {
   Circle,
   FileText,
   Pause,
-  RefreshCw,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
@@ -120,26 +119,146 @@ function readStages(value: unknown): StageRow[] {
   });
 }
 
+/** 入库门禁（commit-gates）逐项结果：与阶段同形，label 作阶段名。 */
+function readCommitGates(value: unknown): StageRow[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item, index) => {
+    const record = asRecord(item);
+    const label = getString(record?.label);
+    if (!record || !label) return [];
+    const rawStatus = getString(record.status);
+    const status: StageRow["status"] = rawStatus === "skipped" || rawStatus === "warning" || rawStatus === "failed" ? rawStatus : "ok";
+    return [{ key: `gate-${index}-${getString(record.id) || label}`, stage: label, status, detail: getString(record.detail) }];
+  });
+}
+
 /** 失败码对应的恢复建议。只覆盖 chapter.commit 已经会返回的 code，不编造未实现的按钮。 */
 const PIPELINE_RECOVERY: Record<string, { readonly title: string; readonly action: string }> = {
   "invalid-input": { title: "输入不完整", action: "把本章场景蓝图补全后再提交。" },
   "content-required": { title: "缺少正文", action: "写章工具不生成正文。由当前叙述者提交已经写好的正文。" },
   "book-not-found": { title: "找不到这本书", action: "确认当前书籍绑定后再重试。" },
   "spec-invalid": { title: "场景蓝图不完整", action: "每个场景都要有人物、地点、冲突和结果，补全后再提交。" },
-  "beat-budget-invalid": { title: "情节点预算不合规", action: "回到场景蓝图重排情节点字数，不要硬写。" },
   "context-not-ready": { title: "近章记忆未就绪", action: "先让叙述者补结算近章记忆；若这些章是废稿，先清掉空进度再写。" },
   "preflight-execution-failed": { title: "写前预检未能执行", action: "预检失败即拒绝保存。修好写前检查后再重试。" },
   // 残留的高风险待确认事件只作软提醒；这个码现在只在读不出叙事记忆存储时返回（fail-closed）。
   "high-risk-pending": { title: "读不出叙事记忆存储", action: "按上面的说明确认数据目录可访问后，让叙述者重新提交这一章。" },
-  "length-out-of-range": { title: "字数超出硬范围", action: "按本书硬范围改字数后重新提交。正文未保存。" },
   "writing-skill-compliance-failed": { title: "写作技能硬性违规", action: "按错误里的技能条目改稿后重新提交。" },
   "fact-check-failed": { title: "事实/连续性未通过", action: "修订关键事实后重新提交；开启强制过检时不会保存。" },
   "volume-range-violation": { title: "章号不在当前卷区间", action: "修正当前卷或章号后再写。" },
   "generation-failed": { title: "落盘或执行失败", action: "查看错误详情，修复存储或正文后重试。" },
-  timeout: { title: "管线超时", action: "稍后重试；若反复超时，先缩小本章正文再提交。" },
   "chapter-conflict": { title: "这一章已被更新", action: "重新打开这一章看最新正文，确认后再提交，避免覆盖别人刚改的句子。" },
   "book-locked": { title: "这本书正在被写入", action: "等当前写入完成后再提交；不要同时保存同一章。" },
+  "chapter-not-found": { title: "这一章还没有正式稿", action: "新章请用 mode=new：先预检、提交蓝图，再入库。" },
+  "scene-spec-required": { title: "缺少本章蓝图", action: "新章先调用 chapter.blueprint 提交蓝图；已有章节改稿用 mode=revision。" },
+  "recall-required": { title: "本会话还没有预检这一章", action: "先调用 chapter.preflight，再提交蓝图与正文。" },
+  "recall-outdated": { title: "写作期间前文被改稿或重新结算", action: "重新调用 chapter.preflight 刷新写前召回，核对正文后再提交。" },
+  "source-term-leak": { title: "正文里有参考书原著专名", action: "把命中的专名全部改写为本书原创用词后重新提交。" },
+  "blueprint-forbid-violated": { title: "正文触犯了蓝图禁区", action: "严格验收下不保存。改掉触犯禁区的段落后重新提交；作者决定放开禁区时先重新提交蓝图。" },
 };
+
+type FulfillmentVerdict = "fulfilled" | "partial" | "unfulfilled" | "violated" | "clear" | "unchecked";
+
+interface FulfillmentRow {
+  readonly key: string;
+  readonly where: string;
+  readonly kindLabel: string;
+  readonly target: string;
+  readonly verdict: FulfillmentVerdict;
+  readonly evidence: string;
+  readonly reason: string;
+}
+
+interface BlueprintFulfillmentView {
+  readonly rows: readonly FulfillmentRow[];
+  readonly summary: string;
+  readonly modelNote: string;
+}
+
+const FULFILLMENT_KIND_LABEL: Record<string, string> = {
+  outcome: "场景结果",
+  valueTurn: "价值翻转",
+  infoPayload: "信息增量",
+  forbid: "禁区",
+  protagonistGoal: "主角目标",
+  chapterHook: "章末钩子",
+  character: "出场人物",
+};
+
+const FULFILLMENT_VERDICT: Record<FulfillmentVerdict, { readonly label: string; readonly status: StageRow["status"] }> = {
+  fulfilled: { label: "兑现", status: "ok" },
+  clear: { label: "未触犯", status: "ok" },
+  partial: { label: "部分兑现", status: "warning" },
+  unfulfilled: { label: "未兑现", status: "warning" },
+  violated: { label: "触犯禁区", status: "failed" },
+  unchecked: { label: "未判定", status: "skipped" },
+};
+
+function readBlueprintFulfillment(value: unknown): BlueprintFulfillmentView | null {
+  const record = asRecord(value);
+  if (!record || !Array.isArray(record.items)) return null;
+  const rows = record.items.flatMap((item, index) => {
+    const entry = asRecord(item);
+    const target = getString(entry?.target);
+    const rawVerdict = getString(entry?.verdict);
+    if (!entry || !target || !(rawVerdict in FULFILLMENT_VERDICT)) return [];
+    const sceneIndex = getNumber(entry.sceneIndex) ?? 0;
+    const kind = getString(entry.kind);
+    return [{
+      key: `fulfillment-${index}-${getString(entry.id) || target}`,
+      where: sceneIndex > 0 ? `第${sceneIndex}场` : "全章",
+      kindLabel: FULFILLMENT_KIND_LABEL[kind] ?? kind,
+      target,
+      verdict: rawVerdict as FulfillmentVerdict,
+      evidence: getString(entry.evidence),
+      reason: getString(entry.reason),
+    }];
+  });
+  return {
+    rows,
+    summary: getString(record.summary),
+    modelNote: getString(asRecord(record.modelLayer)?.note),
+  };
+}
+
+/** 蓝图兑现：有问题的项排在前面，兑现的项收进折叠。 */
+function BlueprintFulfillmentSection({ view, strict }: { readonly view: BlueprintFulfillmentView; readonly strict: boolean }) {
+  const attention = view.rows.filter((row) => row.verdict === "violated" || row.verdict === "unfulfilled" || row.verdict === "partial");
+  const rest = view.rows.filter((row) => !attention.includes(row));
+  const renderRow = (row: FulfillmentRow) => {
+    const verdict = FULFILLMENT_VERDICT[row.verdict];
+    return (
+      <li key={row.key} className="flex items-start gap-2">
+        <StageIcon status={verdict.status} />
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <span className="text-muted-foreground">{row.where} · {row.kindLabel}</span>
+            <span className={STAGE_STATUS[verdict.status].className}>{verdict.label}</span>
+          </div>
+          <p className="text-foreground">{row.target}</p>
+          {row.evidence && <p className="text-muted-foreground">正文：「{row.evidence}」</p>}
+          {row.reason && <p className="text-muted-foreground">{row.reason}</p>}
+        </div>
+      </li>
+    );
+  };
+  return (
+    <div className="flex flex-col gap-1.5 text-xs" data-testid="pipeline-blueprint-fulfillment">
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        <span className="font-medium text-foreground">蓝图兑现</span>
+        {view.summary && <span className="text-muted-foreground">{view.summary.replace(/^蓝图兑现：/u, "")}</span>}
+        {strict && <Badge variant="outline">严格验收</Badge>}
+      </div>
+      {view.modelNote && <p className="text-muted-foreground">{view.modelNote}</p>}
+      {attention.length > 0 && <ul className="flex flex-col gap-1.5">{attention.map(renderRow)}</ul>}
+      {rest.length > 0 && (
+        <details>
+          <summary className="cursor-pointer text-muted-foreground">其余 {rest.length} 项</summary>
+          <ul className="mt-1 flex flex-col gap-1.5">{rest.map(renderRow)}</ul>
+        </details>
+      )}
+    </div>
+  );
+}
 
 function readSkillWarnings(warnings: readonly string[]): string[] {
   return warnings.filter((warning) => warning.includes("写作技能") || warning.includes("Writing Skill"));
@@ -229,10 +348,6 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
   const auditResult = asRecord(payload.auditResult);
   const auditPassed = payload.auditPassed === true || auditResult?.passed === true;
   const auditCounts = readAuditCounts(payload.auditIssueCategories);
-  const revised = payload.revised === true;
-  const reviseRounds = getNumber(payload.reviseRounds) ?? (revised ? 1 : 0);
-  const factCheckRevised = payload.factCheckRevised === true;
-  const factCheckRound = getNumber(payload.factCheckRound) ?? 0;
   const needsHumanReview = payload.needsHumanReview === true;
   const settlement = asRecord(payload.narrativeSettlement);
   const settlementPending = getNumber(settlement?.pending) ?? 0;
@@ -243,14 +358,17 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
   const otherPublishWarnings = publishWarnings.filter((warning) => !skillWarnings.includes(warning));
   const publishStatus = getString(publishHint?.status);
   const settlementError = getString(payload.settlementError);
-  const lengthWarning = getString(payload.lengthWarning);
   const contextSources = readContextSources(payload.contextSources);
   const stages = readStages(payload.pipelineStages);
+  const commitGates = readCommitGates(payload.commitGates);
+  const blueprintFulfillment = readBlueprintFulfillment(payload.blueprintFulfillment);
+  const strictAcceptance = payload.strictAcceptance === true;
+  const commitMode = getString(payload.mode);
   const artifact = getToolResultArtifact(context.result);
   const heading = chapterNumber
     ? `第${chapterNumber}章${title ? ` ${title}` : ""}`
     : failed
-      ? "章节管线未完成"
+      ? "章节入库未完成"
       : title || "章节结果";
   const bookId = getString(asRecord(artifact?.resourceRef)?.bookId)
     || getString(asRecord(artifact?.metadata)?.bookId)
@@ -263,6 +381,7 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
         <CardTitle className="flex min-w-0 items-center gap-2">
           {failed ? <XCircle className="size-4 text-destructive" /> : <FileText className="size-4 text-primary" />}
           <span className="min-w-0">{heading}</span>
+          {commitMode === "revision" && !failed && <Badge variant="outline">改稿</Badge>}
         </CardTitle>
         {wordCount !== null && <CardAction className="text-xs text-muted-foreground">{wordCount} 字</CardAction>}
       </CardHeader>
@@ -288,13 +407,6 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
               {auditPassed ? <CheckCircle2 data-icon="inline-start" /> : <XCircle data-icon="inline-start" />}
               审计{auditPassed ? "通过" : "未通过"}
             </Badge>
-            {revised && (
-              <Badge variant="outline">
-                <RefreshCw data-icon="inline-start" />
-                自动修订 {reviseRounds} 轮
-              </Badge>
-            )}
-            {factCheckRevised && <Badge variant="outline">事实专项修订 {factCheckRound} 轮</Badge>}
             {needsHumanReview && (
               <Badge variant="destructive">
                 <Pause data-icon="inline-start" />
@@ -357,12 +469,27 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
             <span className={settlementDispatch.ok === false ? "text-destructive" : "text-muted-foreground"}>
               {settlementDispatch.ok === false ? "结算失败" : "已完成"}
             </span>
-            {getString(settlementDispatch.dispatched) && (
-              <span className="text-muted-foreground">
-                {getString(settlementDispatch.dispatched) === "tool-call" ? "已单独结算" : "随写章一起结算"}
-              </span>
-            )}
           </div>
+        )}
+
+        {commitGates.length > 0 && (
+          <div className="flex flex-col gap-1.5 text-xs" data-testid="pipeline-commit-gates">
+            <span className="font-medium text-foreground">本次门禁</span>
+            <ul className="flex flex-col gap-1">
+              {commitGates.map((item) => (
+                <li key={item.key} className="flex items-start gap-2">
+                  <StageIcon status={item.status} />
+                  <span className="text-foreground">{item.stage}</span>
+                  <span className={STAGE_STATUS[item.status].className}>{STAGE_STATUS[item.status].label}</span>
+                  {item.detail && <span className="min-w-0 text-muted-foreground">{item.detail}</span>}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {blueprintFulfillment && blueprintFulfillment.rows.length > 0 && (
+          <BlueprintFulfillmentSection view={blueprintFulfillment} strict={strictAcceptance} />
         )}
 
         <PipelineStages stages={stages} />
@@ -384,7 +511,7 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
         {contextSources.length > 0 && (
           <details className="text-xs" data-testid="pipeline-context-sources">
             <summary className="cursor-pointer text-muted-foreground">
-              本章实际注入的上下文（{contextSources.length} 项）
+              写这一章时的写前召回（{contextSources.length} 项）
             </summary>
             <ul className="mt-1 flex flex-col gap-1">
               {contextSources.map((item) => (
@@ -402,13 +529,12 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
 
         <SecondaryModelCalls value={payload.modelCalls} />
 
-        {(otherPublishWarnings.length > 0 || lengthWarning) && (
+        {otherPublishWarnings.length > 0 && (
           <Alert>
             <AlertTriangle className="size-4 text-muted-foreground" />
             <AlertTitle>发布前提醒</AlertTitle>
             <AlertDescription>
               <ul className="mt-1 flex list-disc flex-col gap-1 pl-5">
-                {lengthWarning && <li>{lengthWarning}</li>}
                 {otherPublishWarnings.map((warning, index) => <li key={`publish-warning-${index}`}>{warning}</li>)}
               </ul>
             </AlertDescription>

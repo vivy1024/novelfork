@@ -27,6 +27,19 @@ tags:
 4. **直接生效、留快照、可撤销**：建图（`create_map` / `wrap_root_map`）、落位（`place_location`）、路线与航程（`upsert_route` / `upsert_voyage`）、舞台卡（`upsert_stage`）、保存底图版本（`save_map_version`）和图层重建（`rebuild_layer`）直接执行并自动落盘历史快照；写入后用一句话告知改动摘要及已保留撤销快照。如果建错了图种，走 `rebuild_layer` 把旧图迁进归档回收站，而非删掉重来。
 5. **尊重否决记忆**：作者撤销或否决过的建图判断、换地图候选，不再反复提出。
 
+## 进度与观察者
+
+- 写第 N 章，已发生事实读到第 N−1 章末；第一章没有前情。舞台要求单列，不拿全书规划补空白。位置待复核时只说「上次确认」，不推断人物仍在原地。
+- `jingwei_read` 用 `scope="spatial"`、`chapterNumber`、`observer="author" / "reader" / "character"`。角色另传 `povCharacter`（优先实体 ID）。`spatialAction="scene"` 取当时所见，`"evidence"` 按 `location` 或 `routeId` 查依据，`"changes"` 另传 `compareChapter` 对比，长列表按 `nextOffset` 续读。
+- 人物会怎么走用人物的 `path`，实际能否通过另用作者的 `path`。没有已知路线不等于一定封锁。不要向人物转述作者体检、其他人物认知或原句里的秘密。
+- `jingwei_write` 的 `action="map"` 写操作必须带 `base_revision`（`jingwei_read` 的 `scope="spatial"` 返回的 `baseRevision`，空地图为 0）；每次写成功会返回新的 `revision`，下一次写入用它。返回 `stale` 表示 AI 或恢复改过、`user_edited` 表示作者手改过：都要重读、核对后再写，不要盲目重试。多步改动用 `mapAction="batch"` 加 `ops`（全成功或全失败，某步写 `alias`，后续步用 `"$alias"` 引用它新建的地点或地图）。作者固定（pinned）的坐标与路线不要改，作者明确同意后才带 `overridePinned=true`。读图结果里的 `selection` 是作者在面板上选中的元素（5 分钟内有效），「这里」「这个」通常指它。作者要撤销刚才的地图修改时，用 `mapAction="undo_write"` 加那次写入返回的 `versionId`。挪图标用 `place_location`，不是人物移动。已有正文证据的情报用 `mapAction="record_belief"`，给出 `reason`、`belief`（`observer` 为 `objective`、`reader` 或 `{characterId}`，`claim` 为 `{routeId,passable}` 或 `{locationId,state}`，另含 `chapterNumber`、`source`、`action`、`evidenceText`）。获悉章和发生章分开；角色所信不可代替客观事实。纠正与撤回用 `correct` 或 `retract` 加原 `replacesEventId`，不覆盖别人的判断。
+
+## 真实城市与街道参考（含 2077 年）
+
+- 作者授权按真实地名下载时，先用 `jingwei_read(scope="spatial", spatialAction="street_packs", observer="author")` 查本书已装区域、版本和任务。离线查询不联网；不要因为正文出现地名就自动外发。
+- 缺包才调用 `jingwei_write(action="download_streets", streetArea={"countryCode":"CN","city":"上海市","district":"黄浦区","street":"南京东路"})`。宿主确认后只把公开地名交给 Photon 核实，向 Protomaps 分段下载街道附近；城市不指定街道只取市中心。用当地正式名称，不传正文、人名、住址、坐标或 URL。不可批量扫城、猜坐标或退化为全球包。重名先问作者补省州或区县，没核实就不下载。
+- 返回任务不等于安装成功。用 `street_packs` 核对任务和已安装包，不忙轮询；失败或暂停时提示在「离线地球 → 地图资源」处理。一次只装一处，Agent 单包最多 128 MiB，不改图集也不改正史。现代街道与建筑只是参照，不代表 2077 年仍存在、可通行或人物已知。
+
 ## 二、底图绘制流程
 
 为某张图准备或更新 AI 底图时，按以下顺序走：

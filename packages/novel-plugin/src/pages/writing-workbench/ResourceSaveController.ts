@@ -1,5 +1,5 @@
 import type { ResourceDomainClient } from "@/app-next/backend-contract";
-import { ApiRequestError, fetchJson } from "@/hooks/use-api";
+import { fetchJson } from "@/hooks/use-api";
 import { applyResourceDetailToNode, loadResourceDetailState, resourceNeedsDetailHydration } from "./ResourceDetailLoader";
 import type { WorkbenchResourceNode } from "./useWorkbenchResources";
 
@@ -22,7 +22,7 @@ function pathFileName(path?: string): string | undefined {
   return path?.split("/").at(-1) ?? path?.split("\\").at(-1);
 }
 
-function assertContractSave(result: { ok: boolean; error?: unknown; code?: string }, fallback: string): void {
+function assertContractSave(result: { ok: boolean; error?: unknown; code?: string }, fallback: string): asserts result is { ok: true } {
   if (result.ok) return;
   if (result.error && typeof result.error === "object") {
     const record = result.error as Record<string, unknown>;
@@ -71,8 +71,18 @@ async function hydrateAfterSave(resource: ResourceDomainClient, bookId: string, 
 async function saveChapterAndHydrate(resource: ResourceDomainClient, bookId: string, node: WorkbenchResourceNode, content: string): Promise<WorkbenchResourceNode> {
   const chapterNumber = chapterNumberFromNode(node);
   if (chapterNumber === undefined) throw new Error("章节资源缺少章节编号，无法保存");
-  await assertContractSave(await resource.saveChapter(bookId, chapterNumber, { content }), "章节保存失败");
-  return hydrateAfterSave(resource, bookId, node);
+  const expectedHash = metadataString(node, "chapterContentHash");
+  if (!expectedHash) throw new Error("缺少打开章节时的版本，无法安全覆盖正文。请保留当前草稿，重新读取章节并对照合并后再保存。");
+  const result = await resource.saveChapter(bookId, chapterNumber, { content, expectedHash });
+  assertContractSave(result, "章节保存失败");
+  // 只接收本次 PUT 确认的基准。随后另发 GET 可能拿到别的窗口刚写入的版本。
+  const chapterContentHash = result.data?.chapterContentHash;
+  if (!chapterContentHash) throw new Error("章节保存回执缺少版本基准。请保留草稿，重新读取并核对正文。");
+  return {
+    ...node,
+    content,
+    metadata: { ...node.metadata, detailSource: "detail", chapterContentHash, loadedAt: new Date().toISOString() },
+  };
 }
 
 async function saveJingweiAndHydrate(resource: ResourceDomainClient, bookId: string, node: WorkbenchResourceNode, content: string): Promise<WorkbenchResourceNode> {
@@ -110,18 +120,17 @@ async function saveJingweiEntryAndHydrate(resource: ResourceDomainClient, bookId
 async function saveFileTreeFile(bookId: string, node: WorkbenchResourceNode, content: string): Promise<WorkbenchResourceNode> {
   const filePath = metadataString(node, "filePath");
   if (!filePath) throw new Error("文件缺少路径，无法保存");
-  try {
-    await fetchJson(`/api/books/${encodeURIComponent(bookId)}/files`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: filePath, content }),
-    });
-  } catch (cause) {
-    const status = cause instanceof ApiRequestError ? cause.status : undefined;
-    throw new Error(status ? `文件保存失败 (${status})` : cause instanceof Error ? cause.message : "文件保存失败");
-  }
-  // 文件树文件不需要 hydrate，直接返回更新后的节点
-  return { ...node, content };
+  const expectedHash = metadataString(node, "chapterContentHash");
+  const saved = await fetchJson<{ chapterContentHash?: string }>(`/api/books/${encodeURIComponent(bookId)}/files`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: filePath, content, expectedHash }),
+  });
+  return {
+    ...node,
+    content,
+    ...(saved.chapterContentHash ? { metadata: { ...node.metadata, chapterContentHash: saved.chapterContentHash } } : {}),
+  };
 }
 
 export async function saveResourceAndHydrate(

@@ -14,6 +14,7 @@
  */
 
 import { z } from "zod";
+import { GeoRegistrationSchema } from "./geo-registration.js";
 
 // ---------------------------------------------------------------------------
 // 基础枚举
@@ -291,7 +292,16 @@ export const WorldLocationNodeSchema = z.object({
   tags: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
   visualAnchor: WorldLocationVisualAnchorSchema.optional(),
   provenance: MapProvenanceSchema.optional(),
+  /** 作者在画布上手动摆放过：AI 写入与自动布局不改它的坐标（除非显式 overridePinned）。 */
+  pinned: z.boolean().optional(),
   disclosure: LocationDisclosureOverrideSchema.optional(),
+  /** 作者逐张核准的试演配图引用。地点可见不代表图片可见；角色、章末与素材版本必须全部匹配。 */
+  rehearsalImages: z.array(z.object({
+    characterId: z.string().trim().min(1).max(512),
+    chapterNumber: z.number().int().positive(),
+    assetId: z.string().regex(/^ma_[a-z0-9]+_[a-f0-9]{8}$/u),
+    revision: z.number().int().positive(),
+  }).strict()).max(200).optional(),
 
   // ---- deprecated v1 透传字段：不参与 v2 任何语义，仅为无损保留与旧前端编译桥接（阶段 7 删除） ----
   /** @deprecated v1 画布像素坐标；非 earth 迁移时按 worldWidth/worldHeight 换算进 placement，本字段仅旧前端过渡渲染用。 */
@@ -329,6 +339,8 @@ export const WorldRouteEdgeSchema = z.object({
   validFromChapter: z.number().int().positive().optional(),
   validUntilChapter: z.number().int().positive().optional(),
   provenance: MapProvenanceSchema.optional(),
+  /** 作者手工确认过的路线：AI 写入不改它的里程、地形与耗时（除非显式 overridePinned）。 */
+  pinned: z.boolean().optional(),
 }).strict();
 
 export type WorldRouteEdge = z.infer<typeof WorldRouteEdgeSchema>;
@@ -496,6 +508,12 @@ export const StageCardSchema = z.object({
 }).strict();
 
 export type StageCard = z.infer<typeof StageCardSchema>;
+
+/** 旧版拆书与大纲自动生成的舞台可能仍标作 candidate；只作当章计划，绝不当作到访证据。 */
+export function stageAppliesAt(stage: StageCard, chapter: number): boolean {
+  return (stage.status === "confirmed" || stage.source !== "author")
+    && stage.chapterRange.from <= chapter && (stage.chapterRange.to ?? Infinity) >= chapter;
+}
 export type StageRival = z.infer<typeof StageRivalSchema>;
 
 // ---------------------------------------------------------------------------
@@ -714,6 +732,8 @@ export const MapNodeSchema = z.object({
   kind: z.enum(MAP_KINDS),
   stack: MapStackSchema.optional(),
   frame: MapFrameSchema,
+  /** 仅记录北向平面图与真实地球的配准关系，不替换地点的 placement。 */
+  geoRegistration: GeoRegistrationSchema.optional(),
   anchorExtent: AnchorExtentSchema.optional(),
   versions: z.array(MapVersionSchema).max(60).default([]),
   activeVersionId: z.string().trim().min(1).max(120).optional(),
@@ -737,7 +757,9 @@ export const MapNodeSchema = z.object({
     /** 删除时该图原来的 parentMapId（reason=delete 时），撤销删除据此挂回。 */
     originalParentMapId: z.string().trim().min(1).max(120).optional(),
   }).strict().optional(),
-}).strict();
+}).strict().refine((map) => !map.geoRegistration || (map.frame.kind === "2d" && map.frame.northUp), {
+  path: ["geoRegistration"], message: "地理配准仅适用于北向平面图；星球沿用原经纬度，星图不支持地球配准。",
+});
 
 export type MapNode = z.infer<typeof MapNodeSchema>;
 
@@ -749,6 +771,8 @@ export const WORLD_ATLAS_SCHEMA_VERSION = 2;
 
 export const WorldAtlasDocumentSchema = z.object({
   schemaVersion: z.literal(WORLD_ATLAS_SCHEMA_VERSION),
+  /** 全书共用的地球参照年代，不替代章节时间，也不把当代底图写入剧情。 */
+  futureEarthYear: z.number().int().min(2000).max(9999).optional(),
   scale: WorldMapScaleSchema,
   rootMapId: z.string().trim().min(1).max(120),
   maps: z.array(MapNodeSchema).min(1).max(500),

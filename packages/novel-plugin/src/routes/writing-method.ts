@@ -21,7 +21,8 @@ export interface CreateWritingMethodRouterOptions {
   readonly resolveBookRoot?: (bookId: string) => string;
 }
 
-const ERROR_STATUS: Readonly<Record<string, 400 | 404 | 422>> = {
+const ERROR_STATUS: Readonly<Record<string, 400 | 404 | 409 | 422>> = {
+  "writing-method-conflict": 409,
   "method-id-required": 400,
   "unknown-writing-method": 400,
   "book-not-found": 404,
@@ -78,7 +79,8 @@ export function createWritingMethodRouter(ctx: RouterContext, options: CreateWri
       return c.json({ error: "invalid-json", summary: "请求体不是合法 JSON。" }, 400);
     }
     const methodId = body && typeof body === "object" ? (body as Record<string, unknown>).methodId : undefined;
-    const set = await handleWritingMethod({ action: "set", methodId }, depsOf(bookId));
+    const expectedMethodId = body && typeof body === "object" ? (body as Record<string, unknown>).expectedMethodId : undefined;
+        const set = await handleWritingMethod({ action: "set", methodId, expectedMethodId }, depsOf(bookId));
     if (!set.ok) return c.json({ error: set.error, summary: set.summary }, ERROR_STATUS[set.error] ?? 500);
     const current = await handleWritingMethod({ action: "get" }, depsOf(bookId));
     if (!current.ok) return c.json({ error: current.error, summary: current.summary }, 500);

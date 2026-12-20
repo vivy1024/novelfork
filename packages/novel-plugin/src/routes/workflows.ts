@@ -37,6 +37,17 @@ import {
   type WorkflowImportConflictStrategy,
 } from "../engine/workflows/workflow-export.js";
 import type { RouterContext } from "./context.js";
+import { checkSelectionIds } from "../engine/canvas-collab/limits.js";
+import {
+  acceptWorkflowProposal,
+  discardWorkflowProposal,
+  readWorkflowProposal,
+  summarizeWorkflowProposal,
+  toWorkflowExplanation,
+  workflowCanvasSelections,
+  workflowProposalPath,
+  workflowSelectionKey,
+} from "../engine/workflows/workflow-proposal.js";
 
 export interface CreateWorkflowsRouterOptions {
   readonly resolveBookRoot?: (bookId: string) => string;
@@ -270,6 +281,132 @@ export function createWorkflowsRouter(
       }
       const message = error instanceof Error ? error.message : String(error);
       return c.json({ error: message, code: "SAVE_WORKFLOW_FAILED" }, 500);
+    }
+  });
+
+  // ─── AI 提议草稿（已发布方案的叙述者修改先审阅再生效） ───────────────────────
+
+  // 读取待审提议（含基准方案，前端据此画差异与幽灵节点）
+  app.get("/api/books/:bookId/workflow-recipes/:recipeId/proposal", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const recipeId = c.req.param("recipeId");
+      const found = await getWorkflowRecipeView(bookRoot, recipeId);
+      if (!found) {
+        return c.json({ error: "Workflow recipe not found", code: "recipe-not-found", explanation: {
+          what: `找不到工作流方案「${recipeId}」`,
+          why: "方案可能已被删除",
+          action: "刷新工作流面板后重试",
+        } }, 404);
+      }
+      const proposal = await readWorkflowProposal(bookRoot, recipeId);
+      return c.json({
+        ok: true,
+        bookId,
+        recipeId,
+        ledgerRevision: found.view.ledgerRevision,
+        base: found.view.current,
+        ledger: found.view,
+        proposal: proposal
+          ? {
+              ...summarizeWorkflowProposal(proposal, found.view.ledgerRevision, { capIds: false }),
+              changes: proposal.changes,
+              proposed: proposal.proposed,
+            }
+          : null,
+      });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error), code: "READ_PROPOSAL_FAILED" }, 500);
+    }
+  });
+
+  // 接受提议（可逐项拒绝 rejectedIds）：校验 revision，按作者保存开新版本并删除提议
+  app.post("/api/books/:bookId/workflow-recipes/:recipeId/proposal/accept", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const recipeId = c.req.param("recipeId");
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      const proposalId = typeof body?.proposalId === "string" ? body.proposalId.trim() : "";
+      const expectedRevision = parseOptionalInt(body?.expectedRevision);
+      if (!proposalId || expectedRevision === undefined) {
+        return c.json({ error: "proposalId and expectedRevision are required", code: "INVALID_ACCEPT_INPUT", explanation: {
+          what: "接受提议缺少提议编号或修订号，没有写入",
+          why: "需要确认你接受的就是自己看到的那份提议、方案也没有在此期间被改过",
+          action: "重新加载工作流面板后再接受",
+        } }, 400);
+      }
+      const rawRejected = body?.rejectedIds;
+      if (rawRejected !== undefined && (!Array.isArray(rawRejected) || rawRejected.some((id) => typeof id !== "string"))) {
+        return c.json({ error: "rejectedIds must be a string array", code: "INVALID_REJECTED_IDS", explanation: {
+          what: "拒绝清单格式不对，没有写入",
+          why: "逐项拒绝需要节点或连线的 id 列表",
+          action: "重新加载提议后再勾选要拒绝的项",
+        } }, 400);
+      }
+      const accepted = await acceptWorkflowProposal(bookRoot, recipeId, {
+        proposalId,
+        expectedRevision,
+        rejectedIds: (rawRejected as string[] | undefined) ?? [],
+        bookId,
+      });
+      return c.json({
+        ok: true,
+        bookId,
+        recipe: accepted.view.current,
+        ledger: accepted.view,
+        rev: accepted.rev,
+        applied: accepted.applied,
+        rejectedCount: accepted.rejectedCount,
+        unchanged: accepted.unchanged,
+        issues: checkWorkflowGraph(accepted.view.current),
+      });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error), code: "ACCEPT_PROPOSAL_FAILED" }, 500);
+    }
+  });
+
+  // 全部拒绝：删除提议，账本不变（?proposalId= 时只删同一份）
+  app.delete("/api/books/:bookId/workflow-recipes/:recipeId/proposal", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const proposalId = c.req.query("proposalId")?.trim() || undefined;
+      const discarded = await discardWorkflowProposal(bookRoot, c.req.param("recipeId"), proposalId);
+      return c.json({ ok: true, bookId, discarded });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error), code: "DISCARD_PROPOSAL_FAILED" }, 500);
+    }
+  });
+
+  // 作者当前选区（只是提示，5 分钟内有效；叙述者 get 方案时附带）
+  app.put("/api/books/:bookId/workflow-recipes/:recipeId/selection", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const recipeId = c.req.param("recipeId");
+      workflowProposalPath(resolveBookRoot(bookId), recipeId); // 校验 recipeId
+      const body = (await c.req.json().catch(() => null)) as { ids?: unknown } | null;
+      const invalid = checkSelectionIds(body?.ids);
+      if (invalid) {
+        return c.json({ error: invalid.error, code: "INVALID_SELECTION", explanation: toWorkflowExplanation(invalid.explanation) }, 400);
+      }
+      const selection = workflowCanvasSelections.set(workflowSelectionKey(bookId, recipeId), body!.ids as string[]);
+      return c.json({ ok: true, bookId, recipeId, selection: selection ?? null });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error), code: "SAVE_SELECTION_FAILED" }, 500);
     }
   });
 

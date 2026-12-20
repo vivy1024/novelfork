@@ -155,6 +155,7 @@ export function usePlane2DInteractions({
       mapId: currentMap.id,
       fromPos,
       toPos,
+      ...(loc.pinned ? { fromPinned: true } : {}),
     }));
   }, [canvasH, canvasW, currentMap.id, mapLocations, onExecuteCommand]);
 

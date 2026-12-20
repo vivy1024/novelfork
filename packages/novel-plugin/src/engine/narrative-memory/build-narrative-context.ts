@@ -1,5 +1,5 @@
 import type { RuntimeStateSnapshot } from "@vivy1024/novelfork-core";
-import { emptyChapterStateProjection, loadChapterStateProjection } from "@vivy1024/novelfork-core";
+import { emptyChapterStateProjection, getBookStateRevision, listChapterStateDeltas, reduceChapterStateRecords } from "@vivy1024/novelfork-core";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import type { SceneSpec } from "../../handlers/scene-spec-handler.js";
@@ -77,7 +77,7 @@ export type BuildNarrativeContextRuntimeInput = BuildNarrativeContextInput & Rea
   voiceConstraints?: string;
   /** 与 voiceConstraints 同一份声线的结构化摘要（角色 + 已确认字段），只写进检索诊断日志，不进上下文卡片。 */
   readonly voiceProfiles?: readonly { readonly name: string; readonly confirmedFields: readonly string[] }[];
-  /** 正文在结算后被改过的章号（调用方由章节索引与结算台账现算）；这些章的摘要与机器事实会被标注可能过期。 */
+  /** 调用方按章节索引与结算台账现算；回放前剔除失效章的机器事实和状态。 */
   staleSettlementChapters?: readonly number[];
   bookDesignText?: string;
   channelTimeoutMs?: number;
@@ -589,25 +589,34 @@ function buildSpatialContextCards(
 ): NarrativeContextCard[] {
   if (!spatial) return [];
   const cards: NarrativeContextCard[] = [];
-  const entityLower = entities.map((e) => e.trim().toLowerCase()).filter(Boolean);
-  const locationLower = sceneLocations.map((l) => l.trim().toLowerCase()).filter(Boolean);
-
-  const isAppearingChar = (name: string): boolean => {
-    const n = name.trim().toLowerCase();
-    return entityLower.some((e) => e === n || e.includes(n) || n.includes(e));
-  };
-  const isMatchedLocation = (locName: string): boolean => {
-    const l = locName.trim().toLowerCase();
-    return locationLower.some((s) => s === l || s.includes(l) || l.includes(s))
-      || entityLower.some((e) => e === l || e.includes(l) || l.includes(e));
-  };
+  const normalize = (name: string) => name.trim().toLowerCase();
+  const entityNames = new Set(entities.map(normalize).filter(Boolean));
+  const locationNames = new Set([...entityNames, ...sceneLocations.map(normalize).filter(Boolean)]);
+  const isAppearingChar = (name: string) => entityNames.has(normalize(name));
+  const isMatchedLocation = (name: string) => locationNames.has(normalize(name));
 
   const mustLines: string[] = [];
+  if (spatial.earthReference) mustLines.push(`- ${spatial.earthReference}`);
+  if (spatial.staleChapters?.length) {
+    const chapters = spatial.staleChapters.map((chapter) => `第${chapter}章`).join("、");
+    mustLines.push(`- [空间待复核] ${chapters}结算已失效；重新结算前，不要把上次确认的位置当作当前位置。`);
+  }
   const mustEntities: string[] = [];
+  const plannedStageIds = new Set<string>();
+  for (const stage of spatial.stagePlans ?? []) {
+    if (plannedStageIds.has(stage.id)) continue;
+    plannedStageIds.add(stage.id);
+    const range = stage.powerRange;
+    const power = range ? `：战力 ${range.low}–${range.high}${range.topCount ? `（高端战力 ${range.topCount}）` : ""}` : "";
+    mustLines.push(`- [本章舞台，非前情] 「${stage.name}」${power}`);
+    mustEntities.push(stage.name);
+  }
   const otherCharLines: string[] = [];
   for (const loc of spatial.characterLocations) {
-    const stagePart = loc.stage ? ` · 舞台卡「${loc.stage.name}」（${loc.stage.chapterRangeLabel}）` : "";
-    const line = `${loc.characterName}：当前位于「${loc.locationName}」${loc.regionName ? `（${loc.regionName}）` : ""}${loc.controllingFactionName ? ` · 势力：${loc.controllingFactionName}` : ""}${stagePart}`;
+    const stagePart = loc.stage && !plannedStageIds.has(loc.stage.id) ? ` · 舞台卡「${loc.stage.name}」（${loc.stage.chapterRangeLabel}）` : "";
+    const line = loc.staleSinceChapter !== undefined
+      ? `${loc.characterName}：第${loc.sinceChapter}章上次确认在「${loc.locationName}」，第${loc.staleSinceChapter}章起待复核。`
+      : `${loc.characterName}：当前位于「${loc.locationName}」${loc.regionName ? `（${loc.regionName}）` : ""}${loc.controllingFactionName ? ` · 势力：${loc.controllingFactionName}` : ""}${stagePart}`;
     if (isAppearingChar(loc.characterName) || isMatchedLocation(loc.locationName)) {
       mustLines.push(`- [出场位置] ${line}`);
       mustEntities.push(loc.characterName, loc.locationName);
@@ -795,6 +804,10 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
     recentSummaries: input.writeProfileCaps?.recentSummaries ?? DEFAULT_WRITE_PROFILE_CAPS.recentSummaries,
   };
   const currentChapter = parsed.chapterNumber;
+  const throughChapter = currentChapter === undefined ? undefined : Math.max(0, currentChapter - 1);
+  const staleChapters = [...new Set(input.staleSettlementChapters ?? [])]
+    .filter((chapter) => chapter > 0 && (throughChapter === undefined || chapter <= throughChapter))
+    .sort((a, b) => a - b);
   const startedAt = performance.now();
   const timeoutMs = input.channelTimeoutMs ?? 2500;
   const styleEnabled = isOptionalChannelEnabled(input, "style");
@@ -847,6 +860,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
         storage: input.storage,
         bookId: parsed.bookId,
         currentChapter,
+        staleChapters,
         sceneSpec,
         sceneText: parsed.sceneText,
         entities,
@@ -891,7 +905,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
         sceneSpec,
         sceneText: parsed.sceneText,
         entities,
-        ...(input.staleSettlementChapters?.length ? { staleChapters: input.staleSettlementChapters } : {}),
+        staleChapters,
       }, timeoutMs)
       : disabledChannelResult("facts"),
     isOptionalChannelEnabled(input, "semantic")
@@ -899,6 +913,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
         storage: input.storage,
         bookId: parsed.bookId,
         currentChapter,
+        staleChapters,
         queryText: [parsed.sceneText, sceneSpec?.title, ...entities].filter(Boolean).join(" "),
         entities,
         provider: input.semanticProvider,
@@ -961,7 +976,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
         bookId: parsed.bookId,
         currentChapter,
         limit: writeProfileCaps.recentSummaries,
-        ...(input.staleSettlementChapters?.length ? { staleChapters: input.staleSettlementChapters } : {}),
+        staleChapters,
       }, timeoutMs)
       : disabledChannelResult("recent-summary"),
     // 知情边界通道（T4.3）：本章出场角色的「现状」（状态流水）与「写作禁忌」（他尚不知道从实推的
@@ -971,6 +986,7 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
         storage: input.storage,
         bookId: parsed.bookId,
         currentChapter,
+        staleChapters,
         entities,
       }, timeoutMs)
       : disabledChannelResult("knowledge"),
@@ -1037,11 +1053,11 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
   try {
     // 与其它通道同一可见章口径：写/修第 N 章时只归约第 N-1 章及之前的 delta，
     // 否则七栏会拿后续章（或本章旧稿）的人物/伏笔/时间当「当前状态」。未指定章节时看全书。
-    projection = loadChapterStateProjection(
-      input.storage,
-      parsed.bookId,
-      currentChapter === undefined ? {} : { throughChapter: Math.max(0, currentChapter - 1) },
-    );
+    const records = listChapterStateDeltas(input.storage, parsed.bookId, { throughChapter });
+    const stale = new Set(staleChapters);
+    projection = reduceChapterStateRecords(records.filter((record) => !stale.has(record.chapterNumber)), {
+      stateRevision: getBookStateRevision(input.storage, parsed.bookId),
+    });
   } catch {
     projection = emptyChapterStateProjection();
   }
@@ -1069,7 +1085,8 @@ export async function buildNarrativeContext(input: BuildNarrativeContextRuntimeI
     // （此前传 N，会把本章旧稿结算出的事实当成「前情」带进来）。
     const storylineCard = buildStorylineStateCard(input.storage, {
       bookId: parsed.bookId,
-      chapterNumber: currentChapter === undefined ? undefined : Math.max(0, currentChapter - 1),
+      chapterNumber: throughChapter,
+      staleChapters,
     });
     if (storylineCard) {
       writingContext = { ...writingContext, dynamic: [writingContext.dynamic, storylineCard].filter(Boolean).join("\n\n") };

@@ -11,7 +11,6 @@ import {
   readBookTextFile,
   resolveSafeBookFilePath,
 } from "./source-file-index.js";
-import { MAX_CHAPTERS, parseTxt } from "../tools/import/file-parser.js";
 import { MAX_MANUSCRIPT_BYTES, MAX_MANUSCRIPT_CHAPTERS } from "../manuscript-import/manuscript-import.js";
 import { MAX_SCAN_CHAPTERS } from "../../routes/character-voice.js";
 
@@ -171,17 +170,10 @@ describe("buildMechanicalBookIndex 零 Token 机械索引与全站上限", () =>
     expect(index.topChapters.bill.map((c) => c.number)).not.toContain(8);
   });
 
-  it("全站解限常量核对：file-parser 5000 章、manuscript-import 60MB/6000 章、声线扫描 500 章", () => {
-    expect(MAX_CHAPTERS).toBe(5_000);
+  it("全站解限常量核对：manuscript-import 60MB/6000 章、声线扫描 500 章", () => {
     expect(MAX_MANUSCRIPT_BYTES).toBe(60 * 1024 * 1024);
     expect(MAX_MANUSCRIPT_CHAPTERS).toBe(6_000);
     expect(MAX_SCAN_CHAPTERS).toBe(500);
-
-    // file-parser 不再在 101 章处静默截断
-    const blocks = Array.from({ length: 260 }, (_, idx) => `第${idx + 1}章\n正文${idx + 1}`).join("\n\n");
-    const parsed = parseTxt(blocks);
-    expect(parsed.chapters).toHaveLength(260);
-    expect(parsed.warnings).toBeUndefined();
   });
 });
 

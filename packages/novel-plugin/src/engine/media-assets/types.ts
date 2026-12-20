@@ -10,6 +10,16 @@ export const MEDIA_ASSET_STATUSES = ["queued", "running", "ready", "failed", "ca
 export type MediaAssetStatus = (typeof MEDIA_ASSET_STATUSES)[number];
 
 export const MEDIA_ASSET_ID_PATTERN = /^ma_[a-z0-9]+_[a-f0-9]{8}$/u;
+export const BOOK_COVER_ID_PATTERN = /^cv_[a-z0-9]+_[a-f0-9]{8}$/u;
+
+export const ALLOWED_COVER_UPLOAD_MIME_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+export type AllowedCoverUploadMimeType = (typeof ALLOWED_COVER_UPLOAD_MIME_TYPES)[number];
+
+export const MAX_COVER_UPLOAD_BYTES = 8 * 1024 * 1024;
+export const MAX_COVER_THUMBNAIL_BYTES = 180 * 1024;
+export const MAX_COVER_THUMBNAIL_WIDTH = 320;
+export const MAX_COVER_THUMBNAIL_HEIGHT = 480;
+export const MAX_COVER_HISTORY_ITEMS = 20;
 
 export const MediaAssetEntityRefSchema = z.object({
   scope: z.enum(["workflow-step", "world-map-layer", "character", "location", "scene", "chapter", "free"]),
@@ -89,4 +99,50 @@ export interface ToolSafeMediaAssetReceipt {
   readonly jobId?: string;
   readonly boundEntityRef?: MediaAssetEntityRef;
   readonly error?: MediaAssetErrorInfo;
+}
+
+export const BookCoverCropSchema = z.object({
+  x: z.number().finite().min(0).max(100_000),
+  y: z.number().finite().min(0).max(100_000),
+  width: z.number().finite().gt(0).max(100_000),
+  height: z.number().finite().gt(0).max(100_000),
+}).strict();
+
+export type BookCoverCrop = z.infer<typeof BookCoverCropSchema>;
+
+export const BookCoverSchema = z.object({
+  id: z.string().regex(BOOK_COVER_ID_PATTERN, "封面版本 id 必须是系统生成的安全标识"),
+  assetId: z.string().regex(MEDIA_ASSET_ID_PATTERN, "assetId 必须是系统生成的安全标识"),
+  thumbnail: z.string().min(1),
+  showText: z.boolean(),
+  author: z.string().max(200),
+  crop: BookCoverCropSchema,
+}).strict();
+
+export type BookCover = z.infer<typeof BookCoverSchema>;
+export type Cover = BookCover;
+
+export const BookCoverStoreDocumentSchema = z.object({
+  schemaVersion: z.literal(1),
+  updatedAt: z.number().int().nonnegative(),
+  current: BookCoverSchema.nullable(),
+  history: z.array(BookCoverSchema).max(MAX_COVER_HISTORY_ITEMS).default([]),
+}).strict();
+
+export type BookCoverStoreDocument = z.infer<typeof BookCoverStoreDocumentSchema>;
+
+export const PutBookCoverInputSchema = z.object({
+  assetId: z.string().trim().regex(MEDIA_ASSET_ID_PATTERN, "assetId 必须是系统生成的安全标识"),
+  thumbnail: z.string(),
+  showText: z.boolean(),
+  author: z.string().trim().max(200),
+  crop: BookCoverCropSchema,
+  expectedId: z.string().trim().min(1).max(120).nullable(),
+}).strict();
+
+export type PutBookCoverInput = z.infer<typeof PutBookCoverInputSchema>;
+
+export interface BookCoverProgressSummary {
+  readonly wordCount: number;
+  readonly volume?: string;
 }

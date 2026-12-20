@@ -215,7 +215,7 @@ export function buildSpaceSceneData(
 
   const bodyIds = new Set(bodies.map((b) => b.id));
   const routes: SpaceRoute[] = doc.edges
-    .filter((edge) => bodyIds.has(edge.fromLocationId) && bodyIds.has(edge.toLocationId))
+    .filter((edge) => edge.terrain !== "blocked" && bodyIds.has(edge.fromLocationId) && bodyIds.has(edge.toLocationId))
     .map((edge) => ({
       id: edge.id,
       fromId: edge.fromLocationId,

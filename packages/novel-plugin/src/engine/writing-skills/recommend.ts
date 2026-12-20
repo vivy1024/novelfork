@@ -47,7 +47,7 @@ export interface WritingSkillRecommendationInput {
 
 /**
  * 上限。启用的 skill 正文每章都会注入 style 通道
- * （见 pipeline-write-service 的 writingSkillToStyleSnippet），
+ * （旧写章管线的 writingSkillToStyleSnippet，已删除），
  * 放太多会挤掉叙事记忆的 token 预算。
  */
 export const MAX_RECOMMENDED_WRITING_SKILLS = 6;

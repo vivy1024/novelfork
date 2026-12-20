@@ -126,6 +126,21 @@ describe("memory admin handlers", () => {
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
+  it("认知记录不进入通用事件列表、单条回读、统计及导出", async () => {
+    const { handleMemoryList, handleMemoryReadEntry, handleMemoryStats, handleMemoryExport } = await import("./memory-admin-handlers.js");
+    insertNarrativeEvent(activeStorage!, event({ id: "belief", eventType: "world_fact_introduced", source: "manual", status: "applied",
+      chapterNumber: 99, subject: "observer:reader", predicate: "world-belief:v1", object: "不应出现在客观事件中" }));
+    const listed = await handleMemoryList({ bookId: "book-1", kind: "event", limit: 1 });
+    expect(listed.ok && listed.data.entries).toHaveLength(1);
+    expect(JSON.stringify(listed)).not.toContain("world-belief:v1");
+    expect((await handleMemoryReadEntry({ bookId: "book-1", kind: "event", id: "belief" })).ok).toBe(false);
+    const stats = await handleMemoryStats({ bookId: "book-1" });
+    expect(stats.ok && stats.data.stats).toMatchObject({ byKind: { event: 2 } });
+    const exported = await handleMemoryExport({ bookId: "book-1", format: "json" });
+    expect(exported.ok).toBe(true);
+    expect(JSON.stringify(exported)).not.toContain("world-belief:v1");
+  });
+
   it("lists memory entries with kind and book isolation", async () => {
     const { handleMemoryList } = await import("./memory-admin-handlers.js");
 
@@ -225,6 +240,20 @@ describe("memory admin handlers", () => {
     if (!result.ok || !after.ok) return;
     expect(result.data.groups).toEqual([expect.objectContaining({ ids: ["fact-1", "fact-dup"] })]);
     expect(after.data.entries).toHaveLength(2);
+  });
+
+  it("通用编辑不能伪造认知记录，也不能把现有认知改成普通事件", async () => {
+    const { handleMemoryUpdate } = await import("./memory-admin-handlers.js");
+    insertNarrativeEvent(activeStorage!, event({ id: "belief", eventType: "world_fact_introduced", source: "manual", status: "applied",
+      chapterNumber: 3, subject: "observer:reader", predicate: "world-belief:v1", object: "密文" }));
+    const input = { bookId: "book-1", reason: "修订", patch: { predicate: " world-belief:v1 " } };
+    for (const [kind, id] of [["event", "event-applied"], ["fact", "fact-1"]] as const) {
+      expect(await handleMemoryUpdate({ ...input, kind, id })).toMatchObject({ ok: false, error: "invalid-patch" });
+    }
+    const edited = await handleMemoryUpdate({ ...input, kind: "event", id: "belief", patch: { predicate: "航道", object: "通航" } });
+    expect(edited).toMatchObject({ ok: false, error: "not-found" });
+    expect(activeStorage!.sqlite.prepare("SELECT predicate, object FROM narrative_event WHERE id = 'belief'").get())
+      .toEqual({ predicate: "world-belief:v1", object: "密文" });
   });
 
   it("updates fact and event entries while rejecting log/vector writes", async () => {

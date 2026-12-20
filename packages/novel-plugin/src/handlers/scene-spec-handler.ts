@@ -17,6 +17,8 @@ import {
   type PlanningMechanismReference,
 } from "../engine/writing-layers/mechanism-cards.js";
 import { parseSceneGaps, type SceneGap } from "./scene-gaps.js";
+import { formatAuthorExplanation } from "./diagnostic-explanation.js";
+import { attachWritingBlueprint, requirePassedPreflight } from "./writing-session-record.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -134,10 +136,13 @@ export interface SceneSpecInput {
   userDirectives: string;
   /** 仅有 focus 默认目标时是否接受继续 */
   acceptFocusDefault?: boolean;
-  /** 仅测试/迁移：跳过 empty-recent-progress 硬门 */
+  /** 仅测试/迁移：跳过写章记录门（不要求预检记录，也不把蓝图写进记录）。生产入口从不传。 */
   skipContextGate?: boolean;
-  /** chapter.preflight 结果（可选；传入可复用并参与硬门） */
-  writePreflight?: Record<string, unknown>;
+  /**
+   * 叙述者会话 id（宿主可信注入，模型不能提供）。蓝图写进本会话本章的写章记录；
+   * 必须先有本会话本章通过的 chapter.preflight 记录。
+   */
+  sessionId?: string;
   /** 调用方直接给定的情节点预算（可选；给了就不让 LLM 另拟一套） */
   beatBudget?: unknown;
   cockpitSnapshot?: Record<string, unknown>;
@@ -162,6 +167,8 @@ export interface SceneSpecSuccess {
   summary: string;
   data: {
     sceneSpec: SceneSpec;
+    /** 写章记录里的蓝图版本号（每次提交加一）；skipContextGate 时缺省。 */
+    blueprintVersion?: number;
     /** 可直接作为 ExitPlanMode(mode="inline") 提交给作者审批修改的 Markdown 蓝图稿。 */
     planMarkdown?: string;
     /** 情节点预算校验结果；未提供 beatBudget 时也会给，用于提示未拆点。 */
@@ -409,6 +416,41 @@ export function parseSceneSpecValue(value: unknown, chapterNumber: number, wordT
   return parseSceneSpecFromLLM(JSON.stringify(value), chapterNumber, wordTarget);
 }
 
+export type SceneDensityField = "microBeats" | "infoPayloads" | "valueTurn";
+
+const DENSITY_FIELD_LABEL: Readonly<Record<SceneDensityField, string>> = {
+  microBeats: "microBeats（因果小节拍）",
+  infoPayloads: "infoPayloads（信息增量）",
+  valueTurn: "valueTurn（价值翻转 from→to）",
+};
+
+/**
+ * 蓝图密度字段：严格验收或工作流中每场必填，普通模式只提醒。
+ * 这三项是蓝图兑现验收能逐场对账的依据；缺了它们，验收只能看场景结果，注水与空转场查不出来。
+ */
+export function findMissingDensityFields(sceneSpec: SceneSpec): Array<{ readonly sceneIndex: number; readonly missing: readonly SceneDensityField[] }> {
+  return sceneSpec.scenes.flatMap((scene, index) => {
+    const missing: SceneDensityField[] = [];
+    if ((scene.microBeats?.length ?? 0) === 0) missing.push("microBeats");
+    if ((scene.infoPayloads?.length ?? 0) === 0) missing.push("infoPayloads");
+    if (!scene.valueTurn) missing.push("valueTurn");
+    return missing.length > 0 ? [{ sceneIndex: index + 1, missing }] : [];
+  });
+}
+
+/** 缺密度字段的三段式说明（chapter.blueprint 严格模式与工作流蓝图候选共用）。 */
+export function explainMissingDensityFields(
+  gaps: ReturnType<typeof findMissingDensityFields>,
+  reason: "strict" | "workflow",
+): { readonly what: string; readonly why: string; readonly action: string } {
+  const listed = gaps.map((gap) => `场景 ${gap.sceneIndex} 缺 ${gap.missing.map((field) => DENSITY_FIELD_LABEL[field]).join("、")}`).join("；");
+  return {
+    what: `蓝图缺少必填的密度字段：${listed}。`,
+    why: `${reason === "strict" ? "本书开启了严格验收" : "工作流落盘按严格验收处理"}，入库前要逐场对账「写了什么因果、交付了什么信息、价值怎么翻转」；缺这三项就没法验收，正文也容易靠环境描写注水。`,
+    action: "给每个场景补上 microBeats（A 导致 B 导致 C 的小节拍）、infoPayloads（读者在这一场拿到的具体信息）、valueTurn（{ from, to }，起止不能相同）后重新提交蓝图。",
+  };
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /**
@@ -432,44 +474,23 @@ async function extractWordTarget(cockpitSnapshot?: Record<string, unknown>, book
   return 3000;
 }
 
-const SCENE_SPEC_CACHE_TTL_MS = 60 * 60 * 1000;
-const validatedSceneSpecCache = new Map<string, { readonly spec: SceneSpec; readonly cachedAt: number }>();
-
-function sceneSpecCacheKey(bookId: string, chapterNumber: number): string {
-  return `${bookId}::${chapterNumber}`;
-}
-
-/** 缓存刚通过 chapter.blueprint 校验的蓝图，供下游 chapter.commit / chapter.audit 自动复用。 */
-export function cacheValidatedSceneSpec(bookId: string, spec: SceneSpec, now = Date.now()): void {
-  validatedSceneSpecCache.set(sceneSpecCacheKey(bookId, spec.chapter), { spec, cachedAt: now });
-}
-
-export function getCachedSceneSpec(bookId: string, chapterNumber: number, now = Date.now()): SceneSpec | null {
-  const entry = validatedSceneSpecCache.get(sceneSpecCacheKey(bookId, chapterNumber));
-  if (!entry) return null;
-  if (now - entry.cachedAt > SCENE_SPEC_CACHE_TTL_MS) {
-    validatedSceneSpecCache.delete(sceneSpecCacheKey(bookId, chapterNumber));
-    return null;
-  }
-  return entry.spec;
-}
-
-/** 清理缓存蓝图（供测试隔离或重置会话使用）。 */
-export function clearCachedSceneSpecs(bookId?: string): void {
-  if (!bookId) {
-    validatedSceneSpecCache.clear();
-    return;
-  }
-  const prefix = `${bookId}::`;
-  for (const key of [...validatedSceneSpecCache.keys()]) {
-    if (key.startsWith(prefix)) validatedSceneSpecCache.delete(key);
+/** 本书是否开启严格验收：cockpitSnapshot.bookConfig > bookRoot/book.json；读不到按关闭。 */
+async function readStrictAcceptance(cockpitSnapshot?: Record<string, unknown>, bookRoot?: string): Promise<boolean> {
+  const bookConfig = cockpitSnapshot?.bookConfig as { strictAcceptance?: unknown } | undefined;
+  if (typeof bookConfig?.strictAcceptance === "boolean") return bookConfig.strictAcceptance;
+  if (!bookRoot?.trim()) return false;
+  try {
+    const book = JSON.parse(await readFile(join(bookRoot, "book.json"), "utf8")) as { strictAcceptance?: unknown };
+    return book.strictAcceptance === true;
+  } catch {
+    return false;
   }
 }
 
 // ─── Handler ─────────────────────────────────────────────────────────────────
 
 export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecResult> {
-  let { bookId, chapterNumber, cockpitSnapshot, jingweiBrief } = input;
+  const { bookId, chapterNumber, cockpitSnapshot } = input;
 
   if (!bookId || !chapterNumber) {
     return {
@@ -479,82 +500,39 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
     };
   }
 
-  // 写前硬门：优先复用传入的 writePreflight；否则在有 bookRoot 时现算。
+  // 写章记录门：只验本会话本章的 chapter.preflight 记录，不再重跑预检（一章只预检一次）。
   let resolvedDirectives = typeof input.userDirectives === "string" ? input.userDirectives.trim() : "";
   if (!input.skipContextGate) {
-    try {
-      const { assertDirectiveReady, handleWritePreflight } = await import("./write-preflight.js");
-      let preflight = input.writePreflight as
-        | {
-            ok?: boolean;
-            resolvedDirective?: string | null;
-            needsUserConfirm?: boolean;
-            blockers?: ReadonlyArray<{ readonly code: string; readonly message: string }>;
-          }
-        | undefined;
-
-      if (!preflight && input.bookRoot?.trim()) {
-        const computed = await handleWritePreflight({
-          bookId,
-          chapterNumber,
-          userDirectives: input.userDirectives,
-          acceptFocusDefault: input.acceptFocusDefault,
-          bookRoot: input.bookRoot,
-        });
-        preflight = computed;
-        input = { ...input, writePreflight: computed as unknown as Record<string, unknown> };
-        if (!resolvedDirectives && computed.resolvedDirective) {
-          resolvedDirectives = computed.resolvedDirective;
-        }
-      }
-
-      if (preflight) {
-        const gate = assertDirectiveReady({
-          userDirectives: resolvedDirectives || input.userDirectives,
-          acceptFocusDefault: input.acceptFocusDefault,
-          preflight: {
-            ok: Boolean(preflight.ok),
-            resolvedDirective: preflight.resolvedDirective ?? null,
-            needsUserConfirm: Boolean(preflight.needsUserConfirm),
-            blockers: Array.isArray(preflight.blockers)
-              ? preflight.blockers.map((item) => ({
-                  // skills-not-acknowledged 已降级为 warning，不再出现在 blockers 里。
-                  code: item.code as
-                    | "missing-directive"
-                    | "empty-recent-progress"
-                    | "high-risk-pending"
-                    | "book-not-found",
-                  message: item.message,
-                }))
-              : [],
-          },
-        });
-        if (!gate.ok) {
-          return { ok: false, error: gate.error, summary: gate.summary };
-        }
-        resolvedDirectives = gate.directive;
-      } else if (!resolvedDirectives) {
-        return {
-          ok: false,
-          error: "empty-directives",
-          summary: "userDirectives 为空。请先 chapter.preflight 或提供本章一句指示。",
-        };
-      } else if (resolvedDirectives.length < 8) {
-        return {
-          ok: false,
-          error: "missing-directive",
-          summary: "userDirectives 过短（需 ≥8 字）。请提供一句明确的本章目标。",
-        };
-      }
-    } catch {
-      if (!resolvedDirectives) {
-        return {
-          ok: false,
-          error: "empty-directives",
-          summary: "userDirectives 为空，无法生成写作蓝图。请提供本章写作方向/意图。",
-        };
-      }
+    const verdict = requirePassedPreflight({
+      sessionId: input.sessionId,
+      bookId,
+      chapterNumber,
+      ...(input.bookRoot ? { bookRoot: input.bookRoot } : {}),
+      action: "提交蓝图",
+    });
+    if (!verdict.ok) {
+      return {
+        ok: false,
+        error: verdict.code,
+        summary: `${verdict.message}
+${formatAuthorExplanation(verdict.explanation)}`,
+      };
     }
+    const { assertDirectiveReady } = await import("./write-preflight.js");
+    const gate = assertDirectiveReady({
+      userDirectives: resolvedDirectives,
+      acceptFocusDefault: input.acceptFocusDefault,
+      preflight: {
+        ok: true,
+        resolvedDirective: verdict.record.resolvedDirective,
+        needsUserConfirm: verdict.record.needsUserConfirm,
+        blockers: [],
+      },
+    });
+    if (!gate.ok) {
+      return { ok: false, error: gate.error, summary: gate.summary };
+    }
+    resolvedDirectives = gate.directive;
   } else if (!resolvedDirectives) {
     return {
       ok: false,
@@ -563,40 +541,7 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
     };
   }
 
-  // 将 preflight 近章/伏笔摘要并入 cockpitSnapshot，供 LLM/fallback 使用。
-  let enrichedCockpit = cockpitSnapshot;
-  const pf = input.writePreflight as
-    | {
-        recentChapters?: Array<{ number?: number; summary?: string }>;
-        openHooksForChapter?: Array<{ text?: string; description?: string }>;
-        overdueHooks?: Array<{ text?: string }>;
-        currentVolume?: { title?: string; goal?: string } | null;
-        writingSkillConstraints?: WritingSkillConstraintDigest;
-      }
-    | undefined;
-  if (pf && !enrichedCockpit) {
-    enrichedCockpit = {
-      progress: {},
-      openHooks: (pf.openHooksForChapter ?? []).map((hook) => ({
-        description: hook.text ?? hook.description ?? "",
-      })),
-      recentChapters: (pf.recentChapters ?? []).map((item) => ({
-        number: item.number,
-        summary: item.summary,
-      })),
-      overdueHooks: pf.overdueHooks ?? [],
-      currentVolume: pf.currentVolume ?? null,
-    };
-  } else if (pf && enrichedCockpit) {
-    enrichedCockpit = {
-      ...enrichedCockpit,
-      ...(pf.recentChapters ? { recentChapters: pf.recentChapters } : {}),
-      ...(pf.overdueHooks ? { overdueHooks: pf.overdueHooks } : {}),
-      ...(pf.currentVolume ? { currentVolume: pf.currentVolume } : {}),
-    };
-  }
-
-  const wordTarget = await extractWordTarget(enrichedCockpit ?? cockpitSnapshot, input.bookRoot);
+  const wordTarget = await extractWordTarget(cockpitSnapshot, input.bookRoot);
   const sceneSpec = parseSceneSpecValue(input.sceneSpec, chapterNumber, wordTarget);
   if (!sceneSpec) {
     return {
@@ -629,6 +574,19 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
     }
   }
 
+  // 严格验收：密度字段为必填（普通模式在后面只提醒）。
+  if (await readStrictAcceptance(cockpitSnapshot, input.bookRoot)) {
+    const gaps = findMissingDensityFields(sceneSpec);
+    if (gaps.length > 0) {
+      const explanation = explainMissingDensityFields(gaps, "strict");
+      return {
+        ok: false,
+        error: "blueprint-density-required",
+        summary: formatAuthorExplanation({ whatHappened: explanation.what, whyItMatters: explanation.why, suggestedAction: explanation.action }),
+      };
+    }
+  }
+
   /*
    * Writing Skills 的**硬性条目**进蓝图，技能正文不进。
    *
@@ -636,8 +594,7 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
    * 违规只能等到整章被打回。注入的是结构化规则（与出口同源），不是技能全文——
    * 全文由 Runtime 的 Skill 机制交给 agent 自主选择读取，管线不代为注入上下文。
    */
-  let writingSkillConstraints: WritingSkillConstraintDigest = pf?.writingSkillConstraints
-    ?? EMPTY_WRITING_SKILL_CONSTRAINT_DIGEST;
+  let writingSkillConstraints: WritingSkillConstraintDigest = EMPTY_WRITING_SKILL_CONSTRAINT_DIGEST;
   if (writingSkillConstraints.items.length === 0 && input.bookRoot?.trim()) {
     try {
       const { loadWritingSkillConstraintDigestForBook } = await import("./writing-skill-handlers.js");
@@ -688,11 +645,9 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
   const gateNote = "";
 
   const hasBeatBudget = (sceneSpec.beatBudget?.length ?? 0) > 0;
-  const hasHighDensityFields = sceneSpec.scenes.some(
-    (scene) => (scene.microBeats?.length ?? 0) > 0 || (scene.infoPayloads?.length ?? 0) > 0,
-  );
-  const densityNote = !hasBeatBudget && !hasHighDensityFields
-    ? " 密度提示：当前蓝图未拆 beatBudget 且场景缺少 microBeats / infoPayloads（因果小节拍与具体信息增量），建议补充以防正文靠环境描写注水。"
+  const densityGaps = findMissingDensityFields(sceneSpec);
+  const densityNote = densityGaps.length > 0
+    ? ` 密度提示：${densityGaps.map((gap) => `场景 ${gap.sceneIndex} 缺 ${gap.missing.join("/")}`).join("；")}${hasBeatBudget ? "" : "，且未拆 beatBudget"}。建议补上因果小节拍、信息增量与价值翻转，入库时的蓝图兑现验收按它们逐场对账；开启严格验收后这三项为必填。`
     : "";
 
   const craftFindings = inspectSceneCraftFindings(sceneSpec.scenes);
@@ -744,13 +699,33 @@ export async function handleSceneSpec(input: SceneSpecInput): Promise<SceneSpecR
   const mechanismNote = planningMechanisms.length > 0
     ? ` 已附上 ${planningMechanisms.length} 张可迁移机制卡供细纲推演参考${pinnedMechanismIds.length > 0 ? "（含作者点选置顶）" : ""}。`
     : "";
-  cacheValidatedSceneSpec(bookId, sceneSpec);
+  // 蓝图写进本会话本章的写章记录（版本号加一、有效期续期）；chapter.commit 只认这一份。
+  let blueprintVersion: number | undefined;
+  if (!input.skipContextGate) {
+    const attached = attachWritingBlueprint({
+      sessionId: input.sessionId,
+      bookId,
+      chapterNumber,
+      sceneSpec,
+      ...(input.bookRoot ? { bookRoot: input.bookRoot } : {}),
+    });
+    if (!attached.ok) {
+      return {
+        ok: false,
+        error: attached.code,
+        summary: `${attached.message}
+${formatAuthorExplanation(attached.explanation)}`,
+      };
+    }
+    blueprintVersion = attached.record.blueprintVersion;
+  }
   const planMarkdown = formatBlueprintForPlanApproval(sceneSpec, chapterNumber, wordTarget, budget, craftFindings);
   return {
     ok: true,
     summary: `已生成第${chapterNumber}章写作蓝图（${source}）：${sceneSpec.scenes.length} 个场景，目标 ${wordTarget} 字。${budget.summary}${gateNote}${densityNote}${craftNote}${anchorNote}${skillNote}${expansionNote}${mechanismNote} 下一步请用 EnterPlanMode + ExitPlanMode（inline_plan 可直接用本结果返回的 planMarkdown）把蓝图呈给作者审阅修改；通过后再用原生 Write 流式写入正文。`,
     data: {
       sceneSpec,
+      ...(blueprintVersion !== undefined ? { blueprintVersion } : {}),
       planMarkdown,
       beatBudget: budget,
       namedEntities,

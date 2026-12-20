@@ -1,19 +1,14 @@
 import { Hono, type Context } from "hono";
 import {
   buildContinuationPrompt,
+  distillStyleProfile,
   buildExpansionPrompt,
   buildBridgePrompt,
   buildPolishPrompt,
   buildRewritePrompt,
   buildNaturalizePrompt,
   buildCompressPrompt,
-  buildDialoguePrompt,
   buildVariantPrompts,
-  buildBranchPrompt,
-  parseFile,
-  mergeStyleProfiles,
-  detectStyleDrift,
-  distillStyleProfile,
   type InlineWriteContext,
   type ContinuationInput,
   type ExpansionInput,
@@ -24,19 +19,20 @@ import {
   type RewriteInput,
   type NaturalizeInput,
   type CompressInput,
-  type DialogueInput,
-  type DialogueCharacter,
   type VariantInput,
-  type ImportStyleProfile,
 } from "../engine/index.js";
 
 import type { HostTextGenerationAvailability, HostTextGenerationRequest, RouterContext } from "./context.js";
 import {
-  adoptRevisionSamples, readChapterAiDraft, readChapterVaultDetail, readVaultFingerprintStatus, summarizeStyleVault, type AdoptRevisionInput,
+  readChapterAiDraft,
 } from "../engine/writing-layers/style-vault.js";
 import { STYLE_SCENE_TYPES } from "../engine/writing-layers/style-preset.js";
 import {
-  listStylePresetHistory, loadStylePreset, readStyleFingerprint, restoreStylePresetFromHistory, saveStylePreset, StylePresetError, updateStyleFingerprint,
+  listStylePresetHistory,
+  loadStylePreset,
+  saveStylePreset,
+  updateStyleFingerprint,
+  StylePresetError,
 } from "../engine/writing-layers/style-preset-store.js";
 import {
   adoptStyleMemories,
@@ -46,7 +42,6 @@ import {
   STYLE_MEMORY_MAX_SAMPLES,
   STYLE_MEMORY_MAX_TEXT_CHARS,
 } from "../engine/writing-layers/style-memory.js";
-import { exportBookStyleSkill, StyleSkillExportError } from "../engine/writing-skills/style-skill-export.js";
 import {
   compactWritingInjectionMemory,
   loadWritingInjectionPreserve,
@@ -146,41 +141,6 @@ export function createWritingModesRouter(ctx: RouterContext): Hono {
     const history = await listStylePresetHistory(ctx.state.bookDir(c.req.param("bookId")));
     return c.json({ ok: true, history });
   });
-  app.post("/api/books/:bookId/style/preset/restore", async (c) => {
-    const body = await c.req.json().catch(() => null) as { historyId?: unknown } | null;
-    if (!body || typeof body.historyId !== "string" || !body.historyId.trim()) {
-      return c.json({ error: "恢复文风预设必须提供 historyId。" }, 400);
-    }
-    const restored = await restoreStylePresetFromHistory(ctx.state.bookDir(c.req.param("bookId")), body.historyId);
-    return c.json({ ok: true, ...restored });
-  });
-
-  // 文风金库：AI 原稿与当前正文逐句比对得出人工占比；只读，不写正文也不写预设。
-  app.get("/api/books/:bookId/style/vault", async (c) => {
-    const bookRoot = ctx.state.bookDir(c.req.param("bookId"));
-    const [summary, fingerprintRefresh] = await Promise.all([summarizeStyleVault(bookRoot), readVaultFingerprintStatus(bookRoot)]);
-    return c.json({ ok: true, ...summary, fingerprintRefresh });
-  });
-  app.get("/api/books/:bookId/style/vault/chapters/:chapterNumber", async (c) => {
-    const chapterNumber = Number(c.req.param("chapterNumber"));
-    if (!Number.isInteger(chapterNumber) || chapterNumber <= 0) {
-      return c.json({ error: "章号必须是正整数。", code: "STYLE_VAULT_INVALID_CHAPTER" }, 400);
-    }
-    try {
-      return c.json({ ok: true, ...(await readChapterVaultDetail(ctx.state.bookDir(c.req.param("bookId")), chapterNumber)) });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return c.json({
-        error: message,
-        code: "STYLE_VAULT_UNAVAILABLE",
-        explanation: {
-          whatHappened: message,
-          whyItMatters: "没有可比对的 AI 原稿与正文，就算不出这一章的人工占比。",
-          suggestedAction: "确认章节存在；原稿损坏时可让叙述者重写本章生成新原稿，或忽略这一章的占比。",
-        },
-      }, 404);
-    }
-  });
 
   // 本章 AI 原稿原文：写作台编辑时用同一套逐句比对（style-vault-share）实时算作者改动占比。只读。
   app.get("/api/books/:bookId/style/vault/chapters/:chapterNumber/ai-draft", async (c) => {
@@ -212,23 +172,6 @@ export function createWritingModesRouter(ctx: RouterContext): Hono {
         },
       }, 422);
     }
-  });
-
-  // 作者把改稿段采纳为本书范文：写入文风预设「作者改稿」来源，带版本号防覆盖。
-  app.post("/api/books/:bookId/style/vault/adopt", async (c) => {
-    const body = await c.req.json().catch(() => null) as { expectedRevision?: unknown; samples?: unknown } | null;
-    if (!body || !Object.hasOwn(body, "expectedRevision") || (body.expectedRevision !== null && typeof body.expectedRevision !== "string")) {
-      return c.json({ error: "采纳改稿必须携带读取文风预设时的 expectedRevision。", code: "STYLE_VAULT_REVISION_REQUIRED" }, 400);
-    }
-    const samples = Array.isArray(body.samples) ? body.samples.filter((item): item is AdoptRevisionInput => (
-      Boolean(item) && typeof item === "object"
-      && Number.isInteger((item as AdoptRevisionInput).chapterNumber) && (item as AdoptRevisionInput).chapterNumber > 0
-      && typeof (item as AdoptRevisionInput).authorText === "string" && (item as AdoptRevisionInput).authorText.trim().length > 0
-      && typeof (item as AdoptRevisionInput).aiText === "string"
-      && ((item as AdoptRevisionInput).sceneType === undefined || (STYLE_SCENE_TYPES as readonly string[]).includes((item as AdoptRevisionInput).sceneType!))
-    )) : [];
-    if (samples.length === 0) return c.json({ error: "没有可采纳的改稿段。", code: "STYLE_VAULT_EMPTY_ADOPTION" }, 400);
-    return c.json(await adoptRevisionSamples(ctx.state.bookDir(c.req.param("bookId")), samples, body.expectedRevision as string | null));
   });
 
   // ---- 写法记忆（T3.5）：作者「记住这种写法」的显式通道。预览纯统计推断不调模型；确认才写预设。
@@ -297,33 +240,6 @@ export function createWritingModesRouter(ctx: RouterContext): Hono {
       body.expectedRevision as string | null,
     ));
   });
-
-  // 一键把「已确认且可迁移」的来源规则汇总生成本书专属技能（.novelfork/skills 下的 SKILL.md）。
-  app.post("/api/books/:bookId/style/skill-export", async (c) => {
-    try {
-      return c.json(await exportBookStyleSkill(ctx.state.bookDir(c.req.param("bookId"))));
-    } catch (error) {
-      if (error instanceof StyleSkillExportError) {
-        return c.json({
-          error: error.message,
-          code: error.code,
-          explanation: {
-            what: error.message,
-            why: "本书技能只收录作者确认过、标记为可迁移的写法规则；待审或作品专属条目不写入。",
-            next: "先在文风面板确认「手动写法记忆 / 作者改稿」规则，或在蒸馏审阅里确认条目并采纳，再生成。",
-          },
-        }, 422);
-      }
-      throw error;
-    }
-  });
-
-  // Removed v1 apply endpoint: keep a tombstone response so stale clients do not
-  // silently fall through to 404 or attempt legacy candidate/draft writes.
-  app.post("/api/books/:bookId/writing-modes/apply", (c) => c.json({
-    code: "WRITING_MODE_APPLY_REPOSITION_REQUIRED",
-    error: "writing-modes/apply has been removed. Use formal chapter resources and dedicated writing actions instead.",
-  }, 410));
 
   // ---- POST /api/books/:bookId/inline-write ----
   // 请求体：mode、selectedText、beforeText（光标前文）、afterText、chapterNumber、direction、maxTokens。
@@ -428,97 +344,6 @@ export function createWritingModesRouter(ctx: RouterContext): Hono {
     });
   });
 
-  // ---- POST /api/books/:bookId/writing-modes/execute-prompt ----
-  app.post("/api/books/:bookId/writing-modes/execute-prompt", async (c) => {
-    const body = await readJsonBody(c);
-    const bookId = c.req.param("bookId");
-    const prompt = asString(body.prompt)?.trim();
-    if (!prompt) return c.json({ error: "Prompt is required." }, 400);
-
-    const generation = await resolveGeneration(c);
-    if (!generation.available) {
-      // 这里要的就是执行结果，退回提示词预览没有意义：明确告诉作者为什么没执行。
-      return c.json({
-        error: generation.message,
-        code: "MODEL_UNAVAILABLE",
-        ...unavailableFields(generation),
-        bookId,
-      }, 422);
-    }
-    const temperature = clampNumber(asNumber(body.temperature) ?? 0.7, 0, 2);
-    const maxTokens = Math.min(8192, Math.max(256, asNumber(body.maxTokens) ?? 2048));
-    const response = await generate(generation, { messages: [
-      {
-        role: "system",
-        content: writingModeSystemPrompt("请只输出可供用户复制、合并或明确应用到正式章节/多版本流程的正文、对话或大纲内容"),
-      },
-      { role: "user", content: prompt },
-    ], temperature, maxTokens });
-
-    return c.json({
-      bookId,
-      sourceMode: asString(body.sourceMode) ?? "writing-mode",
-      content: response.content,
-      model: response.model,
-      usage: response.usage,
-    });
-  });
-
-  // ---- POST /api/books/:bookId/dialogue/generate ----
-  app.post("/api/books/:bookId/dialogue/generate", async (c) => {
-    const body = await readJsonBody(c);
-    const bookId = c.req.param("bookId");
-
-    const characters: DialogueCharacter[] = Array.isArray(body.characters)
-      ? (body.characters as Record<string, unknown>[]).map((ch) => ({
-          name: asString(ch.name) ?? "",
-          personality: asString(ch.personality),
-          speechStyle: asString(ch.speechStyle),
-        }))
-      : [];
-
-    if (characters.length === 0) {
-      return c.json({ error: "At least one character is required." }, 400);
-    }
-
-    const input: DialogueInput = {
-      characters,
-      scene: asString(body.scene) ?? "",
-      purpose: asString(body.purpose) ?? "",
-      turns: asNumber(body.turns) ?? 5,
-      direction: asString(body.direction),
-    };
-
-    const context: InlineWriteContext = {
-      bookId,
-      chapterNumber: asNumber(body.chapterNumber) ?? 1,
-      beforeText: asString(body.beforeText) ?? "",
-      afterText: asString(body.afterText),
-      styleGuide: asString(body.styleGuide),
-      bookRules: asString(body.bookRules),
-    };
-
-    const prompt = buildDialoguePrompt(input, context);
-
-    const generation = await resolveGeneration(c);
-    if (!generation.available) {
-      return c.json(buildPromptPreviewResponse(prompt, { bookId, ...unavailableFields(generation) }));
-    }
-    const response = await generate(generation, { messages: [
-      { role: "system", content: writingModeSystemPrompt("请只输出符合角色性格的对话内容") },
-      { role: "user", content: prompt },
-    ], temperature: 0.8, maxTokens: 2048 });
-
-    return c.json({
-      mode: "generated",
-      content: response.content,
-      promptPreview: prompt,
-      model: response.model,
-      usage: response.usage,
-      bookId,
-    });
-  });
-
   // ---- POST /api/books/:bookId/variants/generate ----
   app.post("/api/books/:bookId/variants/generate", async (c) => {
     const body = await readJsonBody(c);
@@ -574,105 +399,6 @@ export function createWritingModesRouter(ctx: RouterContext): Hono {
     });
   });
 
-  // ---- POST /api/books/:bookId/outline/branch ----
-  app.post("/api/books/:bookId/outline/branch", async (c) => {
-    const body = await readJsonBody(c);
-    const bookId = c.req.param("bookId");
-
-    const outline = Array.isArray(body.outline) ? body.outline as { id: string; title: string; summary: string }[] : [];
-    const hooks = Array.isArray(body.hooks) ? body.hooks as { id: string; description: string; status: "planted" | "growing" | "resolved" }[] : [];
-    const state = asString(body.state) ?? "";
-    const summaries = Array.isArray(body.summaries) ? body.summaries as { chapterNumber: number; summary: string }[] : [];
-
-    const prompt = buildBranchPrompt(outline, hooks, state, summaries);
-
-    const generation = await resolveGeneration(c);
-    if (!generation.available) {
-      return c.json(buildPromptPreviewResponse(prompt, { bookId, ...unavailableFields(generation) }));
-    }
-    const response = await generate(generation, { messages: [
-      { role: "system", content: writingModeSystemPrompt("请输出大纲分支建议") },
-      { role: "user", content: prompt },
-    ], temperature: 0.8, maxTokens: 2048 });
-
-    return c.json({
-      mode: "generated",
-      content: response.content,
-      promptPreview: prompt,
-      model: response.model,
-      usage: response.usage,
-      bookId,
-    });
-  });
-
-  // ---- POST /api/books/:bookId/outline/branch/:branchId/expand ----
-  app.post("/api/books/:bookId/outline/branch/:branchId/expand", async (c) => {
-    const bookId = c.req.param("bookId");
-    const branchId = c.req.param("branchId");
-    const body = await readJsonBody(c);
-
-    const branchTitle = asString(body.title) ?? "";
-    const branchDescription = asString(body.description) ?? "";
-    const chapters = Array.isArray(body.chapters) ? body.chapters : [];
-
-    const prompt = [
-      "# 大纲分支扩展任务",
-      `将以下分支扩展为完整的章节大纲。`,
-      `## 分支信息`,
-      `- ID: ${branchId}`,
-      `- 标题: ${branchTitle}`,
-      `- 描述: ${branchDescription}`,
-      `## 已有章节规划`,
-      JSON.stringify(chapters, null, 2),
-      "## 输出要求",
-      "- 为每章补充详细的场景列表、角色出场、情绪曲线",
-      "- 标注伏笔的埋设和回收时机",
-    ].join("\n\n");
-
-    const generation = await resolveGeneration(c);
-    if (!generation.available) {
-      return c.json(buildPromptPreviewResponse(prompt, { bookId, branchId, ...unavailableFields(generation) }));
-    }
-    const response = await generate(generation, { messages: [
-      { role: "system", content: writingModeSystemPrompt("请输出扩展后的章节大纲") },
-      { role: "user", content: prompt },
-    ], temperature: 0.7, maxTokens: 3072 });
-
-    return c.json({
-      mode: "generated",
-      content: response.content,
-      promptPreview: prompt,
-      model: response.model,
-      usage: response.usage,
-      bookId,
-      branchId,
-    });
-  });
-
-  // ---- POST /api/works/import ----
-  app.post("/api/works/import", async (c) => {
-    const body = await readJsonBody(c);
-    const content = asString(body.content) ?? "";
-    const filename = asString(body.filename) ?? "untitled.txt";
-
-    if (!content.trim()) {
-      return c.json({ error: "Content is empty." }, 400);
-    }
-
-    const result = parseFile(content, filename);
-    return c.json({ ...result, filename });
-  });
-
-  // ---- GET /api/books/:bookId/style/profile ----
-  //
-  // 兼容统计面板；新预设存在时，指纹与指南都从预设派生，不再读旧文件。
-  app.get("/api/books/:bookId/style/profile", async (c) => {
-    const bookId = c.req.param("bookId");
-    const loaded = await loadStylePreset(ctx.state.bookDir(bookId));
-    const profile = loaded.preset?.fingerprint ?? null;
-    return c.json({ profile, exists: profile !== null, guideText: loaded.guideText, source: loaded.source });
-  });
-
   // ---- POST /api/books/:bookId/style/distill ----
   //
   // 纯统计蒸馏：从作者提供的参考样文提取文风指纹并落盘。不调模型。
@@ -693,51 +419,6 @@ export function createWritingModesRouter(ctx: RouterContext): Hono {
       await updateStyleFingerprint(ctx.state.bookDir(bookId), profile);
     }
     return c.json({ profile, persisted: persist, bookId });
-  });
-
-  // ---- GET /api/style/personal-profile ----
-  app.get("/api/style/personal-profile", async (c) => {
-    const raw = c.req.query("profiles");
-    if (!raw) {
-      return c.json({ error: "Missing profiles query parameter (JSON array)." }, 400);
-    }
-
-    let profiles: ImportStyleProfile[];
-    try {
-      profiles = JSON.parse(raw) as ImportStyleProfile[];
-    } catch {
-      return c.json({ error: "Invalid JSON in profiles parameter." }, 400);
-    }
-
-    if (!Array.isArray(profiles)) {
-      return c.json({ error: "profiles must be a JSON array." }, 400);
-    }
-
-    const merged = mergeStyleProfiles(profiles);
-    return c.json({ profile: merged });
-  });
-
-  // ---- POST /api/books/:bookId/style/drift-check ----
-  app.post("/api/books/:bookId/style/drift-check", async (c) => {
-    const body = await readJsonBody(c);
-    const bookId = c.req.param("bookId");
-
-    const current = body.current as ImportStyleProfile | undefined;
-    let base = body.base as ImportStyleProfile | string | undefined;
-
-    if (!current) {
-      return c.json({ error: "current StyleProfile is required." }, 400);
-    }
-
-    // 与统计面板、写作指南共用同一份启用预设。
-    if (base === "auto" || !base) {
-      const profile = await readStyleFingerprint(ctx.state.bookDir(bookId));
-      base = profile ? { ...profile, dialogueRatio: profile.dialogueRatio ?? 0 } :
-        { avgSentenceLength: 20, vocabularyDiversity: 0.65, sentenceLengthStdDev: 8, dialogueRatio: 0.3 };
-    }
-
-    const drift = detectStyleDrift(current, base as ImportStyleProfile);
-    return c.json({ drift, bookId, base, current });
   });
 
   return app;

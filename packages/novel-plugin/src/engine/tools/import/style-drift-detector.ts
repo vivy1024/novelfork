@@ -2,7 +2,7 @@
 // Style Drift Detector — 文风漂移检测
 // ---------------------------------------------------------------------------
 
-import type { StyleProfile } from "./multi-work-style.js";
+import type { StyleProfile } from "./style-distiller.js";
 
 export interface DriftResult {
   sentenceLengthDrift: number; // 0-1

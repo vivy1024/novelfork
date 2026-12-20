@@ -4,11 +4,10 @@
  * 产品决策（2026-12）：不再用待审状态拦 AI 写入。残留的高风险 pending 事件（置信度低 / 作者手建 /
  * 旧配置）只作软提醒，不阻断写章；唯一保留的硬阻断是存储读不出来的 fail-closed（见下）。
  *
- * 为什么单独成模块：这条闸门同时服务于 `pipeline.write`（新建整章）与 `chapter.write`
- * （覆盖既有章节）。它们原先是各写一份，结果 `chapter.write` 那条漏了闸门——
- * 模型被 pipeline 拦下后，改用 `chapter.write` 覆盖同一章正文即可绕过
- * （见 `chapter-write-high-risk-gate.test.ts`）。把判定收成一处，新增写入工具时
- * 只需调用 `checkHighRiskPendingBeforeWrite`，不会再出现「某个工具忘了查」的空白。
+ * 为什么单独成模块：新章入库与改旧章原先各写一份闸门，结果改旧章那条漏过——
+ * 模型被新章入库拦下后，改走改稿覆盖同一章正文即可绕过（见 `chapter-write-high-risk-gate.test.ts`）。
+ * 现在唯一调用点是 `commit-gates.ts` 的 `runCommitPrechecks`，chapter.commit 两种模式都经它，
+ * 新增写入路径只需接入 commit-gates，不会再出现「某个工具忘了查」的空白。
  *
  * 读取失败时 **fail-closed**：无法确认是否存在高风险事件时阻断写章，而不是放行。
  */

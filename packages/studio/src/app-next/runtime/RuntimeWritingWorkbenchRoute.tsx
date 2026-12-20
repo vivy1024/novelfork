@@ -15,7 +15,9 @@ import type {
   WorkbenchCanvasContext,
   WorkbenchResourceNode,
 } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench";
-import { dispatchWritingProgress, WRITING_PROGRESS_EVENT, writingProgressBookId } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench/writing-progress-event";
+import { dispatchWritingProgress, WRITING_PROGRESS_EVENT } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench/writing-progress-event";
+import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { resolveWorkbenchDeepLink, type WorkbenchDeepLinkTarget } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench";
 
 import { runtimeJson } from "./auth";
@@ -24,17 +26,17 @@ import {
   type RuntimeBookSummary,
   type RuntimeProductClient,
   type RuntimeWorkspaceResource,
+  type RuntimeWorkspaceSnapshot,
 } from "./product-contract";
 import type { ToolResultArtifact } from "../tool-results/types";
 import { RuntimeNarratorPanelMount } from "./RuntimeNarratorPanelMount";
+import { RuntimeProjectSettingsMount } from "./RuntimeProjectSettingsMount";
 import { useWorkbenchNavigationGuard } from "./use-workbench-navigation-guard";
 import { useWorkbenchFocusSync } from "./use-workbench-focus-sync";
 import { useChapterLiveStream, type LiveChapterStreamState } from "./use-chapter-live-stream";
-import type { CompletedDomainToolSyncEvent } from "./domain-tool-sync";
+import { LIVE_CHAPTER_REFRESH_REASON, shouldReloadWorkspaceForProgress, type CompletedDomainToolSyncEvent } from "./domain-tool-sync";
 import { narratorCannotSend, NarratorModelNotConfiguredError } from "./model-availability";
 import { formatHumanReadableModelError } from "./human-model-errors";
-
-const LIVE_CHAPTER_REFRESH_REASON = "narrator-chapter-write";
 
 export interface RuntimeWritingWorkbenchRouteProps {
   readonly bookId: string;
@@ -312,7 +314,12 @@ export function findWritableChapterByPath(nodes: readonly WorkbenchResourceNode[
  * semantic product identifier; every `/api/books/*` request is authenticated and
  * revalidated against the server-owned binding before novel-plugin can use it.
  */
-export function RuntimeWritingWorkbenchRoute({
+export function RuntimeWritingWorkbenchRoute(props: RuntimeWritingWorkbenchRouteProps) {
+  // 换书时一起隔离编辑目标、对账游标和加载队列；同书切换分区或刷新不重挂稿纸。
+  return <BookWritingWorkbench key={props.bookId} {...props} />;
+}
+
+function BookWritingWorkbench({
   bookId,
   activeZone,
   onZoneChange,
@@ -339,18 +346,28 @@ export function RuntimeWritingWorkbenchRoute({
   useWorkbenchFocusSync({ bookId, focus: activeFocus, paused: focusPaused });
   const [narrators, setNarrators] = useState<Awaited<ReturnType<RuntimeProductClient["listNarrators"]>>>([]);
   const [activeNarratorId, setActiveNarratorId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [workspaceContext, setWorkspaceContext] = useState<Pick<RuntimeWorkspaceSnapshot, "draftOwnerId" | "chapterCursor" | "book"> | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [creatingSession, setCreatingSession] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // 「在画布打开」没能打开时的一句说明（不像加载失败那样挡住整个工作台）。
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [openNotice, setOpenNotice] = useState<string | null>(null);
   const nodesRef = useRef<WorkbenchResourceNode[]>([]);
   nodesRef.current = nodes;
-  const reloadGenerationRef = useRef(0);
-  const reloadAbortRef = useRef<AbortController | null>(null);
-  const probeGenerationRef = useRef(0);
-  const probeAbortRef = useRef<AbortController | null>(null);
-  const latestChapterFingerprintRef = useRef<string | null>(null);
+  type WorkspaceRead = Promise<WorkbenchResourceNode[] | null>;
+  const queueRef = useRef<{ request: () => WorkspaceRead; readonly running: WorkspaceRead | null } | null>(null);
+  const reload = useCallback(() => queueRef.current?.request() ?? Promise.resolve(null), []);
+  const resolveMissingNode = useCallback(async (find: (items: WorkbenchResourceNode[]) => WorkbenchResourceNode | null) => {
+    // 单纯查找不代表发生了写入。先复用已经在途的目录，仍未找到才补一次读取。
+    const running = queueRef.current?.running;
+    if (running) {
+      const snapshot = await running;
+      if (!snapshot) return null;
+      const found = find(snapshot);
+      if (found) return found;
+    }
+    return find((await reload()) ?? []);
+  }, [reload]);
+  const openSequence = useRef(0);
   const actionGenerationRef = useRef(0);
   const actionControllersRef = useRef(new Set<AbortController>());
   const currentBookIdRef = useRef(bookId);
@@ -358,131 +375,78 @@ export function RuntimeWritingWorkbenchRoute({
 
   const abortActions = useCallback(() => {
     actionGenerationRef.current += 1;
+    openSequence.current += 1;
     for (const controller of actionControllersRef.current) controller.abort();
     actionControllersRef.current.clear();
   }, []);
 
   useEffect(() => abortActions, [abortActions, bookId]);
   useEffect(() => {
-    setCreatingSession(false);
-    setOpenNotice(null);
-  }, [bookId]);
-
-  const reload = useCallback(async (options?: { readonly silent?: boolean }): Promise<WorkbenchResourceNode[] | null> => {
-    const generation = ++reloadGenerationRef.current;
-    reloadAbortRef.current?.abort();
     const controller = new AbortController();
-    reloadAbortRef.current = controller;
-    const silent = options?.silent === true;
-    if (!silent) {
-      setLoading(true);
-      setError(null);
-    }
-    try {
-      const [workspace, narrators] = await Promise.all([
-        client.getWorkspace(bookId, { signal: controller.signal }),
-        client.listNarrators(bookId, { signal: controller.signal }),
-      ]);
-      if (controller.signal.aborted || generation !== reloadGenerationRef.current) return null;
-      const nextNodes = mapRuntimeWorkspaceToWorkbenchNodes(bookId, workspace.resources, workspace.book);
-      const readableNarrators = narrators.filter((candidate) => candidate.bookId === bookId && candidate.capabilities.read === true);
-      const defaultNarrator = readableNarrators.find((candidate) => candidate.status !== "archived") ?? readableNarrators[0];
-      setNodes(nextNodes);
-      setNarrators(readableNarrators);
-      setActiveNarratorId((current) =>
-        current && readableNarrators.some((candidate) => candidate.id === current)
-          ? current
-          : defaultNarrator?.id ?? null,
-      );
-      setSelectedNode((current) => {
-        if (!current) return null;
-        const flatten = (items: readonly WorkbenchResourceNode[]): WorkbenchResourceNode | null => {
-          for (const item of items) {
-            if (item.id === current.id) return item;
-            const nested = item.children ? flatten(item.children) : null;
-            if (nested) return nested;
+    const { signal } = controller;
+    let ready = false;
+    let pending = false;
+    let running: WorkspaceRead | null = null;
+
+    const drain = async () => {
+      let result: WorkbenchResourceNode[] | null = null;
+      while (pending && !signal.aborted) {
+        pending = false;
+        try {
+          const [workspace, sessions] = await Promise.all([
+            client.getWorkspace(bookId, { signal, chapters: "metadata" }),
+            ready ? undefined : client.listNarrators(bookId, { signal }),
+          ]);
+          // 首屏先交给作者。已在写作时则跳过过时的中间快照，不能覆盖刚保存的版本。
+          if (signal.aborted || (ready && pending)) continue;
+          if (workspace.book.id !== bookId) throw new Error("工作台与当前书籍不匹配，请重新加载。");
+          const nextNodes = mapRuntimeWorkspaceToWorkbenchNodes(bookId, workspace.resources, workspace.book);
+          if (sessions) {
+            const readable = sessions.filter((candidate) => candidate.bookId === bookId && candidate.capabilities.read === true);
+            const preferred = readable.find((candidate) => candidate.status !== "archived") ?? readable[0];
+            setNarrators(readable);
+            setActiveNarratorId((current) => current && readable.some((candidate) => candidate.id === current)
+              ? current : preferred?.id ?? null);
           }
-          return null;
-        };
-        return flatten(nextNodes);
-      });
-      latestChapterFingerprintRef.current = [
-        workspace.resources.length,
-        ...workspace.resources.slice(-3).map((r) => `${r.id}:${typeof r.metadata?.updatedAt === "string" ? r.metadata.updatedAt : ""}`),
-      ].join("|");
-      return nextNodes;
-    } catch (cause) {
-      if (controller.signal.aborted || generation !== reloadGenerationRef.current) return null;
-      if (silent) return null;
-      setNodes([]);
-      setNarrators([]);
-      setActiveNarratorId(null);
-      setSelectedNode(null);
-      setError(cause instanceof Error ? cause.message : String(cause));
-      return null;
-    } finally {
-      if (generation === reloadGenerationRef.current && reloadAbortRef.current === controller) {
-        reloadAbortRef.current = null;
-        if (!controller.signal.aborted && !silent) setLoading(false);
+          // 等待目录的调用方可能在 React 下一次提交前就要定位新建章节。
+          nodesRef.current = nextNodes;
+          setNodes(nextNodes);
+          setSelectedNode((current) => current ? findWorkbenchNode(nextNodes, current.id) : null);
+          setWorkspaceContext({ book: workspace.book, draftOwnerId: workspace.draftOwnerId, chapterCursor: workspace.chapterCursor });
+          ready = true;
+          result = nextNodes;
+        } catch (cause) {
+          if (signal.aborted || pending) continue;
+          setLoadError(cause instanceof Error && cause.message ? cause.message : "暂时无法读取书籍。");
+          result = null;
+        }
       }
-    }
+      running = null;
+      return signal.aborted ? null : result;
+    };
+
+    // 同步发出的资源回调和进度事件合为一次。请求中出现的新变更放到下一轮，
+    // 所有等待者拿到最后一轮目录，避免「在画布打开」找不到刚创建的章。
+    const request = () => {
+      pending = true;
+      if (!running) {
+        setLoadError(null);
+        running = Promise.resolve().then(drain);
+      }
+      return running;
+    };
+    queueRef.current = { request, get running() { return running; } };
+    void request();
+    return () => {
+      queueRef.current = null;
+      controller.abort();
+    };
   }, [bookId, client]);
-
-  useEffect(() => {
-    latestChapterFingerprintRef.current = null;
-    void reload();
-    return () => {
-      reloadGenerationRef.current += 1;
-      reloadAbortRef.current?.abort();
-    };
-  }, [reload]);
-
-  // ── 写作完成后自动刷新（免 F5）────────────────────────────────
-  // pipeline.write / chapter.write / rewrite.apply 等落盘动作在 Runtime 侧
-  // 完成后，前端没有事件推送，只能靠轮询感知。这里用「tab 可见 + 轻量探测」：
-  // 每 5 秒查一次最新章号/资源指纹，有变化才触发完整 reload，避免无谓开销。
-  const probeWorkspaceChange = useCallback(async () => {
-    const generation = ++probeGenerationRef.current;
-    probeAbortRef.current?.abort();
-    const controller = new AbortController();
-    probeAbortRef.current = controller;
-    try {
-      const workspace = await client.getWorkspace(bookId, { signal: controller.signal });
-      if (controller.signal.aborted || generation !== probeGenerationRef.current) return;
-      // updatedAt 在服务端载荷的 metadata 里（见 book-provision toWorkspaceWritingResource），不在资源顶层。
-      const fingerprint = [
-        workspace.resources.length,
-        ...workspace.resources.slice(-3).map((r) => `${r.id}:${typeof r.metadata?.updatedAt === "string" ? r.metadata.updatedAt : ""}`),
-      ].join("|");
-      if (latestChapterFingerprintRef.current === null) {
-        latestChapterFingerprintRef.current = fingerprint;
-        return;
-      }
-      if (fingerprint !== latestChapterFingerprintRef.current) {
-        latestChapterFingerprintRef.current = fingerprint;
-        void reload({ silent: true });
-      }
-    } catch {
-      // 探测失败静默跳过——下一轮再试，不影响主流程。
-    } finally {
-      if (probeAbortRef.current === controller) probeAbortRef.current = null;
-    }
-  }, [bookId, client, reload]);
-
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === "visible") void probeWorkspaceChange();
-    }, 5_000);
-    return () => {
-      window.clearInterval(interval);
-      probeGenerationRef.current += 1;
-      probeAbortRef.current?.abort();
-    };
-  }, [probeWorkspaceChange]);
 
   // 叙述者结果卡「在画布打开」：打开对应章节。刚写完的章可能还没进资源树，先静默重载再找。
   // 选区候选额外把候选对象带进工作台，候选章打开的编辑器会出现对照与采用入口。
   const handleOpenArtifact = useCallback(async (artifact: ToolResultArtifact) => {
+    const sequence = ++openSequence.current;
     const bookAtStart = currentBookIdRef.current;
     // 统一深链协议（T2.3）：结果卡的 workbench-deep-link artifact 直接派发给工作台定位。
     const deepLink = resolveWorkbenchDeepLink(artifact);
@@ -509,8 +473,8 @@ export function RuntimeWritingWorkbenchRoute({
       return;
     }
     setOpenNotice(null);
-    const node = findWorkbenchNode(nodesRef.current, id) ?? findWorkbenchNode((await reload({ silent: true })) ?? [], id);
-    if (currentBookIdRef.current !== bookAtStart) return;
+    const node = findWorkbenchNode(nodesRef.current, id) ?? await resolveMissingNode((items) => findWorkbenchNode(items, id));
+    if (sequence !== openSequence.current) return;
     if (!node) {
       setOpenNotice(`没在资源树里找到「${artifact.title ?? id}」：章节文件可能已被移动或删除，刷新后再试。`);
       return;
@@ -521,26 +485,20 @@ export function RuntimeWritingWorkbenchRoute({
     const locateQuote = typeof artifact.locateQuote === "string" ? artifact.locateQuote.trim() : "";
     if (locateQuote) {
       window.setTimeout(() => {
+        if (sequence !== openSequence.current) return;
         window.dispatchEvent(new CustomEvent("novelfork:locate-in-editor", { detail: { quote: locateQuote } }));
       }, 120);
     }
-  }, [reload]);
+  }, [resolveMissingNode]);
 
+  // 外部改动由工作台的章节增量对账通知，不再另起整书轮询。
   useEffect(() => {
     const handler = (event: Event) => {
-      if ((event as CustomEvent<{ reason?: string }>).detail?.reason === LIVE_CHAPTER_REFRESH_REASON) return;
-      const eventBookId = writingProgressBookId(event);
-      if (eventBookId && eventBookId !== bookId) return;
-      void reload({ silent: true });
+      if (shouldReloadWorkspaceForProgress(event, bookId)) void reload();
     };
     window.addEventListener(WRITING_PROGRESS_EVENT, handler);
     return () => window.removeEventListener(WRITING_PROGRESS_EVENT, handler);
   }, [bookId, reload]);
-
-  // 换书丢弃未审阅的选区候选，避免漏带到另一本书的同章号章节。
-  useEffect(() => {
-    setSelectionCandidate(null);
-  }, [bookId]);
 
   const handleSave = useCallback(async (node: WorkbenchResourceNode, content: string, baseline?: ResourceSaveBaseline): Promise<void | ResourceSaveResult> => {
     if (!node.capabilities.edit) throw new Error("这个文件不能编辑");
@@ -553,7 +511,7 @@ export function RuntimeWritingWorkbenchRoute({
         const path = typeof node.metadata?.filePath === "string" ? node.metadata.filePath : node.path;
         if (!path) throw new Error("章节缺少文件路径，无法确认保存目标，请重新打开章节。");
         const target = findWritableChapterByPath(nodesRef.current, path)
-          ?? findWritableChapterByPath((await reload({ silent: true })) ?? [], path);
+          ?? await resolveMissingNode((items) => findWritableChapterByPath(items, path));
         if (!target) throw new Error("此文件尚未关联到正式章节，请先接纳或导入为章节后保存；你的修改仍保留在编辑器中。");
         resourceId = target.id;
       }
@@ -568,8 +526,12 @@ export function RuntimeWritingWorkbenchRoute({
       const result = await client.saveWorkspaceResource(bookId, resourceId, content, {
         signal: controller.signal,
         ...(expectedHash ? { expectedHash } : {}),
+        ...(isChapter && (typeof node.metadata?.manuscriptId === "string" || node.metadata?.manuscriptId === null)
+          ? { expectedManuscriptId: node.metadata.manuscriptId } : {}),
       });
       if (controller.signal.aborted || generation !== actionGenerationRef.current || currentBookIdRef.current !== bookId) return;
+      // 保存不重拉目录；仅当已有读请求可能带回保存前的旧版本时令该轮失效。
+      if (queueRef.current?.running) void reload();
       const saved = toNode(bookId, result.resource);
       setNodes((current) => replaceNode(current, saved));
       setSelectedNode((current) => current?.id === saved.id ? saved : current);
@@ -578,7 +540,7 @@ export function RuntimeWritingWorkbenchRoute({
     } finally {
       actionControllersRef.current.delete(controller);
     }
-  }, [bookId, client, reload]);
+  }, [bookId, client, reload, resolveMissingNode]);
 
   const handleCreateSession = useCallback(async (title = "新建对话") => {
     if (creatingSession) return;
@@ -586,7 +548,7 @@ export function RuntimeWritingWorkbenchRoute({
     const controller = new AbortController();
     actionControllersRef.current.add(controller);
     setCreatingSession(true);
-    setError(null);
+    setSessionError(null);
     try {
       const created = await client.createNarrator(bookId, { title }, { signal: controller.signal });
       if (controller.signal.aborted || generation !== actionGenerationRef.current || currentBookIdRef.current !== bookId) return;
@@ -600,7 +562,7 @@ export function RuntimeWritingWorkbenchRoute({
       }
     } catch (cause) {
       if (controller.signal.aborted || generation !== actionGenerationRef.current || currentBookIdRef.current !== bookId) return;
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setSessionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       actionControllersRef.current.delete(controller);
       if (generation === actionGenerationRef.current && currentBookIdRef.current === bookId) {
@@ -619,6 +581,7 @@ export function RuntimeWritingWorkbenchRoute({
   // 并按精确业务域派发全局热同步广播，让左中栏对应面板无刷新实时吃到最新状态。
   const handleDomainToolCompleted = useCallback((event: CompletedDomainToolSyncEvent) => {
     const publish = () => {
+      if (!queueRef.current) return;
       dispatchWritingProgress({
         bookId,
         reason: `narrator-tool:${event.canonicalToolName}`,
@@ -627,7 +590,7 @@ export function RuntimeWritingWorkbenchRoute({
       });
     };
     if (event.reloadWorkspace) {
-      void reload({ silent: true }).finally(publish);
+      void reload().finally(publish);
       return;
     }
     publish();
@@ -639,7 +602,7 @@ export function RuntimeWritingWorkbenchRoute({
       ? { narratorId, stream: { ...previous, status: "completing" as const } }
       : null;
     if (finishing) setFinishingWrite(finishing);
-    void reload({ silent: true }).then((next) => {
+    void reload().then((next) => {
       if (next && currentBookIdRef.current === bookId) {
         // reload 在服务端完成章节对账，再通知独立的文件树缓存和伴随面板刷新。
         dispatchWritingProgress({ bookId, reason: LIVE_CHAPTER_REFRESH_REASON, scopes: ["chapter", "memory"] });
@@ -747,11 +710,27 @@ export function RuntimeWritingWorkbenchRoute({
           </p>
         </div>
       ) : null}
-      {loading ? <p className="p-4 text-sm text-muted-foreground" role="status">正在加载工作台…</p> : null}
-      {error ? <p className="p-4 text-sm text-destructive" role="alert">工作台加载失败：{error}</p> : null}
-      {!loading && !error ? (
+      {!workspaceContext && !loadError ? <p className="p-4 text-sm text-muted-foreground" role="status">正在加载工作台…</p> : null}
+      {loadError ? (
+        <Alert className="flex items-center justify-between gap-3">
+          <span className="min-w-0 break-words">{workspaceContext ? "工作台刷新失败" : "工作台加载失败"}：{loadError}</span>
+          <Button type="button" variant="outline" onClick={() => void reload()}>重试</Button>
+        </Alert>
+      ) : null}
+      {sessionError ? <Alert>创建会话失败：{sessionError}</Alert> : null}
+      {workspaceContext ? (
         <IdeWorkbench
           bookId={bookId}
+          draftOwnerId={workspaceContext.draftOwnerId}
+          chapterCursor={workspaceContext.chapterCursor}
+          projectSettingsSlot={workspaceContext.book.runtimeProjectId?.trim() ? (
+            <RuntimeProjectSettingsMount
+              key={workspaceContext.book.runtimeProjectId}
+              projectId={workspaceContext.book.runtimeProjectId}
+            />
+          ) : (
+            <p role="status" className="text-sm text-muted-foreground">本书尚未绑定运行环境，请稍后重新打开本书。</p>
+          )}
           {...(activeZone ? { activeZone } : {})}
           {...(onZoneChange ? { onZoneChange } : {})}
           nodes={liveOverlay?.nodes ?? nodes}
@@ -770,7 +749,7 @@ export function RuntimeWritingWorkbenchRoute({
           onBeforeLeaveChange={registerBeforeLeave}
           runtimeProductMode
           runtimeFetch={handleRuntimeFetch}
-          onResourceCreated={() => reload({ silent: true }).then(() => undefined)}
+          onResourceCreated={() => reload().then(() => undefined)}
           {...(onOpenWorkflows ? { onOpenWorkflows } : {})}
           {...(onBackToShelf ? { onBackToShelf } : {})}
           {...(dissectMode ? { dissectMode } : {})}

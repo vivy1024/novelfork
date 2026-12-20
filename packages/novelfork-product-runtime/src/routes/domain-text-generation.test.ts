@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Hono } from "hono";
 import type {
 	RuntimeProductHostServices,
@@ -54,6 +54,62 @@ describe("product text generation resolver", () => {
 				options: { userId: "user-1" },
 			},
 		]);
+	});
+
+	test("已取消的生成不进入 Runtime", async () => {
+		const { services, calls } = fakeServices(true);
+		const generation = await createProductTextGenerationResolver(services)(contextFor({ sub: "user-1" }));
+		if (!generation.available) throw new Error("expected available generation");
+		const signal = AbortSignal.abort();
+		await expect(generation.generateText({ messages: [{ role: "user", content: "续写" }], signal }))
+			.rejects.toBe(signal.reason);
+		expect(calls).toHaveLength(0);
+	});
+
+	test("取消信号交给 Runtime，退避未结束也立即返回，后续生成不受影响", async () => {
+		const { services, calls } = fakeServices(true);
+		const pending = Promise.withResolvers<{ text: string; model: string }>();
+		const generate = services.generateText;
+		services.generateText = (request, options) => {
+			if (!options.signal) return generate(request, options);
+			calls.push({ request, options });
+			return pending.promise;
+		};
+		const generation = await createProductTextGenerationResolver(services)(contextFor({ sub: "user-1" }));
+		if (!generation.available) throw new Error("expected available generation");
+		const messages = [{ role: "user", content: "续写" }] as const;
+		const controller = new AbortController();
+		const result = generation.generateText({ messages, signal: controller.signal });
+		controller.abort();
+		setImmediate(() => pending.resolve({ text: "迟到的响应", model: "anthropic:main" }));
+		await expect(result).rejects.toBe(controller.signal.reason);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.options.signal).toBe(controller.signal);
+		expect(calls[0]?.options.userId).toBe("user-1");
+		expect(calls[0]?.request).not.toHaveProperty("signal");
+		await expect(generation.generateText({ messages })).resolves.toMatchObject({ text: "生成" });
+		expect(calls).toHaveLength(2);
+	});
+
+	test("生成成功和失败均移除调用方信号的监听", async () => {
+		const { services } = fakeServices(true);
+		const generation = await createProductTextGenerationResolver(services)(contextFor({ sub: "user-1" }));
+		if (!generation.available) throw new Error("expected available generation");
+		const { signal } = new AbortController();
+		const add = spyOn(signal, "addEventListener");
+		const remove = spyOn(signal, "removeEventListener");
+		const request = { messages: [{ role: "user", content: "续写" }], signal } as const;
+		try {
+			await generation.generateText(request);
+			services.generateText = async () => { throw new Error("模型错误"); };
+			await expect(generation.generateText(request)).rejects.toThrow("模型错误");
+			expect(add).toHaveBeenCalledTimes(2);
+			expect(remove).toHaveBeenCalledTimes(2);
+			for (const [, listener] of add.mock.calls) expect(remove).toHaveBeenCalledWith("abort", listener);
+		} finally {
+			add.mockRestore();
+			remove.mockRestore();
+		}
 	});
 
 	test("refuses requests without an authenticated user before asking the Runtime", async () => {

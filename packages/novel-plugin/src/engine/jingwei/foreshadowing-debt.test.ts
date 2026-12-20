@@ -2,10 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   computeForeshadowingDebt,
-  FORESHADOWING_DEBT_THRESHOLD,
-  FORESHADOWING_DUE_SOON_THRESHOLD,
   toCockpitHookRisk,
 } from "./foreshadowing-debt";
+import { DEFAULT_FORESHADOW_DEBT_THRESHOLDS } from "../narrative-taxonomy/foreshadow-debts";
 
 describe("computeForeshadowingDebt", () => {
   it("用真实当前章号算出正的悬置章数", () => {
@@ -32,30 +31,30 @@ describe("computeForeshadowingDebt", () => {
   it("阈值边界：达到阈值即超期，低一章为临近到期", () => {
     const atThreshold = computeForeshadowingDebt({
       plantedChapter: 1,
-      currentChapter: 1 + FORESHADOWING_DEBT_THRESHOLD,
+      currentChapter: 1 + DEFAULT_FORESHADOW_DEBT_THRESHOLDS.overdueChapters,
     });
-    expect(atThreshold.suspenseChapters).toBe(FORESHADOWING_DEBT_THRESHOLD);
+    expect(atThreshold.suspenseChapters).toBe(DEFAULT_FORESHADOW_DEBT_THRESHOLDS.overdueChapters);
     expect(atThreshold.level).toBe("overdue");
     expect(atThreshold.label).toContain("超期");
 
     const beforeThreshold = computeForeshadowingDebt({
       plantedChapter: 1,
-      currentChapter: 1 + FORESHADOWING_DEBT_THRESHOLD - 1,
+      currentChapter: 1 + DEFAULT_FORESHADOW_DEBT_THRESHOLDS.overdueChapters - 1,
     });
-    expect(beforeThreshold.suspenseChapters).toBe(FORESHADOWING_DEBT_THRESHOLD - 1);
+    expect(beforeThreshold.suspenseChapters).toBe(DEFAULT_FORESHADOW_DEBT_THRESHOLDS.overdueChapters - 1);
     expect(beforeThreshold.level).toBe("due-soon");
   });
 
   it("临近到期边界：低一章仍是 fresh，达到即 due-soon", () => {
     const justBefore = computeForeshadowingDebt({
       plantedChapter: 10,
-      currentChapter: 10 + FORESHADOWING_DUE_SOON_THRESHOLD - 1,
+      currentChapter: 10 + DEFAULT_FORESHADOW_DEBT_THRESHOLDS.watchChapters - 1,
     });
     expect(justBefore.level).toBe("fresh");
 
     const atDueSoon = computeForeshadowingDebt({
       plantedChapter: 10,
-      currentChapter: 10 + FORESHADOWING_DUE_SOON_THRESHOLD,
+      currentChapter: 10 + DEFAULT_FORESHADOW_DEBT_THRESHOLDS.watchChapters,
     });
     expect(atDueSoon.level).toBe("due-soon");
   });
@@ -107,12 +106,12 @@ describe("computeForeshadowingDebt", () => {
 
 describe("toCockpitHookRisk", () => {
   it("驾驶舱三态与看板阈值同源", () => {
-    expect(toCockpitHookRisk(computeForeshadowingDebt({ plantedChapter: 1, currentChapter: FORESHADOWING_DUE_SOON_THRESHOLD }))).toBe("open");
+    expect(toCockpitHookRisk(computeForeshadowingDebt({ plantedChapter: 1, currentChapter: DEFAULT_FORESHADOW_DEBT_THRESHOLDS.watchChapters }))).toBe("open");
     expect(
-      toCockpitHookRisk(computeForeshadowingDebt({ plantedChapter: 1, currentChapter: 1 + FORESHADOWING_DUE_SOON_THRESHOLD })),
+      toCockpitHookRisk(computeForeshadowingDebt({ plantedChapter: 1, currentChapter: 1 + DEFAULT_FORESHADOW_DEBT_THRESHOLDS.watchChapters })),
     ).toBe("payoff-due");
     expect(
-      toCockpitHookRisk(computeForeshadowingDebt({ plantedChapter: 1, currentChapter: 2 + FORESHADOWING_DEBT_THRESHOLD })),
+      toCockpitHookRisk(computeForeshadowingDebt({ plantedChapter: 1, currentChapter: 2 + DEFAULT_FORESHADOW_DEBT_THRESHOLDS.overdueChapters })),
     ).toBe("expired-risk");
   });
 

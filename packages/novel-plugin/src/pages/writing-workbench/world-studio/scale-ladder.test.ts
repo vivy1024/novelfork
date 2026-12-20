@@ -2,10 +2,17 @@ import { describe, expect, it } from "vitest";
 
 import {
   ATLAS_COMFORTABLE_WIDTH,
+  ATLAS_INSPECTOR_MIN_WIDTH,
   ATLAS_INSPECTOR_WIDTH,
   ATLAS_MIN_CANVAS_WIDTH,
+  ATLAS_TREE_MIN_WIDTH,
   ATLAS_TREE_WIDTH,
+  DEFAULT_ATLAS_SIDEBAR_PREFERENCES,
+  loadAtlasSidebarPreferences,
   planAtlasSidePanels,
+  resolveAtlasLayoutStorageKey,
+  resolveAtlasResponsiveLayout,
+  saveAtlasSidebarPreferences,
 } from "./atlas-layout";
 import {
   buildScaleLadder,
@@ -116,5 +123,98 @@ describe("atlas-layout：外壳变窄时保住画布宽度", () => {
     // 作者已收起检查器：只要画布够就保留目录树
     expect(planAtlasSidePanels(700, { treeOpen: true, inspectorOpen: false })).toEqual({ treeOpen: true, inspectorOpen: false });
     expect(planAtlasSidePanels(0, both)).toEqual(both);
+  });
+
+  it("resolveAtlasResponsiveLayout：窄屏临时限宽或临时收起不覆盖原偏好，拉宽后完整恢复，支持窄屏手动强制展开", () => {
+    const customPrefs = {
+      treeWidth: 260,
+      inspectorWidth: 340,
+      treeOpen: true,
+      inspectorOpen: true,
+    };
+
+    // 宽屏 1280px：sideBudget = 800 >= 260 + 340，原样保留自定义宽度
+    const wide = resolveAtlasResponsiveLayout(1280, customPrefs);
+    expect(wide.treeOpen).toBe(true);
+    expect(wide.inspectorOpen).toBe(true);
+    expect(wide.treeWidth).toBe(260);
+    expect(wide.inspectorWidth).toBe(340);
+    expect(wide.temporarilyClamped).toBe(false);
+
+    // 中屏 980px：sideBudget = 500，两栏最小和 156+220=376 <= 500，两栏仍开启但检查器临时限宽到 240px
+    const medium = resolveAtlasResponsiveLayout(980, customPrefs);
+    expect(medium.treeOpen).toBe(true);
+    expect(medium.inspectorOpen).toBe(true);
+    expect(medium.treeWidth).toBe(260);
+    expect(medium.inspectorWidth).toBe(240);
+    expect(medium.temporarilyClamped).toBe(true);
+
+    // 较窄 800px：sideBudget = 320 < 376，先临时收起检查器，目录树保留 260px
+    const narrow = resolveAtlasResponsiveLayout(800, customPrefs);
+    expect(narrow.treeOpen).toBe(true);
+    expect(narrow.inspectorOpen).toBe(false);
+    expect(narrow.treeWidth).toBe(260);
+    expect(narrow.temporarilyClamped).toBe(true);
+
+    // 极窄 600px：sideBudget = 120 < ATLAS_TREE_MIN_WIDTH(156)，两栏均临时收起
+    const compact = resolveAtlasResponsiveLayout(600, customPrefs);
+    expect(compact.treeOpen).toBe(false);
+    expect(compact.inspectorOpen).toBe(false);
+
+    // 极窄下作者手动点「展开目录」：尊重 manualOverrides 展开目录并夹紧到最小可用宽度
+    const manualTree = resolveAtlasResponsiveLayout(600, customPrefs, { treeOpen: true });
+    expect(manualTree.treeOpen).toBe(true);
+    expect(manualTree.treeWidth).toBeGreaterThanOrEqual(ATLAS_TREE_MIN_WIDTH);
+    expect(ATLAS_INSPECTOR_MIN_WIDTH).toBeGreaterThan(ATLAS_TREE_MIN_WIDTH);
+
+    // 重新拉宽回 1280px：输入同一个 customPrefs，立即恢复 260 / 340
+    const restored = resolveAtlasResponsiveLayout(1280, customPrefs);
+    expect(restored.treeWidth).toBe(260);
+    expect(restored.inspectorWidth).toBe(340);
+    expect(restored.treeOpen).toBe(true);
+    expect(restored.inspectorOpen).toBe(true);
+  });
+
+  it("按工作区与书籍隔离保存侧栏偏好", () => {
+    const store = new Map<string, string>();
+    const prevWindow = globalThis.window;
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        location: { pathname: "/next/books/b1" },
+        localStorage: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => { store.set(k, v); },
+        },
+      },
+    });
+    try {
+      expect(loadAtlasSidebarPreferences("book-a")).toEqual(DEFAULT_ATLAS_SIDEBAR_PREFERENCES);
+      saveAtlasSidebarPreferences("book-a", { treeWidth: 240, inspectorWidth: 320, treeOpen: true, inspectorOpen: false });
+      saveAtlasSidebarPreferences("book-b", { treeWidth: 180, inspectorWidth: 400, treeOpen: false, inspectorOpen: true });
+      saveAtlasSidebarPreferences("book-a", { treeWidth: 300, inspectorWidth: 280, treeOpen: true, inspectorOpen: true }, "atlas-lab");
+
+      expect(resolveAtlasLayoutStorageKey("book-a", "workbench")).not.toBe(resolveAtlasLayoutStorageKey("book-a", "atlas-lab"));
+      expect(loadAtlasSidebarPreferences("book-a")).toEqual({
+        treeWidth: 240,
+        inspectorWidth: 320,
+        treeOpen: true,
+        inspectorOpen: false,
+      });
+      expect(loadAtlasSidebarPreferences("book-b")).toEqual({
+        treeWidth: 180,
+        inspectorWidth: 400,
+        treeOpen: false,
+        inspectorOpen: true,
+      });
+      expect(loadAtlasSidebarPreferences("book-a", "atlas-lab")).toEqual({
+        treeWidth: 300,
+        inspectorWidth: 280,
+        treeOpen: true,
+        inspectorOpen: true,
+      });
+    } finally {
+      Object.defineProperty(globalThis, "window", { configurable: true, value: prevWindow });
+    }
   });
 });

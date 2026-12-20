@@ -66,6 +66,8 @@ export interface HostTextGenerationRequest {
   readonly messages: ReadonlyArray<{ readonly role: "system" | "user" | "assistant"; readonly content: string }>;
   readonly temperature?: number;
   readonly maxTokens?: number;
+  /** 仅本次生成使用；宿主据此中止模型请求及后续重试。 */
+  readonly signal?: AbortSignal;
 }
 
 export interface HostTextGenerationResult {

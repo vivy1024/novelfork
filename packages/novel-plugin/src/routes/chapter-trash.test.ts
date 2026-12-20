@@ -9,7 +9,11 @@ import { readBookSettlementFreshness } from "../engine/narrative-memory/settleme
 import { chapterContentFingerprint, readChapterSettlementRecord } from "../engine/narrative-memory/settlement-idempotency.js";
 import { queryNarrativeFacts } from "../engine/narrative-memory/storage.js";
 import { buildChapterTimeline } from "../engine/narrative-taxonomy/chapter-timeline.js";
-import { readChapterIndex } from "../engine/writing-resource/chapter-layout.js";
+import { listChapterFiles, readChapterIndex } from "../engine/writing-resource/chapter-layout.js";
+import { readChapterManuscriptId } from "../engine/chapter-annotations/store.js";
+import { createWritingResourceRepository } from "../engine/writing-resource/repository.js";
+import { createWritingResourceService } from "../engine/writing-resource/service.js";
+import { withChapterIndexLock } from "../engine/writing-resource/chapter-index-lock.js";
 import { settleConfirmedChapter } from "../handlers/chapter-settlement-service.js";
 import { createChapterTrashRouter } from "./chapter-trash.js";
 
@@ -106,6 +110,75 @@ async function trash(app: ReturnType<typeof createChapterTrashRouter>, spec: { c
   return { entry, restore: (options = {}) => app.request(`${path}/${entry.trashId}/restore`, request("POST", options)) };
 }
 
+function legacy(id: string, chapterNumber = 2, bookId = BOOK) {
+  return createWritingResourceRepository(storage).create({
+    id, bookId, chapterNumber, content: `数据库原文：${id}`, title: "旧书", type: "chapter", status: "accepted", createdAt: 1, updatedAt: 1,
+  });
+}
+
+it("回收退役同章全部旧正式行，排队的物化不重建它；保留历史、其他书和正常首次物化", async () => {
+  const repo = createWritingResourceRepository(storage);
+  const service = createWritingResourceService({ storage, resolveBookDir: () => root });
+  const app = createChapterTrashRouter({ resolveBookRoot: () => root });
+  await writeChapter(2, fileName, body);
+  const first = legacy("chapter:2");
+  legacy("old-2");
+  repo.update(BOOK, "old-2", { parentId: first.id, version: 2 });
+  const archived = repo.update(BOOK, legacy("archived").id, { status: "archived" });
+  const other = legacy("other", 2, "other-book");
+  const valid = legacy("first-materialization", 3);
+  // 先占住章锁，让 list 在回收前发起、在回收后拿到锁。
+  const moving = withChapterIndexLock(root, () => trash(app));
+  const queued = service.list(BOOK, { status: "accepted" });
+  const [{ entry }, rows] = await Promise.all([moving, queued]);
+  expect(rows.map((row) => row.content)).toEqual([valid.content]);
+  expect(repo.findAcceptedChapter(BOOK, 2)).toBeNull();
+  expect(repo.getById(BOOK, "archived")).toEqual(archived);
+  expect(repo.getById("other-book", other.id)).toEqual(other);
+  expect((await service.getHistory(BOOK, "old-2")).map((row) => row.content)).toEqual(["数据库原文：old-2", first.content]);
+  expect(await service.getById(BOOK, first.id)).toBeNull();
+  expect((await service.list(BOOK, { includeDeleted: true })).filter((row) => row.deletedAt !== null)).toHaveLength(2);
+  expect((await listChapterFiles(root)).map((row) => row.number)).toEqual([3]);
+  expect((await app.request(`${path}/${entry.trashId}`, request("DELETE"))).status).toBe(200);
+  expect(await service.findAcceptedChapter(BOOK, 2)).toBeNull();
+  await service.create(BOOK, { chapterNumber: 2, title: "新稿", content: "独立稿", status: "accepted", type: "chapter" });
+  expect((await service.update(BOOK, first.id, { content: "新稿修改" })).content).toBe("新稿修改");
+  expect(repo.getById(BOOK, first.id)?.content).toBe(first.content);
+});
+
+it("升级前遗留行不能按旧 ID 或章号重新物化；另存不占旧书正式章号，成功后退役来源行", async () => {
+  const app = createChapterTrashRouter({ resolveBookRoot: () => root });
+  const repo = createWritingResourceRepository(storage);
+  await writeChapter(2, fileName, body);
+  const { restore } = await trash(app);
+  const prior = legacy("old");
+  const occupied = legacy("occupied", 4);
+  const service = createWritingResourceService({ storage, resolveBookDir: () => root });
+  expect(await service.getById(BOOK, prior.id)).toBeNull();
+  expect(await service.findAcceptedChapter(BOOK, 2)).toBeNull();
+  await expect(service.update(BOOK, prior.id, { content: "误写" })).rejects.toThrow();
+  expect(await listChapterFiles(root)).toEqual([]);
+  expect((await restore({ newChapterNumber: 4 })).status).toBe(409);
+  expect(repo.getById(BOOK, occupied.id)).toEqual(occupied);
+  expect(repo.getById(BOOK, prior.id)).toEqual(prior);
+  expect((await restore({ newChapterNumber: 5 })).status).toBe(200);
+  expect(repo.findAcceptedChapter(BOOK, 2)).toBeNull();
+  expect((await service.findAcceptedChapter(BOOK, 5))?.content).toBe(body);
+});
+
+it("清除旧回收记录时，退役失败要恢复回收站索引与正文", async () => {
+  const app = createChapterTrashRouter({ resolveBookRoot: () => root });
+  await writeChapter(2, fileName, body);
+  const { entry } = await trash(app);
+  const prior = legacy("old");
+  storage.sqlite.exec(`CREATE TRIGGER reject_retirement BEFORE UPDATE OF deleted_at ON writing_resource
+    BEGIN SELECT RAISE(ABORT, '测试退役失败'); END`);
+  expect((await app.request(`${path}/${entry.trashId}`, request("DELETE"))).status).toBe(503);
+  expect(await (await app.request(path)).json()).toEqual({ entries: [entry] });
+  expect(await readFile(join(root, `.novelfork/trash/${entry.trashId}.md`), "utf8")).toBe(body);
+  expect(createWritingResourceRepository(storage).getById(BOOK, prior.id)).toEqual(prior);
+});
+
 it("已结算章回收后停止召回事实、摘要和派生记录；原稿恢复后同指纹也须重新结算", async () => {
   const app = createChapterTrashRouter({ resolveBookRoot: () => root });
   await writeChapter(1, "0001_洞府.md", "韩立抵达洞府。");
@@ -149,7 +222,10 @@ it("同章号另存、重复章号与占用冲突不会把旧结算套给另一�
   const duplicate = "chapters/0002_同号副本.md";
   await writeFile(join(root, duplicate), "另一份正文");
   expect((await app.request(path, request("POST", { chapterNumber: 2 }))).status).toBe(409);
+  legacy("duplicate");
   const duplicateTrash = await trash(app, { chapterNumber: 2, relativePath: duplicate });
+  expect(createWritingResourceRepository(storage).findAcceptedChapter(BOOK, 2)).toBeNull();
+  expect(await readFile(join(root, original), "utf8")).toBe(body);
   expect(settlement(2)?.contentFingerprint).toBe(chapterContentFingerprint(body));
   expect((await duplicateTrash.restore({ newChapterNumber: 2 })).status).toBe(400);
   expect((await duplicateTrash.restore()).status).toBe(409);
@@ -199,6 +275,8 @@ it.each([false, true])("数据库派生清理失败时还原文件与结算（�
   }
   const indexBefore = await readFile(join(root, index), "utf8");
   const settlementBefore = settlement(2);
+  const beforeId = await readChapterManuscriptId(root, 2);
+  const historical = legacy("prior");
   storage.sqlite.exec(`CREATE TRIGGER reject_chapter_cleanup BEFORE DELETE ON narrative_settlement_artifact
     WHEN OLD.book_id = 'book-1' AND OLD.chapter_number = 2 BEGIN SELECT RAISE(ABORT, '测试派生清理失败'); END`);
   const response = originalTrash ? await originalTrash.restore({ overwrite: true })
@@ -208,6 +286,8 @@ it.each([false, true])("数据库派生清理失败时还原文件与结算（�
   expect(await readFile(join(root, original), "utf8")).toBe(live);
   expect(await readFile(join(root, index), "utf8")).toBe(indexBefore);
   expect(settlement(2)).toEqual(settlementBefore);
+  expect(await readChapterManuscriptId(root, 2)).toBe(beforeId);
+  expect(createWritingResourceRepository(storage).getById(BOOK, historical.id)).toEqual(historical);
   expect(visibleLocations()).toEqual([overwrite ? "渡口" : "石桥"]);
   expect(await (await app.request(path)).json()).toEqual({ entries: originalTrash ? [originalTrash.entry] : [] });
 });

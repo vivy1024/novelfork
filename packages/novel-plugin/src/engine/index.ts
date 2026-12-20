@@ -20,8 +20,6 @@ export { BaseAgent } from "./agents/base.js";
 export type { AgentContext } from "./agents/base.js";
 export { ContinuityAuditor } from "./agents/continuity.js";
 export type { AuditResult, AuditIssue } from "./agents/continuity.js";
-export { FanqieRadarSource, QidianRadarSource, TextRadarSource } from "./agents/radar-source.js";
-export type { RadarSource, PlatformRankings, RankingEntry } from "./agents/radar-source.js";
 export { readGenreProfile, readBookRules, listAvailableGenres, getBuiltinGenresDir } from "./agents/rules-reader.js";
 export {
   loadBookDesign,
@@ -118,12 +116,8 @@ export type {
   NaturalizeInput,
   CompressInput,
 } from "./agents/inline-writer.js";
-export { buildDialoguePrompt, parseDialogueResult } from "./agents/dialogue-generator.js";
-export type { DialogueCharacter, DialogueInput, DialogueLine, DialogueResult } from "./agents/dialogue-generator.js";
 export { buildVariantPrompts, parseVariantResult } from "./agents/variant-generator.js";
 export type { VariantInput, VariantResult } from "./agents/variant-generator.js";
-export { buildBranchPrompt, parseBranchResult } from "./agents/outline-brancher.js";
-export type { OutlineNode as OutlineBranchNode, HookState, ChapterSummary as BranchChapterSummary, OutlineBranch, OutlineBranchChapter } from "./agents/outline-brancher.js";
 
 // ─── Writing Skills (file-based, no registry) ────────────────────────────────
 export {

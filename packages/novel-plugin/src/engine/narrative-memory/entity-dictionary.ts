@@ -140,7 +140,7 @@ const LEGACY_DICTIONARY_CATEGORY: Readonly<Record<string, string>> = {
 };
 const DICTIONARY_CATEGORY_KEYS: readonly string[] = [...ENTITY_DICTIONARY_CATEGORIES, ...Object.keys(LEGACY_DICTIONARY_CATEGORY)];
 
-function loadEntityRows(storage: StorageDatabase, bookId: string): readonly JingweiEntryRowLike[] {
+function loadEntityRows(storage: StorageDatabase, bookId: string, confirmedOnly: boolean): readonly JingweiEntryRowLike[] {
   const placeholders = DICTIONARY_CATEGORY_KEYS.map(() => "?").join(", ");
   const select = (statusFilter: string) => (storage.sqlite.prepare(
     `SELECT id, category, title, fields_json, aliases_json
@@ -151,8 +151,11 @@ function loadEntityRows(storage: StorageDatabase, bookId: string): readonly Jing
     // 在读出口归一：下游按 "characters" 等统一类目判断，不各自处理旧名。
     .map((row) => (LEGACY_DICTIONARY_CATEGORY[row.category] ? { ...row, category: LEGACY_DICTIONARY_CATEGORY[row.category]! } : row));
   try {
+    // 手工绑定不能沿用结算器对伏笔草稿的例外；旧库缺列无法证明可用时不绑定。
+    if (confirmedOnly) return select(" AND status = 'confirmed' AND lifecycle = 'active'");
     return select(" AND NOT (category IN ('characters', 'character') AND COALESCE(status, '') = 'needs-review')");
   } catch {
+    if (confirmedOnly) return [];
     // 迁移 0024 之前的旧库没有 status 列（也就没有待确认草稿）：退回不按状态过滤。
     try {
       return select("");
@@ -167,8 +170,8 @@ function loadEntityRows(storage: StorageDatabase, bookId: string): readonly Jing
  * 构建本书实体字典。字典为空时结算器跳过注入与归一化（行为与旧版一致），
  * 因此本函数失败/为空都不会阻断写作或结算主流程。
  */
-export function buildEntityDictionary(storage: StorageDatabase, bookId: string): EntityDictionary {
-  const rows = loadEntityRows(storage, bookId);
+export function buildEntityDictionary(storage: StorageDatabase, bookId: string, options?: { confirmedOnly?: boolean }): EntityDictionary {
+  const rows = loadEntityRows(storage, bookId, options?.confirmedOnly === true);
   const entries: EntityDictionaryEntry[] = [];
   const index = new Map<string, EntityDictionaryEntry>();
 
@@ -206,6 +209,16 @@ export function buildEntityDictionary(storage: StorageDatabase, bookId: string):
   }
 
   return { bookId, entries, index };
+}
+
+/** 手工绑定只认字典内完整称呼。普通索引同名取首条，不能据此消歧或剥去作者输入的限定语。 */
+export function resolveUniqueEntityEntryId(dictionary: EntityDictionary, rawName: string): string | undefined {
+  const key = normalizeLookupKey(rawName);
+  const hit = dictionary.index.get(key);
+  if (!hit) return undefined;
+  const ambiguous = dictionary.entries.some((entry) => entry.entryId !== hit.entryId
+    && entry.lookupKeys.some((name) => normalizeLookupKey(name) === key));
+  return ambiguous ? undefined : hit.entryId;
 }
 
 export interface EntityResolution {

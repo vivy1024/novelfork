@@ -68,9 +68,9 @@ describe("writing.method 工具", () => {
   });
 
   it("pace：切档后旧手调数值停用但可恢复，其他字段保留；未知档位拒绝", async () => {
+    // 旧 foreshadowDebtThresholds 已由启动 / 绑定迁移折进 pacingOverrides，书里只剩新字段。
     const original = {
-      pacingOverrides: { localStallWords: 20000 },
-      foreshadowDebtThresholds: { watchChapters: 5, overdueChapters: 12 },
+      pacingOverrides: { localStallWords: 20000, foreshadowWatchWords: 15000, foreshadowOverdueWords: 36000 },
     };
     await writeFile(join(root, "book.json"), JSON.stringify({
       id: "book-1", title: "测试", targetChapters: 80, chapterWordCount: 3000, tone: "冷峻", ...original,

@@ -13,7 +13,7 @@ import {
   queryRegionAndFactionContext,
   travelHoursForEdge,
 } from "./spatial-query.js";
-import { createEmptyWorldMap, type WorldMapDocument, type WorldRouteEdge } from "./types.js";
+import { createDefaultRootMapNode, createEmptyWorldMap, type WorldMapDocument, type WorldRouteEdge } from "./types.js";
 
 function makeEdge(overrides: Partial<WorldRouteEdge> & Pick<WorldRouteEdge, "id" | "fromLocationId" | "toLocationId">): WorldRouteEdge {
   return {
@@ -278,6 +278,110 @@ describe("formatTravelDuration", () => {
 });
 
 describe("queryRegionAndFactionContext", () => {
+  it("第 5 章才开放的路在第 2 章既不邻接也不可达，与寻路一致", () => {
+    const map = makeTestMap();
+    map.edges = [makeEdge({ id: "bridge", fromLocationId: "A", toLocationId: "B", validFromChapter: 5 })];
+    const options = { asOfChapter: 2 };
+    const path = findShortestPath(map, { fromLocationId: "A", toLocationId: "B", ...options });
+    const context = queryRegionAndFactionContext(map, "A", options)!;
+    expect(path.reachable).toBe(false);
+    expect(context.reachability.oneHop.some((r) => r.locationId === "B")).toBe(path.reachable);
+    expect(context.adjacentLocations).toEqual([]);
+  });
+
+  it.each([[4, false], [5, true], [6, true], [7, false]] as const)("第 %i 章：双跳路线包含生效首末章，交通方式与单行方向逐段生效", (asOfChapter, open) => {
+    const map = makeTestMap();
+    map.edges = [
+      makeEdge({ id: "road", fromLocationId: "A", toLocationId: "B", travelHoursByMode: { ride: 3 } }),
+      makeEdge({
+        id: "ferry", fromLocationId: "B", toLocationId: "C", bidirectional: false, terrain: "sea",
+        validFromChapter: 5, validUntilChapter: 6, travelHoursByMode: { ride: 2 },
+      }),
+    ];
+    const options = { asOfChapter, mode: "ride" } as const;
+    const path = findShortestPath(map, { fromLocationId: "A", toLocationId: "C", ...options });
+    const context = queryRegionAndFactionContext(map, "A", options)!;
+    expect(context.reachability.oneHop).toMatchObject([{ locationId: "B", hours: 3 }]);
+    expect(context.reachability.twoHop).toMatchObject(open ? [{ locationId: "C", hours: 5 }] : []);
+    expect(path.totalHours).toBe(open ? 5 : null);
+    expect(queryRegionAndFactionContext(map, "B", options)!.adjacentLocations.some((a) => a.locationId === "C")).toBe(open);
+    expect(queryRegionAndFactionContext(map, "C", options)!.adjacentLocations).toEqual([]);
+    expect(findShortestPath(map, { fromLocationId: "C", toLocationId: "A", ...options }).reachable).toBe(false);
+  });
+
+  it("封锁优先于显式耗时，不能作为中转；过期后连封锁原因也不暴露", () => {
+    const map = makeTestMap();
+    const blocked = makeEdge({
+      id: "lock", fromLocationId: "B", toLocationId: "C", terrain: "blocked", blockedReason: "涨水",
+      validUntilChapter: 2, travelHoursByMode: { walk: 1 },
+    });
+    map.edges = [map.edges[0]!, blocked];
+    expect(travelHoursForEdge(map, blocked, "walk")).toBe(Infinity);
+    expect(queryRegionAndFactionContext(map, "B", { asOfChapter: 2 })!.adjacentLocations).toContainEqual(
+      expect.objectContaining({ locationId: "C", blocked: true, hours: null }),
+    );
+    expect(queryRegionAndFactionContext(map, "A", { asOfChapter: 2 })!.reachability.twoHop).toEqual([]);
+    const trip = { fromLocationId: "B", toLocationId: "C", asOfChapter: 2 };
+    expect(findShortestPath(map, trip).reachable).toBe(false);
+    expect(findShortestPath(map, { ...trip, allowBlocked: true }).totalHours).toBe(1);
+    expect(findShortestPath(map, { ...trip, asOfChapter: 3 }).blockedNotes.join("")).not.toContain("涨水");
+    expect(buildSpatialBriefForChapter(map, { locationIds: ["B"], asOfChapter: 3 })).not.toContain("封锁");
+  });
+
+  it("交通方式不可用时，跃迁和未设航速的航线不能以无限耗时参与寻路、邻接或简报", () => {
+    const map = makeTestMap();
+    map.edges = [
+      makeEdge({ id: "jump", fromLocationId: "A", toLocationId: "B", terrain: "jump", travelHoursByMode: { ship: 2 } }),
+      makeEdge({ id: "space", fromLocationId: "A", toLocationId: "C", terrain: "route-space" }),
+    ];
+    expect(queryRegionAndFactionContext(map, "A")!.adjacentLocations).toEqual([]);
+    expect(findShortestPath(map, { fromLocationId: "A", toLocationId: "B" })).toMatchObject({ reachable: false, totalHours: null });
+    expect(findShortestPath(map, { fromLocationId: "A", toLocationId: "C", mode: "ship" }).reachable).toBe(false);
+    expect(buildSpatialBriefForChapter(map, { locationIds: ["A"] })).not.toContain("周边可达");
+    expect(queryRegionAndFactionContext(map, "A", { mode: "ship" })!.reachability.oneHop).toMatchObject([{ locationId: "B", hours: 2 }]);
+    expect(findShortestPath(map, { fromLocationId: "A", toLocationId: "B", mode: "ship" }).totalHours).toBe(2);
+  });
+
+  it("包含树进出与寻路共用层级边，已登记的单向通道不能被虚拟双向边覆盖", () => {
+    const map = makeTestMap();
+    map.locations[0]!.parentLocationId = "B";
+    map.edges = [map.edges[1]!];
+    const context = queryRegionAndFactionContext(map, "A")!;
+    expect(context.reachability.oneHop).toMatchObject([{ locationId: "B", hours: 0.05 }]);
+    expect(context.reachability.twoHop).toMatchObject([{ locationId: "C", hours: 25.05 }]);
+    map.edges.push(makeEdge({ id: "gate", fromLocationId: "B", toLocationId: "A", bidirectional: false }));
+    expect(queryRegionAndFactionContext(map, "A")!.adjacentLocations).toEqual([]);
+    expect(findShortestPath(map, { fromLocationId: "A", toLocationId: "B" }).reachable).toBe(false);
+  });
+
+  it("叠层默认允许穿行，登记通道后遵守通道时点和方向，封层不能从父地点绕入", () => {
+    const map = makeTestMap();
+    map.edges = [];
+    for (const [order, id] of ["surface", "cave"].entries()) {
+      map.maps.push(createDefaultRootMapNode({
+        id, parentMapId: map.rootMapId, representsLocationId: "C",
+        stack: { order, label: id, layerKind: order === 0 ? "surface" : "secret-realm" },
+      }));
+      map.locations[order]!.parentLocationId = "C";
+      map.locations[order]!.placement = { mapId: id, pos: { u: 0.5, v: 0.5 } };
+    }
+    const trip = { fromLocationId: "A", toLocationId: "B", asOfChapter: 2 };
+    expect(queryRegionAndFactionContext(map, "A", trip)!.reachability.oneHop).toContainEqual(
+      expect.objectContaining({ locationId: "B", hours: 0.1 }),
+    );
+    map.maps[2]!.stack!.sealed = true;
+    expect(findShortestPath(map, trip).reachable).toBe(false);
+    expect(queryRegionAndFactionContext(map, "B", trip)!.adjacentLocations).toEqual([]);
+    map.maps[2]!.stack!.sealed = false;
+    map.edges.push(makeEdge({
+      id: "gate", fromLocationId: "A", toLocationId: "B", terrain: "passage", bidirectional: false,
+      validFromChapter: 5, travelHoursByMode: { walk: 4 },
+    }));
+    expect(findShortestPath(map, trip).reachable).toBe(false);
+    expect(findShortestPath(map, { ...trip, asOfChapter: 5 }).totalHours).toBe(4);
+    expect(queryRegionAndFactionContext(map, "B", { asOfChapter: 5 })!.adjacentLocations).toEqual([]);
+  });
+
   it("返回区域层级、控制势力、邻接与外交态势", () => {
     const map = makeTestMap();
     const context = queryRegionAndFactionContext(map, "B")!;
@@ -320,6 +424,43 @@ describe("queryRegionAndFactionContext", () => {
 });
 
 describe("detectSpatialContinuityIssues", () => {
+  it("体检按截止章筛锚点、按到达章判定路线，不把今天开放的路算进过去或反过来", () => {
+    const map = makeTestMap();
+    map.edges = [
+      makeEdge({ id: "late", fromLocationId: "A", toLocationId: "B", validFromChapter: 5 }),
+      makeEdge({ id: "old", fromLocationId: "B", toLocationId: "C", validUntilChapter: 3 }),
+    ];
+    map.characterPins = [
+      { id: "p1", characterName: "林舟", chapterNumber: 1, locationId: "A", source: "author" },
+      { id: "p2", characterName: "林舟", chapterNumber: 2, locationId: "B", source: "author" },
+      { id: "p3", characterName: "林舟", chapterNumber: 3, locationId: "C", source: "author" },
+      { id: "p4", characterName: "林舟", chapterNumber: 9, locationId: "E", source: "author" },
+    ];
+    expect(detectSpatialContinuityIssues(map, { asOfChapter: 0 }).checkedCharacters).toEqual([]);
+    const report = detectSpatialContinuityIssues(map, { asOfChapter: 5 });
+    expect(report.checkedPairs).toBe(2);
+    expect(report.issues).toMatchObject([{ kind: "unreachable-travel", fromChapter: 1, toChapter: 2 }]);
+  });
+
+  it("有实测图幅时，直线估算不能替代封锁路线或当前方式不能走的通路", () => {
+    const map = makeTestMap();
+    map.maps[0]!.frame = { kind: "2d", northUp: true, aspect: 1, extentKm: { w: 10, h: 10 } };
+    map.locations[0]!.placement = { mapId: map.rootMapId, pos: { u: 0, v: 0 } };
+    map.locations[1]!.placement = { mapId: map.rootMapId, pos: { u: 0.1, v: 0 } };
+    map.characterPins = [
+      { id: "p1", characterName: "林舟", chapterNumber: 1, locationId: "A", source: "author", storyTimeHours: 1 },
+      { id: "p2", characterName: "林舟", chapterNumber: 2, locationId: "B", source: "author", storyTimeHours: 20 },
+    ];
+    const edge = makeEdge({ id: "bridge", fromLocationId: "A", toLocationId: "B", terrain: "blocked" });
+    map.edges = [edge];
+    expect(detectSpatialContinuityIssues(map).issues).toMatchObject([{ kind: "unreachable-travel" }]);
+    map.edges = [{ ...edge, terrain: "jump", travelHoursByMode: { ship: 2 } }];
+    expect(detectSpatialContinuityIssues(map, { mode: "walk" }).issues).toMatchObject([{ kind: "unreachable-travel" }]);
+    expect(detectSpatialContinuityIssues(map, { mode: "ship" }).issues).toEqual([]);
+    map.edges = [];
+    expect(detectSpatialContinuityIssues(map, { mode: "walk" }).issues).toEqual([]);
+  });
+
   it("瞬移矛盾：剧情时间远小于最快出行耗时 → impossible-travel-speed", () => {
     const map = makeTestMap();
     map.characterPins.push(
@@ -471,6 +612,36 @@ describe("detectSpatialContinuityIssues", () => {
 });
 
 describe("buildSpatialBriefForChapter", () => {
+  it("平行路线逐边裁剪，邻接和行程按同一交通方式与方向展示", () => {
+    const map = makeTestMap();
+    map.edges = [
+      makeEdge({ id: "future", fromLocationId: "A", toLocationId: "B", terrain: "portal", validFromChapter: 5 }),
+      makeEdge({ id: "open", fromLocationId: "A", toLocationId: "B", terrain: "sea", bidirectional: false, travelHoursByMode: { boat: 3 } }),
+    ];
+    const input = { locationIds: ["A", "B"], asOfChapter: 2, mode: "boat" } as const;
+    for (const edges of [map.edges, [...map.edges].reverse()]) {
+      const md = buildSpatialBriefForChapter({ ...map, edges }, input);
+      expect(md).toContain("周边可达：白帝城（海路，3 小时）");
+      expect(md).toContain("青云城 → 白帝城：3 小时");
+      expect(md).not.toContain("传送阵");
+      expect(md).not.toContain("周边可达：青云城");
+    }
+  });
+
+  it("未来锚点不回退，手标覆盖同章派生锚点，空切片不声称有人在场", () => {
+    const map = makeTestMap();
+    map.characterPins = [
+      { id: "a", characterName: "林舟", chapterNumber: 2, locationId: "A", source: "author" },
+      { id: "z", characterName: "林舟", chapterNumber: 2, locationId: "B", source: "derived" },
+      { id: "p9", characterName: "林舟", chapterNumber: 9, locationId: "B", source: "author" },
+    ];
+    const input = { locationIds: ["A"], characterNames: ["林舟"], asOfChapter: 2 };
+    expect(buildSpatialBriefForChapter(map, { ...input, asOfChapter: 0 })).not.toContain("在场角色");
+    expect(buildSpatialBriefForChapter(map, input)).toContain("在场角色：林舟");
+    expect(buildSpatialBriefForChapter({ ...map, characterPins: [] }, input)).not.toContain("在场角色");
+    expect(detectSpatialContinuityIssues(map, { asOfChapter: 2 }).checkedPairs).toBe(0);
+  });
+
   it("输出含区域、势力态势、周边可达与地点间行程的 Markdown", () => {
     const map = makeTestMap();
     const md = buildSpatialBriefForChapter(map, {

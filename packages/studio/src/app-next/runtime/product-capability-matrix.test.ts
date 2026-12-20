@@ -80,16 +80,6 @@ describe("NovelFork Runtime product capability matrix", () => {
 			join(runtimeRoot, "RuntimeWritingWorkbenchRoute.tsx"),
 			"utf8",
 		);
-		const p0Source = await readFile(
-			join(
-				process.cwd(),
-				"src",
-				"app-next",
-				"p0",
-				"RuntimeNarratorConversation.tsx",
-			),
-			"utf8",
-		);
 		const hostSource = await readFile(embeddedHostPath, "utf8");
 
 		expect(nativeHostImportOwners).toEqual([
@@ -106,10 +96,8 @@ describe("NovelFork Runtime product capability matrix", () => {
 		expect(routeSource).toContain("RuntimeNarratorPanelMount");
 		expect(workbenchSource).toContain("RuntimeNarratorPanelMount");
 		expect(workbenchSource).toContain("hideDockTabs");
-		expect(p0Source).toContain("RuntimeNarratorPanelMount");
 		expect(routeSource).not.toContain("EmbeddedNarratorDockHost");
 		expect(workbenchSource).not.toContain("EmbeddedNarratorDockHost");
-		expect(p0Source).not.toContain("EmbeddedNarratorDockHost");
 		expect(hostSource).toContain(
 			'import { NarratorDock } from "./dock/NarratorDock"',
 		);
@@ -124,10 +112,6 @@ describe("NovelFork Runtime product capability matrix", () => {
 		const tsconfigSource = await readFile(join(process.cwd(), "tsconfig.json"), "utf8");
 		const viteConfigSource = await readFile(join(process.cwd(), "vite.config.ts"), "utf8");
 		const vitestConfigSource = await readFile(join(process.cwd(), "vitest.config.ts"), "utf8");
-		const commandCacheSource = await readFile(
-			join(runtimeRoot, "narrator-command-cache.ts"),
-			"utf8",
-		);
 
 		expect(tsconfigSource).not.toContain('"@frontend"');
 		expect(tsconfigSource).not.toContain('"@shared"');
@@ -143,10 +127,6 @@ describe("NovelFork Runtime product capability matrix", () => {
 		expect(vitestConfigSource).toContain(
 			'"@vivy1024/narrafork-runtime-bridge/frontend/query-client"',
 		);
-		expect(commandCacheSource).toContain(
-			'from "@vivy1024/narrafork-runtime-bridge/frontend/query-client"',
-		);
-		expect(commandCacheSource).not.toContain("@frontend/");
 		const narratorWs = "@vivy1024/narrafork-runtime-bridge/frontend/narrator-ws";
 		expect(tsconfigSource).toContain(`"${narratorWs}": ["../narrafork-runtime-bridge/src/frontend/narrator-ws.ts"]`);
 		expect(viteConfigSource).toContain(`"${narratorWs}": resolve(runtimePaths.frontendRoot, "lib/narrator-ws-manager.ts")`);

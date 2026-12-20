@@ -11,7 +11,7 @@ import { buildNarrativeContext } from "../engine/narrative-memory/build-narrativ
 import { loadNarrativeMemoryConfig, type NarrativeMemoryConfig } from "../engine/narrative-memory/config.js";
 import { createSiliconFlowEmbeddingProvider } from "../engine/narrative-memory/embedding-provider.js";
 import { loadEmbeddingConfig } from "../engine/narrative-memory/embedding-settings.js";
-import { readBookSettlementFreshness } from "../engine/narrative-memory/settlement-freshness.js";
+import { readInvalidSettlementChapters } from "../engine/narrative-memory/settlement-freshness.js";
 import type { NarrativeContextPackage } from "../engine/narrative-memory/types.js";
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import { normalizeCategory } from "../engine/jingwei/unified-categories.js";
@@ -52,6 +52,7 @@ export interface WriteChapterRecallInput {
   readonly chapterSceneGapsText?: string;
   /** 调用方已算好的空间摘要；不传则由 write-recall 统一现算，确保与 chapter.commit 同口径且计入同一预算。 */
   readonly spatialSummary?: PreflightSpatialSummary | null;
+  readonly staleSettlementChapters?: readonly number[];
 }
 
 function sceneSpecText(sceneSpec: SceneSpec): string {
@@ -75,10 +76,9 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
     ?? await loadPacingProfile({ bookId, bookRoot, currentChapter: input.chapterNumber, storage }).catch(() => undefined);
   // 当前聚焦与本书规则只认经纬；本书规则由 hard 通道直接读经纬「写作规则」条目，这里不再另传一份。
   const writingLayers = await resolveWritingLayers({ bookRoot, storage, bookId }).catch(() => null);
-  // 结算后又被改过的章：其摘要与机器事实注入时标注可能过期（现算，读失败不阻断写作）。
-  const staleSettlementChapters = await readBookSettlementFreshness(storage, bookId, bookRoot)
-    .then((freshness) => freshness.staleChapters)
-    .catch(() => [] as readonly number[]);
+  // 和写前地图共用同一份失效范围；直接提交没有预验结果时在这里计算一次。
+  const staleSettlementChapters = input.staleSettlementChapters
+    ?? await readInvalidSettlementChapters(storage, bookId, bookRoot);
   // 角色声线：只注入本章出场角色、作者已确认的字段；无 sceneSpec 时从本章指示 + 上一章末尾热切片匹配经纬角色名/别名，读取失败不阻断写作。
   let characterNames = sceneSpec ? sceneSpec.scenes.flatMap((scene) => scene.characters) : [];
   const autoMatchCorpus = [input.sceneText?.trim(), input.previousChapterTail?.trim()].filter(Boolean).join("\n");
@@ -109,7 +109,7 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
   const customConstraintsText = hardConstraints.length > 0 ? hardConstraints.join("\n") : "";
   const spatialSummary = input.spatialSummary !== undefined
     ? (input.spatialSummary ?? undefined)
-    : await buildPreflightSpatialSummary(bookRoot, { chapterNumber: input.chapterNumber, storage, bookId }).catch(() => undefined) ?? undefined;
+    : await buildPreflightSpatialSummary(bookRoot, { chapterNumber: input.chapterNumber, storage, bookId, staleChapters: staleSettlementChapters }).catch(() => undefined) ?? undefined;
   const chapterIntent = input.chapterIntent?.trim()
     || (sceneSpec as { userDirectives?: string } | undefined)?.userDirectives?.trim()
     || input.sceneText?.trim()

@@ -161,8 +161,7 @@ describe("legacy source retirement", () => {
 
   it("按书的 Runtime 项目设置只有一个入口：Studio 的按书面板与套路页「本书设置」都已删除", () => {
     const routinesDir = join(process.cwd(), "src", "app-next", "routines");
-    // 这套面板是 Runtime 已按项目提供的能力的 Studio 副本；现在由「设置 › 书籍运行环境」按书嵌入 Runtime 自己的
-    // 项目设置界面（RuntimeProjectSettingsMount），这里不该再长出第二套。
+    // 本书设置直接嵌入 Runtime 原生项目设置，不恢复套路页的旧副本。
     for (const file of [
       "BookRoutineSettingsPanel.tsx",
       "routines-shared.tsx",
@@ -179,11 +178,10 @@ describe("legacy source retirement", () => {
     // 页面上不再有那个页签；正文里指向写作台的说明文字不算。
     expect(page).not.toContain('label: "本书设置"');
     expect(page).not.toContain("role=\"tablist\"");
-    // 写作台的本书设置也不再嵌这块：运行环境默认由 AI 管理，作者日常看不到。
-    const workbenchRoute = readFileSync(join(process.cwd(), "src", "app-next", "runtime", "RuntimeWritingWorkbenchRoute.tsx"), "utf-8");
-    expect(workbenchRoute).not.toContain("RuntimeProjectSettingsMount");
-    const bookRuntimePage = readFileSync(join(process.cwd(), "src", "app-next", "settings", "panels", "BookRuntimeSettingsPanel.tsx"), "utf-8");
-    expect(bookRuntimePage).toContain("<RuntimeProjectSettingsMount");
+    const appDir = join(process.cwd(), "src", "app-next");
+    const workbenchRoute = readFileSync(join(appDir, "runtime", "RuntimeWritingWorkbenchRoute.tsx"), "utf-8");
+    expect(workbenchRoute).toContain("<RuntimeProjectSettingsMount");
+    expect(existsSync(join(appDir, "settings", "panels", "BookRuntimeSettingsPanel.tsx"))).toBe(false);
   });
 
   it("设置页的通用部分只嵌 Runtime 原页，不再在 Studio 里实现通用设置的读写", () => {

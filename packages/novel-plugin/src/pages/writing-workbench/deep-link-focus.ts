@@ -7,12 +7,15 @@
  */
 
 export interface DeepLinkFocusDetail {
-  readonly type: "outline-volume" | "foreshadow" | "memory-chapter" | "style-preset" | "mechanism";
+  readonly type: "outline-volume" | "foreshadow" | "memory-chapter" | "style-preset" | "mechanism" | "workflow-proposal";
+  readonly bookId?: string;
   readonly volumeIndex?: number;
   readonly entryId?: string;
   readonly chapterNumber?: number;
   readonly presetId?: string;
   readonly mechanismId?: string;
+  /** workflow-proposal：要打开差异审阅的方案。 */
+  readonly recipeId?: string;
 }
 
 export const DEEP_LINK_FOCUS_EVENT = "novelfork:deep-link-focus";

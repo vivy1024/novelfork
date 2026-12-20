@@ -17,14 +17,15 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 
-import { CHAPTERS_DIRECTORY, readChapterIndex } from "../writing-resource/chapter-layout.js";
-import { resolveChapterFile } from "../writing-resource/chapter-path-guard.js";
 import { createStylePreset, STYLE_SCENE_TYPES, type StylePreset } from "./style-preset.js";
 import { loadStylePreset, saveStylePreset, StylePresetError, type LoadedStylePreset } from "./style-preset-store.js";
 import {
   computeVaultFingerprint, fingerprintRefreshStatus, stampExternalBasis, type FingerprintRefreshStatus,
 } from "./style-vault-fingerprint.js";
 import { writeFileAtomic } from "../writing-resource/atomic-write.js";
+
+// 逐句比对与段落对齐的纯函数在 style-vault-share.ts（前端实时徽标共用）。
+export { computeAuthorShare, extractRevisionPairs, splitSentences, type AuthorShare, type RevisionPair } from "./style-vault-share.js";
 
 export const STYLE_VAULT_RELATIVE_DIR = join("story", "style-vault");
 
@@ -170,86 +171,6 @@ export async function readChapterAiDraft(bookRoot: string, chapterNumber: number
     source: pointer.data.source,
     createdAt: pointer.data.createdAt,
     sha256: pointer.data.sha256,
-  };
-}
-
-async function listDraftChapters(bookRoot: string): Promise<Set<number>> {
-  const names = await readdir(join(bookRoot, STYLE_VAULT_RELATIVE_DIR)).catch(() => [] as string[]);
-  const chapters = new Set<number>();
-  for (const name of names) {
-    const match = /^chapter-(\d{4,})\.json$/u.exec(name);
-    if (match) chapters.add(Number(match[1]));
-  }
-  return chapters;
-}
-
-// 逐句比对与段落对齐的纯函数在 style-vault-share.ts（前端实时徽标共用）。
-export { computeAuthorShare, extractRevisionPairs, splitSentences, type AuthorShare, type RevisionPair } from "./style-vault-share.js";
-import { computeAuthorShare, extractRevisionPairs, type AuthorShare, type RevisionPair } from "./style-vault-share.js";
-
-// ─── 全书视图 ───────────────────────────────────────────────────────────
-
-export interface ChapterVaultSummary {
-  readonly chapterNumber: number;
-  readonly title: string;
-  readonly hasAiDraft: boolean;
-  readonly share?: AuthorShare;
-  /** 原稿存在但无法读取时的原因。 */
-  readonly error?: string;
-}
-
-async function readCurrentChapterText(bookRoot: string, fileName: string): Promise<string> {
-  const path = resolveChapterFile(join(bookRoot, CHAPTERS_DIRECTORY), fileName);
-  if (!path) throw new Error(`章节文件路径不在章节目录内：${JSON.stringify(fileName)}`);
-  return readFile(path, "utf8");
-}
-
-export async function summarizeStyleVault(bookRoot: string): Promise<{
-  readonly chapters: readonly ChapterVaultSummary[];
-  /** 有原稿的章合计的作者占比（按字数加权）；没有任何原稿时为 null。 */
-  readonly overallAuthorRatio: number | null;
-}> {
-  const [index, drafted] = await Promise.all([readChapterIndex(bookRoot), listDraftChapters(bookRoot)]);
-  const chapters: ChapterVaultSummary[] = [];
-  let authorChars = 0;
-  let totalChars = 0;
-  for (const entry of [...index].sort((a, b) => a.number - b.number)) {
-    if (!drafted.has(entry.number)) {
-      chapters.push({ chapterNumber: entry.number, title: entry.title, hasAiDraft: false });
-      continue;
-    }
-    try {
-      const draft = await readChapterAiDraft(bookRoot, entry.number);
-      const current = await readCurrentChapterText(bookRoot, entry.fileName);
-      const share = computeAuthorShare(draft?.text ?? "", current);
-      authorChars += share.authorChars;
-      totalChars += share.totalChars;
-      chapters.push({ chapterNumber: entry.number, title: entry.title, hasAiDraft: true, share });
-    } catch (error) {
-      chapters.push({ chapterNumber: entry.number, title: entry.title, hasAiDraft: true, error: error instanceof Error ? error.message : String(error) });
-    }
-  }
-  return { chapters, overallAuthorRatio: totalChars > 0 ? authorChars / totalChars : null };
-}
-
-export async function readChapterVaultDetail(bookRoot: string, chapterNumber: number): Promise<{
-  readonly chapterNumber: number;
-  readonly hasAiDraft: boolean;
-  readonly share?: AuthorShare;
-  readonly revisionPairs: readonly RevisionPair[];
-  readonly draftCreatedAt?: string;
-}> {
-  const entry = (await readChapterIndex(bookRoot)).find((item) => item.number === chapterNumber);
-  if (!entry) throw new Error(`第 ${chapterNumber} 章不在章节索引里。`);
-  const draft = await readChapterAiDraft(bookRoot, chapterNumber);
-  if (!draft) return { chapterNumber, hasAiDraft: false, revisionPairs: [] };
-  const current = await readCurrentChapterText(bookRoot, entry.fileName);
-  return {
-    chapterNumber,
-    hasAiDraft: true,
-    share: computeAuthorShare(draft.text, current),
-    revisionPairs: extractRevisionPairs(draft.text, current),
-    draftCreatedAt: draft.createdAt,
   };
 }
 

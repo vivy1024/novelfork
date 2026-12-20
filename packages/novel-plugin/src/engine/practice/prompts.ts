@@ -10,6 +10,8 @@ import { buildPracticeReferenceCard } from "./reference-card.js";
 import type { PracticePrompt } from "./store.js";
 
 export interface ComposePracticePromptOptions {
+  /** 由服务端从当前作用域的题库中精确选出，不接受客户端题面。 */
+  readonly selectedSeed?: PracticePrompt;
   /** 作者自选主题/情境（可空）。 */
   readonly topic?: string;
   /** 想练的技法提示（命中种子技法/题面/id 时优先轮换该组）。 */
@@ -29,6 +31,12 @@ export interface ComposePracticePromptResult {
 
 /** 组一道练笔题。IO 只在素材卡构建，失败不阻塞出题——题永远出得来。 */
 export async function composePracticePrompt(bookRoot: string, options: ComposePracticePromptOptions = {}): Promise<ComposePracticePromptResult> {
+  if (options.selectedSeed) {
+    const seed = options.selectedSeed;
+    const { prompt } = topicizeSeedPrompt(seed, options.topic ?? "");
+    // 个人库只保留结构依据；不能再走跨书发现及原文素材卡管线。
+    return { prompt: { ...seed, prompt }, seed, referenceCardNote: null };
+  }
   const seed = pickSeedPrompt({ techniqueHint: options.techniqueHint, offset: options.offset });
   const topicized = options.topic?.trim() ? topicizeSeedPrompt(seed, options.topic) : seed;
 

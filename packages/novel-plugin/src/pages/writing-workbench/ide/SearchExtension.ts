@@ -200,6 +200,6 @@ export const SearchExtension = Extension.create({
 export function scrollToCurrentMatch(editor: Editor, container: HTMLElement) {
   const current = container.querySelector(".search-highlight-current");
   if (current) {
-    current.scrollIntoView({ behavior: "smooth", block: "center" });
+    current.scrollIntoView?.({ behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "center" });
   }
 }

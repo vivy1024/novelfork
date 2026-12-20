@@ -272,6 +272,24 @@ describe("Narrative Memory storage", () => {
     }
   });
 
+  it("普通更新不允许改写认知记录、改状态，或将普通事件改为认知", async () => {
+    const storage = await createStorage();
+    try {
+      const ordinary = event({ id: "ordinary", subject: "许穗", predicate: "听说", object: "停航" });
+      const belief = event({ id: "belief", subject: "observer:reader", predicate: "world-belief:v1", object: "{}", status: "applied", source: "manual" });
+      insertNarrativeEvent(storage, ordinary);
+      insertNarrativeEvent(storage, belief);
+      expect(updateNarrativeEvent(storage, { ...ordinary, id: belief.id })).toBeUndefined();
+      expect(updateNarrativeEventStatus(storage, { id: belief.id, status: "rejected" })).toBeUndefined();
+      expect(updateNarrativeEvent(storage, { ...ordinary, predicate: ` ${belief.predicate} ` })).toBeUndefined();
+      expect(storage.sqlite.prepare("SELECT predicate, status FROM narrative_event ORDER BY id").all()).toEqual([
+        { predicate: belief.predicate, status: "applied" }, { predicate: ordinary.predicate, status: "pending" },
+      ]);
+    } finally {
+      storage.close();
+    }
+  });
+
   it("updates the complete event row only after schema validation", async () => {
     const storage = await createStorage();
     try {

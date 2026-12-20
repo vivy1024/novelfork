@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkbenchCanvas } from "./WorkbenchCanvas";
 import type { WorkbenchResourceNode } from "./useWorkbenchResources";
+import { ChapterLocationContext } from "./ide/chapter-location";
 
 // 去掉依赖浏览器布局的缩略图和浮层；正文仍用真实 TipTap，验证输入传到保存回调。
 vi.mock("./resource-viewers/EditorMinimap", () => ({ EditorMinimap: () => null }));
@@ -39,9 +40,16 @@ async function manualSave() {
   await act(async () => { window.dispatchEvent(new CustomEvent("ide:save")); });
 }
 
+function editorResponse(input: RequestInfo | URL, latest?: { content: string; chapterContentHash: string }) {
+  const url = String(input);
+  if (url.endsWith("/annotations")) return Response.json({ annotations: [], revision: "snow:missing" });
+  if (url.includes("/audit-issues?")) return Response.json({ issues: [] });
+  if (latest && url.includes("/files/read?")) return Response.json(latest);
+  return Response.json({}, { status: 404 });
+}
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { headers: { "content-type": "application/json" } })));
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => editorResponse(input));
 });
 
 afterEach(() => {
@@ -52,6 +60,158 @@ afterEach(() => {
 });
 
 describe("真实章节编辑器自动保存", () => {
+  const opened = { ...chapter(), path: "chapters/卷01/0001_雪.md", metadata: { chapterNumber: 1, chapterContentHash: "base", manuscriptId: "snow" } };
+
+  it("首次跨章回看等正文进入草稿会话再定位，不在空的占位内容上消费请求", async () => {
+    const request = { bookId: "book", chapterNumber: 1, quote: "桥下的信", consumed: vi.fn() };
+    const onSave = vi.fn();
+    const view = (loaded: boolean) => (
+      <ChapterLocationContext.Provider value={request}>
+        <WorkbenchCanvas bookId="book" node={{ ...opened, content: loaded ? "她看见桥下的信。" : undefined,
+          metadata: { ...opened.metadata, detailSource: loaded ? "detail" : "preview" } }} onSave={onSave} />
+      </ChapterLocationContext.Provider>
+    );
+    const { rerender, container } = render(view(false));
+    expect(request.consumed).not.toHaveBeenCalled();
+    rerender(view(true));
+    await advance(100);
+    expect(screen.queryByTestId("chapter-locate-notice")).toBeNull();
+    expect(container.querySelector(".search-highlight-current")?.textContent).toBe(request.quote);
+    expect(request.consumed).toHaveBeenCalledTimes(1);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  async function restore() {
+    fireEvent.keyDown(screen.getByTestId("chapter-tools-btn"), { key: "ArrowDown" });
+    fireEvent.click(screen.getByTestId("chapter-history-btn"));
+    await advance(0);
+    fireEvent.click(screen.getByTestId("chapter-history-restore-old"));
+    fireEvent.click(screen.getByTestId("chapter-history-restore-confirm-old"));
+    await advance(0);
+  }
+
+  function historyFetch(result: () => Promise<Response>) {
+    const request = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      if (String(input).endsWith("/restore")) return result();
+      if (String(input).includes("/history?")) return Response.json({ commits: ["now", "old"].map(sha => ({ sha, shortSha: sha, committedAt: "2026-05-01", message: sha, author: "作者" })) });
+      return editorResponse(input);
+    });
+    vi.stubGlobal("fetch", request);
+    return request;
+  }
+
+  it("历史恢复直接推进正文、已保存和新基准，下一次输入沿用恢复版本", async () => {
+    const request = historyFetch(async () => Response.json({ content: "雪后天晴", chapterContentHash: "restored" }));
+    const onSave = vi.fn().mockResolvedValue({ contentHash: "next" });
+    const accept = vi.fn();
+    render(<WorkbenchCanvas bookId="book" node={opened} onSave={onSave} onChapterSnapshot={accept} />);
+    await restore();
+    expect(JSON.parse(String(request.mock.calls.find(([url]) => String(url).endsWith("/restore"))?.[1]?.body))).toEqual({ commitSha: "old", expectedHash: "base", expectedManuscriptId: "snow" });
+    expect(accept).toHaveBeenCalledWith(opened, "雪后天晴", "restored");
+    expect(screen.getByLabelText("章节正文").textContent).toBe("雪后天晴");
+    await advance();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByText("已保存")).toBeTruthy();
+    await edit("雪后天晴，船又开了。");
+    await advance();
+    expect(onSave).toHaveBeenCalledWith(opened, "雪后天晴，船又开了。", { expectedHash: "restored", previousText: "雪后天晴" });
+  });
+
+  it("恢复请求不能覆盖迟到的新输入，也不自动覆盖刚恢复的正文", async () => {
+    const gate = deferred();
+    historyFetch(async () => { await gate.promise; return Response.json({ content: "旧稿", chapterContentHash: "restored" }); });
+    const onSave = vi.fn();
+    render(<WorkbenchCanvas bookId="book" node={opened} onSave={onSave} />);
+    await restore();
+    await edit("发出恢复请求后的输入");
+    await act(async () => gate.resolve());
+    await advance(5000);
+    expect(screen.getByLabelText("章节正文").textContent).toBe("发出恢复请求后的输入");
+    expect(screen.getByLabelText("核对正文")).toBeTruthy();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("冲突逐段合并只用核对时版本，再次冲突继续保留新稿", async () => {
+    const conflict = Object.assign(new Error("正文已在别处修改"), { code: "CHAPTER_CONTENT_CONFLICT" });
+    const onSave = vi.fn().mockRejectedValue(conflict);
+    vi.stubGlobal("fetch", async (url: string) => editorResponse(url, { content: "磁盘新段", chapterContentHash: "fresh" }));
+    render(<WorkbenchCanvas bookId="book" node={opened} onSave={onSave} />);
+    await edit("本地改动");
+    await manualSave();
+    fireEvent.click(screen.getByText("对比最新正文"));
+    await advance(0);
+    fireEvent.click(screen.getByText("采用此处磁盘稿"));
+    expect(screen.getByLabelText("章节正文").textContent).toBe("磁盘新段");
+    await edit("磁盘新段与本地改动");
+    await advance();
+    expect(onSave).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText("保存核对稿"));
+    await advance();
+    expect(onSave).toHaveBeenLastCalledWith(opened, "磁盘新段与本地改动", { expectedHash: "fresh", previousText: "磁盘新段" });
+    expect(screen.getByLabelText("章节正文").textContent).toBe("磁盘新段与本地改动");
+    expect(screen.getByText("对比最新正文")).toBeTruthy();
+  });
+
+  it("刷新后临时稿按账号、书、换稿身份隔离；显式放弃后不再恢复", async () => {
+    const onSave = vi.fn();
+    const draft = (owner = "alice", book = "book", node = opened) => render(<WorkbenchCanvas bookId={book} draftOwnerId={owner} node={node} onSave={onSave} />);
+    vi.stubGlobal("fetch", async (url: string) => editorResponse(url, { content: opened.content, chapterContentHash: "base" }));
+    draft();
+    await edit("需要找回的临时稿");
+    cleanup();
+    draft("bob");
+    expect(screen.queryByLabelText("核对正文")).toBeNull();
+    cleanup();
+    draft("alice", "book2");
+    expect(screen.queryByLabelText("核对正文")).toBeNull();
+    cleanup();
+    draft("alice", "book", { ...opened, metadata: { ...opened.metadata, manuscriptId: "later" } });
+    expect(screen.queryByLabelText("核对正文")).toBeNull();
+    cleanup();
+    draft();
+    await advance(6000);
+    expect(screen.getByLabelText("章节正文").textContent).toBe("需要找回的临时稿");
+    fireEvent.click(screen.getByText("对比最新正文"));
+    await advance(0);
+    fireEvent.click(screen.getByText("改用磁盘稿"));
+    fireEvent.click(screen.getByText("确认放弃本地稿"));
+    cleanup();
+    draft();
+    expect(screen.queryByLabelText("核对正文")).toBeNull();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("磁盘稿已换代时可以核对、复制和放弃旧稿，不能把旧稿直接写到新稿", async () => {
+    const onSave = vi.fn().mockRejectedValue(Object.assign(new Error("已换稿"), { code: "CHAPTER_CONTENT_CONFLICT" }));
+    const accept = vi.fn();
+    const latest = { content: "本章新稿", chapterContentHash: "next", manuscriptId: "rain" };
+    vi.stubGlobal("fetch", async (url: string) => editorResponse(url, latest));
+    render(<WorkbenchCanvas bookId="book" node={opened} onSave={onSave} onChapterSnapshot={accept} />);
+    await edit("旧窗口输入");
+    await manualSave();
+    fireEvent.click(screen.getByText("对比最新正文"));
+    await advance(0);
+    expect(screen.queryByText("保存核对稿")).toBeNull();
+    expect(screen.getByText("本章新稿")).toBeTruthy();
+    fireEvent.click(screen.getByText("改用磁盘稿"));
+    fireEvent.click(screen.getByText("确认放弃本地稿"));
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(accept).toHaveBeenCalledWith(expect.objectContaining({ metadata: expect.objectContaining({ manuscriptId: "rain" }) }), latest.content, latest.chapterContentHash);
+  });
+  it("同路径同正文换稿不沿用旧防抖，原稿只在原身份下可恢复", async () => {
+    const onSave = vi.fn();
+    const page = (id: string) => <WorkbenchCanvas bookId="book" draftOwnerId="switch" onSave={onSave}
+      node={{ ...opened, metadata: { ...opened.metadata, manuscriptId: id } }} />;
+    const { rerender } = render(page("snow"));
+    await edit("上一稿的未保存改动");
+    rerender(page("rain"));
+    await advance();
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("章节正文").textContent).toBe(opened.content);
+    rerender(page("snow"));
+    expect(screen.getByLabelText("章节正文").textContent).toBe("上一稿的未保存改动");
+    expect(screen.getByLabelText("核对正文").textContent).toContain("已找回");
+  });
   it("关闭或刷新时保护防抖草稿、在途新输入和失败草稿，全部保存成功后解除提示", async () => {
     const first = deferred();
     const retry = deferred();

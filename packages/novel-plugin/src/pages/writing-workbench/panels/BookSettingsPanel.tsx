@@ -1,8 +1,10 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, type ReactNode } from "react";
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { ArrowLeft, Loader2, AlertCircle } from "lucide-react";
 import { fetchJson } from "@/hooks/use-api";
 import { BookPacingSection } from "./BookPacingSection";
@@ -38,6 +40,8 @@ interface BookConfig {
   chapterWordCount: number;
   arcTrackingMode: "off" | "rule" | "llm";
   customSensitiveWords: string;
+  /** 严格验收（默认关）：新章触犯蓝图禁区或仍有严重审计问题时不保存。 */
+  strictAcceptance: boolean;
 }
 
 interface BookRuleSummary {
@@ -124,6 +128,8 @@ const KNOWN_SECTIONS: readonly BookSettingsSection[] = [
 export interface BookSettingsPanelProps {
   bookId: string;
   repositoryPath?: string;
+  /** 仅在作者展开高级设置时挂载，读写与权限检查由宿主的原生项目设置负责。 */
+  projectSettingsSlot?: ReactNode;
   onBack: () => void;
   /** 打开时滚动定位到指定分区；缺省停在顶部。 */
   initialSection?: BookSettingsSection;
@@ -163,7 +169,7 @@ function useDebounce<T extends (...args: never[]) => unknown>(fn: T, delay: numb
   }, [delay]) as unknown as T;
 }
 
-export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSection, sectionFocusSeq, onOpenCompass, onOpenBookRules, onOpenNewBookGuide, onOpenWorkflows }: BookSettingsPanelProps) {
+export function BookSettingsPanel({ bookId, repositoryPath, projectSettingsSlot, onBack, initialSection, sectionFocusSeq, onOpenCompass, onOpenBookRules, onOpenNewBookGuide, onOpenWorkflows }: BookSettingsPanelProps) {
   // 本书默认工作流：读取当前默认与本书方案列表，直接在这里切换并保存（book.json 的 defaultWorkflowRecipeId）。
   const [defaultWorkflow, setDefaultWorkflow] = useState<{
     recipeId: string | null;
@@ -256,6 +262,7 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
           chapterWordCount,
           arcTrackingMode: book.arcTrackingMode === "rule" || book.arcTrackingMode === "llm" ? book.arcTrackingMode : "off",
           customSensitiveWords: typeof book.customSensitiveWords === "string" ? book.customSensitiveWords : "",
+          strictAcceptance: book.strictAcceptance === true,
         });
         setConfigLoading(false);
       })
@@ -468,7 +475,8 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
       )}
       {activeTab === "basic" && (
       <div className="flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-3xl space-y-6 px-6 py-6">
+      <div className="mx-auto max-w-5xl space-y-6 px-6 py-6">
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
         <section
           className="space-y-3"
           data-settings-section="basic"
@@ -508,6 +516,22 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
               </p>
             ) : null}
             <label className="block space-y-1 text-xs text-muted-foreground">敏感词（每行一个）<Textarea value={config.customSensitiveWords} onChange={(event) => updateConfig("customSensitiveWords", event.target.value)} className="min-h-20" /></label>
+            <div className="flex min-h-8 items-start justify-between gap-3 text-xs" data-testid="book-settings-strict-acceptance">
+              <div className="min-w-0 space-y-0.5">
+                <span id="strict-acceptance-label" className="font-medium text-foreground">严格验收</span>
+                <p id="strict-acceptance-hint" className="text-muted-foreground">
+                  {config.strictAcceptance
+                    ? "已开启：新章正文触犯蓝图禁区、或仍有严重审计问题时不保存；蓝图必须写清小节拍、信息增量与价值翻转。"
+                    : "关闭时只给修改建议，正文照常保存。工作流的落盘工序默认按严格验收处理。"}
+                </p>
+              </div>
+              <Switch
+                checked={config.strictAcceptance}
+                onCheckedChange={(checked) => updateConfig("strictAcceptance", checked)}
+                aria-label={config.strictAcceptance ? "关闭严格验收" : "开启严格验收"}
+                className="mt-0.5"
+              />
+            </div>
             <div className="space-y-1.5 text-xs text-muted-foreground" data-testid="book-settings-default-workflow">
               <div className="flex items-center justify-between gap-2">
                 <span>默认工作流</span>
@@ -541,6 +565,7 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
             </div>
           </div>}
         </section>
+        </div>
 
         <section
           data-settings-section="pacing"
@@ -584,6 +609,19 @@ export function BookSettingsPanel({ bookId, repositoryPath, onBack, initialSecti
             />
           </div>
         </section>
+
+        {projectSettingsSlot != null && (
+          <Accordion key={bookId} collapsible>
+            <AccordionItem value="runtime-project">
+              <AccordionTrigger className="motion-reduce:[&_svg]:transition-none">高级设置</AccordionTrigger>
+              <AccordionContent className="flex flex-col gap-3">
+                <h2 className="text-sm font-semibold text-foreground">书籍运行环境</h2>
+                <p className="text-xs text-muted-foreground">工具、技能与权限只对本书生效，默认由 AI 管理，通常无需修改。</p>
+                {projectSettingsSlot}
+              </AccordionContent>
+            </AccordionItem>
+          </Accordion>
+        )}
       </div>
       </div>
       )}

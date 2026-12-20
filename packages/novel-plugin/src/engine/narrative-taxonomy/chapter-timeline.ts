@@ -13,6 +13,7 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core";
 
 import { getJingweiCategoryAliases, sqlInPlaceholders } from "../jingwei/category-compat.js";
+import { ORDINARY_MEMORY_SQL } from "../narrative-memory/event-scope.js";
 import { queryChapterMentions } from "../narrative-memory/storage.js";
 import { readBookSettlementFreshness } from "../narrative-memory/settlement-freshness.js";
 import { readChapterIndex, type ChapterIndexRecord } from "../writing-resource/chapter-layout.js";
@@ -150,7 +151,7 @@ function readAppliedEventCounts(storage: StorageDatabase, bookId: string): Map<n
     const rows = storage.sqlite.prepare<{ chapter_number: number; event_type: string; n: number }>(
       `SELECT chapter_number, event_type, COUNT(*) AS n
        FROM narrative_event
-       WHERE book_id = ? AND status = 'applied'
+       WHERE book_id = ? AND status = 'applied' AND ${ORDINARY_MEMORY_SQL}
        GROUP BY chapter_number, event_type`,
     ).all(bookId);
     for (const row of rows) {

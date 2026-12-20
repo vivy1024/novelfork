@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createBookRepository } from "../engine/jingwei/repositories/book-repo.js";
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "../engine/jingwei/repositories/section-repo.js";
+import { runLayerAuthorityMigration } from "../engine/writing-layers/layer-authority.js";
 import { createWritingLayersRouter } from "./writing-layers.js";
 
 const tempDirs: string[] = [];
@@ -99,25 +100,30 @@ describe("createWritingLayersRouter", () => {
     expect(Object.keys(data.revisions)).toEqual(["authorIntent"]);
   });
 
-  it("存量书首次打开设置：旧文件内容按迁移后的样子只读显示，不落库（只有文件有内容的情形）", async () => {
+  it("存量书：GET 只读经纬，不迁移、不落库；一次性迁移后显示迁入的内容", async () => {
     const { get, bookDir, storage } = await setup();
     await writeFile(join(bookDir, "story", "current_focus.md"), "# 当前聚焦\n\n药园日常。\n", "utf8");
     await writeFile(join(bookDir, "story", "book_rules.md"), "主角必须隐忍。\n", "utf8");
 
-    const data = await get();
-
-    expect(data.bookDesign.currentFocus).toBe("药园日常。");
-    expect(data.bookRules.map((rule) => rule.content)).toEqual(["主角必须隐忍。"]);
+    const before = await get();
+    expect(before.bookDesign.currentFocus).toBe("");
+    expect(before.bookRules).toEqual([]);
     // 浏览零隐式写：GET 不写迁移记账，也不往经纬建条目。
     await expect(readFile(join(bookDir, "story", ".layer-authority-migration.json"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     const rows = storage.sqlite.prepare<{ n: number }>("SELECT COUNT(*) AS n FROM story_jingwei_entry WHERE book_id = ?").get("book-1");
     expect(rows?.n).toBe(0);
+
+    await runLayerAuthorityMigration({ storage, bookId: "book-1", bookRoot: bookDir });
+    const after = await get();
+    expect(after.bookDesign.currentFocus).toBe("药园日常。");
+    expect(after.bookRules.map((rule) => rule.content)).toEqual(["主角必须隐忍。"]);
   });
 
   it("两边都有且不同：显示经纬的值，旧聚焦作为提示返回；点「知道了」后收起", async () => {
     const { storage, get, bookDir, router } = await setup();
     await addEntry(storage, "current-focus", "创作罗盘", "", { goal: "罗盘目标" });
     await writeFile(join(bookDir, "story", "current_focus.md"), "旧设置里的聚焦\n", "utf8");
+    await runLayerAuthorityMigration({ storage, bookId: "book-1", bookRoot: bookDir });
 
     const data = await get();
     expect(data.bookDesign.currentFocus).toBe("罗盘目标");

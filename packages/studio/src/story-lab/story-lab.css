@@ -1,0 +1,131 @@
+/* NovelFork Story Lab — 主题令牌化样式与减弱动态适配 */
+
+.story-lab-root {
+  min-height: 100vh;
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+}
+
+.story-lab-surface {
+  background-color: var(--card);
+  color: var(--card-foreground, var(--foreground));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+}
+
+.story-lab-subsurface {
+  background-color: var(--muted);
+  color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 7px);
+}
+
+.story-lab-paper {
+  background-color: var(--paper, var(--card));
+  color: var(--foreground);
+  font-family: var(--font-prose, var(--font-serif));
+  font-size: var(--prose-size, 16px);
+  line-height: var(--prose-line-height, 1.9);
+}
+
+.story-lab-display {
+  font-family: var(--font-display, var(--font-serif));
+  font-weight: var(--font-display-weight, 600);
+  letter-spacing: var(--font-display-tracking, 0.04em);
+  line-height: var(--display-line-height, 1.25);
+}
+
+.story-lab-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.story-lab-hit {
+  min-height: 36px;
+  min-width: 36px;
+}
+
+/* 状态视觉区分：已发生（实线）、规划（虚线）、无证据（点线灰阶） */
+.story-status-occurred {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--success) 42%, var(--border));
+  background-color: color-mix(in srgb, var(--success) 9%, var(--card));
+}
+
+.story-status-planned {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--info) 48%, var(--border));
+  background-color: color-mix(in srgb, var(--info) 8%, var(--card));
+}
+
+.story-status-no-evidence {
+  border-style: dotted;
+  border-color: var(--border);
+  background-color: color-mix(in srgb, var(--muted) 75%, var(--background));
+}
+
+.story-lab-root :is(.story-badge-occurred, .story-badge-planned, .story-badge-no-evidence, .story-badge-warning) {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.story-badge-occurred {
+  background-color: color-mix(in srgb, var(--success) 16%, transparent);
+  color: var(--success);
+  border: 1px solid color-mix(in srgb, var(--success) 35%, transparent);
+}
+
+.story-badge-planned {
+  background-color: color-mix(in srgb, var(--info) 15%, transparent);
+  color: var(--info);
+  border: 1px dashed color-mix(in srgb, var(--info) 45%, transparent);
+}
+
+.story-badge-no-evidence {
+  background-color: var(--muted);
+  color: var(--muted-foreground);
+  border: 1px dotted var(--border);
+}
+
+.story-badge-warning {
+  background-color: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+}
+
+/* 原文证据高亮 */
+.story-evidence-mark {
+  background-color: color-mix(in srgb, var(--primary) 22%, transparent);
+  color: var(--foreground);
+  border-bottom: 2px solid var(--primary);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+/* 缩放画布背景网格 */
+.story-canvas-grid {
+  background-color: var(--paper, var(--background));
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--border) 75%, transparent) 1px,
+    transparent 1px
+  );
+  background-size: 20px 20px;
+}
+
+/* 可交互元素的轻微过渡 */
+.story-transition {
+  transition: background-color 160ms ease-out, border-color 160ms ease-out,
+    color 160ms ease-out, transform 160ms ease-out, opacity 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .story-transition,
+  .story-lab-root * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

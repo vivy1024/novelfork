@@ -155,13 +155,13 @@ describe("domain contract clients", () => {
     const resources = createResourceClient(createContractClient({ fetch: fetchMock }));
 
     await resources.getChapter("book/1", 12);
-    await resources.saveChapter("book/1", 12, { content: "正式正文" });
+    await resources.saveChapter("book/1", 12, { content: "正式正文", expectedHash: "a".repeat(64) });
     await resources.previewRewind("book/1", "checkpoint/1");
     await resources.applyRewind("book/1", "checkpoint/1", { expectedCurrentHashes: { "chapters/0001.md": "sha256:now" } });
     await resources.saveJingweiEntry("book/1", "entry/1", { title: "人物", contentMd: "正文" });
 
     expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/books/book%2F1/chapters/12", expect.objectContaining({ method: "GET" }));
-    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/books/book%2F1/chapters/12", expect.objectContaining({ method: "PUT", body: JSON.stringify({ content: "正式正文" }) }));
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/books/book%2F1/chapters/12", expect.objectContaining({ method: "PUT", body: JSON.stringify({ content: "正式正文", expectedHash: "a".repeat(64) }) }));
     expect(fetchMock).toHaveBeenNthCalledWith(3, "/api/books/book%2F1/checkpoints/checkpoint%2F1/rewind/preview", expect.objectContaining({ method: "GET" }));
     expect(fetchMock).toHaveBeenNthCalledWith(4, "/api/books/book%2F1/checkpoints/checkpoint%2F1/rewind/apply", expect.objectContaining({ method: "POST", body: JSON.stringify({ expectedCurrentHashes: { "chapters/0001.md": "sha256:now" } }) }));
     expect(fetchMock).toHaveBeenNthCalledWith(5, "/api/books/book%2F1/jingwei/entries/entry%2F1", expect.objectContaining({ method: "PUT", body: JSON.stringify({ title: "人物", contentMd: "正文" }) }));

@@ -75,7 +75,7 @@ interface ParsedItem {
  * 从《本书精华.md》抽取核心条目：每个 `###` 小节是一条。
  * 剥掉 YAML front matter、一级标题与「回看原文」引用行——那些是定位锚点，不是方法论内容。
  */
-function extractEssenceItems(markdown: string): ParsedItem[] {
+function extractEssenceItems(markdown: string, fallbackLimit = 6): ParsedItem[] {
   const withoutFrontMatter = markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/u, "");
   const blocks = withoutFrontMatter.split(/(?=^### )/mu);
   const items: ParsedItem[] = [];
@@ -99,11 +99,11 @@ function extractEssenceItems(markdown: string): ParsedItem[] {
   const fallback = sections
     .filter((block) => !block.startsWith("# 《"))
     .map((block, index) => ({
-      title: block.match(/^## (.+?)\s*$/u)?.[1]?.trim() || `要点 ${index + 1}`,
-      text: block.replace(/^## .+?\n/u, "").trim(),
+      title: block.match(/^## (.+)$/mu)?.[1]?.trim() || `要点 ${index + 1}`,
+      text: block.replace(/^## (.+)\r?\n/u, "**$1**\n").trim(),
     }))
     .filter((item) => item.text.length > 0);
-  return fallback.slice(0, 6);
+  return fallback.slice(0, fallbackLimit);
 }
 
 /**
@@ -115,7 +115,7 @@ function extractCatalogItems(markdown: string): ParsedItem[] {
     const trimmed = line.trim();
     if (!trimmed.startsWith("|")) continue;
     if (/^\|\s*[-#]/u.test(trimmed) || trimmed.includes("核心条目")) continue;
-    const cells = trimmed.split("|").slice(1, -1).map((cell) => cell.trim());
+    const cells = trimmed.split(/(?<!\\)\|/u).slice(1, -1).map((cell) => cell.trim().replace(/\\\|/gu, "|"));
     if (cells.length < 5) continue;
     const [, title, topic, kind, problem] = cells;
     if (!title || title === "暂未提炼条目") continue;
@@ -158,6 +158,36 @@ function itemScore(item: ParsedItem, tokens: readonly string[]): number {
 function truncateExcerpt(text: string, budget: number): string {
   if (text.length <= budget) return text;
   return `${text.slice(0, Math.max(0, budget - 1)).trimEnd()}…`;
+}
+
+// 长条目命中在尾部时保留命中位置，不能只送开头却标注为专项材料。
+function matchedExcerpt(item: ParsedItem, terms: readonly string[], budget: number) {
+  const first = Math.min(...terms.map(term => item.text.indexOf(term)).filter(index => index >= 0));
+  if (!Number.isFinite(first) || first < budget - 16) return truncateExcerpt(item.text, budget);
+  const heading = truncateExcerpt(item.title, 60);
+  const start = Math.max(0, first - Math.floor(budget / 3));
+  return `${heading}：…${truncateExcerpt(item.text.slice(start), budget - heading.length - 2)}`;
+}
+/** 只在已选中的知识书内按维度筛选，避免跨书召回或把未命中条目当作专项材料。 */
+export function focusedKnowledgeExcerpt(essence: string, catalog: string, terms: readonly string[]) {
+  const rows = extractCatalogItems(catalog);
+  const allSections = Number.POSITIVE_INFINITY;
+  const reports = [
+    { title: "本书精华", items: extractEssenceItems(essence, allSections) },
+    { title: "方法论清单", items: rows.length ? rows : extractEssenceItems(catalog, allSections) },
+  ];
+  const matches = reports.map(({ title, items }) => ({
+    title,
+    ranked: items.map(item => ({ item, score: itemScore(item, terms) }))
+      .filter(entry => entry.score > 0)
+      .sort((a, b) => b.score - a.score).slice(0, 3),
+  })).filter(report => report.ranked.length);
+  if (!matches.length) return null;
+  const excerpts = matches.map(({ title, ranked }) => {
+    const budget = Math.floor((matches.length === 1 ? 2450 : title === "本书精华" ? 1650 : 750) / ranked.length);
+    return `【${title}】\n${ranked.map(({ item }) => matchedExcerpt(item, terms, budget)).join("\n\n")}`;
+  });
+  return { title: matches.map(match => match.title).join("、"), excerpt: excerpts.join("\n\n") };
 }
 
 interface ScannedBook {

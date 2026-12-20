@@ -6,13 +6,17 @@ vi.mock("./ForeshadowCenterPanel", () => ({
     bookId,
     currentChapter,
     onOpenChapter,
+    onOpenWorldMap,
   }: {
     bookId: string;
     currentChapter?: number;
-    onOpenChapter?: (chapterNumber: number) => void;
+    onOpenChapter?: (chapterNumber: number, quote?: string) => void;
+    onOpenWorldMap?: (entryId?: string | null) => void;
   }) => (
     <div data-testid="mock-foreshadow-center" data-book={bookId} data-chapter={currentChapter ?? ""}>
       <button type="button" onClick={() => onOpenChapter?.(30)}>打开第 30 章</button>
+      <button type="button" onClick={() => onOpenChapter?.(30, "桥墩铜牌原句")}>打开第 30 章原句</button>
+      <button type="button" onClick={() => onOpenWorldMap?.("loc-bridge")}>定位断桥</button>
     </div>
   ),
 }));
@@ -69,6 +73,26 @@ describe("StoryProgressionCanvas 大纲与脉络两分段", () => {
     expect(screen.getByTestId("mock-foreshadow-center").getAttribute("data-chapter")).toBe("29");
     fireEvent.click(screen.getByRole("button", { name: "打开第 30 章" }));
     expect(onOpenChapter).toHaveBeenCalledWith(30);
+    fireEvent.click(screen.getByRole("button", { name: "打开第 30 章原句" }));
+    expect(onOpenChapter).toHaveBeenCalledWith(30, "桥墩铜牌原句");
+  });
+
+  it("支持带 seq 的重复深链视图定位与地图定位透传", async () => {
+    const onOpenWorldMap = vi.fn();
+    const { rerender } = render(
+      <StoryProgressionCanvas bookId="book-1" initialView={{ view: "foreshadow", seq: 1 }} onOpenWorldMap={onOpenWorldMap} />,
+    );
+    await waitFor(() => expect(screen.getByTestId("mock-foreshadow-center")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "定位断桥" }));
+    expect(onOpenWorldMap).toHaveBeenCalledWith("loc-bridge");
+
+    // 用户手动切回大纲总览后，再次收到相同目标但 seq 递增的深链请求时能重新跳回伏笔中心
+    fireEvent.click(screen.getByRole("tab", { name: /大纲总览/ }));
+    await waitFor(() => expect(screen.getByTestId("mock-outline-overview")).toBeTruthy());
+    rerender(
+      <StoryProgressionCanvas bookId="book-1" initialView={{ view: "foreshadow", seq: 2 }} onOpenWorldMap={onOpenWorldMap} />,
+    );
+    await waitFor(() => expect(screen.getByTestId("mock-foreshadow-center")).toBeTruthy());
   });
 
   it("大纲总览里的看板/编年史跳转都平滑落到伏笔中心，不离开画布", async () => {

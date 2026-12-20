@@ -18,6 +18,123 @@ vi.mock("@tiptap/react", async (original) => ({
 }));
 beforeEach(() => { const store = new Map<string, string>(); vi.stubGlobal("localStorage", { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => store.set(key, value), removeItem: (key: string) => store.delete(key), clear: () => store.clear() }); });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+function openTools() {
+  const trigger = screen.getByRole("button", { name: "更多工具" });
+  fireEvent.keyDown(trigger, { key: "ArrowDown" });
+  return trigger;
+}
+
+it("工具条单一 Tab 停靠点，左右键循环，菜单支持方向键、Esc 和焦点归还", async () => {
+  render(<ChapterEditor content="雨落下来。" />);
+  const toolbar = screen.getByRole("toolbar", { name: "码字工具条" });
+  const format = screen.getByRole("button", { name: "一键排版" });
+  const tools = screen.getByTestId("chapter-tools-btn");
+  expect(toolbar.querySelectorAll('button[tabindex="0"]')).toHaveLength(1);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(screen.queryByTestId("zero-token-clean-btn")).toBeNull();
+  act(() => format.focus());
+  fireEvent.keyDown(format, { key: "ArrowLeft" });
+  expect(document.activeElement).toBe(tools);
+  fireEvent.keyDown(tools, { key: "ArrowRight" });
+  expect(document.activeElement).toBe(format);
+  fireEvent.keyDown(format, { key: "End" });
+  expect(document.activeElement).toBe(tools);
+  fireEvent.keyDown(tools, { key: "Enter" });
+  expect(screen.getByRole("menu", { name: "更多工具" })).toBeTruthy();
+  expect(screen.getByRole("group", { name: "清理与检查" })).toBeTruthy();
+  expect(screen.getByRole("group", { name: "稿纸外观" })).toBeTruthy();
+  expect(screen.queryByTestId("chapter-history-btn")).toBeNull();
+  const clean = screen.getByTestId("zero-token-clean-btn");
+  await waitFor(() => expect(document.activeElement).toBe(clean));
+  fireEvent.keyDown(clean, { key: "ArrowDown" });
+  const lens = screen.getByTestId("chapter-prose-lens-btn");
+  await waitFor(() => expect(document.activeElement).toBe(lens));
+  fireEvent.keyDown(lens, { key: "Escape" });
+  expect(screen.queryByRole("menu")).toBeNull();
+  await waitFor(() => expect(document.activeElement).toBe(tools));
+  expect(tools.tabIndex).toBe(0);
+  fireEvent.keyDown(tools, { key: "Home" });
+  expect(document.activeElement).toBe(format);
+});
+
+it("分隔线收进章节操作，键盘插入后焦点归还正文", async () => {
+  const changed = vi.fn();
+  render(<ChapterEditor content="雨落下来。" onContentChange={changed} />);
+  const toolbar = screen.getByRole("toolbar", { name: "码字工具条" });
+  expect(toolbar.querySelectorAll("button")).toHaveLength(4);
+  const tools = openTools();
+  expect(tools.title).toContain("分隔线");
+  const insert = screen.getByRole("menuitem", { name: "插入分隔线" });
+  expect(screen.getByRole("group", { name: "章节操作" }).contains(insert)).toBe(true);
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "End" });
+  await waitFor(() => expect(document.activeElement).toBe(insert));
+  fireEvent.keyDown(insert, { key: "Enter" });
+  const doc = screen.getByLabelText("章节正文");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(doc.querySelectorAll("hr")).toHaveLength(1);
+  expect(changed).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(document.activeElement).toBe(doc));
+});
+
+it("审稿和穿帮共用更多工具计数，展开后分别显示定位入口", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+    ok: true, exists: true,
+    issues: [{ issueId: "a", category: "style", severity: "warning", description: "「大殿」用词重复。" }],
+  })));
+  render(<ChapterEditor content="延续上一章的余波，他走进大殿。" bookId="paper" chapterNumber={2} />);
+  const tools = screen.getByRole("button", { name: "更多工具" });
+  await waitFor(() => expect(tools.title).toContain("审稿 1 处"));
+  expect(tools.title).toContain("穿帮 1");
+  expect(tools.textContent).toBe("更多工具2");
+  expect(screen.getByRole("toolbar").textContent).not.toMatch(/审稿|穿帮/);
+  openTools();
+  expect(screen.getByRole("group", { name: "清理与检查" }).textContent).toContain("审稿 1 处，点正文波浪线看建议");
+  expect(screen.getByTestId("chapter-prose-lens-btn").textContent).toContain("穿帮 1");
+});
+
+it("Tab 关闭菜单，菜单内按替换快捷键后焦点留在搜索框", async () => {
+  render(<ChapterEditor content="雨落下来。" />);
+  const tools = openTools();
+  fireEvent.keyDown(screen.getByTestId("zero-token-clean-btn"), { key: "Tab" });
+  expect(screen.queryByRole("menu")).toBeNull();
+  await waitFor(() => expect(document.activeElement).toBe(tools));
+  openTools();
+  fireEvent.keyDown(screen.getByTestId("zero-token-clean-btn"), { key: "h", metaKey: true });
+  expect(screen.getByRole("textbox", { name: "替换文本" })).toBeTruthy();
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索关键词" }));
+});
+
+it("只读态跳过编辑动作，键盘可开关历史；隐藏工具条时不留菜单，查找快捷键仍可用", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ commits: [] })));
+  const props = { readonly: true, content: "正文", bookId: "paper", chapterNumber: 5 };
+  const { rerender } = render(<ChapterEditor {...props} />);
+  const find = screen.getByRole("button", { name: "查找替换" });
+  expect(find.tabIndex).toBe(0);
+  act(() => find.focus());
+  fireEvent.keyDown(find, { key: "ArrowLeft" });
+  const trigger = openTools();
+  expect(screen.getByTestId("zero-token-clean-btn").getAttribute("aria-disabled")).toBe("true");
+  expect(screen.getByRole("menuitem", { name: "插入分隔线" }).getAttribute("aria-disabled")).toBe("true");
+  const history = screen.getByRole("menuitemcheckbox", { name: "版本历史" });
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "End" });
+  await waitFor(() => expect(document.activeElement).toBe(history));
+  fireEvent.keyDown(history, { key: "Enter" });
+  expect(screen.getByTestId("chapter-history-drawer")).toBeTruthy();
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+  openTools();
+  expect(screen.getByTestId("chapter-history-btn").getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(screen.getByTestId("chapter-history-btn"));
+  expect(screen.queryByTestId("chapter-history-drawer")).toBeNull();
+  openTools();
+  rerender(<ChapterEditor {...props} showPaperBar={false} />);
+  expect(screen.queryByRole("toolbar")).toBeNull();
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.keyDown(screen.getByLabelText("章节正文"), { key: "f", ctrlKey: true });
+  expect(screen.getByPlaceholderText("搜索…")).toBe(document.activeElement);
+});
+
 it("排版规范化与中文标点不丢失原文", () => {
   expect(normalizePaperText('　 唐三说："来了..."\n\n\n  长老--转身。')).toBe("唐三说：“来了……”\n\n长老——转身。");
 });
@@ -25,11 +142,17 @@ it("稿纸模式(无/横/方)、手机阅读宽持久化与阅读态，且不渲
   const { container, unmount, rerender } = render(<ChapterEditor content="唐三转身。" bookId="paper" showMinimap={false} />);
   expect(screen.queryByLabelText("今日目标字数")).toBeNull();
   expect(screen.queryByText(/今日目标|已码/)).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "横格" }));
+  openTools();
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "无稿纸" }));
+  expect(container.querySelector("[data-paper-lines=false]")?.getAttribute("data-paper-mode")).toBe("none");
+  openTools();
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "横格" }));
   expect(container.querySelector("[data-paper-lines=true]")?.getAttribute("data-paper-mode")).toBe("lines");
-  fireEvent.click(screen.getByRole("button", { name: "方格" }));
+  openTools();
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "方格" }));
   expect(container.querySelector("[data-paper-lines=true]")?.getAttribute("data-paper-mode")).toBe("grid");
-  fireEvent.click(screen.getByRole("button", { name: "手机宽" }));
+  openTools();
+  fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "手机宽" }));
   expect(container.querySelector("[data-mobile-width=true]")).not.toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "阅读本章" }));
   rerender(<ChapterEditor content="唐三转身。" bookId="paper" showMinimap={false} />);
@@ -37,8 +160,9 @@ it("稿纸模式(无/横/方)、手机阅读宽持久化与阅读态，且不渲
   expect((screen.getByRole("button", { name: "一键排版" }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "返回码字" })); expect(container.querySelector(".tiptap")?.getAttribute("contenteditable")).toBe("true");
   unmount(); render(<ChapterEditor content="正文" bookId="paper" showMinimap={false} />);
-  expect(screen.getByRole("button", { name: "方格" }).getAttribute("aria-pressed")).toBe("true");
-  expect(screen.getByRole("button", { name: "手机宽" }).getAttribute("aria-pressed")).toBe("true");
+  openTools();
+  expect(screen.getByRole("menuitemradio", { name: "方格", checked: true })).toBeTruthy();
+  expect(screen.getByRole("menuitemcheckbox", { name: "手机宽", checked: true })).toBeTruthy();
 });
 it("快速清理（不调用 AI）条可预览并应用规则替换", async () => {
   const changed = vi.fn();
@@ -50,6 +174,7 @@ it("快速清理（不调用 AI）条可预览并应用规则替换", async () =
     },
   }), { status: 200, headers: { "Content-Type": "application/json" } })));
   render(<ChapterEditor content="他不禁深吸一口气，随后迈步出门。" bookId="paper" chapterNumber={1} onContentChange={changed} showMinimap={false} />);
+  openTools();
   // 工具条按效果命名，不露「零 Token」这类工程说法。
   expect(screen.getByTestId("zero-token-clean-btn").textContent).toBe("快速清理（不调用 AI）");
   expect(screen.queryByText(/零 Token/u)).toBeNull();
@@ -71,10 +196,13 @@ it("BubbleMenu 移出 DOM 后点击词频透镜与快速清理不会触发 inser
       showMinimap={false}
     />,
   );
+  openTools();
   fireEvent.click(screen.getByTestId("chapter-prose-lens-btn"));
   expect(screen.getByTestId("chapter-prose-lens-bar")).not.toBeNull();
+  openTools();
   fireEvent.click(screen.getByTestId("zero-token-clean-btn"));
   await waitFor(() => expect(screen.getByTestId("zero-token-clean-bar")).not.toBeNull());
+  openTools();
   fireEvent.click(screen.getByTestId("chapter-prose-lens-btn"));
   expect(screen.queryByTestId("chapter-prose-lens-bar")).toBeNull();
 });
@@ -212,11 +340,13 @@ it("轻审稿只在作者点击并有正文时发请求，不自动修改正文"
   const send = vi.fn();
   const changed = vi.fn();
   const { rerender } = render(<ChapterEditor content="" chapterNumber={7} onSendToNarrator={send} onContentChange={changed} />);
-  const button = screen.getByTestId<HTMLButtonElement>("chapter-gentle-review-btn");
-  expect(button.disabled).toBe(true);
+  openTools();
+  const button = screen.getByTestId("chapter-gentle-review-btn");
+  expect(button.getAttribute("aria-disabled")).toBe("true");
+  fireEvent.click(button);
   expect(send).not.toHaveBeenCalled();
   rerender(<ChapterEditor content="他从街口走到书铺。" chapterNumber={7} onSendToNarrator={send} onContentChange={changed} />);
-  expect(button.disabled).toBe(false);
+  expect(button.getAttribute("aria-disabled")).not.toBe("true");
   expect(send).not.toHaveBeenCalled();
   await act(async () => fireEvent.click(button));
   expect(send).toHaveBeenCalledTimes(1);

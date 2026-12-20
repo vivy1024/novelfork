@@ -4,11 +4,24 @@
  * 将状态与网络副作用从 `WorldAtlasShell.tsx` 拆离，确保外壳视图与控制器都简洁易维护（各自 < 600 行）。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useReactFlow } from "@xyflow/react";
 
 import { ApiRequestError, fetchJson } from "@/hooks/use-api";
+import {
+  clampAtlasInspectorWidth,
+  clampAtlasTreeWidth,
+  loadAtlasSidebarPreferences,
+  saveAtlasSidebarPreferences,
+  type AtlasSidebarPreferences,
+} from "./atlas-layout";
 import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
+import {
+  highlightFromChangeSet,
+  useCanvasHighlight,
+  useCanvasSelectionReporter,
+} from "../canvas-kit";
+import { diffWorldMapDocuments } from "../../../engine/world-map/map-diff";
 import type { CreateLocalMapInput, MapCreateWizardPreset, WrapRootSubmitInput } from "./MapCreateWizard";
 import { resolveToolByShortcutKey, type MapCanvasTool } from "./MapDrawingToolbar";
 import { buildViewportTransitionOptions, useMapMotion } from "./map-motion";
@@ -18,8 +31,10 @@ import {
   createDeleteEdgeCommand,
   createPlaceLocationCommand,
   createSaveTerrainVersionCommand,
+  createTogglePinnedCommand,
   useMapCommandHistory,
 } from "./useMapCommandHistory";
+import { edgeVisibleAt } from "../../../engine/world-map/spatial-query";
 import { TERRAIN_TEMPLATE_LABELS, type TerrainGenerationParams } from "../../../engine/world-map/terrain";
 import type { SpacePlacementPayload } from "./space/FallbackSpaceView";
 import type { AtlasSelection } from "./views/Plane2DView";
@@ -54,7 +69,9 @@ import {
   type WorldMapApiRouteQueryResponse,
   type WorldMapApiSaveResponse,
   type WorldMapApiSyncResponse,
+  type WorldMapApiUndoResponse,
   type WorldMapApiWrapRootResponse,
+  type WorldMapCollabSummary,
   type WorldMapHistoryEntry,
   type WorldProjectionResult,
 } from "./world-map-client-types";
@@ -65,16 +82,36 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
+/** AI（或恢复）刚改过地图：面板顶部的合并提示条用。 */
+export interface WorldMapAgentChange {
+  readonly revision: number;
+  readonly updatedBy: "agent" | "restore";
+  readonly created: number;
+  readonly changed: number;
+  readonly removed: number;
+  readonly label?: string;
+  /** 可撤销时给出版本 id（AI 写入且有写入前快照）。 */
+  readonly undoVersionId?: string;
+}
+
 function makeClientId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`;
 }
 
-export function useWorldAtlasController(bookId: string, focusEntryId?: string | null) {
+export function useWorldAtlasController(bookId: string, focusEntryId?: string | null, focusEntrySeq?: number) {
   const reactFlow = useReactFlow();
   const motion = useMapMotion();
 
   const [doc, setDoc] = useState<WorldAtlasDocument>(createClientEmptyWorldMap);
   const [revision, setRevision] = useState<string | null>(null);
+  const [collab, setCollab] = useState<WorldMapCollabSummary | null>(null);
+  const collabRef = useRef<WorldMapCollabSummary | null>(null);
+  /** 上一版已加载的地图（AI 改图后据此算增改删）。 */
+  const docRef = useRef<WorldAtlasDocument | null>(null);
+  const [agentChange, setAgentChange] = useState<WorldMapAgentChange | null>(null);
+  const [undoingAgentChange, setUndoingAgentChange] = useState(false);
+  // AI 改图后的合并高亮：新增绿、修改黄、删除红，6 秒后自动淡出（减少动效时不闪烁，见 canvas-theme.css）。
+  const changeHighlight = useCanvasHighlight();
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -84,12 +121,38 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
 
   const [activeMapId, setActiveMapId] = useState<string>("map-root");
   const [transitionMode, setTransitionMode] = useState<"none" | "drill" | "back" | "stack">("none");
-  const [treeOpen, setTreeOpen] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [sidebarPrefs, setSidebarPrefs] = useState<AtlasSidebarPreferences>(() => loadAtlasSidebarPreferences(bookId));
   const [inspectorTab, setInspectorTab] = useState<InspectorTabKey>("location");
   const [activeTool, setActiveTool] = useState<MapCanvasTool>("select");
   const [selection, setSelection] = useState<AtlasSelection>(null);
   const [justPlacedLocationId, setJustPlacedLocationId] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    setSidebarPrefs(loadAtlasSidebarPreferences(bookId));
+  }, [bookId]);
+
+  const updateSidebarPrefs = useCallback(
+    (patch: Partial<AtlasSidebarPreferences>) => {
+      setSidebarPrefs((prev) => {
+        const next: AtlasSidebarPreferences = {
+          treeWidth: patch.treeWidth !== undefined ? clampAtlasTreeWidth(patch.treeWidth) : prev.treeWidth,
+          inspectorWidth: patch.inspectorWidth !== undefined ? clampAtlasInspectorWidth(patch.inspectorWidth) : prev.inspectorWidth,
+          treeOpen: patch.treeOpen !== undefined ? patch.treeOpen : prev.treeOpen,
+          inspectorOpen: patch.inspectorOpen !== undefined ? patch.inspectorOpen : prev.inspectorOpen,
+        };
+        saveAtlasSidebarPreferences(bookId, next);
+        return next;
+      });
+    },
+    [bookId],
+  );
+
+  const treeOpen = sidebarPrefs.treeOpen;
+  const inspectorOpen = sidebarPrefs.inspectorOpen;
+  const setTreeOpen = useCallback((open: boolean) => updateSidebarPrefs({ treeOpen: open }), [updateSidebarPrefs]);
+  const setInspectorOpen = useCallback((open: boolean) => updateSidebarPrefs({ inspectorOpen: open }), [updateSidebarPrefs]);
+  const commitTreeWidth = useCallback((width: number) => updateSidebarPrefs({ treeWidth: width }), [updateSidebarPrefs]);
+  const commitInspectorWidth = useCallback((width: number) => updateSidebarPrefs({ inspectorWidth: width }), [updateSidebarPrefs]);
 
   const [syncCandidates, setSyncCandidates] = useState<{
     readonly locations: readonly JingweiSyncCandidate[];
@@ -99,10 +162,14 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   const [confirmSyncDirty, setConfirmSyncDirty] = useState(false);
 
   const [projection, setProjection] = useState<WorldProjectionResult | null>(null);
-  const [perspectiveMode, setPerspectiveMode] = useState<"author" | "pov">("author");
-  // 主角视角的 POV 角色名：默认取首位角色锚点（主角通常第一个钉在图上），作者可在视角条改。
+  const [projectionStatus, setProjectionStatus] = useState<"loading" | "ready" | "error">("loading");
+  // 进度条的长度不跟着当前切片清空，否则拖动或连续回放会被重置到第一章。
+  const [chapterLimit, setChapterLimit] = useState(1);
+  const [perspectiveMode, setPerspectiveMode] = useState<"author" | "reader" | "pov">("author");
   const [povCharacter, setPovCharacter] = useState<string>("");
-  const [asOfChapter, setAsOfChapter] = useState<number | null>(null);
+  const [latestWrittenChapter, setLatestWrittenChapter] = useState(0);
+  // undefined：未选截止章（含新书）；null：作者明确选择全书规划。
+  const [asOfChapter, setAsOfChapter] = useState<number | null | undefined>();
 
   const [measureState, setMeasureState] = useState<MeasureOverlayState | null>(null);
   const [routeQueryResult, setRouteQueryResult] = useState<ShortestPathResult | null>(null);
@@ -125,7 +192,67 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
 
   const baseApi = `/api/books/${encodeURIComponent(bookId)}/world-map`;
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const atlasReqSeqRef = useRef(0);
   const projectionReqSeqRef = useRef(0);
+  const routeReqSeqRef = useRef(0);
+
+  const beginProjection = useCallback(() => {
+    // 切片改变后，旧位置、原句、寻路结果和仍在途的请求一起失效；不清空可编辑文档。
+    setProjection(null);
+    setProjectionStatus("loading");
+    routeReqSeqRef.current++;
+    setRouteQueryResult(null);
+    setRouteQueryLoading(false);
+    setMeasureState(null);
+    setContinuityReport(null);
+    setContinuityLoading(false);
+    return ++projectionReqSeqRef.current;
+  }, []);
+
+  const acceptProjection = useCallback((seq: number, result: WorldProjectionResult | null | undefined, chapter: number | null, pov?: string) => {
+    if (seq !== projectionReqSeqRef.current) return;
+    if (!result || (result.asOfChapter ?? null) !== chapter || result.disclosure.pov?.character !== pov) {
+      setProjectionStatus("error");
+      return;
+    }
+    setChapterLimit((prev) => Math.max(1, result.maxChapter, chapter === null ? 1 : prev));
+    const visible = (id: string) => !pov || (result.disclosure.pov?.byLocation[id]?.state ?? "hidden") !== "hidden";
+    const allowed = (point: WorldProjectionResult["characterPositions"][number]) =>
+      (chapter === null || point.chapterNumber <= chapter) && (!pov || point.characterName === pov) && visible(point.locationId);
+    setProjection({
+      ...result,
+      characterPositions: result.characterPositions.filter(allowed),
+      characterTracks: Object.fromEntries(Object.entries(result.characterTracks)
+        .filter(([name]) => !pov || name === pov)
+        .map(([name, track]) => [name, track.filter(allowed)])),
+      activeVoyages: result.activeVoyages.filter((v) => (chapter === null || v.departChapter <= chapter)
+        && visible(v.fromLocationId) && visible(v.toLocationId)),
+      staleChapters: result.staleChapters?.filter((n) => chapter === null || n <= chapter),
+    });
+    setProjectionStatus("ready");
+  }, []);
+
+  const refreshProjection = useCallback(async (chapter: number | null | undefined, overrides?: { perspectiveMode?: "author" | "reader" | "pov"; povCharacter?: string }) => {
+    const seq = beginProjection();
+    const mode = overrides?.perspectiveMode ?? perspectiveMode;
+    const pov = mode === "pov" ? (overrides?.povCharacter ?? povCharacter).trim() : undefined;
+    if (chapter === undefined || (chapter === null && mode !== "author") || pov === "") {
+      setProjectionStatus("ready");
+      return;
+    }
+    const params = new URLSearchParams();
+    if (chapter !== null) params.set("asOfChapter", String(chapter));
+    if (pov) params.set("pov", pov);
+    if (mode === "reader") params.set("observer", "reader");
+    try {
+      const res = await fetchJson<WorldMapApiProjectionResponse>(`${baseApi}/projection${params.size ? `?${params}` : ""}`);
+      if (seq !== projectionReqSeqRef.current) return;
+      if (res.empty) setProjectionStatus("ready");
+      else acceptProjection(seq, res.projection, chapter, pov);
+    } catch {
+      if (seq === projectionReqSeqRef.current) setProjectionStatus("error");
+    }
+  }, [acceptProjection, baseApi, beginProjection, perspectiveMode, povCharacter]);
 
   const showNotice = useCallback((text: string, tone: "info" | "error" = "info") => {
     setNotice({ text, tone });
@@ -139,7 +266,9 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
   }, []);
 
+  const editSeq = useRef(0);
   const applyDocumentMutation = useCallback((updater: (prev: WorldAtlasDocument) => WorldAtlasDocument) => {
+    editSeq.current++;
     setDoc((prev) => updater(prev));
     setDirty(true);
     setConflictBanner(false);
@@ -151,36 +280,81 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   const atlasLoadedOnceRef = useRef(false);
 
   const loadAtlas = useCallback(async () => {
-    if (!atlasLoadedOnceRef.current) setLoading(true);
+    if (perspectiveMode !== "author") return;
+    const seq = ++atlasReqSeqRef.current;
+    // 仅在截止章匹配时复用随图返回的作者投影。
+    const initial = !atlasLoadedOnceRef.current;
+    const projectionSeq = beginProjection();
+    if (initial) setLoading(true);
     setLoadError(null);
     setConflictBanner(false);
     try {
-      const data = await fetchJson<WorldMapApiGetResponse>(`${baseApi}?syncJingwei=1&project=1`);
+      const cutoff = asOfChapter ? `&asOfChapter=${asOfChapter}` : "";
+      const data = await fetchJson<WorldMapApiGetResponse>(`${baseApi}?syncJingwei=1&project=1${cutoff}`);
+      if (seq !== atlasReqSeqRef.current) return;
       const nextDoc = data.map?.schemaVersion === 2 && Array.isArray(data.map.maps) && data.map.maps.length > 0
         ? data.map
         : createClientEmptyWorldMap();
+      const prevCollab = collabRef.current;
+      const nextCollab = data.collab ?? null;
+      if (
+        atlasLoadedOnceRef.current && prevCollab && nextCollab && docRef.current
+        && nextCollab.revision > prevCollab.revision && nextCollab.updatedBy !== "user"
+      ) {
+        // 合并更新：AI 或恢复刚改过地图——整图换新，但把增改删标出来，作者一眼看到动了哪里。
+        const changes = diffWorldMapDocuments(docRef.current as never, nextDoc as never);
+        changeHighlight.show(highlightFromChangeSet(changes));
+        const latest = nextCollab.versions.find((v) => v.revision === nextCollab.revision);
+        setAgentChange({
+          revision: nextCollab.revision,
+          updatedBy: nextCollab.updatedBy,
+          created: changes.created.length,
+          changed: changes.changed.length,
+          removed: changes.removed.length,
+          ...(latest?.label ? { label: latest.label } : {}),
+          ...(latest && latest.author === "agent" && latest.writeBeforeRevisionId ? { undoVersionId: latest.id } : {}),
+        });
+      }
+      collabRef.current = nextCollab;
+      setCollab(nextCollab);
       setDoc(nextDoc);
       setRevision(data.revision ?? null);
-      setProjection(data.projection ?? null);
+      if (projectionSeq === projectionReqSeqRef.current) {
+        const latest = data.latestWrittenChapter ?? latestWrittenChapter;
+        const chapter = initial || asOfChapter === latestWrittenChapter ? latest || undefined : asOfChapter;
+        setLatestWrittenChapter(latest);
+        setAsOfChapter(chapter);
+        setChapterLimit(Math.max(1, latest, data.projection?.maxChapter ?? 0));
+        if (chapter === undefined || nextDoc.locations.length === 0) setProjectionStatus("ready");
+        else if (data.projection && (data.projection.asOfChapter ?? null) === chapter) {
+          acceptProjection(projectionSeq, data.projection, chapter);
+        } else void refreshProjection(chapter);
+      }
       setSyncCandidates(data.syncCandidates ?? { locations: [], factions: [] });
       setActiveMapId((prev) => (nextDoc.maps.some((m) => m.id === prev) ? prev : nextDoc.rootMapId));
       setDirty(false);
       history.clear();
       atlasLoadedOnceRef.current = true;
     } catch (error) {
+      if (seq !== atlasReqSeqRef.current) return;
+      if (projectionSeq === projectionReqSeqRef.current) setProjectionStatus("error");
       const message = error instanceof Error ? error.message : "加载世界地图失败。";
-      // 热刷新失败不顶掉已在画布上的图：旧图顶多是稍旧，整屏错误却是全丢。
       if (atlasLoadedOnceRef.current) showNotice(message, "error");
       else setLoadError(message);
     } finally {
-      setLoading(false);
+      if (seq === atlasReqSeqRef.current) setLoading(false);
     }
-  }, [baseApi, history, showNotice]);
+  }, [acceptProjection, asOfChapter, baseApi, beginProjection, history, latestWrittenChapter, perspectiveMode, refreshProjection, showNotice]);
 
   useEffect(() => {
     // 换书等价首次加载：恢复整屏 loading 语义。
     atlasLoadedOnceRef.current = false;
     void loadAtlas();
+    return () => {
+      atlasReqSeqRef.current++;
+      projectionReqSeqRef.current++;
+      routeReqSeqRef.current++;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookId]);
 
@@ -189,12 +363,24 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   // 事件合并防抖 150ms，整个改图过程保持画布视口与选中项不动。
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
+  docRef.current = doc;
   const asOfChapterRef = useRef(asOfChapter);
   asOfChapterRef.current = asOfChapter;
 
   useEffect(() => {
-    if (!focusEntryId) return;
-    const matched = doc.locations.find((loc) => loc.jingweiEntryId === focusEntryId);
+    if (!focusEntryId || perspectiveMode !== "author") return;
+    // 搜索目标是地图原生 id；来自设定卡的请求仍按经纬绑定查找。
+    if (focusEntryId.startsWith("search:map:")) {
+      const mapId = focusEntryId.slice("search:map:".length);
+      if (doc.maps.some(m => m.id === mapId)) {
+        setActiveMapId(mapId);
+        setSelection(null);
+      }
+      return;
+    }
+    const matched = focusEntryId.startsWith("search:location:")
+      ? doc.locations.find(loc => loc.id === focusEntryId.slice("search:location:".length))
+      : doc.locations.find(loc => loc.jingweiEntryId === focusEntryId || loc.id === focusEntryId);
     if (!matched) return;
     if (matched.placement?.mapId && doc.maps.some((m) => m.id === matched.placement!.mapId)) {
       setActiveMapId(matched.placement.mapId);
@@ -202,15 +388,39 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     setSelection({ kind: "location", id: matched.id });
     setInspectorTab("location");
     setInspectorOpen(true);
-  }, [doc.locations, doc.maps, focusEntryId]);
+  }, [doc.locations, doc.maps, focusEntryId, focusEntrySeq, perspectiveMode]);
 
+  // 导航、画布、计数和检查器共用只读切片；所有编辑、撤销、保存仍只操作完整草稿 doc。
+  const viewDoc = useMemo<WorldAtlasDocument>(() => {
+    const source = perspectiveMode === "author" ? doc : projection?.map;
+    if (!source?.maps.length) return createClientEmptyWorldMap();
+    const disclosure = perspectiveMode === "pov" ? projection?.disclosure.pov?.byLocation : projection?.disclosure.reader;
+    const visible = (id: string) => perspectiveMode === "author" || (disclosure?.[id]?.state ?? "hidden") !== "hidden";
+    const projectedRoads = new Map(projection?.map.edges.map((edge) => [edge.id, edge]));
+    const hasStateChange = new Set(projection?.beliefs?.current.flatMap(({ observer, claim }) =>
+      observer === "objective" && "routeId" in claim ? [claim.routeId] : []));
+    return {
+      ...source,
+      locations: perspectiveMode === "author" ? source.locations : source.locations.filter((loc) => visible(loc.id)),
+      edges: source.edges.filter((edge) => asOfChapter === undefined
+        ? edge.validFromChapter === undefined && edge.validUntilChapter === undefined
+        : edgeVisibleAt(edge, asOfChapter ?? undefined) && visible(edge.fromLocationId) && visible(edge.toLocationId))
+        .map((edge) => {
+          const projected = hasStateChange.has(edge.id) && projectedRoads.get(edge.id);
+          return projected ? { ...edge, terrain: projected.terrain, blockedReason: projected.blockedReason } : edge;
+        }),
+      voyages: source.voyages.filter((v) => projection && (asOfChapter === null || v.departChapter <= (asOfChapter ?? 0))
+        && visible(v.fromLocationId) && visible(v.toLocationId)),
+      characterPins: [],
+    };
+  }, [asOfChapter, doc, perspectiveMode, projection]);
   const currentMap: MapNode = useMemo(
-    () => doc.maps.find((m) => m.id === activeMapId) ?? doc.maps.find((m) => m.id === doc.rootMapId) ?? doc.maps[0]!,
-    [activeMapId, doc.maps, doc.rootMapId],
+    () => viewDoc.maps.find((m) => m.id === activeMapId) ?? viewDoc.maps.find((m) => m.id === viewDoc.rootMapId) ?? viewDoc.maps[0]!,
+    [activeMapId, viewDoc.maps, viewDoc.rootMapId],
   );
-  const breadcrumbs = useMemo(() => buildMapBreadcrumbPath(doc, currentMap.id), [currentMap.id, doc]);
-  const stackTabs = useMemo(() => getMapStackTabs(doc, currentMap.id), [currentMap.id, doc]);
-  const trayLocations = useMemo(() => doc.locations.filter((loc) => !loc.placement), [doc.locations]);
+  const breadcrumbs = useMemo(() => buildMapBreadcrumbPath(viewDoc, currentMap.id), [currentMap.id, viewDoc]);
+  const stackTabs = useMemo(() => getMapStackTabs(viewDoc, currentMap.id), [currentMap.id, viewDoc]);
+  const trayLocations = useMemo(() => viewDoc.locations.filter((loc) => !loc.placement), [viewDoc.locations]);
   const isPlane2D = currentMap.kind === "picture-2d" || currentMap.kind === "sketch-2d";
 
   const navigateToMap = useCallback((targetMapId: string, mode: "none" | "drill" | "back" | "stack" = "none") => {
@@ -221,41 +431,94 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     setMeasureState(null);
   }, [currentMap.id]);
 
-  const refreshProjection = useCallback(async (chapter: number | null, overrides?: { perspectiveMode?: "author" | "pov"; povCharacter?: string }) => {
-    const seq = ++projectionReqSeqRef.current;
-    try {
-      const mode = overrides?.perspectiveMode ?? perspectiveMode;
-      const povName = overrides?.povCharacter ?? povCharacter;
-      const params = new URLSearchParams();
-      if (chapter !== null) params.set("asOfChapter", String(chapter));
-      // 主角视角必须把 POV 角色名传给投影端点——此前只传章号，战争迷雾在后端根本没启用（缺陷 1 根因）。
-      if (mode === "pov" && povName.trim()) params.set("pov", povName.trim());
-      const qs = params.size > 0 ? `?${params.toString()}` : "";
-      const res = await fetchJson<WorldMapApiProjectionResponse>(`${baseApi}/projection${qs}`);
-      if (seq !== projectionReqSeqRef.current) return;
-      setProjection(res.projection ?? null);
-    } catch {
-      // 投影失败不阻断画布编辑
-    }
-  }, [baseApi, perspectiveMode, povCharacter]);
-
-  // 主角视角：首次进入时默认取图上最早锚定的角色（通常就是主角）；之后作者可在视角条自由改。
-  useEffect(() => {
-    if (povCharacter.trim() !== "") return;
-    const first = [...doc.characterPins].sort((a, b) => a.chapterNumber - b.chapterNumber)[0];
-    if (first) setPovCharacter(first.characterName);
-  }, [doc.characterPins, povCharacter]);
-
   useWritingProgressRefresh(bookId, () => {
-    void refreshProjection(asOfChapterRef.current);
-    if (!dirtyRef.current) void loadAtlas();
+    if (dirtyRef.current || perspectiveMode !== "author") {
+      void refreshProjection(asOfChapterRef.current);
+      if (dirtyRef.current) void checkAgentChangeWhileDirty();
+    } else void loadAtlas();
   }, { scopes: ["world-map", "jingwei", "chapter", "memory"], debounceMs: 150 });
 
-  const changePerspectiveMode = useCallback((mode: "author" | "pov") => {
+  /** 作者有未保存改动时 AI 改了地图：不整图重载踩掉本地编辑，只提示。 */
+  const checkAgentChangeWhileDirty = useCallback(async () => {
+    try {
+      const res = await fetchJson<WorldMapCollabSummary & { readonly ok: boolean }>(`${baseApi}/collab`);
+      const prev = collabRef.current;
+      if (prev && res.revision > prev.revision && res.updatedBy !== "user") {
+        showNotice("AI 刚修改了世界地图。你还有未保存的改动：直接保存会提示冲突，可先记下改动后重新加载查看 AI 的修改。");
+      }
+    } catch {
+      // 轮询失败不打扰作者：保存时的 409 仍会兜底。
+    }
+  }, [baseApi, showNotice]);
+
+  /** 撤销 AI 的这次修改（按写入前快照精确恢复；之后又有修改时服务端拒绝并说明）。 */
+  const undoAgentChange = useCallback(async (versionId: string) => {
+    if (dirtyRef.current) {
+      showNotice("还有未保存的改动，请先保存或放弃后再撤销 AI 的修改。", "error");
+      return;
+    }
+    setUndoingAgentChange(true);
+    try {
+      await fetchJson<WorldMapApiUndoResponse>(`${baseApi}/undo`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ versionId }),
+      });
+      setAgentChange(null);
+      showNotice("已撤销 AI 的这次修改");
+      await loadAtlas();
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "撤销失败。", "error");
+    } finally {
+      setUndoingAgentChange(false);
+    }
+  }, [baseApi, loadAtlas, showNotice]);
+
+  const dismissAgentChange = useCallback(() => {
+    setAgentChange(null);
+    changeHighlight.clear();
+  }, [changeHighlight]);
+
+  /** 固定/解除固定地点或路线（固定后 AI 写入不改坐标与路线参数）。 */
+  const togglePinned = useCallback((target: "location" | "edge", id: string) => {
+    if (target === "location") {
+      const loc = doc.locations.find((item) => item.id === id);
+      if (loc) history.execute(createTogglePinnedCommand({ target, id, name: loc.name, pinned: !loc.pinned }));
+      return;
+    }
+    const edge = doc.edges.find((item) => item.id === id);
+    if (!edge) return;
+    const from = doc.locations.find((l) => l.id === edge.fromLocationId)?.name ?? edge.fromLocationId;
+    const to = doc.locations.find((l) => l.id === edge.toLocationId)?.name ?? edge.toLocationId;
+    history.execute(createTogglePinnedCommand({ target, id, name: `${from}→${to}`, pinned: !edge.pinned }));
+  }, [doc.edges, doc.locations, history]);
+
+  // 作者选区回传（防抖 300ms；只在作者视角上报，读者/角色视角可能选到未披露地点）。
+  const existingElementIds = useMemo(
+    () => new Set<string>([...doc.locations.map((l) => l.id), ...doc.edges.map((e) => e.id)]),
+    [doc.edges, doc.locations],
+  );
+  useCanvasSelectionReporter({
+    endpoint: perspectiveMode === "author" ? `${baseApi}/selection` : null,
+    selectedIds: selection ? [selection.id] : [],
+    existingIds: existingElementIds,
+  });
+
+  const changePerspectiveMode = useCallback((mode: "author" | "reader" | "pov") => {
+    if (mode === perspectiveMode) return;
+    // 只在进入角色视角时从可见投影选择默认人选，清空输入不能触发全书查询。
+    const chapter = mode !== "author" && asOfChapter === null ? latestWrittenChapter || undefined : asOfChapter;
+    const name = mode === "pov" && !povCharacter.trim()
+      ? projection?.characterPositions.find((point) => point.chapterNumber <= (chapter ?? 0) && !point.staleSinceChapter)?.characterName ?? ""
+      : povCharacter;
+    setActiveTool("select");
+    setInspectorTab("location");
+    setNotice(null);
+    setPovCharacter(name);
     setPerspectiveMode(mode);
-    // 视角切换立即重取投影（state 尚未生效，必须用 override 传递新视角）。
-    void refreshProjection(asOfChapter, { perspectiveMode: mode });
-  }, [asOfChapter, refreshProjection]);
+    setAsOfChapter(chapter);
+    void refreshProjection(chapter, { perspectiveMode: mode, povCharacter: name });
+  }, [asOfChapter, latestWrittenChapter, perspectiveMode, povCharacter, projection, refreshProjection]);
 
   const changePovCharacter = useCallback((name: string) => {
     setPovCharacter(name);
@@ -266,7 +529,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
 
   const placeLocationOnCurrentMap = useCallback((locationId: string, pos: Pos) => {
     const loc = doc.locations.find((item) => item.id === locationId);
-    if (!loc) return;
+    if (!loc || perspectiveMode !== "author") return;
     history.execute(createPlaceLocationCommand({
       locationId: loc.id,
       locationName: loc.name,
@@ -278,7 +541,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     setSelection({ kind: "location", id: loc.id });
     setJustPlacedLocationId(loc.id);
     setTimeout(() => setJustPlacedLocationId((cur) => (cur === loc.id ? null : cur)), 320);
-  }, [currentMap.id, currentMap.representsLocationId, doc.locations, history]);
+  }, [currentMap.id, currentMap.representsLocationId, doc.locations, history, perspectiveMode]);
 
   const placeLocationFromSpace = useCallback((locationId: string, payload: SpacePlacementPayload) => {
     placeLocationOnCurrentMap(locationId, payload.pos);
@@ -369,6 +632,8 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   }, [doc.edges, history]);
 
   const handleSave = useCallback(async () => {
+    const seq = projectionReqSeqRef.current;
+    const savingEdit = editSeq.current;
     setSaving(true);
     setConflictBanner(false);
     try {
@@ -377,11 +642,23 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ map: doc, expectedRevision: revision }),
       });
-      setDoc(res.map);
       setRevision(res.revision ?? null);
-      setDirty(false);
-      showNotice("世界地图已保存");
+      if (res.collab && collabRef.current) {
+        collabRef.current = { ...collabRef.current, ...res.collab };
+        setCollab(collabRef.current);
+      }
+      // 请求在途时作者可能继续编辑或已切换视角。确认旧稿落盘不等于覆盖新的本地改动。
+      const unchanged = savingEdit === editSeq.current;
+      if (unchanged) {
+        setDoc(res.map);
+        setDirty(false);
+      }
+      if (seq === projectionReqSeqRef.current) {
+        void refreshProjection(asOfChapter);
+        showNotice(unchanged ? "世界地图已保存" : "已保存上一版，后续改动仍待保存");
+      }
     } catch (error) {
+      if (seq !== projectionReqSeqRef.current) return;
       if (error instanceof ApiRequestError && error.status === 409) {
         setConflictBanner(true);
         showNotice(error.message?.trim() || "地图已在其他位置更新（版本冲突 409），请重新加载后再保存。", "error");
@@ -391,7 +668,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     } finally {
       setSaving(false);
     }
-  }, [baseApi, doc, revision, showNotice]);
+  }, [asOfChapter, baseApi, doc, refreshProjection, revision, showNotice]);
 
   const executeSyncJingwei = useCallback(async () => {
     setSyncing(true);
@@ -583,9 +860,15 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     }
   }, [applyDocumentMutation, baseApi, currentMap.id, showNotice]);
 
-  const runRouteQuery = useCallback(async (fromId: string, toId: string) => {
+  const runRouteQuery = useCallback(async (fromId: string, toId: string, measuring = false) => {
+    const seq = ++routeReqSeqRef.current;
+    setRouteQueryResult(null);
+    if (!measuring) setMeasureState(null);
     setRouteQueryLoading(true);
     try {
+      if (asOfChapter === undefined || (perspectiveMode !== "author" && !projection)) {
+        throw new Error("请先选择截止章，并等当前视角加载完成再测算。");
+      }
       const res = await fetchJson<WorldMapApiRouteQueryResponse>(`${baseApi}/query`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -594,50 +877,43 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
           fromLocationId: fromId,
           toLocationId: toId,
           ...(asOfChapter !== null ? { asOfChapter } : {}),
+          ...(perspectiveMode === "reader" ? { observer: "reader" } : {}),
+          ...(perspectiveMode === "pov" ? { pov: povCharacter.trim() } : {}),
         }),
       });
+      if (seq !== routeReqSeqRef.current) return;
       setRouteQueryResult(res.result);
+      if (measuring) setMeasureState((prev) => (prev ? { ...prev, loading: false, routeResult: res.result } : prev));
     } catch (error) {
-      showNotice(error instanceof Error ? error.message : "路线测算失败。", "error");
+      if (seq !== routeReqSeqRef.current) return;
+      const message = error instanceof Error ? error.message : "路线测算失败。";
+      if (measuring) setMeasureState((prev) => (prev ? { ...prev, loading: false, error: message } : prev));
+      else showNotice(message, "error");
     } finally {
-      setRouteQueryLoading(false);
+      if (seq === routeReqSeqRef.current) setRouteQueryLoading(false);
     }
-  }, [asOfChapter, baseApi, showNotice]);
+  }, [asOfChapter, baseApi, perspectiveMode, povCharacter, projection, showNotice]);
 
-  const handleMeasureBetweenLocations = useCallback(async (fromId: string, toId: string) => {
-    try {
-      const res = await fetchJson<WorldMapApiRouteQueryResponse>(`${baseApi}/query`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: "route",
-          fromLocationId: fromId,
-          toLocationId: toId,
-          ...(asOfChapter !== null ? { asOfChapter } : {}),
-        }),
-      });
-      setRouteQueryResult(res.result);
-      setMeasureState((prev) => (prev ? { ...prev, loading: false, routeResult: res.result } : prev));
-    } catch (error) {
-      setMeasureState((prev) => (prev ? { ...prev, loading: false, error: error instanceof Error ? error.message : "测距失败" } : prev));
-    }
-  }, [asOfChapter, baseApi]);
+  const handleMeasureBetweenLocations = useCallback((fromId: string, toId: string) =>
+    runRouteQuery(fromId, toId, true), [runRouteQuery]);
 
   const runContinuityCheck = useCallback(async () => {
+    if (perspectiveMode !== "author" || asOfChapter === undefined) return showNotice("请先在作者视角选择章节或全书规划。", "error");
+    const seq = projectionReqSeqRef.current;
     setContinuityLoading(true);
     try {
       const res = await fetchJson<WorldMapApiContinuityQueryResponse>(`${baseApi}/query`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind: "continuity" }),
+        body: JSON.stringify({ kind: "continuity", ...(asOfChapter !== null ? { asOfChapter } : {}) }),
       });
-      setContinuityReport(res.result);
+      if (seq === projectionReqSeqRef.current) setContinuityReport(res.result);
     } catch (error) {
-      showNotice(error instanceof Error ? error.message : "空间体检失败。", "error");
+      if (seq === projectionReqSeqRef.current) showNotice(error instanceof Error ? error.message : "空间体检失败。", "error");
     } finally {
-      setContinuityLoading(false);
+      if (seq === projectionReqSeqRef.current) setContinuityLoading(false);
     }
-  }, [baseApi, showNotice]);
+  }, [asOfChapter, baseApi, perspectiveMode, showNotice]);
 
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
@@ -652,22 +928,29 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   }, [baseApi]);
 
   const restoreHistory = useCallback(async (historyId: string) => {
+    const seq = projectionReqSeqRef.current;
     try {
       const res = await fetchJson<WorldMapApiSaveResponse>(`${baseApi}/restore`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ historyId }),
+        body: JSON.stringify({ historyId, expectedRevision: revision }),
       });
       setDoc(res.map);
       setRevision(res.revision ?? null);
       setDirty(false);
       history.clear();
       if (!res.map.maps.some((m) => m.id === activeMapId)) setActiveMapId(res.map.rootMapId);
+      if (seq === projectionReqSeqRef.current) void refreshProjection(asOfChapter);
       showNotice("已恢复至选定历史快照");
     } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 409) {
+        setConflictBanner(true);
+        showNotice("地图已有新版本，本次未还原。请刷新并核对后再操作。", "error");
+        return;
+      }
       showNotice(error instanceof Error ? error.message : "恢复历史快照失败。", "error");
     }
-  }, [activeMapId, baseApi, history, showNotice]);
+  }, [activeMapId, asOfChapter, baseApi, history, refreshProjection, revision, showNotice]);
 
   // 版本抽屉变更回调
   const handleActivateVersion = useCallback((_scopeKey: string, version: MapVersion) => {
@@ -714,7 +997,10 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   // 全局键盘快捷键与导航
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (wizardOpen || rebuildOpen || versionsOpen || isEditableEventTarget(event.target)) return;
+      if (event.defaultPrevented) return;
+      const inSeparator = event.target instanceof HTMLElement && Boolean(event.target.closest('[role="separator"]'));
+      if (wizardOpen || rebuildOpen || versionsOpen || inSeparator || isEditableEventTarget(event.target)) return;
+      if (perspectiveMode !== "author" && (event.ctrlKey || event.metaKey || resolveToolByShortcutKey(event.key))) return;
 
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const lower = event.key.toLowerCase();
@@ -743,7 +1029,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
       }
 
       if (event.key === "Enter" && selection?.kind === "location") {
-        const child = doc.maps.find((m) => m.parentMapId === currentMap.id && m.representsLocationId === selection.id);
+        const child = viewDoc.maps.find((m) => m.parentMapId === currentMap.id && m.representsLocationId === selection.id);
         if (child) {
           event.preventDefault();
           navigateToMap(child.id, "drill");
@@ -789,7 +1075,8 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     activeTool,
     currentMap.id,
     currentMap.parentMapId,
-    doc.maps,
+    viewDoc.maps,
+    perspectiveMode,
     history,
     isPlane2D,
     motion,
@@ -805,6 +1092,14 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   return {
     motion,
     doc,
+    viewDoc,
+    collab,
+    agentChange,
+    undoingAgentChange,
+    undoAgentChange,
+    dismissAgentChange,
+    changeHighlights: changeHighlight.highlights,
+    togglePinned,
     loading,
     loadError,
     dirty,
@@ -818,10 +1113,13 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     trayLocations,
     isPlane2D,
     transitionMode,
+    sidebarPrefs,
     treeOpen,
     setTreeOpen,
     inspectorOpen,
     setInspectorOpen,
+    commitTreeWidth,
+    commitInspectorWidth,
     inspectorTab,
     setInspectorTab,
     activeTool,
@@ -834,8 +1132,10 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     confirmSyncDirty,
     setConfirmSyncDirty,
     projection,
+    projectionStatus,
+    chapterLimit,
+    latestWrittenChapter,
     perspectiveMode,
-    setPerspectiveMode,
     povCharacter,
     changePovCharacter,
     changePerspectiveMode,

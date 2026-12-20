@@ -86,6 +86,10 @@ export interface JingweiWriteItemResult {
   category?: string;
   title?: string;
   layer?: JingweiLayer;
+  /** 写后版本号（精确撤销的乐观并发凭据）。 */
+  version?: number;
+  /** 本次更新覆盖前写入 jingwei_revision 的快照 ID（仅更新已有条目时返回）。 */
+  writeBeforeRevisionId?: string;
 }
 
 export interface JingweiWriteSuccess {
@@ -186,7 +190,7 @@ function promoteStagingEntry(
     readonly layerExplicit: boolean;
     readonly now: Date;
   },
-): { action: "created" | "updated"; entryId: string } {
+): { action: "created" | "updated"; entryId: string; version: number; writeBeforeRevisionId?: string } {
   if (staging.duplicateCandidates.length > 1 && !options.preferredEntryId) {
     throw new Error("duplicate-review-required");
   }
@@ -233,12 +237,18 @@ function promoteStagingEntry(
   const entryKey = existing?.entry_key ? String(existing.entry_key) : staging.entryKey;
   const hasIdentity = tableHasColumn(storage, "story_jingwei_entry", "entry_key");
 
+  let writeBeforeRevisionId: string | undefined;
+  let nextVersion = 1;
+
   if (existing) {
     const existingLayer = String(existing.layer ?? options.layer);
     if (existingLayer === "canon" && !options.confirmCanonEdit) throw new Error("canon-confirm-required");
     if (existingLayer === "canon" && options.layerExplicit && options.layer !== "canon") throw new Error("canon-immutable");
     const effectiveLayer = existingLayer === "canon" && !options.layerExplicit ? "canon" : options.layer;
+    const previousVersion = typeof existing.version === "number" && Number.isFinite(existing.version) ? existing.version : 1;
+    nextVersion = previousVersion + 1;
     const snapshot = {
+      version: previousVersion,
       title: String(existing.title ?? ""),
       contentMd: String(existing.content_md ?? ""),
       summaryMd: existing.summary_md == null ? null : String(existing.summary_md),
@@ -263,12 +273,13 @@ function promoteStagingEntry(
       sortOrder: Number(existing.sort_order ?? 0),
       lifecycle: String(existing.lifecycle ?? "active"),
     };
+    writeBeforeRevisionId = crypto.randomUUID();
     storage.sqlite.prepare(`
       INSERT INTO jingwei_revision (
         id, entry_id, book_id, content_md, category, layer, snapshot_json, reason, changed_by, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      crypto.randomUUID(), entryId, staging.bookId, snapshot.contentMd, snapshot.category, snapshot.layer,
+      writeBeforeRevisionId, entryId, staging.bookId, snapshot.contentMd, snapshot.category, snapshot.layer,
       JSON.stringify(snapshot), "promote staging", "agent", now,
     );
     const identitySet = hasIdentity ? `, entry_key = ?, source_refs_json = ?` : "";
@@ -276,17 +287,18 @@ function promoteStagingEntry(
       sectionId.id, staging.proposedTitle, staging.contentMd, options.category,
       JSON.stringify(fields), JSON.stringify(fields), JSON.stringify(options.tags), JSON.stringify(aliases),
       JSON.stringify(options.relatedEntryIds), JSON.stringify({ type: options.visibility }),
-      options.priorityTier, effectiveLayer, options.importance, now, staging.bookId, entryId,
+      options.priorityTier, effectiveLayer, options.importance, now, staging.bookId, entryId, previousVersion,
     ];
     if (hasIdentity) values.splice(14, 0, entryKey, JSON.stringify(sourceRefs));
-    storage.sqlite.prepare(`
+    const updatedRow = storage.sqlite.prepare(`
       UPDATE story_jingwei_entry SET section_id = ?, title = ?, content_md = ?, category = ?,
         fields_json = ?, custom_fields_json = ?, tags_json = ?, aliases_json = ?,
         related_entry_ids_json = ?, visibility_rule_json = ?, participates_in_ai = 1, priority_tier = ?, layer = ?,
         importance = ?, source = 'agent-write', lifecycle = 'active', status = 'confirmed',
         version = COALESCE(version, 1) + 1, updated_at = ?${identitySet}
-      WHERE book_id = ? AND id = ? AND deleted_at IS NULL
+      WHERE book_id = ? AND id = ? AND deleted_at IS NULL AND COALESCE(version, 1) = ?
     `).run(...values);
+    if (updatedRow.changes === 0) throw new Error("version-conflict");
   } else {
     const columns = [
       "id", "book_id", "section_id", "title", "content_md", "category", "fields_json", "custom_fields_json",
@@ -316,7 +328,12 @@ function promoteStagingEntry(
     SELECT id FROM story_jingwei_entry WHERE book_id = ? AND id = ?
   `).get(staging.bookId, entryId) as { id: string } | undefined;
   if (!row) throw new Error("promoted-entry-not-found");
-  return { action: existing ? "updated" : "created", entryId };
+  return {
+    action: existing ? "updated" : "created",
+    entryId,
+    version: nextVersion,
+    ...(writeBeforeRevisionId ? { writeBeforeRevisionId } : {}),
+  };
 }
 
 function resolveImportance(raw: unknown, priorityTier: string): number {
@@ -359,6 +376,8 @@ export async function handleJingweiWrite(
         ...(result.data.category ? { category: result.data.category } : {}),
         ...(result.data.title ? { title: result.data.title } : {}),
         ...(result.data.layer ? { layer: result.data.layer } : {}),
+        ...(typeof result.data.version === "number" ? { version: result.data.version } : {}),
+        ...(result.data.writeBeforeRevisionId ? { writeBeforeRevisionId: result.data.writeBeforeRevisionId } : {}),
       });
     }
     return {
@@ -678,7 +697,16 @@ export async function handleJingweiWrite(
       return {
         ok: true,
         summary: `${promoted.action === "updated" ? "已更新" : "已创建"}条目「${staging.proposedTitle}」（${category}，layer=${layer}，staging 已 accepted）。`,
-        data: { action: promoted.action, entryId: promoted.entryId, bookId, category, title: staging.proposedTitle, layer },
+        data: {
+          action: promoted.action,
+          entryId: promoted.entryId,
+          bookId,
+          category,
+          title: staging.proposedTitle,
+          layer,
+          version: promoted.version,
+          ...(promoted.writeBeforeRevisionId ? { writeBeforeRevisionId: promoted.writeBeforeRevisionId } : {}),
+        },
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -780,11 +808,20 @@ export async function handleJingweiWrite(
       return {
         ok: true,
         summary: `已更新条目「${title}」（${category}，layer=${layer}）。`,
-        data: { action: "updated", entryId, bookId, category, title, layer },
+        data: {
+          action: "updated",
+          entryId,
+          bookId,
+          category,
+          title,
+          layer,
+          version: updated.version,
+          ...(updated.writeBeforeRevisionId ? { writeBeforeRevisionId: updated.writeBeforeRevisionId } : {}),
+        },
       };
     } else {
       const entryId = crypto.randomUUID();
-      await entryRepo.create({
+      const created = await entryRepo.create({
         id: entryId,
         bookId,
         sectionId,
@@ -819,7 +856,7 @@ export async function handleJingweiWrite(
       return {
         ok: true,
         summary: `已创建条目「${title}」（${category}，layer=${layer}）。`,
-        data: { action: "created", entryId, bookId, category, title, layer },
+        data: { action: "created", entryId, bookId, category, title, layer, version: created.version },
       };
     }
   } catch (error) {

@@ -20,17 +20,12 @@ const DRAWING_FILES = [
   "packages/studio/src/app-next/chapter-graph/ChapterGraph.tsx",
   "packages/studio/src/app-next/chapter-graph/ChapterNode.tsx",
   "packages/studio/src/components/ui/chart.tsx",
-  "packages/studio/src/extensions/ghost-text.ts",
   "packages/studio/src/styles/chart-palette.ts",
   "packages/studio/src/styles/canvas-theme.css",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/WorkflowCanvas.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/WorkflowCanvasNodes.tsx",
   "packages/novel-plugin/src/pages/writing-workbench/workflow-canvas/workflow-canvas-model.ts",
-  "packages/novel-plugin/src/pages/writing-workbench/relation-network/RelationNetworkPanel.tsx",
-  "packages/novel-plugin/src/pages/writing-workbench/relation-network/RelationNetworkNodes.tsx",
-  "packages/novel-plugin/src/pages/writing-workbench/relation-network/relation-network-layout.ts",
   "packages/novel-plugin/src/pages/writing-workbench/resource-viewers/EditorMinimap.tsx",
-  "packages/novel-plugin/src/pages/writing-workbench/panels/QualityPanel.tsx",
 ];
 
 /** 含这些特征的源码视为绘图组件，新增的画布 / 图表自动纳入扫描。 */

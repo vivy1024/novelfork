@@ -3,14 +3,20 @@ import { getStorageDatabase, isSafeBookId, type StorageDatabase } from "@vivy102
 import { z, ZodError } from "zod";
 
 import {
+  applyBookCover,
+  assertMediaAssetNotReferencedByCover,
   deleteMediaAsset,
+  getBookCover,
   getMediaAssetRecord,
   listMediaAssets,
+  MAX_COVER_UPLOAD_BYTES,
+  MEDIA_ASSET_ID_PATTERN,
   MEDIA_ASSET_KINDS,
   MediaAssetEntityRefSchema,
   MediaAssetError,
   readMediaAssetContent,
   toToolSafeAssetReceipt,
+  uploadBookCoverOriginalAsset,
   type MediaAssetKind,
   type MediaAssetStatus,
 } from "../engine/media-assets/index.js";
@@ -37,14 +43,31 @@ const GenerateMediaRequestSchema = z.object({
   aspectRatio: z.string().trim().max(24).optional(),
   quality: z.string().trim().max(40).optional(),
   seed: z.number().int().min(0).max(2_147_483_647).optional(),
-  referenceAssetId: z.string().trim().max(120).optional(),
+  referenceAssetId: z.string().trim().regex(MEDIA_ASSET_ID_PATTERN, "无效的参考图 assetId").optional(),
   boundEntityRef: MediaAssetEntityRefSchema.optional(),
 }).strict();
 
+function mediaErrorStatus(code: string): 400 | 404 | 409 | 413 | 415 | 422 {
+  if (code === "ASSET_NOT_FOUND") return 404;
+  if (code === "COVER_VERSION_CONFLICT" || code === "ASSET_IN_USE") return 409;
+  if (code === "COVER_IMAGE_TOO_LARGE" || code === "MEDIA_TOO_LARGE") return 413;
+  if (code === "UNSUPPORTED_COVER_CONTENT_TYPE") return 415;
+  if (code === "COVER_STATE_CORRUPTED") return 422;
+  return 400;
+}
+
 function sendError(c: { json: (body: unknown, status?: number) => Response }, error: unknown): Response {
   if (error instanceof MediaAssetError) {
-    const status = error.code === "ASSET_NOT_FOUND" ? 404 : 400;
-    return c.json({ error: error.message, code: error.code, explanation: error.explanation }, status);
+    const status = mediaErrorStatus(error.code);
+    return c.json(
+      {
+        error: error.message,
+        code: error.code,
+        ...(error.details ?? {}),
+        explanation: error.explanation,
+      },
+      status,
+    );
   }
   if (error instanceof MediaProviderError) {
     return c.json(
@@ -146,10 +169,12 @@ export function createMediaAssetsRouter(
         ...(status ? { status } : {}),
       });
       return c.json({
-        assets: assets.map((record) => ({
-          ...record,
-          receipt: toToolSafeAssetReceipt(record, bookId),
-        })),
+        assets: assets
+          .filter((record) => record.bookId === bookId)
+          .map((record) => ({
+            ...record,
+            receipt: toToolSafeAssetReceipt(record, bookId),
+          })),
       });
     } catch (error) {
       return sendError(c, error);
@@ -162,6 +187,23 @@ export function createMediaAssetsRouter(
       assertSafeBook(bookId);
       const body = await c.req.json().catch(() => null);
       const parsed = GenerateMediaRequestSchema.parse(body);
+      if (parsed.referenceAssetId) {
+        const refRecord = await getMediaAssetRecord(resolveBookRoot(bookId), parsed.referenceAssetId);
+        if (!refRecord || refRecord.bookId !== bookId) {
+          throw new MediaAssetError("ASSET_NOT_FOUND", `在本书媒体库中找不到参考资产：${parsed.referenceAssetId}`, {
+            whatHappened: `参考资产「${parsed.referenceAssetId}」不存在于本书媒体库（或不属于本书）。`,
+            whyItMatters: "生图参考只能引用本书媒体库内的资产，禁止跨书读取原图。",
+            suggestedAction: "请从本书媒体库重新选择已就绪的图片作为参考。",
+          });
+        }
+        if (refRecord.status !== "ready" || !refRecord.fileName) {
+          throw new MediaAssetError("COVER_ASSET_NOT_READY", `参考资产尚未就绪：${parsed.referenceAssetId}`, {
+            whatHappened: `参考资产「${parsed.referenceAssetId}」当前状态为 ${refRecord.status}。`,
+            whyItMatters: "未就绪的资产还没有可用的图像字节流。",
+            suggestedAction: "等待该资产就绪或改选其他已就绪的图片后再发起生成。",
+          });
+        }
+      }
       const user = c.get("user" as never) as { sub?: string } | undefined;
       const { job, asset } = await jobManager.submitJob({
         bookId,
@@ -201,10 +243,10 @@ export function createMediaAssetsRouter(
       const assetId = c.req.param("assetId");
       assertSafeBook(bookId);
       const record = await getMediaAssetRecord(resolveBookRoot(bookId), assetId);
-      if (!record) {
+      if (!record || record.bookId !== bookId) {
         throw new MediaAssetError("ASSET_NOT_FOUND", `找不到媒体资产：${assetId}`, {
           whatHappened: `本书媒体库中不存在资产「${assetId}」。`,
-          whyItMatters: "资产可能已被删除。",
+          whyItMatters: "资产可能已被删除，或该资产不属于本书。",
           suggestedAction: "刷新页面重新加载媒体列表。",
         });
       }
@@ -224,13 +266,25 @@ export function createMediaAssetsRouter(
       const bookId = c.req.param("bookId");
       const assetId = c.req.param("assetId");
       assertSafeBook(bookId);
+      const requestedRevision = c.req.query("rehearsalRevision");
       const { record, bytes, byteSize } = await readMediaAssetContent(resolveBookRoot(bookId), assetId);
+      if (record.bookId !== bookId) {
+        throw new MediaAssetError("ASSET_NOT_FOUND", `找不到媒体资产：${assetId}`, {
+          whatHappened: `本书媒体库中不存在资产「${assetId}」。`,
+          whyItMatters: "不允许跨书读取其他作品的媒体二进制内容。",
+          suggestedAction: "请确认从当前作品的媒体资产库获取链接。",
+        });
+      }
+      if (requestedRevision !== undefined && (record.status !== "ready"
+        || record.kind !== "image" || String(record.revision) !== requestedRevision)) {
+        return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+      }
       const mimeType = record.mimeType || "application/octet-stream";
       const baseHeaders: Record<string, string> = {
         "Content-Type": mimeType,
         "X-Content-Type-Options": "nosniff",
         "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=3600",
+        "Cache-Control": requestedRevision === undefined ? "private, max-age=3600" : "no-store",
         "Content-Security-Policy": "default-src 'none'; sandbox",
       };
 
@@ -265,6 +319,9 @@ export function createMediaAssetsRouter(
         },
       });
     } catch (error) {
+      if (c.req.query("rehearsalRevision") !== undefined) {
+        return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+      }
       return sendError(c, error);
     }
   });
@@ -274,6 +331,16 @@ export function createMediaAssetsRouter(
       const bookId = c.req.param("bookId");
       const assetId = c.req.param("assetId");
       assertSafeBook(bookId);
+      const bookRoot = resolveBookRoot(bookId);
+      const existing = await getMediaAssetRecord(bookRoot, assetId);
+      if (!existing || existing.bookId !== bookId) {
+        throw new MediaAssetError("ASSET_NOT_FOUND", `找不到待重试的媒体资产：${assetId}`, {
+          whatHappened: `本书媒体库中不存在资产「${assetId}」。`,
+          whyItMatters: "只能对本书已存在的资产发起重试。",
+          suggestedAction: "刷新资产列表后重新操作。",
+        });
+      }
+      await assertMediaAssetNotReferencedByCover(bookRoot, assetId);
       const body = (await c.req.json().catch(() => ({}))) as { providerId?: string } | null;
       const user = c.get("user" as never) as { sub?: string } | undefined;
       const { job, asset } = await jobManager.retryAsset(bookId, assetId, {
@@ -293,7 +360,15 @@ export function createMediaAssetsRouter(
       assertSafeBook(bookId);
       const bookRoot = resolveBookRoot(bookId);
       const existing = await getMediaAssetRecord(bookRoot, assetId);
-      if (existing?.jobId) {
+      if (!existing || existing.bookId !== bookId) {
+        throw new MediaAssetError("ASSET_NOT_FOUND", `找不到待删除的媒体资产：${assetId}`, {
+          whatHappened: `资产「${assetId}」不存在于本书媒体库。`,
+          whyItMatters: "可能已被删除或不属于本书。",
+          suggestedAction: "刷新列表。",
+        });
+      }
+      await assertMediaAssetNotReferencedByCover(bookRoot, assetId);
+      if (existing.jobId) {
         await jobManager.cancelJob(existing.jobId).catch(() => {});
       }
       const deleted = await deleteMediaAsset(bookRoot, assetId);
@@ -305,6 +380,74 @@ export function createMediaAssetsRouter(
         });
       }
       return c.json({ ok: true });
+    } catch (error) {
+      return sendError(c, error);
+    }
+  });
+
+  app.post("/api/books/:bookId/cover/upload", async (c) => {
+    try {
+      const bookId = c.req.param("bookId");
+      assertSafeBook(bookId);
+      const declaredLength = Number.parseInt(c.req.header("content-length") ?? "", 10);
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_COVER_UPLOAD_BYTES) {
+        throw new MediaAssetError(
+          "COVER_IMAGE_TOO_LARGE",
+          `封面原图体积不能超过 8 MiB（声明大小 ${(declaredLength / (1024 * 1024)).toFixed(2)} MiB）。`,
+          {
+            whatHappened: `请求声明的封面图片大小为 ${(declaredLength / (1024 * 1024)).toFixed(2)} MiB，超出 8 MiB 上限。`,
+            whyItMatters: "单张封面原图超过 8 MiB 会拖慢编辑器预览与项目备份。",
+            suggestedAction: "将图片压缩至 8 MiB 以内后重新上传。",
+          },
+        );
+      }
+      const bytes = new Uint8Array(await c.req.arrayBuffer());
+      const { assetId } = await uploadBookCoverOriginalAsset({
+        bookRoot: resolveBookRoot(bookId),
+        bookId,
+        contentType: c.req.header("content-type"),
+        bytes,
+      });
+      return c.json({ assetId });
+    } catch (error) {
+      return sendError(c, error);
+    }
+  });
+
+  app.get("/api/books/:bookId/cover", async (c) => {
+    try {
+      const bookId = c.req.param("bookId");
+      assertSafeBook(bookId);
+      const historyParam = c.req.query("history");
+      const includeHistory = historyParam === "1" || historyParam === "true";
+      const response = await getBookCover(resolveBookRoot(bookId), { includeHistory });
+      return c.json(response);
+    } catch (error) {
+      return sendError(c, error);
+    }
+  });
+
+  app.put("/api/books/:bookId/cover", async (c) => {
+    try {
+      const bookId = c.req.param("bookId");
+      assertSafeBook(bookId);
+      const rawText = await c.req.text();
+      let body: unknown;
+      try {
+        body = JSON.parse(rawText);
+      } catch {
+        throw new MediaAssetError("INVALID_MEDIA_REQUEST", "请求体必须是合法的 JSON 对象。", {
+          whatHappened: "提交的封面请求体无法解析为 JSON。",
+          whyItMatters: "封面更新需要对参数与 expectedId 执行严格校验。",
+          suggestedAction: "检查请求体 JSON 格式后重试。",
+        });
+      }
+      const saved = await applyBookCover({
+        bookRoot: resolveBookRoot(bookId),
+        bookId,
+        body,
+      });
+      return c.json(saved);
     } catch (error) {
       return sendError(c, error);
     }

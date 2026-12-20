@@ -5,7 +5,7 @@
  * - 旁批跟着书目录走：进工作区快照与 Git 版本记录、随项目档案导出（落在「正文」模块），换设备不丢。
  * - 读取零写入：文件不存在就返回空列表，不建文件也不建目录。
  * - 保存是整章覆盖：带上读取时拿到的 revision 做乐观并发，与磁盘不一致时拒绝（409），不覆盖别处的改动。
- *   revision 是文件内容的 sha256 前 16 位，文件不存在记为 "missing"。
+ *   revision 由稿件身份与旁批哈希组成；未换过稿时沿用旧格式。
  * - 原子写（tmp + fsync + rename）；清空整章旁批时删掉文件，书目录里不留空壳。
  * - 路径只由正整数章号拼出，并经 realpath 校验真实落点仍在书根内（挡住指向书外的目录联接 / 符号链接）。
  */
@@ -22,6 +22,7 @@ import {
   CHAPTER_ANNOTATIONS_FILE_VERSION,
   CHAPTER_ANNOTATIONS_MISSING_REVISION,
   MAX_CHAPTER_ANNOTATIONS,
+  annotationManuscriptId,
   normalizeAnnotationList,
   type ChapterAnnotation,
 } from "./record.js";
@@ -50,6 +51,7 @@ export type ChapterAnnotationsErrorCode =
   | "CHAPTER_ANNOTATIONS_PATH_OUTSIDE_BOOK"
   | "CHAPTER_ANNOTATIONS_REVISION_CONFLICT"
   | "CHAPTER_ANNOTATIONS_CHAPTER_MISSING"
+  | "CHAPTER_ANNOTATIONS_MANUSCRIPT_CHANGED"
   | "CHAPTER_ANNOTATIONS_UNREADABLE";
 
 /** 旁批读写被拒绝。路由按 statusCode 返回，并原样带上 explanation。 */
@@ -78,11 +80,37 @@ export function parseAnnotationChapterNumber(raw: string | undefined): number {
   return value;
 }
 
-/** 内容 revision：文件内容的 sha256 前 16 位；文件不存在记为 "missing"。 */
-export function chapterAnnotationsRevision(content: string | null): string {
-  return content === null
+/** 不随清空旁批或清空回收站消失；旧书只读时不创建标记。 */
+export function chapterManuscriptIdPath(chapterNumber: number): string {
+  return `.novelfork/chapter-generations/${chapterNumber}.txt`;
+}
+
+export async function readChapterManuscriptId(bookRoot: string, chapterNumber: number): Promise<string | null> {
+  const path = resolveChapterFile(resolve(bookRoot), chapterManuscriptIdPath(chapterNumber));
+  if (!path) {
+    throw new ChapterAnnotationsError("CHAPTER_ANNOTATIONS_PATH_OUTSIDE_BOOK", 403, {
+      whatHappened: `第 ${chapterNumber} 章的稿件标记不在书目录内，已拒绝读写。`,
+      whyItMatters: "只有书内的标记能确认旁批属于哪一稿。",
+      suggestedAction: "请检查书目录下的 .novelfork/chapter-generations 是否为外部链接。",
+    });
+  }
+  const id = await readRaw(path, chapterNumber);
+  if (id !== null && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id)) {
+    throw new ChapterAnnotationsError("CHAPTER_ANNOTATIONS_UNREADABLE", 503, {
+      whatHappened: `无法识别第 ${chapterNumber} 章的稿件标记，已暂停读写旁批。`,
+      whyItMatters: "无法确定这次改动属于哪一稿。",
+      suggestedAction: "请从备份找回这章的稿件标记后再试。",
+    });
+  }
+  return id;
+}
+
+/** 即使两份稿都没有旁批，旧稿的修订号也不能用来覆盖新稿。 */
+export function chapterAnnotationsRevision(content: string | null, manuscriptId: string | null = null): string {
+  const version = content === null
     ? CHAPTER_ANNOTATIONS_MISSING_REVISION
     : createHash("sha256").update(content, "utf8").digest("hex").slice(0, 16);
+  return manuscriptId ? `${manuscriptId}:${version}` : version;
 }
 
 function resolveAnnotationsPath(bookRoot: string, chapterNumber: number): string {
@@ -153,18 +181,19 @@ function unreadableWarning(chapterNumber: number): NonNullable<ChapterAnnotation
 
 /** 读取一章旁批。零写入：文件不存在返回空列表，不创建文件或目录。 */
 export async function readChapterAnnotations(bookRoot: string, chapterNumber: number): Promise<ChapterAnnotationsSnapshot> {
-  const path = resolveAnnotationsPath(bookRoot, chapterNumber);
-  const raw = await readRaw(path, chapterNumber);
-  const revision = chapterAnnotationsRevision(raw);
-  if (raw === null) return { chapterNumber, version: CHAPTER_ANNOTATIONS_FILE_VERSION, annotations: [], revision };
-  const parsed = parseAnnotationsFile(raw);
-  return {
-    chapterNumber,
-    version: CHAPTER_ANNOTATIONS_FILE_VERSION,
-    annotations: parsed.annotations,
-    revision,
-    ...(parsed.unreadable ? { warning: unreadableWarning(chapterNumber) } : {}),
-  };
+  return withChapterIndexLock(bookRoot, async () => {
+    const path = resolveAnnotationsPath(bookRoot, chapterNumber);
+    const raw = await readRaw(path, chapterNumber);
+    const manuscriptId = await readChapterManuscriptId(bookRoot, chapterNumber);
+    const parsed = raw === null ? { annotations: [], unreadable: false } : parseAnnotationsFile(raw);
+    return {
+      chapterNumber,
+      version: CHAPTER_ANNOTATIONS_FILE_VERSION,
+      annotations: parsed.annotations,
+      revision: chapterAnnotationsRevision(raw, manuscriptId),
+      ...(parsed.unreadable ? { warning: unreadableWarning(chapterNumber) } : {}),
+    };
+  });
 }
 
 function serializeAnnotationsFile(chapterNumber: number, annotations: readonly ChapterAnnotation[]): string {
@@ -202,8 +231,16 @@ export async function saveChapterAnnotations(
         suggestedAction: "刷新章节目录；如果章节已移入回收站，请先恢复正文。",
       });
     }
+    const manuscriptId = await readChapterManuscriptId(bookRoot, chapterNumber);
+    if (annotationManuscriptId(input.baseRevision) !== manuscriptId) {
+      throw new ChapterAnnotationsError("CHAPTER_ANNOTATIONS_MANUSCRIPT_CHANGED", 409, {
+        whatHappened: `第 ${chapterNumber} 章已换稿，旧稿旁批没有写入。`,
+        whyItMatters: "同一个章号可能已经对应另一份正文，自动合并会把旁批贴错稿。",
+        suggestedAction: "请先复制未保存的旁批，再打开对应的稿件手动恢复。",
+      });
+    }
     const raw = await readRaw(path, chapterNumber);
-    const currentRevision = chapterAnnotationsRevision(raw);
+    const currentRevision = chapterAnnotationsRevision(raw, manuscriptId);
     if (input.baseRevision !== currentRevision) {
       throw new ChapterAnnotationsError("CHAPTER_ANNOTATIONS_REVISION_CONFLICT", 409, {
         whatHappened: `第 ${chapterNumber} 章的旁批在你打开之后被别处改过，本次保存没有覆盖。`,
@@ -228,7 +265,7 @@ export async function saveChapterAnnotations(
         chapterNumber,
         version: CHAPTER_ANNOTATIONS_FILE_VERSION,
         annotations: [],
-        revision: CHAPTER_ANNOTATIONS_MISSING_REVISION,
+        revision: chapterAnnotationsRevision(null, manuscriptId),
       };
     }
 
@@ -238,7 +275,7 @@ export async function saveChapterAnnotations(
       chapterNumber,
       version: CHAPTER_ANNOTATIONS_FILE_VERSION,
       annotations,
-      revision: chapterAnnotationsRevision(content),
+      revision: chapterAnnotationsRevision(content, manuscriptId),
     };
   });
 }

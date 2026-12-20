@@ -340,13 +340,9 @@ RUNTIME_WRITING_SKILL_MARKER
 			},
 		);
 
-		expect(result.isError).toBe(false);
-		expect(JSON.parse(result.output)).toMatchObject({
-			ok: true,
-			data: {
-				sceneSpec: { chapter: 2, title: "山门试炼" },
-			},
-		});
+		// 一章只预检一次：蓝图只挂到本会话本章已通过的预检记录上；没有预检记录时拒收，且不调模型。
+		expect(result.isError).toBe(true);
+		expect(result.output).toContain("preflight-required");
 		expect(modelCallCount).toBe(0);
 		expect(streamed).toEqual([]);
 	});
@@ -415,7 +411,7 @@ RUNTIME_WRITING_SKILL_MARKER
 			expect(commitResult.isError).toBe(false);
 			expect(JSON.parse(commitResult.output)).toMatchObject({
 				ok: true,
-				data: { bookId: "book-a", chapterNumber: 1, fileName: "卷01/0001-opening.md" },
+				data: { mode: "revision", bookId: "book-a", chapterNumber: 1, path: expect.stringContaining("0001-opening.md") },
 			});
 			expect(await readFile(join(bookRoot, "chapters", "卷01", "0001-opening.md"), "utf8")).toBe(content);
 
@@ -585,11 +581,10 @@ RUNTIME_WRITING_SKILL_MARKER
 			constraints: [],
 		};
 		const commitParameters = definitions.get("chapter_commit")!.parameters;
-		// Runtime 执行前的参数校验（parameters）仍是完整蓝图：结构错、多余字段一律拦下。
-		expect(commitParameters.safeParse({ sceneSpec: validSpec, content: "正文" }).success).toBe(true);
-		expect(commitParameters.safeParse({ sceneSpec: { ...validSpec, scenes: [{ location: "旧码头" }] }, content: "正文" }).success).toBe(false);
-		expect(commitParameters.safeParse({ sceneSpec: { ...validSpec, extra: 1 }, content: "正文" }).success).toBe(false);
-		expect(commitParameters.safeParse({ sceneSpec: "蓝图", content: "正文" }).success).toBe(false);
+		// chapter.commit 的蓝图只认本会话写章记录：参数里不再接受 sceneSpec。
+		expect(commitParameters.safeParse({ content: "正文" }).success).toBe(true);
+		expect(commitParameters.safeParse({ sceneSpec: validSpec, content: "正文" }).success).toBe(false);
+		expect(definitions.get("chapter_blueprint")!.parameters.safeParse({ chapterNumber: 2, sceneSpec: { ...validSpec, extra: 1 } }).success).toBe(false);
 		expect(definitions.get("chapter_audit")!.parameters.safeParse({ chapterNumber: 1, sceneSpec: { title: "缺字段" } }).success).toBe(false);
 		expect(definitions.get("chapter_preflight")!.parameters.safeParse({ sceneSpec: { ...validSpec, scenes: "x" } }).success).toBe(false);
 

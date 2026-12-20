@@ -12,7 +12,7 @@ vi.mock("@/hooks/use-api", () => ({
 }));
 
 import { chapterRelativePath, writeChapterIndex } from "../../engine/writing-resource/chapter-layout.js";
-import { saveChapterAiDraft, summarizeStyleVault } from "../../engine/writing-layers/style-vault.js";
+import { computeAuthorShare, readChapterAiDraft, saveChapterAiDraft } from "../../engine/writing-layers/style-vault.js";
 import { AUTHOR_SHARE_DEBOUNCE_MS, AuthorShareBadge, aiDraftPath, formatAuthorRatio } from "./AuthorShareBadge";
 
 const AI_TEXT = "雨下了一整夜。\n\n她站在站台上，等末班车。\n\n“末班车还来吗？”她问。\n\n没人回答她。";
@@ -39,17 +39,17 @@ async function bookWithDraft(current: string): Promise<string> {
   return bookRoot;
 }
 
-describe("AuthorShareBadge 与文风金库面板一致", () => {
-  it("同一份正文：徽标的百分比与服务端文风金库汇总（面板数字）完全相同", async () => {
+describe("AuthorShareBadge 与服务端口径一致", () => {
+  it("同一份正文：徽标的百分比与按落盘 AI 原稿计算的作者改动占比完全相同", async () => {
     const bookRoot = await bookWithDraft(AUTHOR_TEXT);
-    const summary = await summarizeStyleVault(bookRoot);
-    const panelShare = summary.chapters.find((chapter) => chapter.chapterNumber === 1)!.share!;
-    expect(panelShare.authorRatio).toBeGreaterThan(0);
-    expect(panelShare.authorRatio).toBeLessThan(1);
+    const draft = await readChapterAiDraft(bookRoot, 1);
+    const serverShare = computeAuthorShare(draft!.text, AUTHOR_TEXT);
+    expect(serverShare.authorRatio).toBeGreaterThan(0);
+    expect(serverShare.authorRatio).toBeLessThan(1);
 
     apiData.set(aiDraftPath("book-1", 1), { hasAiDraft: true, text: AI_TEXT });
     render(<AuthorShareBadge bookId="book-1" chapterNumber={1} content={AUTHOR_TEXT} />);
-    expect((await screen.findByTestId("author-share-badge")).textContent).toBe(`作者改动 ${formatAuthorRatio(panelShare.authorRatio)}`);
+    expect((await screen.findByTestId("author-share-badge")).textContent).toBe(`作者改动 ${formatAuthorRatio(serverShare.authorRatio)}`);
   });
 
   it("编辑时随输入（防抖后）更新", async () => {

@@ -384,7 +384,9 @@ export function createSampleBookSeeder(deps: { books?: SampleBooks; storage?: ()
       const { resource } = await books.createWorkspaceChapter(operation.bookId, { title: chapter.title, chapterNumber: chapter.number }, actor);
       // 创建接口复用已有章；中断后只填空壳，不覆盖保存过的正文。
       if (!resource.content.replace(/^#[^\n]*(?:\n|$)/u, "").trim()) {
-        await books.saveWorkspaceResource(operation.bookId, resource.id, chapter.content, actor);
+        const expectedHash = resource.metadata.chapterContentHash;
+        if (typeof expectedHash !== "string") throw new Error("示例章节缺少版本基准，为避免覆盖新稿已停止写入，请重新打开示例作品。");
+        await books.saveWorkspaceResource(operation.bookId, resource.id, chapter.content, actor, { expectedHash });
       }
     }
     const bookRepository = createBookRepository(storage());

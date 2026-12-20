@@ -12,6 +12,9 @@ type FetchCall = { url: string; method: string; body: any };
 const CATALOG_URLS = ["/subagents", "/api/custom-subagents", "/api/settings", "/api/writing-skills", "/skills"];
 
 function isCatalogGet(call: FetchCall): boolean {
+  // 目录、AI 提议拉取与选区上报都是后台请求，不计入断言的调用序列。
+  if (call.method === "GET" && call.url.endsWith("/proposal")) return true;
+  if (call.method === "PUT" && call.url.endsWith("/selection")) return true;
   return call.method === "GET" && CATALOG_URLS.some((suffix) => call.url.endsWith(suffix));
 }
 
@@ -285,5 +288,39 @@ describe("工作流方案编辑器", () => {
       skills: ["本书专属设定表"],
       parallelSubagents: [{ name: "action-choreographer" }],
     });
+  });
+
+  it("自动排版用分层布局：作者拖过的（pinned）节点保持原位，其余节点重排；可解除固定", async () => {
+    const pinnedAt = { x: 777, y: 555 };
+    const draft: WorkflowGraphRecipe = {
+      ...FANQIE_XUANHUAN_SERIAL_RECIPE,
+      id: "mine",
+      status: "draft",
+      revision: 1,
+      layout: { positions: { "step-draft": pinnedAt, "step-context": { x: -900, y: -900 } }, pinned: ["step-draft"] },
+    };
+    const calls = mockFetch((call) => ({ body: { ok: true, recipe: { ...call.body.recipe, revision: 2 }, issues: [] } }));
+    const { props } = renderEditor(draft);
+    fireEvent.click(screen.getByRole("button", { name: /排版/ }));
+    fireEvent.click(screen.getByRole("button", { name: /保存草稿/ }));
+    await waitFor(() => expect(props.onSaved).toHaveBeenCalled());
+    const layout = calls[0]!.body.recipe.layout;
+    expect(layout.positions["step-draft"]).toEqual(pinnedAt);
+    expect(layout.positions["step-context"]).not.toEqual({ x: -900, y: -900 });
+    expect(layout.pinned).toEqual(["step-draft"]);
+  });
+
+  it("解除固定后 pinned 清空", () => {
+    const draft: WorkflowGraphRecipe = {
+      ...FANQIE_XUANHUAN_SERIAL_RECIPE,
+      id: "mine",
+      status: "draft",
+      revision: 1,
+      layout: { positions: { "step-draft": { x: 1, y: 1 } }, pinned: ["step-draft"] },
+    };
+    renderEditor(draft);
+    fireEvent.click(screen.getByTestId("workflow-unpin-all"));
+    expect(screen.queryByTestId("workflow-unpin-all")).toBeNull();
+    expect(screen.getByTestId("workflow-recipe-dirty")).toBeTruthy();
   });
 });

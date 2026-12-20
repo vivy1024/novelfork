@@ -1,14 +1,20 @@
 /**
- * 领域写类工具统一结果卡（T2.3）：jingwei.write / hooks.manage / chapter.discard_range /
- * style.manage / mechanism.distill / writing.method 不再展示生硬 JSON 折叠块。
- *
- * 可撤销的写类卡片提供「撤销本次修改」按钮：
- * - 经纬/伏笔条目：回滚到写入前的最新修订快照（jingwei_revision 记的是写前状态）；
- * - 撤销成功后派发写作进度事件，左中栏按 T2.2 总线自动热刷新。
- * 撤销走宿主 runtimeJson（同源 Runtime API），不依赖模型在场。
+ * 领域写类工具统一结果卡（T2.3 / A0.1）：jingwei.write / hooks.manage / chapter.discard_range /
+ * style.manage / mechanism.distill / writing.method。
  */
 import { useState } from "react";
-import { ArchiveRestore, CheckCircle2, FileText, Landmark, Link2, PenLine, Scissors, Undo2, XCircle } from "lucide-react";
+import {
+  ArchiveRestore,
+  CheckCircle2,
+  FileText,
+  History,
+  Landmark,
+  Link2,
+  PenLine,
+  Scissors,
+  Undo2,
+  XCircle,
+} from "lucide-react";
 
 import { dispatchWritingProgress } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench/writing-progress-event";
 
@@ -17,8 +23,18 @@ import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 
-import { runtimeJson } from "../runtime/auth";
-import { buildBookScopedApiPath } from "../backend-contract/api-paths";
+import { HistoryComparePanel } from "./DomainWriteResultCardHistory";
+import {
+  ACTION_LABELS,
+  UNDO_PROGRESS_SCOPES,
+  friendlyMethodUndoError,
+  parseDomainWriteItems,
+  resolveTrustedBookId,
+  restoreWritingMethod,
+  revertEntryWithCredentials,
+  skipReasonForAction,
+  type DomainWriteEntryItem,
+} from "./DomainWriteResultCardModel";
 import {
   asRecord,
   getNumber,
@@ -27,69 +43,48 @@ import {
   type ToolResultRendererContext,
 } from "./types";
 
-type UndoState = "idle" | "working" | "done" | "failed";
+export {
+  parseDomainWriteItems,
+  resolveTrustedBookId,
+  restoreWritingMethod,
+  revertEntryWithCredentials,
+  type DomainWriteEntryItem,
+  type EntryRevertOutcome,
+  type EntryUndoCredentials,
+} from "./DomainWriteResultCardModel";
 
-const ACTION_LABELS: Record<string, string> = {
-  created: "新建",
-  updated: "更新",
-  deleted: "删除",
-  retired: "退役",
-  reverted: "回滚",
-  plant: "埋设",
-  payoff: "兑现",
-  set: "切换",
-};
+type UndoState = "idle" | "working" | "done" | "partial" | "conflict" | "failed";
 
-function readEntryIds(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+interface BatchUndoItemOutcome {
+  readonly item: DomainWriteEntryItem;
+  readonly status: "reverted" | "skipped" | "conflict" | "failed";
+  readonly badge: string;
+  readonly detail: string;
+  readonly allowCompare: boolean;
 }
 
-/** 查询条目修订历史，取最新一条（写前快照）；无修订（例如新建条目）返回 null。 */
-export async function fetchLatestRevisionId(bookId: string, entryId: string): Promise<string | null> {
-  const payload = await runtimeJson<{ revisions?: ReadonlyArray<{ id?: unknown; created_at?: unknown }> }>(
-    buildBookScopedApiPath(bookId, "jingwei", "entries", entryId, "revisions"),
-  );
-  const rows = Array.isArray(payload?.revisions) ? payload.revisions : [];
-  const sorted = [...rows].sort((a, b) => Number(b.created_at ?? 0) - Number(a.created_at ?? 0));
-  const latest = sorted[0];
-  return latest && typeof latest.id === "string" && latest.id ? latest.id : null;
-}
-
-/** 撤销一次经纬/伏笔写入：回滚到写前修订快照。 */
-export async function revertEntryToLatestRevision(bookId: string, entryId: string): Promise<boolean> {
-  const revisionId = await fetchLatestRevisionId(bookId, entryId);
-  if (!revisionId) return false;
-  const payload = await runtimeJson<{ ok?: boolean }>(
-    buildBookScopedApiPath(bookId, "jingwei", "entries", entryId, "revert"),
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ revisionId }),
-    },
-  );
-  return payload?.ok === true;
-}
-
-/** 撤销一次写作法切换：PUT 回原写作法。 */
-async function restoreWritingMethod(bookId: string, methodId: string): Promise<boolean> {
-  const payload = await runtimeJson<{ error?: unknown }>(
-    buildBookScopedApiPath(bookId, "writing-method"),
-    {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ methodId }),
-    },
-  );
-  return payload != null && payload.error == null;
-}
-
-function UndoMethodButton({ bookId, previousMethodId, previousMethodName }: {
+function UndoMethodSection({
+  bookId,
+  previousMethodId,
+  expectedMethodId,
+  previousMethodName,
+}: {
   readonly bookId: string;
   readonly previousMethodId: string;
+  readonly expectedMethodId: string;
   readonly previousMethodName?: string;
 }) {
   const [state, setState] = useState<UndoState>("idle");
   const [message, setMessage] = useState("");
+
+  if (!expectedMethodId) {
+    return (
+      <span className="text-xs text-muted-foreground" data-testid="undo-missing-credentials">
+        旧记录缺少切换后写作法凭据，未提供自动切回；请在大纲或作品设置中核对。
+      </span>
+    );
+  }
+
   if (state === "done") {
     return (
       <Badge variant="secondary" data-testid="undo-write-done">
@@ -98,26 +93,25 @@ function UndoMethodButton({ bookId, previousMethodId, previousMethodName }: {
       </Badge>
     );
   }
+
   return (
-    <span className="inline-flex items-center gap-2">
+    <span className="inline-flex flex-wrap items-center gap-2">
       <Button
         type="button"
-        size="sm"
         variant="outline"
         disabled={state === "working"}
         data-testid="undo-write-button"
         onClick={() => {
           setState("working");
+          setMessage("");
           void (async () => {
             try {
-              if (!(await restoreWritingMethod(bookId, previousMethodId))) {
-                throw new Error("切回原写作法没有成功，请稍后再试。");
-              }
+              await restoreWritingMethod(bookId, previousMethodId, expectedMethodId);
               setState("done");
               dispatchWritingProgress({ reason: "undo-write", bookId, scopes: ["settings", "outline", "prep"] });
             } catch (error) {
               setState("failed");
-              setMessage(error instanceof Error ? error.message : "撤销失败，请稍后重试。");
+              setMessage(friendlyMethodUndoError(error));
             }
           })();
         }}
@@ -130,11 +124,167 @@ function UndoMethodButton({ bookId, previousMethodId, previousMethodName }: {
   );
 }
 
-function UndoButton({ bookId, entryIds, label }: { readonly bookId: string; readonly entryIds: readonly string[]; readonly label: string }) {
+function UndoEntriesSection({
+  bookId,
+  items,
+  label,
+}: {
+  readonly bookId: string;
+  readonly items: readonly DomainWriteEntryItem[];
+  readonly label: string;
+}) {
   const [state, setState] = useState<UndoState>("idle");
   const [message, setMessage] = useState("");
-  if (entryIds.length === 0) return null;
-  if (state === "done") {
+  const [outcomes, setOutcomes] = useState<readonly BatchUndoItemOutcome[]>([]);
+  const [compareTarget, setCompareTarget] = useState<{
+    readonly entryId: string;
+    readonly title: string;
+    readonly preferredRevisionId?: string;
+  } | null>(null);
+
+  const credentialedItems = items.filter((item) => item.undoCandidate && item.credentials !== null);
+  const missingCredentialItems = items.filter((item) => item.undoCandidate && item.credentials === null);
+  const isBatch = items.length > 1;
+
+  if (credentialedItems.length === 0 && missingCredentialItems.length === 0) {
+    return null;
+  }
+
+  if (credentialedItems.length === 0) {
+    const primaryTarget = missingCredentialItems[0]!;
+    return (
+      <div className="flex w-full flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-muted-foreground" data-testid="undo-missing-credentials">
+            旧记录缺少写前版本凭据，为保护后续修改不自动回退。
+          </span>
+          {missingCredentialItems.map((target, index) => (
+            <Button
+              key={target.entryId}
+              type="button"
+              variant="outline"
+              data-testid={index === 0 ? "compare-history-button" : `compare-history-button-${target.entryId}`}
+              aria-expanded={compareTarget?.entryId === target.entryId}
+              onClick={() =>
+                setCompareTarget((current) =>
+                  current?.entryId === target.entryId
+                    ? null
+                    : { entryId: target.entryId, title: target.title },
+                )
+              }
+            >
+              <History className="size-3.5" />
+              {missingCredentialItems.length > 1 && target.title ? `对比「${target.title}」历史` : "对比历史版本"}
+            </Button>
+          ))}
+        </div>
+        {compareTarget ? (
+          <HistoryComparePanel
+            bookId={bookId}
+            entryId={compareTarget.entryId}
+            entryTitle={compareTarget.title || primaryTarget.title}
+            onClose={() => setCompareTarget(null)}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
+  const handleUndo = () => {
+    setState("working");
+    setMessage("");
+    void (async () => {
+      const resolved = new Array<BatchUndoItemOutcome>(items.length);
+      let revertedCount = 0;
+      let skippedCount = 0;
+      let failedOrConflictCount = 0;
+
+      // 逆序执行网络回退，使同批内针对同一条目的连续修改先撤后一步；展示仍保持原顺序。
+      for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+        const item = items[idx]!;
+        if (!item.undoCandidate) {
+          skippedCount += 1;
+          resolved[idx] = {
+            item,
+            status: "skipped",
+            badge: "已跳过",
+            detail: skipReasonForAction(item.action),
+            allowCompare: false,
+          };
+          continue;
+        }
+        if (!item.credentials) {
+          skippedCount += 1;
+          resolved[idx] = {
+            item,
+            status: "skipped",
+            badge: "已跳过",
+            detail: "缺少写前版本凭据，未自动覆盖",
+            allowCompare: true,
+          };
+          continue;
+        }
+        const res = await revertEntryWithCredentials(bookId, item.entryId, item.credentials);
+        if (res.status === "reverted") {
+          revertedCount += 1;
+          resolved[idx] = {
+            item,
+            status: "reverted",
+            badge: "已撤销",
+            detail: "已回退到本次写入前的状态",
+            allowCompare: false,
+          };
+        } else if (res.status === "conflict") {
+          failedOrConflictCount += 1;
+          resolved[idx] = {
+            item,
+            status: "conflict",
+            badge: "未覆盖",
+            detail: res.message,
+            allowCompare: true,
+          };
+        } else {
+          failedOrConflictCount += 1;
+          resolved[idx] = {
+            item,
+            status: "failed",
+            badge: "失败",
+            detail: res.message,
+            allowCompare: true,
+          };
+        }
+      }
+
+      setOutcomes(resolved);
+      if (revertedCount > 0) {
+        dispatchWritingProgress({ reason: "undo-write", bookId, scopes: [...UNDO_PROGRESS_SCOPES] });
+      }
+
+      if (!isBatch) {
+        const single = resolved[0]!;
+        if (single.status === "reverted") {
+          setState("done");
+          return;
+        }
+        setState(single.status === "conflict" ? "conflict" : "failed");
+        setMessage(single.detail);
+        return;
+      }
+
+      if (revertedCount === items.length) {
+        setState("done");
+      } else if (revertedCount > 0) {
+        setState("partial");
+        setMessage(`成功 ${revertedCount} 条，跳过 ${skippedCount} 条，未覆盖/失败 ${failedOrConflictCount} 条。`);
+      } else {
+        const hasConflict = resolved.some((entry) => entry.status === "conflict");
+        setState(hasConflict ? "conflict" : "failed");
+        setMessage(`成功 0 条，跳过 ${skippedCount} 条，未覆盖/失败 ${failedOrConflictCount} 条。`);
+      }
+    })();
+  };
+
+  if (!isBatch && state === "done") {
     return (
       <Badge variant="secondary" data-testid="undo-write-done">
         <CheckCircle2 data-icon="inline-start" />
@@ -142,37 +292,132 @@ function UndoButton({ bookId, entryIds, label }: { readonly bookId: string; read
       </Badge>
     );
   }
+
+  const singleItem = !isBatch ? items[0]! : null;
+
   return (
-    <span className="inline-flex items-center gap-2">
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        disabled={state === "working"}
-        data-testid="undo-write-button"
-        onClick={() => {
-          setState("working");
-          void (async () => {
-            try {
-              let okCount = 0;
-              for (const entryId of entryIds) {
-                if (await revertEntryToLatestRevision(bookId, entryId)) okCount += 1;
-              }
-              if (okCount === 0) throw new Error("这条修改没有可回滚的历史版本（新建的内容无法通过回滚撤销）。");
-              setState("done");
-              dispatchWritingProgress({ reason: "undo-write", bookId, scopes: ["jingwei", "hooks", "world-map", "outline", "memory"] });
-            } catch (error) {
-              setState("failed");
-              setMessage(error instanceof Error ? error.message : "撤销失败，请稍后重试。");
+    <div className="flex w-full flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {state === "done" ? (
+          <Badge variant="secondary" data-testid="undo-write-done">
+            <CheckCircle2 data-icon="inline-start" />
+            已全部撤销（共 <span className="tabular-nums">{items.length}</span> 条）
+          </Badge>
+        ) : state === "partial" ? (
+          <Badge variant="outline" className="tabular-nums" data-testid="undo-write-partial">
+            部分完成：{message}
+          </Badge>
+        ) : state === "conflict" ? null : (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={state === "working"}
+            data-testid="undo-write-button"
+            onClick={handleUndo}
+          >
+            <Undo2 className="size-3.5" />
+            {state === "working" ? "正在撤销…" : label}
+          </Button>
+        )}
+
+        {(state === "conflict" || state === "failed") && message ? (
+          <span className="text-xs text-destructive" role="alert">{message}</span>
+        ) : null}
+
+        {singleItem && (state === "conflict" || state === "failed") ? (
+          <Button
+            type="button"
+            variant="outline"
+            data-testid="compare-history-button"
+            aria-expanded={compareTarget?.entryId === singleItem.entryId}
+            onClick={() =>
+              setCompareTarget((current) =>
+                current?.entryId === singleItem.entryId
+                  ? null
+                  : {
+                      entryId: singleItem.entryId,
+                      title: singleItem.title,
+                      ...(singleItem.credentials?.writeBeforeRevisionId
+                        ? { preferredRevisionId: singleItem.credentials.writeBeforeRevisionId }
+                        : {}),
+                    },
+              )
             }
-          })();
-        }}
-      >
-        <Undo2 className="size-3.5" />
-        {state === "working" ? "正在撤销…" : label}
-      </Button>
-      {state === "failed" ? <span className="text-xs text-destructive" role="alert">{message}</span> : null}
-    </span>
+          >
+            <History className="size-3.5" />
+            对比历史版本
+          </Button>
+        ) : null}
+      </div>
+
+      {isBatch && outcomes.length > 0 ? (
+        <ul className="flex flex-col gap-1.5 text-xs" data-testid="undo-batch-results">
+          {outcomes.map((outcome, index) => {
+            const firstCompareIndex = outcomes.findIndex((candidate) => candidate.allowCompare);
+            const compareTestId = index === firstCompareIndex
+              ? "compare-history-button"
+              : `compare-history-button-${outcome.item.entryId}`;
+            return (
+              <li
+                key={`${outcome.item.entryId}-${index}`}
+                data-testid={`undo-batch-item-${outcome.item.entryId}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-background/60 px-2.5 py-1.5"
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <Badge
+                    variant={outcome.status === "reverted" ? "secondary" : "outline"}
+                    className={outcome.status === "conflict" || outcome.status === "failed" ? "border-destructive/40 text-destructive" : ""}
+                  >
+                    {outcome.badge}
+                  </Badge>
+                  <span className="font-medium text-foreground">
+                    {outcome.item.title || outcome.item.entryId}
+                  </span>
+                  <span className="text-muted-foreground">{outcome.detail}</span>
+                </div>
+                {outcome.allowCompare ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    data-testid={compareTestId}
+                    aria-expanded={compareTarget?.entryId === outcome.item.entryId}
+                    onClick={() =>
+                      setCompareTarget((current) =>
+                        current?.entryId === outcome.item.entryId
+                          ? null
+                          : {
+                              entryId: outcome.item.entryId,
+                              title: outcome.item.title,
+                              ...(outcome.item.credentials?.writeBeforeRevisionId
+                                ? { preferredRevisionId: outcome.item.credentials.writeBeforeRevisionId }
+                                : {}),
+                            },
+                      )
+                    }
+                  >
+                    <History className="size-3.5" />
+                    对比历史版本
+                  </Button>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+
+      {compareTarget ? (
+        <HistoryComparePanel
+          bookId={bookId}
+          entryId={compareTarget.entryId}
+          entryTitle={compareTarget.title}
+          {...(compareTarget.preferredRevisionId ? { preferredRevisionId: compareTarget.preferredRevisionId } : {})}
+          onClose={() => setCompareTarget(null)}
+          onRestored={() => {
+            if (!isBatch) setState("done");
+          }}
+        />
+      ) : null}
+    </div>
   );
 }
 
@@ -185,7 +430,6 @@ function DeepLinkOpenButton({ context, artifact, label }: {
   return (
     <Button
       type="button"
-      size="sm"
       variant="secondary"
       data-testid="deep-link-open-button"
       onClick={() => context.onOpenArtifact?.(artifact)}
@@ -209,7 +453,7 @@ function canonicalToolName(raw: string): string {
   return raw.replace(/^([a-z]+)_/u, "$1.");
 }
 
-/** 统一结果卡：摘要 + 关键计数 + 深链跳转 + 撤销按钮。 */
+/** 统一结果卡：摘要 + 关键计数 + 深链跳转 + 精确撤销与安全历史对比。 */
 export function DomainWriteResultCard(context: ToolResultRendererContext) {
   const wrapper = asRecord(context.result);
   const data = asRecord(getToolResultData(context.result));
@@ -223,24 +467,20 @@ export function DomainWriteResultCard(context: ToolResultRendererContext) {
   const summary = getString(payload.summary) || getString(wrapper?.summary);
   const errorText = failed ? getString(payload.error) || getString(payload.summary) || getString(wrapper?.error) : "";
 
-  const bookId = getString(payload.bookId) || getString(asRecord(payload.book)?.id);
-  const actionRaw = getString(payload.action);
-  const actionLabel = ACTION_LABELS[actionRaw] ?? "";
-  const entryIds = [
-    ...(getString(payload.entryId) ? [getString(payload.entryId)] : []),
-    // hooks.manage 的伏笔 ID 就是经纬条目 ID（伏笔的权威存储是经纬条目）。
-    ...(getString(payload.hookId) ? [getString(payload.hookId)] : []),
-    ...readEntryIds(payload.entryIds),
-  ].filter((id, index, all) => id && all.indexOf(id) === index);
-  const title = getString(payload.title);
+  const bookId = resolveTrustedBookId(context.bookId, payload);
+  const actionRaw = getString(payload.action).trim();
+  const items = !failed ? parseDomainWriteItems(canonical, payload, bookId) : [];
+  const isBatchEntries = items.length > 1;
+  const actionLabel = isBatchEntries ? `批量（${items.length} 条）` : (ACTION_LABELS[actionRaw] ?? "");
+  const title = isBatchEntries ? "" : getString(payload.title);
 
-  // 深链目标：按工具类型挑能定位的页面。
   let deepLink: { artifact: { kind: string; id: string; title?: string }; label: string } | null = null;
   if (!failed) {
-    if ((canonical === "jingwei.write" || canonical === "hooks.manage") && entryIds.length > 0) {
+    if ((canonical === "jingwei.write" || canonical === "hooks.manage") && items.length > 0) {
+      const first = items[0]!;
       deepLink = canonical === "hooks.manage"
-        ? { artifact: { kind: "workbench-deep-link", id: `foreshadow:${entryIds[0]}`, title: title || "伏笔" }, label: "在伏笔中心查看" }
-        : { artifact: { kind: "workbench-deep-link", id: `jingwei-entry:${entryIds[0]}`, title: title || "设定条目" }, label: "查看这条设定" };
+        ? { artifact: { kind: "workbench-deep-link", id: `foreshadow:${first.entryId}`, title: first.title || title || "伏笔" }, label: "在伏笔中心查看" }
+        : { artifact: { kind: "workbench-deep-link", id: `jingwei-entry:${first.entryId}`, title: first.title || title || "设定条目" }, label: "查看这条设定" };
     } else if (canonical === "style.manage") {
       deepLink = { artifact: { kind: "workbench-deep-link", id: "style-preset", title: "文风预设" }, label: "打开文风预设" };
     } else if (canonical === "mechanism.distill") {
@@ -250,18 +490,12 @@ export function DomainWriteResultCard(context: ToolResultRendererContext) {
     }
   }
 
-  // 撤销按钮只给后端真有撤销能力的写操作，不伪造：
-  // - 经纬条目更新（写前快照已入修订历史，回滚即撤销）；
-  // - 伏笔兑现（字段更新路径同样记修订）。
-  // 新建条目没有可回退的历史版本，删除/丢弃已归档的内容无法经修订还原，都不给按钮。
-  const undoableEntries = !failed && bookId
-    && ((canonical === "jingwei.write" && (actionRaw === "updated" || actionRaw === "update"))
-      || (canonical === "hooks.manage" && actionRaw === "payoff"));
-  // 写作法切换：PUT /writing-method 切回原写作法（结果里带 previousMethodId 才可撤销）。
-  const previousMethodId = getString(payload.previousMethodId);
-  const undoableMethod = !failed && bookId && canonical === "writing.method" && actionRaw === "set" && previousMethodId;
+  const hasUndoCandidateEntries = !failed && Boolean(bookId) && items.some((item) => item.undoCandidate);
 
-  // 关键计数行（只展示真实返回的数字）。
+  const previousMethodId = getString(payload.previousMethodId).trim();
+  const expectedMethodId = (getString(asRecord(payload.method)?.id) || getString(payload.methodId)).trim();
+  const hasMethodUndoSection = !failed && Boolean(bookId) && canonical === "writing.method" && actionRaw === "set" && Boolean(previousMethodId);
+
   const counters: Array<[string, number]> = [];
   for (const [key, label] of [
     ["planted", "新埋"],
@@ -277,6 +511,10 @@ export function DomainWriteResultCard(context: ToolResultRendererContext) {
     if (value !== null && value > 0) counters.push([label, value]);
   }
 
+  const hasFooterContent = !failed && Boolean(context.onOpenArtifact && deepLink)
+    || hasUndoCandidateEntries
+    || hasMethodUndoSection;
+
   return (
     <Card data-testid={`tool-result-domain-write-${canonical.replace(/\W/gu, "-")}`} size="sm">
       <CardHeader>
@@ -289,7 +527,7 @@ export function DomainWriteResultCard(context: ToolResultRendererContext) {
           </span>
         </CardTitle>
         {canonical === "chapter.discard_range" && getNumber(payload.fromChapter) !== null ? (
-          <CardAction className="text-xs text-muted-foreground">
+          <CardAction className="text-xs text-muted-foreground tabular-nums">
             第 {getNumber(payload.fromChapter)}–{getNumber(payload.toChapter)} 章
           </CardAction>
         ) : null}
@@ -317,16 +555,23 @@ export function DomainWriteResultCard(context: ToolResultRendererContext) {
           </>
         )}
       </CardContent>
-      {!failed && (deepLink || undoableEntries || undoableMethod) ? (
+      {hasFooterContent ? (
         <>
           <Separator />
           <CardFooter className="flex flex-wrap items-center gap-2">
             {deepLink ? <DeepLinkOpenButton context={context} artifact={deepLink.artifact} label={deepLink.label} /> : null}
-            {undoableEntries && entryIds.length > 0 ? <UndoButton bookId={bookId} entryIds={entryIds} label="撤销本次修改" /> : null}
-            {undoableMethod ? (
-              <UndoMethodButton
+            {hasUndoCandidateEntries ? (
+              <UndoEntriesSection
+                bookId={bookId}
+                items={items}
+                label={isBatchEntries ? "撤销本次可回退修改" : "撤销本次修改"}
+              />
+            ) : null}
+            {hasMethodUndoSection ? (
+              <UndoMethodSection
                 bookId={bookId}
                 previousMethodId={previousMethodId}
+                expectedMethodId={expectedMethodId}
                 {...(getString(payload.previousMethodName) ? { previousMethodName: getString(payload.previousMethodName) } : {})}
               />
             ) : null}

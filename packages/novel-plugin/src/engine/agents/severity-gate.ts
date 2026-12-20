@@ -15,6 +15,8 @@ export type SeverityGate = "S1" | "S2" | "S3" | "S4";
 /** S1 致命类别关键词（崩人设/设定硬冲突，修订难救，倾向直接人工复核） */
 const S1_CATEGORY_HINTS = [
   "OOC", "崩人设", "人设", "设定冲突", "正传事件冲突", "世界规则", "正典", "Lore", "Canon", "OOC Check",
+  // 触犯蓝图禁区（提前泄露底牌、角色失真），见 blueprint-fulfillment。
+  "蓝图禁区",
 ];
 
 function matchesS1Category(category: string): boolean {

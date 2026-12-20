@@ -5,7 +5,7 @@
  * 托盘落位弹簧、悬停聚光与战争迷雾全部通过本模块解析，严禁各组件硬编码散落时长。
  */
 
-import { useEffect, useState } from "react";
+import { readPrefersReducedMotion, usePrefersReducedMotion } from "../canvas-kit/motion";
 
 export const MAP_MOTION_CSS_VARS = {
   "--motion-map-drill-zoom": "600ms",
@@ -98,32 +98,8 @@ export function resolveMapMotion(reduced: boolean): MapMotionProfile {
   };
 }
 
-/** 读取当前环境的 prefers-reduced-motion 媒体查询（SSR / 简易测试环境安全降级为 false）。 */
-export function readPrefersReducedMotion(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return false;
-  }
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
-
-/** 响应式检测 prefers-reduced-motion: reduce 钩子。 */
-export function usePrefersReducedMotion(): boolean {
-  const [reduced, setReduced] = useState<boolean>(readPrefersReducedMotion);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mql = window.matchMedia("(prefers-reduced-motion: reduce)");
-    setReduced(mql.matches);
-    const onChange = (event: MediaQueryListEvent) => setReduced(event.matches);
-    if (typeof mql.addEventListener === "function") {
-      mql.addEventListener("change", onChange);
-      return () => mql.removeEventListener("change", onChange);
-    }
-    return undefined;
-  }, []);
-
-  return reduced;
-}
+// prefers-reduced-motion 检测与其他画布共用 canvas-kit/motion，避免各写一份。
+export { readPrefersReducedMotion, usePrefersReducedMotion };
 
 export function useMapMotion(): MapMotionProfile {
   const reduced = usePrefersReducedMotion();

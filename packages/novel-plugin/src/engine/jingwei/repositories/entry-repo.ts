@@ -201,6 +201,7 @@ function toEntry(row: StoryJingweiEntryRow): StoryJingweiEntryRecord {
 
 function snapshotEntry(entry: StoryJingweiEntryRecord): JingweiRevisionSnapshot {
   return {
+    version: entry.version,
     title: entry.title,
     contentMd: entry.contentMd,
     summaryMd: entry.summaryMd ?? null,
@@ -615,7 +616,7 @@ export function createStoryJingweiEntryRepository(storage: StorageDatabase) {
 
       const source: EntrySource = updates.source ?? "user";
       const changedFields = Object.keys(updates).filter(
-        (key) => !["source", "updatedAt", "revisionReason", "changedBy", "resolveConflict"].includes(key),
+        (key) => !["source", "updatedAt", "revisionReason", "changedBy", "resolveConflict", "expectedVersion"].includes(key),
       );
       const hasChanges = changedFields.length > 0;
       const fields = resolveFields(updates, current.fields);
@@ -657,8 +658,9 @@ export function createStoryJingweiEntryRepository(storage: StorageDatabase) {
       }
 
       const run = storage.sqlite.transaction(() => {
+        let writeBeforeRevisionId: string | undefined;
         if (hasChanges) {
-          insertRevision(storage, current, {
+          writeBeforeRevisionId = insertRevision(storage, current, {
             reason: updates.revisionReason ?? source,
             changedBy: updates.changedBy ?? source,
             createdAt: updatedAt.getTime(),
@@ -701,31 +703,30 @@ export function createStoryJingweiEntryRepository(storage: StorageDatabase) {
         }
         setClauses.push(`"source" = ?`, `"conflict_status" = ?`, `"conflict_detail" = ?`, `"version" = COALESCE("version", 1) + ?`, `"updated_at" = ?`);
         values.push(source, conflictStatus, conflictDetail, hasChanges ? 1 : 0, updatedAt.getTime(), bookId, id);
-        // 乐观并发（T-24）：带 expectedVersion 时把版本条件写进 WHERE，库中版本不符则一行都不写。
-        // 用 COALESCE 与 readEntry 的 row.version ?? 1 语义保持一致，避免旧库 NULL 版本被误判为冲突。
-        const versionGuard = updates.expectedVersion !== undefined;
-        if (versionGuard) values.push(updates.expectedVersion);
+        // 即使调用方不指定版本，写前快照也必须对应被覆盖的那一版。
+        const expectedVersion = updates.expectedVersion ?? current.version;
+        if (expectedVersion !== current.version) throw new EntryVersionConflictError(id, expectedVersion, current.version);
+        values.push(expectedVersion);
         const result = storage.sqlite.prepare(`
           UPDATE "story_jingwei_entry"
           SET ${setClauses.join(", ")}
-          WHERE "book_id" = ? AND "id" = ? AND "deleted_at" IS NULL${versionGuard ? ` AND COALESCE("version", 1) = ?` : ""}
+          WHERE "book_id" = ? AND "id" = ? AND "deleted_at" IS NULL AND COALESCE("version", 1) = ?
         `).run(...values);
-        if (versionGuard && result.changes === 0) {
-          // 在事务内抛出，整个写入（含上面已插入的修订记录）一并回滚，不留半截状态。
-          throw new EntryVersionConflictError(id, updates.expectedVersion!, current.version);
+        if (result.changes === 0) {
+          throw new EntryVersionConflictError(id, expectedVersion, readEntry(storage, bookId, id)?.version ?? current.version);
         }
         const updated = readEntry(storage, bookId, id);
         if (updated) syncEntryFts(storage, toFtsFields(updated));
+        return updated && writeBeforeRevisionId ? { ...updated, writeBeforeRevisionId } : updated;
       });
-      run();
-      return readEntry(storage, bookId, id);
+      return run();
     },
 
     async revertToRevision(
       bookId: string,
       entryId: string,
       revisionId: string,
-      options: { changedBy?: string; reason?: string; updatedAt?: Date } = {},
+      options: { expectedVersion?: number; manualExpectedVersion?: number; changedBy?: string; reason?: string; updatedAt?: Date } = {},
     ): Promise<StoryJingweiEntryRecord | null> {
       const current = readEntry(storage, bookId, entryId);
       if (!current) return null;
@@ -737,6 +738,11 @@ export function createStoryJingweiEntryRepository(storage: StorageDatabase) {
       if (!row) return null;
 
       const target = toRevision(row);
+      // 结果卡只允许回到本次写入前；人工历史恢复不带 expectedVersion。
+      const expectedVersion = options.expectedVersion ?? options.manualExpectedVersion ?? current.version;
+      if (expectedVersion !== current.version || (options.expectedVersion !== undefined && target.snapshot?.version !== expectedVersion - 1)) {
+        throw new EntryVersionConflictError(entryId, expectedVersion, current.version);
+      }
       const snapshot: JingweiRevisionSnapshot = target.snapshot ?? {
         ...snapshotEntry(current),
         contentMd: target.contentMd,
@@ -800,17 +806,20 @@ export function createStoryJingweiEntryRepository(storage: StorageDatabase) {
           values.push(revertEntryKey, serializeJson(revertSourceRefs));
         }
         setClauses.push(`"source" = ?`, `"conflict_status" = 'none'`, `"conflict_detail" = NULL`, `"version" = COALESCE("version", 1) + 1`, `"updated_at" = ?`);
-        values.push(changedBy, updatedAt.getTime(), bookId, entryId);
-        storage.sqlite.prepare(`
+        values.push(changedBy, updatedAt.getTime(), bookId, entryId, expectedVersion);
+        const result = storage.sqlite.prepare(`
           UPDATE "story_jingwei_entry"
           SET ${setClauses.join(", ")}
-          WHERE "book_id" = ? AND "id" = ? AND "deleted_at" IS NULL
+          WHERE "book_id" = ? AND "id" = ? AND "deleted_at" IS NULL AND COALESCE("version", 1) = ?
         `).run(...values);
+        if (result.changes === 0) {
+          throw new EntryVersionConflictError(entryId, expectedVersion, readEntry(storage, bookId, entryId)?.version ?? current.version);
+        }
         const reverted = readEntry(storage, bookId, entryId);
         if (reverted) syncEntryFts(storage, toFtsFields(reverted));
+        return reverted;
       });
-      run();
-      return readEntry(storage, bookId, entryId);
+      return run();
     },
 
     async retire(

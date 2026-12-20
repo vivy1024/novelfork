@@ -398,6 +398,7 @@ describe("WorkbenchCanvas", () => {
       />,
     );
 
+    fireEvent.keyDown(await screen.findByTestId("chapter-tools-btn"), { key: "ArrowDown" });
     const lensBtn = await screen.findByTestId("chapter-prose-lens-btn");
     expect(lensBtn.textContent).toContain("词频透镜");
     expect(lensBtn.textContent).toContain("穿帮");
@@ -408,6 +409,47 @@ describe("WorkbenchCanvas", () => {
     expect(bar.textContent).toContain("伏笔");
     expect(bar.textContent).toContain("深吸一口气");
     expect(bar.textContent).toContain("目光");
+  });
+
+  it("章节状态栏使用共享映射展示区分保存与记忆更新的作者友好文案，未知状态明确提示未获取到状态", () => {
+    const { rerender } = render(
+      <WorkbenchCanvas
+        node={node({ metadata: { isChapter: true, chapterNumber: 2 }, content: "正文" })}
+        bookId="book-stage"
+        chapterStageSummary={{ 2: "uncommitted" }}
+        onSave={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("chapter-stage-badge").textContent).toBe("阶段：草稿未入库 · 未更新记忆");
+
+    rerender(
+      <WorkbenchCanvas
+        node={node({ metadata: { isChapter: true, chapterNumber: 2 }, content: "正文" })}
+        bookId="book-stage"
+        chapterStageSummary={{ 2: "unsettled" }}
+        onSave={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("chapter-stage-badge").textContent).toBe("阶段：已入库 · 待更新记忆");
+
+    rerender(
+      <WorkbenchCanvas
+        node={node({ metadata: { isChapter: true, chapterNumber: 2 }, content: "正文" })}
+        bookId="book-stage"
+        chapterStageSummary={{ 2: "unknown" }}
+        onSave={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("chapter-stage-badge").textContent).toBe("阶段：未获取到状态");
+  });
+
+  it("驾驶舱总览近期章节不使用 unknown，优先使用 chapterStageSummary 且未获取到时明确提示", async () => {
+    const { resolveOverviewChapterStatus } = await import("./chapter-stage-display");
+    expect(resolveOverviewChapterStatus({ sourceChapter: 1 }, { 1: "unsettled" })).toBe("已入库（正文已保存，待更新记忆）");
+    expect(resolveOverviewChapterStatus({ sourceChapter: 2, status: "unknown" })).toBe("未获取到状态");
+    expect(resolveOverviewChapterStatus({ sourceChapter: 3 })).toBe("未获取到状态");
+    expect(resolveOverviewChapterStatus({ chapterNumber: 3, status: "unknown" }, { 3: "unsettled" })).toBe("已入库（正文已保存，待更新记忆）");
+    expect(resolveOverviewChapterStatus({ sourceChapter: 4, status: "stale" })).toBe("已改稿（正文已保存，记忆需更新）");
   });
 
 });

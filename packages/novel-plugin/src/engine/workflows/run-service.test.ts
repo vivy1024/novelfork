@@ -67,8 +67,8 @@ const sceneSpec = {
   wordTarget: 3000,
   protagonistGoal: "萧炎要突围保住黑戒线索",
   scenes: [
-    { characters: ["萧炎"], location: "后山", conflict: "被围", mood: "紧张", outcome: "突围", hooks_used: [], hooks_planted: ["黑戒微光"] },
-    { characters: ["萧炎", "药老"], location: "山洞", conflict: "伤势", mood: "低沉", outcome: "疗伤", hooks_used: ["黑戒微光"], hooks_planted: [] },
+    { characters: ["萧炎"], location: "后山", conflict: "被围", mood: "紧张", outcome: "突围", hooks_used: [], hooks_planted: ["黑戒微光"], microBeats: ["追兵封路", "萧炎借雾突围"], infoPayloads: ["黑戒在危急时发出微光"], valueTurn: { from: "被困", to: "脱身" } },
+    { characters: ["萧炎", "药老"], location: "山洞", conflict: "伤势", mood: "低沉", outcome: "疗伤", hooks_used: ["黑戒微光"], hooks_planted: [], microBeats: ["伤势发作", "药老现身指点"], infoPayloads: ["药老藏身黑戒"], valueTurn: { from: "孤立", to: "得助" } },
   ],
   constraints: [],
 };
@@ -350,6 +350,25 @@ describe("创作工作流运行：服务端到端", () => {
     const result = await startWorkflowRun({ storage, bookId: "book-1", bookRoot, recipeId: "nope", chapterNumber: 1, narratorId: "n" });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.status).toBe(404);
+  });
+});
+
+describe("工作流蓝图候选：密度字段必填", () => {
+  it("缺 microBeats / infoPayloads / valueTurn 的蓝图被拒并说明逐场缺什么；补齐后通过", async () => {
+    const { validateWorkflowCandidate } = await import("./run-service.js");
+    const thin = {
+      ...sceneSpec,
+      scenes: sceneSpec.scenes.map(({ microBeats: _m, infoPayloads: _i, valueTurn: _v, ...rest }) => rest),
+    };
+    const rejected = validateWorkflowCandidate("scene-spec", { sceneSpec: thin }, { chapterNumber: 7 });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.code).toBe("blueprint-density-required");
+      expect(rejected.explanation.what).toContain("场景 1 缺 microBeats");
+      expect(rejected.explanation.why).toContain("工作流");
+    }
+    const accepted = validateWorkflowCandidate("scene-spec", { sceneSpec }, { chapterNumber: 7 });
+    expect(accepted.ok).toBe(true);
   });
 });
 

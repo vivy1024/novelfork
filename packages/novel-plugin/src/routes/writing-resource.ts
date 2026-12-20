@@ -112,12 +112,6 @@ export function createWritingResourceRouter(options: WritingResourceRouterOption
     return c.json({ resource });
   });
 
-  app.post("/api/books/:bookId/resources/:resourceId/transition", (c) => c.json({
-    error: "WRITING_RESOURCE_TRANSITION_REMOVED",
-    code: "WRITING_RESOURCE_TRANSITION_REMOVED",
-    summary: "候选稿与草稿机制已下线，不再有状态流转。请直接写入正式章节。",
-  }, 410));
-
   app.delete("/api/books/:bookId/resources/:resourceId", async (c) => {
     const bookId = c.req.param("bookId");
     const service = serviceForRequest();

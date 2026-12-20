@@ -19,6 +19,7 @@ import { blankRecipe, copyRecipe, uniqueRecipeId } from "./workflow-canvas/workf
 import { WorkflowRecipeEditor } from "./workflow-canvas/WorkflowRecipeEditor";
 import { buildWorkflowKickoffMessage, WorkflowTimelinePanel } from "./WorkflowTimelinePanel";
 import { WorkflowSubagentRoster } from "../workflows/WorkflowSubagentRoster";
+import { DEEP_LINK_FOCUS_EVENT, takePendingDeepLinkFocus, type DeepLinkFocusDetail } from "./deep-link-focus";
 import {
   bookApiBase,
   errorExplanation,
@@ -93,6 +94,38 @@ export function BookWorkflowStudio({
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 聊天结果卡「打开差异预览」：切到画布、选中对应方案并打开 AI 提议差异审阅。
+  // 当前方案有未保存修改时不切换（切换会丢修改），只提示。
+  const [openProposalSeq, setOpenProposalSeq] = useState(0);
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  useEffect(() => {
+    const handle = (detail: DeepLinkFocusDetail | null) => {
+      if (!detail || detail.type !== "workflow-proposal" || !detail.recipeId) return;
+      if (detail.bookId && detail.bookId !== bookId) return;
+      const recipeId = detail.recipeId;
+      setMode("canvas");
+      if (dirtyRef.current && selectedIdRef.current !== recipeId) {
+        setNotice("当前方案有未保存的修改：先保存或放弃，再从版本抽屉打开 AI 提议的差异审阅。");
+        return;
+      }
+      setSelectedId(recipeId);
+      setOpenProposalSeq((seq) => seq + 1);
+    };
+    handle(takePendingDeepLinkFocus("workflow-proposal"));
+    const listener = (event: Event) => {
+      const detail = (event as CustomEvent<DeepLinkFocusDetail>).detail;
+      if (detail?.type !== "workflow-proposal") return;
+      // 已由本面板处理，清掉缓存免得下次挂载重复打开。
+      takePendingDeepLinkFocus("workflow-proposal");
+      handle(detail);
+    };
+    window.addEventListener(DEEP_LINK_FOCUS_EVENT, listener);
+    return () => window.removeEventListener(DEEP_LINK_FOCUS_EVENT, listener);
+  }, [bookId]);
 
   const isBuiltinEntry = (recipe: WorkflowGraphRecipe) =>
     ledgers[recipe.id]?.isBuiltin ?? isBuiltinRecipe(recipe);
@@ -546,6 +579,9 @@ export function BookWorkflowStudio({
                     recipe={selected}
                     ledger={selectedLedger}
                     apiBase={apiBase}
+                    bookId={bookId}
+                    openProposalSeq={openProposalSeq}
+                    onOpenProposalHandled={() => setOpenProposalSeq(0)}
                     defaultInspectorOpen={false}
                     onSaved={handleSavedRecipe}
                     onDeleted={handleDeletedRecipe}

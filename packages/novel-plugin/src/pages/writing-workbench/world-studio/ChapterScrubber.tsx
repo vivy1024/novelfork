@@ -10,7 +10,7 @@
  */
 
 import { useEffect, useMemo, useState } from "react";
-import { Eye, SkipBack, SkipForward, UserRound } from "lucide-react";
+import { AlertTriangle, BookOpen, Eye, SkipBack, SkipForward, UserRound } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -118,14 +118,18 @@ export function playbackIntervalMs(speed: PlaybackSpeed): number {
 // ---------------------------------------------------------------------------
 
 export interface ChapterScrubberProps {
-  readonly perspectiveMode: "author" | "pov";
-  readonly onPerspectiveChange: (mode: "author" | "pov") => void;
+  readonly perspectiveMode: "author" | "reader" | "pov";
+  readonly onPerspectiveChange: (mode: "author" | "reader" | "pov") => void;
   /** 主角视角下的 POV 角色名（默认主角）；传入投影请求启用真战争迷雾。 */
   readonly povCharacter?: string;
   readonly onPovCharacterChange?: (name: string) => void;
-  /** null 表示「全书最新」。 */
-  readonly asOfChapter: number | null;
+  /** null 表示作者显式查看全书规划；undefined 表示未选章。 */
+  readonly asOfChapter: number | null | undefined;
   readonly onChapterChange: (chapter: number | null) => void;
+  readonly onClearChapter?: () => void;
+  readonly chapterLimit?: number;
+  readonly latestWrittenChapter?: number;
+  readonly projectionStatus?: "loading" | "ready" | "error";
   readonly projection: WorldProjectionResult | null;
   readonly motion: MapMotionProfile;
 }
@@ -140,10 +144,20 @@ export function ChapterScrubber({
   onPovCharacterChange,
   asOfChapter,
   onChapterChange,
+  onClearChapter,
+  chapterLimit,
+  latestWrittenChapter,
+  projectionStatus,
   projection,
   motion,
 }: ChapterScrubberProps) {
-  const maxChapter = Math.max(1, projection?.maxChapter ?? 1);
+  // 受限视角只回放用户已明确选择的窗口，既不显示也不把全书进度写入滑条的 max。
+  const [windowEnd, setWindowEnd] = useState(asOfChapter ?? 1);
+  const maxChapter = perspectiveMode === "author"
+    ? Math.max(1, chapterLimit ?? projection?.maxChapter ?? 1, asOfChapter ?? 1)
+    : Math.max(1, windowEnd, asOfChapter ?? 1);
+  const stalePositions = projection?.characterPositions.filter((point) => point.staleSinceChapter !== undefined) ?? [];
+  const staleChapters = projection?.staleChapters ?? [];
   const current = Math.min(maxChapter, Math.max(1, asOfChapter ?? maxChapter));
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<PlaybackSpeed>(1);
@@ -200,50 +214,42 @@ export function ChapterScrubber({
       <div className="flex items-center gap-2">
         <span className="text-muted-foreground">视角</span>
         <div className="inline-flex rounded-md border border-border bg-background p-0.5">
-          <button
-            type="button"
-            onClick={() => onPerspectiveChange("author")}
-            data-testid="perspective-author-btn"
-            aria-pressed={perspectiveMode === "author"}
-            className={`flex h-7 items-center gap-1 rounded px-2 text-2xs transition-colors ${
-              perspectiveMode === "author"
-                ? "bg-primary/15 font-medium text-primary"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            <Eye className="size-3" />
-            作者视角
-          </button>
-          <button
-            type="button"
-            onClick={() => onPerspectiveChange("pov")}
-            data-testid="perspective-pov-btn"
-            aria-pressed={perspectiveMode === "pov"}
-            className={`flex h-7 items-center gap-1 rounded px-2 text-2xs transition-colors ${
-              perspectiveMode === "pov"
-                ? "bg-primary/15 font-medium text-primary"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            <UserRound className="size-3" />
-            主角视角
-          </button>
+          {([
+            ["author", "作者", Eye],
+            ["reader", "读者", BookOpen],
+            ["pov", "角色", UserRound],
+          ] as const).map(([mode, label, Icon]) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => onPerspectiveChange(mode)}
+              data-testid={`perspective-${mode}-btn`}
+              aria-label={`${label}视角`}
+              aria-pressed={perspectiveMode === mode}
+              className="flex h-8 items-center gap-1 rounded-md px-2 text-2xs text-muted-foreground transition-colors hover:text-foreground aria-pressed:bg-primary/15 aria-pressed:font-medium aria-pressed:text-primary"
+            >
+              <Icon className="size-3" aria-hidden="true" />
+              {label}
+            </button>
+          ))}
         </div>
         {perspectiveMode === "pov" ? (
-          <input
+          <Input
+            name="world-pov-character"
             type="text"
+            autoComplete="off"
             value={povCharacter ?? ""}
             onChange={(e) => onPovCharacterChange?.(e.target.value)}
-            placeholder="POV 角色名"
-            aria-label="POV 角色名"
+            placeholder="角色名…"
+            aria-label="角色名"
             data-testid="pov-character-input"
-            className="h-7 w-24 rounded-md border border-border bg-background px-1.5 text-2xs outline-none focus:border-primary/60"
+            className="h-8 w-24 px-2 text-2xs"
           />
         ) : null}
       </div>
 
       {/* 回放控制 + 进度条 */}
-      <div className="flex min-w-[260px] flex-1 items-center gap-1.5" data-testid="chapter-scrubber">
+      <div className="flex min-w-0 flex-[1_1_24rem] flex-wrap items-center gap-1.5" data-testid="chapter-scrubber">
         <button
           type="button"
           className={toolBtnClass}
@@ -303,7 +309,7 @@ export function ChapterScrubber({
             aria-label="章节进度"
             aria-valuetext={`第 ${current} 章`}
             data-testid="chapter-scrubber-range"
-            disabled={!projection}
+            disabled={maxChapter <= 1}
             onChange={(event) => {
               const next = Number.parseInt(event.currentTarget.value, 10);
               if (Number.isFinite(next)) changeChapter(next);
@@ -320,7 +326,7 @@ export function ChapterScrubber({
               aria-pressed={speed === value}
               onClick={() => setSpeed(value)}
               data-testid={`scrubber-speed-${value}`}
-              className={`h-7 min-w-8 rounded px-1 text-2xs tabular-nums transition-colors ${
+              className={`h-8 min-w-8 rounded px-1 text-2xs tabular-nums transition-colors motion-reduce:transition-none ${
                 speed === value ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground hover:text-foreground"
               }`}
             >
@@ -337,42 +343,78 @@ export function ChapterScrubber({
             aria-label="投影章节号"
             type="number"
             min={1}
-            max={Math.max(1, projection?.maxChapter ?? 9999)}
-            placeholder="全书最新"
+            placeholder={asOfChapter === null ? "全书规划" : "选择章节"}
             value={asOfChapter ?? ""}
             onChange={(e) => {
-              const raw = e.currentTarget.value.trim();
-              const parsed = raw ? Math.max(1, Number.parseInt(raw, 10) || 1) : null;
-              onChapterChange(parsed);
+              setPlaying(false);
+              const next = e.currentTarget.valueAsNumber;
+              if (Number.isSafeInteger(next) && next > 0) {
+                setWindowEnd((end) => Math.max(end, next));
+                onChapterChange(next);
+              } else onClearChapter?.();
             }}
-            className="h-7 w-20 px-1.5 text-2xs tabular-nums"
+            className="h-8 w-24 px-2 text-2xs tabular-nums"
           />
         </label>
-        <Button
-          type="button"
-          size="xs"
-          variant="ghost"
-          className="h-7 px-1.5 text-2xs"
-          disabled={asOfChapter === null}
-          onClick={() => {
+        {latestWrittenChapter ? (
+          <Button type="button" variant="ghost" disabled={asOfChapter === latestWrittenChapter} onClick={() => {
             setPlaying(false);
-            onChapterChange(null);
-          }}
-          data-testid="scrubber-latest-btn"
-        >
-          全书最新
-        </Button>
-        {projection ? (
+            onChapterChange(latestWrittenChapter);
+          }}>按当前进度</Button>
+        ) : null}
+        {perspectiveMode === "author" ? (
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={asOfChapter === null}
+            onClick={() => {
+              setPlaying(false);
+              onChapterChange(null);
+            }}
+            data-testid="scrubber-latest-btn"
+          >
+            全书规划
+          </Button>
+        ) : null}
+        {asOfChapter === undefined ? (
+          <span role="status" className="text-muted-foreground">请选择截止章</span>
+        ) : perspectiveMode === "pov" && !povCharacter?.trim() ? (
+          <span role="status" className="text-muted-foreground">请输入角色名</span>
+        ) : projectionStatus === "error" ? (
+          <span role="alert" className="flex items-center gap-1 text-warning">
+            <AlertTriangle className="size-4" aria-hidden="true" />
+            {perspectiveMode === "pov" ? "无法加载角色视角，请核对角色名与章节。" : "暂时无法加载本章地图。"}
+            <Button type="button" variant="ghost" onClick={() => onChapterChange(asOfChapter)}>重试</Button>
+          </span>
+        ) : projectionStatus === "loading" ? (
+          <span role="status" aria-busy="true" className="text-muted-foreground">正在读取本章地图…</span>
+        ) : projection ? (
           <span className="flex flex-wrap items-center gap-1.5 text-muted-foreground tabular-nums" data-testid="scrubber-status">
             <span>
-              第 <span className="text-foreground">{current}</span> / {maxChapter} 章
+              第 <span className="text-foreground">{current}</span>{perspectiveMode === "author" && ` / ${maxChapter}`} 章
             </span>
             {calendarLabel || storyDay !== undefined ? (
               <span data-testid="scrubber-calendar">· {calendarLabel ?? `故事第 ${storyDay} 天`}</span>
             ) : null}
-            <span>· {projection.characterPositions.length} 名角色在位</span>
+            <span>· {projection.characterPositions.length - stalePositions.length} 名角色在位</span>
             {activeVoyages.length > 0 ? <span>· {activeVoyages.length} 段航程进行中</span> : null}
           </span>
+        ) : null}
+        {stalePositions.length || staleChapters.length ? (
+          <div role="status" className="flex max-h-20 max-w-full items-start gap-1 overflow-y-auto text-warning tabular-nums">
+            <AlertTriangle aria-hidden="true" className="size-4 shrink-0" />
+            <div>
+              {stalePositions.map((point) => (
+                <p key={point.characterName}>
+                  {point.characterName}：{point.chapterNumber === point.staleSinceChapter
+                    ? `第${point.chapterNumber}章${point.locationName}手标待复核`
+                    : `上次确认在第${point.chapterNumber}章${point.locationName}`}，第{point.staleSinceChapter}章待重结算
+                </p>
+              ))}
+              {staleChapters.filter((n) => !stalePositions.some((p) => p.staleSinceChapter === n))
+                .map((n) => `第${n}章待重结算`).join("、")}
+            </div>
+          </div>
         ) : null}
         {activeVoyages.slice(0, 3).map((voyage) => {
           const from = locationNameById.get(voyage.fromLocationId) ?? voyage.fromLocationId;
@@ -381,7 +423,7 @@ export function ChapterScrubber({
           return (
             <span
               key={voyage.voyageId}
-              className="inline-flex h-6 items-center gap-1 rounded-md border border-primary/30 bg-primary/8 px-1.5 text-2xs text-foreground"
+              className="inline-flex min-h-6 max-w-full items-center gap-1 rounded-md border border-primary/30 bg-primary/8 px-1.5 py-0.5 text-2xs break-words text-foreground"
               data-testid={`scrubber-voyage-badge-${voyage.voyageId}`}
               title={voyage.progressLabel}
             >

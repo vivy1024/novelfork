@@ -16,6 +16,8 @@ export interface ToolResultAction {
 export interface ToolResultRendererContext {
   toolName: string;
   result: unknown;
+  /** 宿主已校验绑定的当前书籍 ID（优先于结果载荷内的自报字段）。 */
+  bookId?: string;
   onOpenArtifact?: (artifact: ToolResultArtifact) => void;
   onAction?: (action: ToolResultAction) => Promise<unknown> | unknown;
 }

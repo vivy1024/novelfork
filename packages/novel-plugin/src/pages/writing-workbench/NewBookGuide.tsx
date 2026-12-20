@@ -1,4 +1,4 @@
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   BookOpen,
   Check,
@@ -41,6 +41,8 @@ interface GuideAnswer {
 
 /** guided-setup 返回体里前端会用到的部分。 */
 export interface GuidedSetupOutcome {
+  readonly ok?: boolean;
+  readonly writingMethodId?: string;
   readonly recommendedWritingSkills?: readonly {
     readonly name: string;
     readonly reason: string;
@@ -48,6 +50,18 @@ export interface GuidedSetupOutcome {
   }[];
   readonly matchedGenreCluster?: string | null;
 }
+
+interface GuidedSetupInitialData {
+  readonly method?: WritingMethod | null;
+  readonly premise?: string | null;
+  readonly genre?: string | null;
+}
+
+interface WritingMethodVerifyData {
+  readonly method?: { readonly id?: string } | null;
+}
+
+type SetupLoadStatus = "loading" | "ready" | "error";
 
 export interface NewBookGuideProps {
   bookId: string;
@@ -304,6 +318,23 @@ function displayAnswer(answer: GuideAnswer | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+const FOCUS_RING_CLASS =
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60 focus-visible:ring-offset-1 focus-visible:ring-offset-background";
+
+function isValidWritingMethod(value: unknown): value is WritingMethod {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<WritingMethod>;
+  return (
+    typeof candidate.id === "string"
+    && candidate.id.trim().length > 0
+    && typeof candidate.name === "string"
+    && candidate.name.trim().length > 0
+    && Array.isArray(candidate.layers)
+    && Array.isArray(candidate.pacingAnchors)
+    && Boolean(candidate.fit && Array.isArray(candidate.fit.length))
+  );
+}
+
 function formatAnchorPosition(anchor: WritingMethod["pacingAnchors"][number]): string {
   if (typeof anchor.ratio === "number") {
     return `${Math.round(anchor.ratio * 100)}% 处`;
@@ -321,6 +352,13 @@ function formatAnchorPosition(anchor: WritingMethod["pacingAnchors"][number]): s
 // ---------------------------------------------------------------------------
 
 export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }: NewBookGuideProps) {
+  const [setupStatus, setSetupStatus] = useState<SetupLoadStatus>("loading");
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [loadedMethod, setLoadedMethod] = useState<WritingMethod | null>(null);
+  const [expectedMethodId, setExpectedMethodId] = useState<string | null>(null);
+  const [savedPremise, setSavedPremise] = useState("");
+  const [savedGenre, setSavedGenre] = useState("");
+
   const [selectedMethodId, setSelectedMethodId] = useState<string>(SNOWFLAKE_METHOD.id);
   const [activeLayer, setActiveLayer] = useState<LayerIndex>(0);
   const [answers, setAnswers] = useState<Partial<Record<StandardFieldKey, GuideAnswer>>>({});
@@ -340,10 +378,77 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
     readonly error?: string;
   } | null>(null);
 
+  const loadSeqRef = useRef(0);
+  const methodButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const layerTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const loadInitialSetup = useCallback(async (targetBookId: string) => {
+    const seq = ++loadSeqRef.current;
+    setSetupStatus("loading");
+    setSetupError(null);
+    setLoadedMethod(null);
+    setExpectedMethodId(null);
+    setSelectedMethodId(SNOWFLAKE_METHOD.id);
+    setSavedPremise("");
+    setSavedGenre("");
+    setAnswers({});
+    setStorySkeleton("");
+    setActiveLayer(0);
+    setError(null);
+    setOutcome(null);
+    setMarketSnapHint(null);
+    setSubmitting(false);
+
+    try {
+      const data = await fetchJson<GuidedSetupInitialData>(
+        `/books/${encodeURIComponent(targetBookId)}/guided-setup`,
+      );
+      if (loadSeqRef.current !== seq) return;
+      if (!data || !isValidWritingMethod(data.method)) {
+        throw new Error("未能读取本书当前写作法，请重试。");
+      }
+      const initialPremise = typeof data.premise === "string" ? data.premise.trim() : "";
+      const initialGenre = typeof data.genre === "string" ? data.genre.trim() : "";
+      setLoadedMethod(data.method);
+      setExpectedMethodId(data.method.id);
+      setSelectedMethodId(data.method.id);
+      setSavedPremise(initialPremise);
+      setSavedGenre(initialGenre);
+      if (initialGenre) {
+        const genreMode: AnswerMode = GENRE_PRESETS.includes(initialGenre) ? "preset" : "custom";
+        setAnswers({ genre: { mode: genreMode, value: initialGenre } });
+      }
+      setSetupStatus("ready");
+    } catch (err) {
+      if (loadSeqRef.current !== seq) return;
+      setSetupStatus("error");
+      setSetupError(err instanceof Error ? err.message : "读取开书设定失败，请重试。");
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadInitialSetup(bookId);
+    return () => {
+      loadSeqRef.current += 1;
+    };
+  }, [bookId, loadInitialSetup]);
+
+  const availableMethods = useMemo<readonly WritingMethod[]>(() => {
+    if (!loadedMethod) return ORDERED_WRITING_METHODS;
+    if (ORDERED_WRITING_METHODS.some((m) => m.id === loadedMethod.id)) {
+      return ORDERED_WRITING_METHODS.map((m) => (m.id === loadedMethod.id ? loadedMethod : m));
+    }
+    return [loadedMethod, ...ORDERED_WRITING_METHODS];
+  }, [loadedMethod]);
+
   const selectedMethod = useMemo(
-    () => ORDERED_WRITING_METHODS.find((m) => m.id === selectedMethodId) ?? SNOWFLAKE_METHOD,
-    [selectedMethodId],
+    () => availableMethods.find((m) => m.id === selectedMethodId) ?? loadedMethod ?? SNOWFLAKE_METHOD,
+    [availableMethods, loadedMethod, selectedMethodId],
   );
+
+  const hasSavedPremise = savedPremise.length > 0;
+  const canSubmit = setupStatus === "ready" && Boolean(expectedMethodId) && !submitting;
+  const isBusy = setupStatus === "loading" || submitting;
 
   const selectedGenre = answers.genre && answers.genre.mode !== "random" ? answers.genre.value : "";
   const complexity = getGenreComplexity(selectedGenre);
@@ -385,6 +490,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
 
   const handleLoadMarketRef = async () => {
     if (marketSnapLoading) return;
+    const seq = loadSeqRef.current;
     setMarketSnapLoading(true);
     try {
       const platformAnswer = answers.platform?.value ?? "";
@@ -392,25 +498,29 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
       const data = await fetchJson<{
         analysis?: { summary?: { total_books?: number; top_categories?: string[] } };
       }>(`/api/market/snapshots?platform=${platform}&analyze=true`);
+      if (loadSeqRef.current !== seq) return;
       const summary = data?.analysis?.summary;
       setMarketSnapHint({
         categories: Array.isArray(summary?.top_categories) ? summary.top_categories.slice(0, 6) : [],
         totalBooks: typeof summary?.total_books === "number" ? summary.total_books : 0,
       });
     } catch (err) {
+      if (loadSeqRef.current !== seq) return;
       setMarketSnapHint({
         categories: [],
         totalBooks: 0,
         error: err instanceof Error ? err.message : "读取榜单数据失败",
       });
     } finally {
-      setMarketSnapLoading(false);
+      if (loadSeqRef.current === seq) {
+        setMarketSnapLoading(false);
+      }
     }
   };
 
   // 每层是否有有效填写，用于导航完成态与小卡计数
   const layerCompletion = useMemo<readonly boolean[]>(() => {
-    const layer0 = hasFilledAnswer(answers.genre) || hasFilledAnswer(answers.premise);
+    const layer0 = hasFilledAnswer(answers.genre) || hasFilledAnswer(answers.premise) || hasSavedPremise;
     const layer1 =
       hasFilledAnswer(answers.protagonist)
       || hasFilledAnswer(answers.goldenFinger)
@@ -424,19 +534,22 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
       || hasFilledAnswer(answers.writingPhilosophy)
       || hasFilledAnswer(answers.aiTasteLevel);
     return [layer0, layer1, layer2, layer3];
-  }, [answers, storySkeleton]);
+  }, [answers, storySkeleton, hasSavedPremise]);
 
   const filledFieldCount = useMemo(() => {
-    const standardCount = STANDARD_PAYLOAD_FIELDS.filter((key) => hasFilledAnswer(answers[key])).length;
+    const standardCount = STANDARD_PAYLOAD_FIELDS.filter((key) => {
+      if (key === "premise" && hasSavedPremise) return true;
+      return hasFilledAnswer(answers[key]);
+    }).length;
     return standardCount + (storySkeleton.trim().length > 0 ? 1 : 0);
-  }, [answers, storySkeleton]);
+  }, [answers, storySkeleton, hasSavedPremise]);
 
   const handleSkipCurrentLayer = () => {
     if (activeLayer === 0) {
       setAnswers((prev) => ({
         ...prev,
         genre: prev.genre ?? { mode: "random", value: "" },
-        premise: prev.premise ?? { mode: "random", value: "" },
+        ...(hasSavedPremise ? {} : { premise: prev.premise ?? { mode: "random", value: "" } }),
       }));
     } else if (activeLayer === 1) {
       setAnswers((prev) => ({
@@ -475,31 +588,44 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
   };
 
   const handleLayerKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: LayerIndex) => {
+    let nextIndex: LayerIndex | null = null;
     if (event.key === "ArrowRight") {
       event.preventDefault();
-      setActiveLayer(((index + 1) % 4) as LayerIndex);
+      nextIndex = ((index + 1) % 4) as LayerIndex;
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
-      setActiveLayer(((index + 3) % 4) as LayerIndex);
+      nextIndex = ((index + 3) % 4) as LayerIndex;
     } else if (event.key === "Home") {
       event.preventDefault();
-      setActiveLayer(0);
+      nextIndex = 0;
     } else if (event.key === "End") {
       event.preventDefault();
-      setActiveLayer(3);
+      nextIndex = 3;
+    }
+    if (nextIndex !== null) {
+      setActiveLayer(nextIndex);
+      layerTabRefs.current[nextIndex]?.focus();
     }
   };
 
   const handleMethodKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const count = ORDERED_WRITING_METHODS.length;
+    if (isBusy) return;
+    const count = availableMethods.length;
+    if (count === 0) return;
+    let nextIndex: number | null = null;
     if (event.key === "ArrowRight") {
       event.preventDefault();
-      const next = ORDERED_WRITING_METHODS[(index + 1) % count];
-      if (next) setSelectedMethodId(next.id);
+      nextIndex = (index + 1) % count;
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
-      const prev = ORDERED_WRITING_METHODS[(index - 1 + count) % count];
-      if (prev) setSelectedMethodId(prev.id);
+      nextIndex = (index - 1 + count) % count;
+    }
+    if (nextIndex !== null) {
+      const next = availableMethods[nextIndex];
+      if (next) {
+        setSelectedMethodId(next.id);
+        methodButtonRefs.current[nextIndex]?.focus();
+      }
     }
   };
 
@@ -510,7 +636,9 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
         .map((field) => answers[field])
         .filter((answer) => answer && answer.mode !== "random" && answer.value.trim())
         .map((answer) => answer!.value.trim());
-    if (layer === 0) return [...take("genre", "premise")].join("\n");
+    if (layer === 0) {
+      return [...take("genre"), ...(hasSavedPremise ? [savedPremise] : take("premise"))].join("\n");
+    }
     if (layer === 1) return [...take("protagonist", "goldenFinger", "tone", "worldModel", "powerSystem")].join("\n");
     if (layer === 2) return storySkeleton.trim();
     return [...take("platform", "chapterWordCount", "writingPhilosophy", "aiTasteLevel")].join("\n");
@@ -533,28 +661,59 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
   };
 
   const handleSubmit = async () => {
+    if (submitting || setupStatus !== "ready" || !expectedMethodId) return;
+    const seq = loadSeqRef.current;
+    const submitBookId = bookId;
+    const targetMethodId = selectedMethod.id;
+
     setSubmitting(true);
     setError(null);
     try {
       const payload: Record<string, { mode: AnswerMode; value: string }> = {};
       for (const field of STANDARD_PAYLOAD_FIELDS) {
+        if (field === "premise" && hasSavedPremise) continue;
         const current = answers[field];
         payload[field] = current && (current.mode === "random" || current.value.trim())
           ? current
           : { mode: "random", value: "" };
       }
-      payload.writingMethod = { mode: "preset", value: selectedMethod.id };
+      payload.writingMethod = { mode: "preset", value: targetMethodId };
       if (storySkeleton.trim()) {
         payload.storySkeleton = { mode: "custom", value: storySkeleton.trim() };
       }
 
       const result = (await postApi(
-        `/books/${encodeURIComponent(bookId)}/guided-setup`,
-        { answers: payload },
+        `/books/${encodeURIComponent(submitBookId)}/guided-setup`,
+        { answers: payload, expectedMethodId },
       )) as GuidedSetupOutcome | null;
+      if (loadSeqRef.current !== seq) return;
 
-      // 立书五步标脏：填了内容的层记一次实质修改，服务端自动把下游标为待核对。
+      if (!result || result.ok !== true || result.writingMethodId !== targetMethodId) {
+        throw new Error(
+          result?.writingMethodId && result.writingMethodId !== targetMethodId
+            ? "写作法保存结果与所选不一致，未完成保存，请重试。"
+            : "开书设定保存未确认生效，请重试。",
+        );
+      }
+
+      const verified = await fetchJson<WritingMethodVerifyData>(
+        `/books/${encodeURIComponent(submitBookId)}/writing-method`,
+      );
+      if (loadSeqRef.current !== seq) return;
+
+      if (verified?.method?.id !== targetMethodId) {
+        throw new Error("已提交但核对本书写作法未生效，请重试保存。");
+      }
+
+      // 立书五步标脏：仅对本次实际修改过的层记一次实质修改，服务端自动把下游标为待核对。
       // 这是温和的后台记账（失败只影响提醒出现与否），不阻断也不打扰开书主流程。
+      const genreChanged = hasFilledAnswer(answers.genre) && answers.genre!.value.trim() !== savedGenre;
+      const premiseChanged = !hasSavedPremise && hasFilledAnswer(answers.premise);
+      const layerModified: Readonly<Record<0 | 1 | 2, boolean>> = {
+        0: genreChanged || premiseChanged,
+        1: layerContentText(1).length > 0,
+        2: storySkeleton.trim().length > 0,
+      };
       const layerNotes: Readonly<Partial<Record<LayerIndex, string>>> = {
         0: `题材与一句话立意：${layerContentText(0).slice(0, 60)}`,
         1: `主角与金手指：${layerContentText(1).slice(0, 60)}`,
@@ -562,24 +721,31 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
       };
       for (const layer of [0, 1, 2] as const) {
         const step = LAYER_STEP[layer];
-        if (!step || !layerContentText(layer)) continue;
+        if (!step || !layerModified[layer]) continue;
         try {
-          await recordBookCreationEdit(bookId, step, { ...(layerNotes[layer] ? { note: layerNotes[layer]! } : {}) });
+          await recordBookCreationEdit(submitBookId, step, {
+            ...(layerNotes[layer] ? { note: layerNotes[layer]! } : {}),
+          });
         } catch {
           // 记账失败不让开书流程跟着失败；下游提醒只是少出现一次。
         }
       }
+      if (loadSeqRef.current !== seq) return;
 
-      const recommended = result?.recommendedWritingSkills ?? [];
+      const recommended = result.recommendedWritingSkills ?? [];
       if (recommended.length > 0) {
-        setOutcome(result ?? {});
+        setOutcome(result);
         return;
       }
-      onComplete(result ?? undefined);
+      onComplete(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (loadSeqRef.current === seq) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSubmitting(false);
+      if (loadSeqRef.current === seq) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -673,6 +839,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
     <div
       className="h-full min-h-0 overflow-y-auto bg-background px-4 py-5 sm:px-6"
       data-testid="new-book-guide"
+      aria-busy={isBusy}
     >
       <div className="mx-auto max-w-5xl space-y-5">
         {/* 头部标题 + 写作法选择条 */}
@@ -702,12 +869,43 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
               size="sm"
               className="min-h-8 shrink-0"
               onClick={() => void handleSubmit()}
-              disabled={submitting}
+              disabled={!canSubmit}
             >
               <Sparkles className="mr-1.5 size-3.5" />
               {submitting ? "生成中…" : "全部跳过，直接开始"}
             </Button>
           </div>
+
+          {setupStatus === "loading" ? (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="guide-setup-loading"
+              className="rounded-lg bg-muted/45 px-3.5 py-2 text-xs text-muted-foreground"
+            >
+              正在读取本书当前写作法与已有设定…
+            </div>
+          ) : null}
+
+          {setupStatus === "error" ? (
+            <div
+              role="alert"
+              data-testid="guide-setup-error"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+            >
+              <span>{setupError ?? "读取本书开书设定失败，暂不可提交，请重试。"}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-8 shrink-0 border-destructive/30 text-xs text-destructive hover:bg-destructive/10"
+                onClick={() => void loadInitialSetup(bookId)}
+                data-testid="guide-setup-retry-btn"
+              >
+                重试读取
+              </Button>
+            </div>
+          ) : null}
 
           {/* 写作法选择条 */}
           <div className="space-y-2 rounded-lg bg-muted/40 p-3" data-testid="new-book-guide-method-bar">
@@ -727,19 +925,24 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
               aria-label="选择开书写作法"
               className="flex flex-wrap gap-1.5"
             >
-              {ORDERED_WRITING_METHODS.map((method, idx) => {
+              {availableMethods.map((method, idx) => {
                 const selected = method.id === selectedMethod.id;
                 return (
                   <button
                     key={method.id}
+                    ref={(el) => {
+                      methodButtonRefs.current[idx] = el;
+                    }}
                     type="button"
                     role="radio"
                     aria-checked={selected}
+                    disabled={isBusy || setupStatus === "error"}
                     onClick={() => setSelectedMethodId(method.id)}
                     onKeyDown={(e) => handleMethodKeyDown(e, idx)}
                     data-testid={`writing-method-option-${method.id}`}
                     className={cn(
-                      "min-h-8 rounded-lg px-3 py-1.5 text-xs transition-colors motion-reduce:transition-none",
+                      "min-h-8 rounded-lg px-3 py-1.5 text-xs transition-colors motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-60",
+                      FOCUS_RING_CLASS,
                       selected
                         ? "bg-primary/15 font-medium text-primary ring-1 ring-primary/40"
                         : "bg-card text-muted-foreground hover:bg-card/80 hover:text-foreground",
@@ -769,6 +972,9 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
             return (
               <button
                 key={layer.id}
+                ref={(el) => {
+                  layerTabRefs.current[layer.index] = el;
+                }}
                 type="button"
                 role="tab"
                 aria-selected={active}
@@ -779,6 +985,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
                 data-testid={`guide-layer-tab-${layer.index + 1}`}
                 className={cn(
                   "flex min-h-11 items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left transition-colors motion-reduce:transition-none",
+                  FOCUS_RING_CLASS,
                   active
                     ? "bg-card text-foreground shadow-2xs ring-1 ring-primary/45"
                     : "bg-muted/35 text-muted-foreground hover:bg-muted/65 hover:text-foreground",
@@ -923,70 +1130,90 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
                     <label htmlFor="guide-premise-input" className="text-sm font-medium text-foreground">
                       2. 用一句话说出核心前提
                     </label>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="min-h-8 text-xs text-muted-foreground hover:text-foreground"
-                      onClick={() =>
-                        setFieldAnswer(
-                          "premise",
-                          "custom",
-                          pickNextInspiration(PREMISE_INSPIRATIONS, answers.premise?.value ?? ""),
-                        )
-                      }
-                      data-testid="guide-premise-random-idea"
-                    >
-                      <Shuffle className="mr-1 size-3.5" />
-                      随机来一条灵感
-                    </Button>
+                    {!hasSavedPremise ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="min-h-8 text-xs text-muted-foreground hover:text-foreground"
+                        onClick={() =>
+                          setFieldAnswer(
+                            "premise",
+                            "custom",
+                            pickNextInspiration(PREMISE_INSPIRATIONS, answers.premise?.value ?? ""),
+                          )
+                        }
+                        data-testid="guide-premise-random-idea"
+                      >
+                        <Shuffle className="mr-1 size-3.5" />
+                        随机来一条灵感
+                      </Button>
+                    ) : (
+                      <Badge variant="outline" className="border-border/80 bg-card text-2xs font-normal text-muted-foreground">
+                        已有前提 · 只读
+                      </Badge>
+                    )}
                   </div>
 
-                  <p className="text-xs leading-relaxed text-muted-foreground">
-                    {premiseLayer?.questions[0] ?? "二十来个字说清这本书，别剧透结局。"}
-                  </p>
+                  {hasSavedPremise ? (
+                    <div className="space-y-2" data-testid="guide-premise-readonly">
+                      <p className="rounded-lg bg-card px-3.5 py-2.5 text-sm leading-relaxed text-foreground ring-1 ring-border/70">
+                        {savedPremise}
+                      </p>
+                      <p className="text-2xs text-muted-foreground">
+                        当前书籍已有核心前提，此处仅作只读展示；如需修改请前往「故事基线」编辑，避免在向导中直接覆盖。
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        {premiseLayer?.questions[0] ?? "二十来个字说清这本书，别剧透结局。"}
+                      </p>
 
-                  <div className="flex flex-wrap gap-1.5">
-                    {PREMISE_PRESETS.map((preset) => {
-                      const active = answers.premise?.mode === "preset" && answers.premise.value === preset;
-                      return (
-                        <button
-                          key={preset}
-                          type="button"
-                          onClick={() => togglePreset("premise", preset)}
-                          className={cn(
-                            "min-h-8 rounded-lg px-3 py-1 text-xs transition-colors motion-reduce:transition-none",
-                            active
-                              ? "bg-primary/15 font-medium text-primary ring-1 ring-primary/45"
-                              : "bg-card text-foreground hover:bg-card/70",
-                          )}
-                        >
-                          {preset}
-                        </button>
-                      );
-                    })}
-                  </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {PREMISE_PRESETS.map((preset) => {
+                          const active = answers.premise?.mode === "preset" && answers.premise.value === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => togglePreset("premise", preset)}
+                              className={cn(
+                                "min-h-8 rounded-lg px-3 py-1 text-xs transition-colors motion-reduce:transition-none",
+                                FOCUS_RING_CLASS,
+                                active
+                                  ? "bg-primary/15 font-medium text-primary ring-1 ring-primary/45"
+                                  : "bg-card text-foreground hover:bg-card/70",
+                              )}
+                            >
+                              {preset}
+                            </button>
+                          );
+                        })}
+                      </div>
 
-                  <Textarea
-                    id="guide-premise-input"
-                    value={answers.premise?.mode === "random" ? "" : (answers.premise?.value ?? "")}
-                    onChange={(e) => setFieldAnswer("premise", "custom", e.target.value)}
-                    placeholder="二十来个字说清这本书，别剧透结局。例：落魄账房发现宗门欠条能改写命数，被迫卷入千年债局…"
-                    className="min-h-20 bg-card text-sm"
-                    data-testid="guide-premise-textarea"
-                  />
+                      <Textarea
+                        id="guide-premise-input"
+                        value={answers.premise?.mode === "random" ? "" : (answers.premise?.value ?? "")}
+                        onChange={(e) => setFieldAnswer("premise", "custom", e.target.value)}
+                        placeholder="二十来个字说清这本书，别剧透结局。例：落魄账房发现宗门欠条能改写命数，被迫卷入千年债局…"
+                        className="min-h-20 bg-card text-sm"
+                        data-testid="guide-premise-textarea"
+                      />
 
-                  <div className="flex items-center justify-between text-2xs text-muted-foreground">
-                    <span>提示：说清「谁 + 遭遇什么 + 陷入什么麻烦」就够了。</span>
-                    <span className="tabular-nums">
-                      已写 {premiseLength} 字{premiseLength > 0 && premiseLength <= 45 ? "（刚刚好）" : ""}
-                    </span>
-                  </div>
+                      <div className="flex items-center justify-between text-2xs text-muted-foreground">
+                        <span>提示：说清「谁 + 遭遇什么 + 陷入什么麻烦」就够了。</span>
+                        <span className="tabular-nums">
+                          已写 {premiseLength} 字{premiseLength > 0 && premiseLength <= 45 ? "（刚刚好）" : ""}
+                        </span>
+                      </div>
+                    </>
+                  )}
 
                   <CraftCapsuleSection
                     bookId={bookId}
                     stage="story-core"
-                    currentContent={[answers.genre?.value, answers.premise?.value].filter((v) => v?.trim()).join("\n")}
+                    currentContent={[answers.genre?.value, hasSavedPremise ? savedPremise : answers.premise?.value].filter((v) => v?.trim()).join("\n")}
                     {...(onSendToNarrator ? { onSendToNarrator } : {})}
                   />
                 </div>
@@ -1529,7 +1756,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
                   size="sm"
                   className="min-h-8 text-muted-foreground"
                   onClick={handleSkipCurrentLayer}
-                  disabled={submitting}
+                  disabled={submitting || (activeLayer === 3 && !canSubmit)}
                   data-testid="guide-skip-layer-btn"
                 >
                   <Shuffle className="mr-1 size-3.5" />
@@ -1555,7 +1782,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
                   size="sm"
                   className="min-h-9 px-4"
                   onClick={() => void handleSubmit()}
-                  disabled={submitting}
+                  disabled={!canSubmit}
                   data-testid="guide-submit-btn"
                 >
                   <Check className="mr-1.5 size-4" />
@@ -1588,7 +1815,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
                   {displayAnswer(answers.genre) ?? "题材待定"}
                 </p>
                 <p className="mt-0.5 line-clamp-3 text-muted-foreground">
-                  {displayAnswer(answers.premise) ?? "一句话核心前提待补充"}
+                  {hasSavedPremise ? savedPremise : (displayAnswer(answers.premise) ?? "一句话核心前提待补充")}
                 </p>
               </PreviewBlock>
 
@@ -1661,6 +1888,7 @@ function PreviewBlock({ label, active, onSelect, children }: PreviewBlockProps) 
       onClick={onSelect}
       className={cn(
         "block w-full rounded-lg p-3 text-left transition-colors motion-reduce:transition-none",
+        FOCUS_RING_CLASS,
         active
           ? "bg-card ring-1 ring-primary/40"
           : "bg-card/70 hover:bg-card",

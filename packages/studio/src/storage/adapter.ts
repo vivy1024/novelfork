@@ -3,6 +3,8 @@
  * HttpStorageAdapter calls /api/* through the local Studio HTTP server.
  */
 
+import type { ChapterContentResponse, SaveChapterResponse } from "../shared/contracts.js";
+
 export interface BookSummary {
   readonly id: string;
   readonly title: string;
@@ -43,11 +45,7 @@ export interface ChapterMeta {
   };
 }
 
-export interface ChapterDetail {
-  readonly chapterNumber: number;
-  readonly filename: string;
-  readonly content: string;
-}
+export type ChapterDetail = ChapterContentResponse;
 
 export interface JingweiFileEntry {
   readonly name: string;
@@ -101,7 +99,7 @@ export interface ClientStorageAdapter {
   deleteBook(bookId: string): Promise<void>;
 
   loadChapter(bookId: string, num: number): Promise<ChapterDetail>;
-  saveChapter(bookId: string, num: number, content: string): Promise<void>;
+  saveChapter(bookId: string, num: number, content: string, expectedHash: string): Promise<SaveChapterResponse>;
   approveChapter(bookId: string, num: number): Promise<void>;
   rejectChapter(bookId: string, num: number): Promise<void>;
 

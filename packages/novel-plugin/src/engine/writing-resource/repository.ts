@@ -20,6 +20,14 @@ export type WritingResourceRepository = {
   readonly findAcceptedChapter: (bookId: string, chapterNumber: number) => WritingResource | null;
 };
 
+/** 仅退役遗留的正式副本；保留版本链、原正文和时间信息。调用方纳入章域事务。 */
+export function retireLegacyChapterRows(storage: StorageDatabase, bookId: string, chapterNumber: number): void {
+  storage.sqlite.prepare(`
+    UPDATE writing_resource SET deleted_at = ?
+    WHERE book_id = ? AND chapter_number = ? AND type = 'chapter' AND status = 'accepted' AND deleted_at IS NULL
+  `).run(Date.now(), bookId, chapterNumber);
+}
+
 /**
  * Access the historical writing_resource table without migrating or rewriting it.
  * This repository remains book-scoped so Runtime callers cannot resolve a resource

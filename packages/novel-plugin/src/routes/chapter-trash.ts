@@ -52,7 +52,8 @@ export function createChapterTrashRouter({ resolveBookRoot }: CreateChapterTrash
     return c.json({ entry });
   });
   app.delete(`${path}/:trashId`, async (c) => {
-    const entry = await purgeTrashedChapter(resolveBookRoot(c.req.param("bookId")), c.req.param("trashId"));
+    const bookId = c.req.param("bookId");
+    const entry = await purgeTrashedChapter(resolveBookRoot(bookId), c.req.param("trashId"), { bookId, storage: getStorageDatabase() });
     return c.json({ entry });
   });
   return app;

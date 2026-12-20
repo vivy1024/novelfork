@@ -485,8 +485,8 @@ export function TerrainView({
       data-map-kind={currentMap.kind}
       data-zoom={zoom.toFixed(2)}
       data-reduced-motion={motion.reduced ? "true" : "false"}
-      onDragOver={handleDragOver}
-      onDrop={handleDrop}
+      onDragOver={perspectiveMode === "author" ? handleDragOver : undefined}
+      onDrop={perspectiveMode === "author" ? handleDrop : undefined}
     >
       {/* 顶部轻量浮条（当前版本模板与种子只读锁定；改地形走「另存为新地形版本…」抽屉） */}
       <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex flex-col items-center gap-1 px-2">
@@ -505,6 +505,7 @@ export function TerrainView({
             </span>
           </div>
 
+          {perspectiveMode === "author" && <>
           <Button
             type="button"
             size="xs"
@@ -543,13 +544,14 @@ export function TerrainView({
             </Button>
           ) : null}
 
+          </>}
           <div className="flex items-center gap-1 border-l border-border/70 pl-2">
             <Button type="button" size="icon-xs" variant="ghost" onClick={() => setZoom((z) => clampZoom(z / 1.25))} aria-label="缩小" data-testid="terrain-zoom-out-btn"><ZoomOut className="size-3.5" /></Button>
             <span className="w-10 text-center text-2xs text-muted-foreground tabular-nums" data-testid="terrain-zoom-label">{Math.round(zoom * 100)}%</span>
             <Button type="button" size="icon-xs" variant="ghost" onClick={() => setZoom((z) => clampZoom(z * 1.25))} aria-label="放大" data-testid="terrain-zoom-in-btn"><ZoomIn className="size-3.5" /></Button>
           </div>
 
-          {(dirty || currentMap.versions.length === 0) ? (
+          {perspectiveMode === "author" && (dirty || currentMap.versions.length === 0) ? (
             <Button
               type="button"
               size="xs"

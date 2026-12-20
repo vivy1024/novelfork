@@ -139,7 +139,7 @@ describe("PUT /api/books/:bookId/pacing-overrides", () => {
     expect(saved.pacingOverrides).toBeUndefined();
   });
 
-  it("没动伏笔规则时旧字段原样保留", async () => {
+  it("任何覆写写入都先把旧伏笔阈值折成字数覆写，数值不变", async () => {
     await writeBook({ foreshadowDebtThresholds: { watchChapters: 5, overdueChapters: 12 } });
     const res = await router().request("/api/books/book-1/pacing-overrides", {
       method: "PUT",
@@ -148,8 +148,8 @@ describe("PUT /api/books/:bookId/pacing-overrides", () => {
     });
     expect(res.status).toBe(200);
     const saved = await readBook();
-    expect(saved.foreshadowDebtThresholds).toEqual({ watchChapters: 5, overdueChapters: 12 });
-    expect(saved.pacingOverrides).toEqual({ remindLimit: 5 });
+    expect(saved.foreshadowDebtThresholds).toBeUndefined();
+    expect(saved.pacingOverrides).toEqual({ remindLimit: 5, foreshadowWatchWords: 15000, foreshadowOverdueWords: 36000 });
   });
 
   it("book.json 不存在时 404", async () => {
@@ -190,13 +190,18 @@ describe("本书节奏档位（pacingPreset）", () => {
     body: JSON.stringify({ preset }),
   });
 
-  it("两个旧字段停用后不影响命名档位，多次切档和刷新后仍能原样恢复", async () => {
+  it("旧字段折算后停用，不影响命名档位，多次切档和刷新后仍能恢复同样的数值", async () => {
     const original = {
       pacingPreset: "slow-burn", // 旧配置中，未手调的规则也可能回落到已有的命名档位。
       pacingOverrides: { localStallWords: 20000, remindLimit: 9, unknownRule: "旧值" },
       foreshadowDebtThresholds: { watchChapters: 5, overdueChapters: 12, note: "保留原值" },
     };
     const otherFields = { chapterWordCount: 3000, tone: "冷峻", writingMethodId: "mckee-three-act" };
+    // 旧伏笔阈值（5 / 12 章 × 3000 字）折成字数覆写后一起停用。
+    const migrated = {
+      pacingPreset: "slow-burn",
+      pacingOverrides: { ...original.pacingOverrides, foreshadowWatchWords: 15000, foreshadowOverdueWords: 36000 },
+    };
     await writeBook({ ...original, ...otherFields });
     const refresh = async () => (await router().request("/api/books/book-1/pacing-profile")).json<PacingProfilePayload>();
     const before = await refresh();
@@ -218,7 +223,7 @@ describe("本书节奏档位（pacingPreset）", () => {
       const saved = await readBook();
       expect(saved.pacingOverrides).toBeUndefined();
       expect(saved.foreshadowDebtThresholds).toBeUndefined();
-      expect(saved.inactivePacingCustom).toEqual(original);
+      expect(saved.inactivePacingCustom).toEqual(migrated);
       expect(saved).toMatchObject(otherFields);
     }
 
@@ -226,9 +231,10 @@ describe("本书节奏档位（pacingPreset）", () => {
     expect(await refresh()).toEqual(before);
     const restored = await readBook();
     expect(restored.inactivePacingCustom).toBeUndefined();
-    expect(restored).toMatchObject({ ...original, ...otherFields });
+    expect(restored).toMatchObject({ ...migrated, ...otherFields });
+    expect(restored.foreshadowDebtThresholds).toBeUndefined();
     expect((await putPreset("standard")).status).toBe(200);
-    expect((await readBook()).inactivePacingCustom).toEqual(original);
+    expect((await readBook()).inactivePacingCustom).toEqual(migrated);
   });
 
   it("旧覆写 API 从停用的配置恢复后应用修改，不产生两份覆写", async () => {
@@ -242,7 +248,8 @@ describe("本书节奏档位（pacingPreset）", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ pacingPreset: "custom", hasInactiveCustomPacing: false });
     const saved = await readBook();
-    expect(saved).toMatchObject({ pacingOverrides: { remindLimit: 9, localStallWords: 20000 }, foreshadowDebtThresholds: { watchChapters: 5, overdueChapters: 12 } });
+    expect(saved.pacingOverrides).toEqual({ remindLimit: 9, localStallWords: 20000, foreshadowWatchWords: 15000, foreshadowOverdueWords: 36000 });
+    expect(saved.foreshadowDebtThresholds).toBeUndefined();
     expect(saved.inactivePacingCustom).toBeUndefined();
     expect(saved.pacingPreset).toBeUndefined();
   });

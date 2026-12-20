@@ -74,9 +74,9 @@ import type {
   ProjectedMapChildFrame,
   ProjectedMapGroup,
   WorldProjectionDisclosure,
-  WorldProjectionResult,
   WorldTimelineChapterTick,
 } from "../../../engine/world-map/world-projection";
+import type { WorldSnapshot as WorldProjectionResult } from "../../../engine/world-map/world-snapshot";
 import type { DisclosureResolution, DisclosureState } from "../../../engine/disclosure/disclosure-state";
 
 export {
@@ -163,11 +163,42 @@ export interface JingweiSyncCandidate {
   readonly category: string;
 }
 
+/** 地图协作版本摘要（AI 写入 / 恢复各一条）。 */
+export interface WorldMapCollabVersionSummary {
+  readonly id: string;
+  readonly revision: number;
+  readonly at: number;
+  readonly author: "user" | "agent" | "restore";
+  readonly label?: string;
+  readonly created: number;
+  readonly changed: number;
+  readonly removed: number;
+  readonly writeBeforeRevisionId?: string;
+  readonly reason?: string;
+}
+
+/** 协作台账摘要：revision 单调加一，updatedBy 标明最近一次是谁改的。 */
+export interface WorldMapCollabSummary {
+  readonly revision: number;
+  readonly updatedBy: "user" | "agent" | "restore";
+  readonly updatedAt: number;
+  readonly versions: readonly WorldMapCollabVersionSummary[];
+}
+
+export interface WorldMapApiUndoResponse {
+  readonly ok: boolean;
+  readonly revision: number;
+  readonly undoneVersionId: string;
+}
+
 export interface WorldMapApiGetResponse {
   readonly ok?: boolean;
   readonly map: WorldAtlasDocument;
   readonly revision: string | null;
+  readonly collab?: WorldMapCollabSummary;
   readonly projection?: WorldProjectionResult;
+  /** 实际写到的章号，不使用包含未来手标的投影上限代替。 */
+  readonly latestWrittenChapter?: number;
   readonly syncCandidates?: {
     readonly locations: readonly JingweiSyncCandidate[];
     readonly factions: readonly JingweiSyncCandidate[];
@@ -184,6 +215,7 @@ export interface WorldMapApiSaveResponse {
   readonly ok?: boolean;
   readonly map: WorldAtlasDocument;
   readonly revision: string | null;
+  readonly collab?: Pick<WorldMapCollabSummary, "revision" | "updatedBy" | "updatedAt">;
 }
 
 export interface WorldMapApiSyncResponse {

@@ -203,14 +203,26 @@ function RuntimeLoginPage({ authStatus, onAuthenticated }: { readonly authStatus
   };
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-muted/30 p-4" data-testid="runtime-login-page">
-      <section className="w-full max-w-md rounded-xl border border-border bg-card p-6 shadow-sm">
-        <p className="text-xs font-medium text-muted-foreground">NovelFork</p>
-        <h1 className="mt-1 text-2xl font-semibold">{mfa ? "二次验证" : mode === "login" ? "登录" : "创建账户"}</h1>
-        <p className="mt-2 text-sm text-muted-foreground">登录后继续小说创作。</p>
+    <main className="flex min-h-screen items-center justify-center bg-background p-4 sm:p-6" data-testid="runtime-login-page">
+      <section className="w-full max-w-md rounded-2xl border border-border/80 bg-card p-6 shadow-sm sm:p-8">
+        <div className="flex items-center gap-2.5">
+          <span
+            aria-hidden="true"
+            className="nf-display inline-flex size-7 items-center justify-center rounded-md bg-primary/12 text-xs font-semibold text-primary"
+          >
+            文
+          </span>
+          <p className="text-xs font-medium tracking-wider text-muted-foreground">NovelFork · 长篇小说创作书房</p>
+        </div>
+        <h1 className="nf-display mt-3 text-2xl font-semibold tracking-tight text-foreground">
+          {mfa ? "二次验证" : mode === "login" ? "登录书房" : "创建作者账户"}
+        </h1>
+        <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
+          {mode === "login" ? "登录后回到你的书架、稿纸与个人拆书库。" : "创建本地或团队工作台账户，开始你的长篇连载创作。"}
+        </p>
         {!authStatus.hasUsers && (
-          <div className="mt-4 rounded-md border border-primary/20 bg-primary/5 p-3 text-sm" role="status">
-            首次使用请创建账户；第一个账户将自动成为管理员。
+          <div className="mt-4 rounded-lg border border-primary/25 bg-primary/8 px-3.5 py-2.5 text-xs leading-relaxed text-foreground" role="status">
+            首次启动请创建账户；第一个账户将自动成为工作台管理员。
           </div>
         )}
         {mfa ? (

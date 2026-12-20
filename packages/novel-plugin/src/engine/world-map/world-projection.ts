@@ -15,10 +15,14 @@
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core";
 
+import { derivedRowId, isKnowledgeConfirmed } from "../narrative-entity/knowledge-index.js";
 import { loadRelationGraphData } from "../narrative-entity/relation-graph.js";
-import { readStoryTimeline } from "../narrative-memory/story-time.js";
+import { ORDINARY_MEMORY_SQL } from "../narrative-memory/event-scope.js";
+import { buildStoryTimeline, listStoryTimeAnchors } from "../narrative-memory/story-time.js";
+import { createLocationIdentityIndex } from "./location-identity.js";
 import { createStoryJingweiEntryRepository } from "../jingwei/repositories/entry-repo.js";
-import { loadLocationDerivedDisclosureInputs } from "../disclosure/derive-disclosure.js";
+import type { StoryJingweiEntryRecord } from "../jingwei/types.js";
+import { loadLocationDerivedDisclosureInputs, readDisclosureLocations } from "../disclosure/derive-disclosure.js";
 import {
   resolveDisclosureState,
   type DisclosureOverrideInput,
@@ -47,6 +51,8 @@ export interface ProjectedCharacterLocation {
   readonly locationId: string;
   readonly locationName: string;
   readonly chapterNumber: number;
+  /** 此章起位置待复核：仅作上次记录展示，不表示角色仍在此地。 */
+  readonly staleSinceChapter?: number;
   readonly storyDay?: number;
   readonly storyDateLabel?: string;
   readonly source: "author" | "narrative-memory" | "derived-pin";
@@ -132,6 +138,8 @@ export interface WorldProjectionResult {
   /** 合并了经纬最新名称/简介、叙事记忆动态锚点与动态势力关系后的现算地图快照。 */
   readonly map: WorldMapDocument;
   readonly asOfChapter?: number;
+  /** 结算失效章号。结果仅含截至投影章的失效章，空时省略。 */
+  readonly staleChapters?: readonly number[];
   readonly maxChapter: number;
   readonly currentStoryDay?: number;
   readonly currentCalendarLabel?: string;
@@ -168,6 +176,8 @@ export interface ResolveWorldProjectionInput {
   readonly bookId: string;
   readonly map: WorldMapDocument;
   readonly asOfChapter?: number;
+  /** 结算失效章号。结果仅含截至投影章的失效章，空时省略。 */
+  readonly staleChapters?: readonly number[];
   /** 可选：按该角色的知情账与移动流现算主角开荒视角（?pov=）。 */
   readonly povCharacter?: string;
 }
@@ -201,32 +211,69 @@ function keyOf(text: string): string {
   return text.trim().toLowerCase();
 }
 
-/**
- * 将一条自由文本地点描述解析为地图地点 id。
- * 优先级：精确 id/名称 > 经纬别名 > 唯一包含匹配。多义返回 null——宁可漏钉也不错钉。
- */
-function resolveLocationIdByText(
-  locations: readonly WorldMapDocument["locations"][number][],
-  text: string,
-  aliasIndex: ReadonlyMap<string, string>,
-): string | null {
-  const needle = text.trim();
-  if (!needle) return null;
-  const exact = locations.find((loc) => loc.id === needle || keyOf(loc.name) === keyOf(needle));
-  if (exact) return exact.id;
-  const aliasHit = aliasIndex.get(keyOf(needle));
-  if (aliasHit) return aliasHit;
-  const contained = locations.filter((loc) => needle.includes(loc.name) || loc.name.includes(needle));
-  const unique = [...new Map(contained.map((loc) => [loc.id, loc])).values()];
-  return unique.length === 1 ? unique[0]!.id : null;
-}
-
 function stanceFromRelationText(text: string): FactionStance | null {
   if (!text.trim()) return null;
   if (WAR_PATTERN.test(text)) return "war";
   if (ALLY_PATTERN.test(text)) return "ally";
   if (VASSAL_PATTERN.test(text)) return "vassal";
   return null;
+}
+
+interface ProjectionFact {
+  readonly id: string;
+  readonly category: string;
+  readonly sourceType: string;
+  readonly sourceId: string | null;
+  readonly sourceChapter: number | null;
+  readonly validFrom: number | null;
+  readonly objectEntryId: string | null;
+}
+
+/**
+ * 实体索引的 st:/rel: 行未必填 event_id，需用建索引时的键回查来源。
+ * 批量取本书来源，不能按锚点逐条读库，也不能把含冒号的事实 ID 按冒号切开。
+ */
+function loadProjectionSources(storage: StorageDatabase, bookId: string, usableChapter: (chapter: number) => boolean) {
+  const applied = new Set<string>();
+  if (tableExists(storage, "narrative_event")) {
+    const events = storage.sqlite.prepare<{ id: string; chapter: number }>(`
+      SELECT id, chapter_number AS chapter FROM narrative_event
+      WHERE book_id = ? AND status = 'applied' AND ${ORDINARY_MEMORY_SQL}
+    `).all(bookId);
+    for (const event of events) if (usableChapter(event.chapter)) applied.add(event.id);
+  }
+  const facts = new Map<string, ProjectionFact>();
+  const byChapter = new Map<number | null, ProjectionFact[]>();
+  if (tableExists(storage, "narrative_fact")) {
+    const rows = storage.sqlite.prepare<ProjectionFact>(`
+      SELECT id, source_type AS sourceType, source_id AS sourceId, source_chapter AS sourceChapter,
+             valid_from_chapter AS validFrom, object_entry_id AS objectEntryId, category
+      FROM narrative_fact WHERE book_id = ? AND category IN ('location', 'character_state', 'relationship')
+    `).all(bookId);
+    for (const fact of rows) {
+      facts.set(fact.id, fact);
+      const chapter = fact.category === "relationship" ? fact.validFrom ?? fact.sourceChapter : fact.sourceChapter ?? fact.validFrom;
+      const group = byChapter.get(chapter) ?? [];
+      group.push(fact);
+      byChapter.set(chapter, group);
+    }
+  }
+  const factFor = (id: string, kind: "st" | "rel", chapter: number | null, ...entries: (string | null)[]) => {
+    // undefined 表示旧独立流水；null 表示来源已删除，不能退回无来源的旧流水。
+    if (!id.startsWith(`${kind}:`) || entries.some((entry) => !entry)) return undefined;
+    const suffix = `:${entries.join(":")}`;
+    if (id.endsWith(suffix)) return facts.get(id.slice(kind.length + 1, -suffix.length)) ?? null;
+    // 超长键经哈希截短，只在同章候选中复算并核对完整键。
+    return byChapter.get(chapter)?.find((fact) => derivedRowId(`${kind}:${fact.id}${suffix}`) === id) ?? null;
+  };
+  const confirmed = (eventId: string | null, fact: ProjectionFact | null | undefined) => {
+    if (eventId && !applied.has(eventId)) return false;
+    if (!fact) return fact === undefined;
+    return isKnowledgeConfirmed(fact.sourceType, fact.sourceId, applied)
+      && (fact.sourceChapter === null || usableChapter(fact.sourceChapter))
+      && (fact.validFrom === null || usableChapter(fact.validFrom));
+  };
+  return { factFor, confirmed };
 }
 
 // ---------------------------------------------------------------------------
@@ -238,8 +285,14 @@ function stanceFromRelationText(text: string): FactionStance | null {
  * 世界地图是写作链路上的增强层，不是硬依赖。
  */
 export async function resolveWorldProjection(input: ResolveWorldProjectionInput): Promise<WorldProjectionResult> {
-  const { map: baseMap, bookId, asOfChapter } = input;
-  const storage = input.storage;
+  const { map: baseMap, bookId, asOfChapter, storage } = input;
+  const withinCutoff = (chapter: number) => Number.isSafeInteger(chapter) && chapter > 0
+    && (asOfChapter === undefined || chapter <= asOfChapter);
+  const staleChapters = [...new Set(input.staleChapters?.filter(withinCutoff))].sort((a, b) => a - b);
+  const stale = new Set(staleChapters);
+  const usableChapter = (chapter: number) => withinCutoff(chapter) && !stale.has(chapter);
+  // 章轴可回看全书；它不是事实截止点。第 1 章写前的截止点 0 不能回退到最新章。
+  let maxChapter = asOfChapter ?? staleChapters.at(-1) ?? 0;
 
   const sourcesUsed = {
     jingwei: false,
@@ -251,20 +304,16 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
   // ---- ① 经纬权威名同步（只读投影） -------------------------------------
   let locations = baseMap.locations.map((loc) => ({ ...loc }));
   let factions = baseMap.factions.map((faction) => ({ ...faction }));
-  /** 经纬别名（小写）→ 地图地点 id，辅助叙事文本解析。 */
-  const aliasIndex = new Map<string, string>();
-  /** 经纬条目 id → { title, aliases }，供势力/实体按名映射。 */
-  const entryTitleById = new Map<string, string>();
+  let entries: readonly StoryJingweiEntryRecord[] = [];
   /** 经纬条目 id → 可见窗口覆写，供现算地点披露三态使用。 */
   const entryOverrideById = new Map<string, DisclosureOverrideInput>();
 
   if (storage) {
     try {
-      const entries = await createStoryJingweiEntryRepository(storage).listByBook(bookId);
+      entries = await createStoryJingweiEntryRepository(storage).listByBook(bookId);
       if (entries.length > 0) sourcesUsed.jingwei = true;
       const entryById = new Map(entries.map((entry) => [entry.id, entry]));
       for (const entry of entries) {
-        entryTitleById.set(entry.id, entry.title);
         const vr = entry.visibilityRule;
         if (vr && (vr.rumoredFromChapter !== undefined || vr.visibleAfterChapter !== undefined || vr.visibleUntilChapter !== undefined)) {
           entryOverrideById.set(entry.id, {
@@ -288,48 +337,39 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
       };
       locations = locations.map(applyProjection);
       factions = factions.map(applyProjection);
-      // 别名索引：挂了经纬条目的地点，其经纬别名（含正名）都能解析回本地点。
-      for (const loc of locations) {
-        if (!loc.jingweiEntryId) continue;
-        const entry = entryById.get(loc.jingweiEntryId);
-        if (!entry) continue;
-        for (const alias of [entry.title, ...entry.aliases]) {
-          const key = keyOf(alias);
-          if (key && !aliasIndex.has(key)) aliasIndex.set(key, loc.id);
-        }
-      }
     } catch {
       // 经纬库不可用：降级为磁盘名，投影继续。
     }
   }
+  // 传原名而不是改名后的展示节点；绑定 ID、经纬名和旧名走同一套消歧。
+  const locationEntities = readDisclosureLocations(storage, bookId);
+  for (const entity of locationEntities) maxChapter = Math.max(maxChapter, entity.firstChapter ?? 0);
+  const locationIdentity = createLocationIdentityIndex(baseMap.locations, entries, locationEntities);
 
   // ---- ② 故事时间轴 -------------------------------------------------------
-  let chapterStoryDays = new Map<number, number>();
+  const chapterStoryDays = new Map<number, number>();
   const calendarLabelByChapter = new Map<number, string>();
   const simultaneousChapterPairs = new Set<string>();
   let currentStoryDay: number | undefined;
   let currentCalendarLabel: string | undefined;
-  let maxChapter = asOfChapter ?? 0;
 
   if (storage) {
     try {
-      const timeline = readStoryTimeline(storage, bookId, asOfChapter);
+      // 相对日期有累计效应，必须先剪掉过期时间锚，再推算后续故事日。
+      const anchors = listStoryTimeAnchors(storage, bookId);
+      for (const anchor of anchors) maxChapter = Math.max(maxChapter, anchor.chapterNumber);
+      const timeline = buildStoryTimeline({ bookId, anchors: anchors.filter((anchor) => usableChapter(anchor.chapterNumber)) });
       if (timeline.points.length > 0) sourcesUsed.storyTime = true;
       for (const point of timeline.points) {
         // 一章多个时间点时取最后一个（章内时间在章末最充分推进）。
         chapterStoryDays.set(point.chapterNumber, point.storyDay);
         if (point.calendarLabel) calendarLabelByChapter.set(point.chapterNumber, point.calendarLabel);
-        maxChapter = Math.max(maxChapter, point.chapterNumber);
+        if (point.kind === "simultaneous" && usableChapter(point.chapterNumber - 1)) {
+          simultaneousChapterPairs.add(`${point.chapterNumber - 1}:${point.chapterNumber}`);
+        }
       }
       currentStoryDay = timeline.currentDay;
       currentCalendarLabel = timeline.currentLabel;
-      // 「与此同时」：simultaneous 锚的章与其前一章同刻。
-      for (const point of timeline.points) {
-        if (point.kind !== "simultaneous" || point.chapterNumber <= 1) continue;
-        const lo = Math.min(point.chapterNumber, point.chapterNumber - 1);
-        const hi = Math.max(point.chapterNumber, point.chapterNumber - 1);
-        simultaneousChapterPairs.add(`${lo}:${hi}`);
-      }
     } catch {
       // 时间轴缺表/损坏：降级，瞬移判定退回仅手填 storyTimeHours 的老行为。
     }
@@ -342,17 +382,20 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
     readonly entryId?: string;
     readonly locationId: string;
     readonly chapterNumber: number;
-    readonly rowOrder: number;
     readonly evidenceText?: string;
   }
 
   /** (characterName\0chapterNumber) → 该章最后一条叙事位置。 */
   const narrativeMovementByKey = new Map<string, NarrativeMovement>();
+  // 旧派生钉仅兼容没有位置流水的旧书，不能复活已撤回、来源缺失或地点歧义的流水。
+  const indexedMovementKeys = new Set<string>();
 
+  let sources: ReturnType<typeof loadProjectionSources> | undefined;
   if (storage && tableExists(storage, "narrative_state_change")) {
     try {
       const rows = storage.sqlite.prepare<{
-        row_order: number;
+        id: string;
+        event_id: string | null;
         entity_id: string;
         fluent: string;
         new_value: string | null;
@@ -361,35 +404,39 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
         canonical_name: string;
         entry_id: string | null;
       }>(`
-        SELECT sc.rowid AS row_order, sc.entity_id, sc.fluent, sc.new_value, sc.chapter_number, sc.evidence_text,
+        SELECT sc.id, sc.event_id, sc.entity_id, sc.fluent, sc.new_value, sc.chapter_number, sc.evidence_text,
                e.canonical_name, e.entry_id
         FROM narrative_state_change sc
         JOIN narrative_entity e ON e.id = sc.entity_id AND e.book_id = sc.book_id
-        WHERE sc.book_id = ?
+        WHERE sc.book_id = ? AND e.entity_type = 'character'
         ORDER BY sc.chapter_number ASC, sc.rowid ASC
       `).all(bookId);
       for (const row of rows) {
         if (!LOCATION_FLUENT_PATTERN.test(row.fluent)) continue;
         const chapter = row.chapter_number;
         if (typeof chapter !== "number" || !Number.isInteger(chapter) || chapter < 1) continue;
-        if (asOfChapter !== undefined && chapter > asOfChapter) continue;
-        const value = row.new_value?.trim() ?? "";
-        if (!value) continue;
-        // 按投影后的地名（含经纬改名）与别名解析：叙事文本引用经纬新名也能命中。
-        const locationId = resolveLocationIdByText(locations, value, aliasIndex);
-        if (!locationId) continue;
-        sourcesUsed.narrativeState = true;
         maxChapter = Math.max(maxChapter, chapter);
+        if (!usableChapter(chapter)) continue;
+        const key = `${row.canonical_name}\0${chapter}`;
+        indexedMovementKeys.add(key);
+        sources ??= loadProjectionSources(storage, bookId, usableChapter);
+        const fact = sources.factFor(row.id, "st", chapter, row.entry_id);
+        if (!sources.confirmed(row.event_id, fact)) continue;
+        const locationId = locationIdentity.resolve(row.new_value ?? "", fact?.objectEntryId);
+        if (!locationId) {
+          narrativeMovementByKey.delete(key);
+          continue;
+        }
+        sourcesUsed.narrativeState = true;
         const movement: NarrativeMovement = {
           characterName: row.canonical_name,
           entityId: row.entity_id,
           ...(row.entry_id ? { entryId: row.entry_id } : {}),
           locationId,
           chapterNumber: chapter,
-          rowOrder: row.row_order,
           ...(row.evidence_text?.trim() ? { evidenceText: row.evidence_text.trim() } : {}),
         };
-        narrativeMovementByKey.set(`${movement.characterName}\0${chapter}`, movement);
+        narrativeMovementByKey.set(key, movement);
       }
     } catch {
       // 实体索引缺失/损坏：位置流降级为空，退回纯磁盘 pin。
@@ -405,29 +452,35 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
       const graph = loadRelationGraphData(storage, bookId);
       if (!graph.schemaMissing && graph.relations.length > 0) {
         const entityById = new Map(graph.entities.map((entity) => [entity.id, entity]));
-        /** 经纬条目 id 或名称 → 地图势力。 */
-        const factionOfEntity = (entityId: string) => {
-          const entity = entityById.get(entityId);
-          if (!entity) return null;
-          if (entity.entryId) {
-            const byEntry = factions.find((faction) => faction.jingweiEntryId === entity.entryId);
-            if (byEntry) return byEntry;
+        // 角色、地点与势力可能同名；唯一绑定优先，无绑定旧图才允许唯一名称回填。
+        const factionByEntity = new Map<string, typeof factions[number]>();
+        for (const entity of graph.entities) {
+          if (entity.type !== "faction" && entity.type !== "organization") continue;
+          const bound = entity.entryId ? factions.filter((faction) => faction.jingweiEntryId === entity.entryId) : [];
+          const matches = bound.length ? bound : factions.filter((faction) => keyOf(faction.name) === keyOf(entity.name));
+          const match = matches[0];
+          if (matches.length === 1 && match && (!entity.entryId || !match.jingweiEntryId || bound.length)) {
+            factionByEntity.set(entity.id, match);
           }
-          return factions.find((faction) => keyOf(faction.name) === keyOf(entity.name)) ?? null;
-        };
+        }
 
-        for (const relation of graph.relations) {
-          const active = (relation.validFrom ?? 0) <= (asOfChapter ?? Number.MAX_SAFE_INTEGER)
-            && (relation.validTo === null || relation.validTo > (asOfChapter ?? Number.MAX_SAFE_INTEGER));
-          if (!active) continue;
+        // 图谱按生效章升序加载。倒序取每个方向最近的有效记录，避免旧关系压住新关系。
+        for (const relation of [...graph.relations].reverse()) {
+          maxChapter = Math.max(maxChapter, relation.validFrom ?? 0, relation.validTo ?? 0);
+          if (asOfChapter === 0 || (relation.validFrom !== null && !usableChapter(relation.validFrom))) continue;
+          // 若结束章也已失效，它不能单独终止此前可靠的关系。
+          if (relation.validTo !== null && usableChapter(relation.validTo)) continue;
           const subject = entityById.get(relation.subjectId);
           const object = entityById.get(relation.objectId);
           if (!subject || !object) continue;
-          const objectFaction = factionOfEntity(relation.objectId);
-          const subjectFaction = factionOfEntity(relation.subjectId);
+          sources ??= loadProjectionSources(storage, bookId, usableChapter);
+          const fact = sources.factFor(relation.id, "rel", relation.validFrom, subject.entryId, object.entryId);
+          if (!sources.confirmed(relation.sourceEventId, fact)) continue;
+          const objectFaction = factionByEntity.get(relation.objectId);
+          const subjectFaction = factionByEntity.get(relation.subjectId);
 
           // 角色 → 势力：隶属类谓词记录角色归属（势力本身不算角色）。
-          if (!subjectFaction && objectFaction && MEMBERSHIP_PREDICATE_PATTERN.test(relation.predicate)) {
+          if (subject.type === "character" && objectFaction && MEMBERSHIP_PREDICATE_PATTERN.test(relation.predicate)) {
             sourcesUsed.narrativeRelations = true;
             if (!characterFactions.has(subject.name)) {
               characterFactions.set(subject.name, objectFaction.id);
@@ -444,7 +497,6 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
               stance,
               ...(relation.evidence?.trim() ? { note: relation.evidence.trim().slice(0, 200) } : {}),
               ...(relation.validFrom !== null ? { validFromChapter: relation.validFrom } : {}),
-              ...(relation.validTo !== null ? { validUntilChapter: relation.validTo } : {}),
               source: "narrative-relation" as const,
               ...(relation.evidence?.trim() ? { evidenceText: relation.evidence.trim() } : {}),
             };
@@ -472,11 +524,10 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
   }>();
 
   for (const pin of baseMap.characterPins) {
-    if (asOfChapter !== undefined && pin.chapterNumber > asOfChapter) {
-      maxChapter = Math.max(maxChapter, pin.chapterNumber);
-    }
     maxChapter = Math.max(maxChapter, pin.chapterNumber);
+    if (!withinCutoff(pin.chapterNumber) || (pin.source !== "author" && stale.has(pin.chapterNumber))) continue;
     const key = `${pin.characterName}\0${pin.chapterNumber}`;
+    if (pin.source !== "author" && indexedMovementKeys.has(key)) continue;
     const rank = pin.source === "author" ? 3 : 1;
     const existing = mergedPinByKey.get(key);
     if (!existing || rank >= existing.rank) {
@@ -509,19 +560,21 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
       || a.pin.id.localeCompare(b.pin.id))
     .map((entry) => entry.pin);
 
-  const locationNameOf = (id: string) => locations.find((loc) => loc.id === id)?.name ?? id;
-
+  const locationsById = new Map(locations.map((location) => [location.id, location]));
   const toProjected = (pin: CharacterLocationPin): ProjectedCharacterLocation => {
     const storyDay = chapterStoryDays.get(pin.chapterNumber);
     const factionId = characterFactions.get(pin.characterName);
     const faction = factionId ? factions.find((f) => f.id === factionId) : undefined;
-    const pinnedLocation = locations.find((loc) => loc.id === pin.locationId);
+    const pinnedLocation = locationsById.get(pin.locationId);
+    const movement = mergedPinByKey.get(`${pin.characterName}\0${pin.chapterNumber}`)?.narrative;
     return {
       characterName: pin.characterName,
+      ...(movement ? { entityId: movement.entityId } : {}),
       ...(pin.jingweiEntryId ? { jingweiEntryId: pin.jingweiEntryId } : {}),
       locationId: pin.locationId,
-      locationName: locationNameOf(pin.locationId),
+      locationName: pinnedLocation?.name ?? pin.locationId,
       chapterNumber: pin.chapterNumber,
+      ...(stale.has(pin.chapterNumber) ? { staleSinceChapter: pin.chapterNumber } : {}),
       ...(storyDay !== undefined ? { storyDay } : {}),
       ...(storyDay !== undefined && calendarLabelByChapter.has(pin.chapterNumber) ? { storyDateLabel: calendarLabelByChapter.get(pin.chapterNumber)! } : {}),
       source: pin.source === "author" ? "author" : (pin.source as string) === "narrative-memory" ? "narrative-memory" : "derived-pin",
@@ -540,16 +593,16 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
     list.push(toProjected(pin));
     tracksMutable.set(pin.characterName, list);
   }
-  const characterTracks: Record<string, readonly ProjectedCharacterLocation[]> = {};
-  for (const name of [...tracksMutable.keys()].sort()) {
-    characterTracks[name] = tracksMutable.get(name)!;
-  }
-
-  // 截至 asOfChapter 的当前落点：每角色最新一章的合并锚点。
+  const characterTracks: Record<string, readonly ProjectedCharacterLocation[]> = Object.create(null);
   const characterPositions: ProjectedCharacterLocation[] = [];
-  for (const name of Object.keys(characterTracks)) {
-    const track = characterTracks[name]!;
-    if (track.length > 0) characterPositions.push(track[track.length - 1]!);
+  for (const name of [...tracksMutable.keys()].sort()) {
+    const track = tracksMutable.get(name)!;
+    const latest = track[track.length - 1]!;
+    // 中间缺章后无法断言「仍在」。下次有效移动会自然解除标记，历史上失效章的手标仍待复核。
+    const staleSinceChapter = staleChapters.find((chapter) => chapter >= latest.chapterNumber);
+    if (staleSinceChapter !== undefined) track[track.length - 1] = { ...latest, staleSinceChapter };
+    characterTracks[name] = track;
+    characterPositions.push(track[track.length - 1]!);
   }
 
   // ---- ⑥ 势力外交合并入投影地图 ------------------------------------------
@@ -594,16 +647,31 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
     };
   });
 
+  for (const voyage of baseMap.voyages) {
+    maxChapter = Math.max(maxChapter, voyage.departChapter, voyage.arriveChapter ?? 0);
+  }
+  const effectiveChapter = asOfChapter ?? Math.max(1, maxChapter);
+  const voyages = baseMap.voyages
+    .filter((voyage) => usableChapter(voyage.departChapter)
+      && (voyage.arriveChapter === undefined || !stale.has(voyage.arriveChapter)))
+    .map(({ arriveChapter, ...voyage }) => arriveChapter !== undefined && arriveChapter <= effectiveChapter
+      ? { ...voyage, arriveChapter } : voyage);
   const projectedMap: WorldMapDocument = {
     ...baseMap,
     locations,
     factions: projectedFactions,
+    // 体检按每次移动的到达章查路，不能按当前章裁掉历史上有效的边。
+    zones: baseMap.zones.filter((zone) => (zone.validFromChapter === undefined || usableChapter(zone.validFromChapter))
+      && (zone.validUntilChapter === undefined || zone.validUntilChapter >= effectiveChapter)),
+    voyages,
     characterPins: mergedPins,
   };
 
   // ---- ⑦ 时间轴刻度 -------------------------------------------------------
+  // 失效章的作者手标留在投影供核对，不是到访证据。
+  const confirmedPins = mergedPins.filter((pin) => !stale.has(pin.chapterNumber));
   const movementCountByChapter = new Map<number, number>();
-  for (const movement of narrativeMovementByKey.values()) {
+  for (const movement of confirmedPins) {
     movementCountByChapter.set(movement.chapterNumber, (movementCountByChapter.get(movement.chapterNumber) ?? 0) + 1);
   }
   const tickChapters = new Set<number>([...chapterStoryDays.keys(), ...movementCountByChapter.keys()]);
@@ -617,25 +685,28 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
     }));
 
   // ---- ⑧ 统一空间体检 -------------------------------------------------------
-  const continuity = detectSpatialContinuityIssues(projectedMap, {
+  const continuity = detectSpatialContinuityIssues({ ...projectedMap, characterPins: confirmedPins }, {
+    asOfChapter,
     chapterStoryDays,
     simultaneousChapters: simultaneousChapterPairs,
     characterFactions,
   });
 
   // ---- ⑨ 战争迷雾披露三态（只现算，绝不落盘） --------------------------------
-  const effectiveChapter = asOfChapter ?? Math.max(1, maxChapter);
-  const movementsByLocationId = new Map<string, Array<{ characterName: string; chapterNumber: number }>>();
-  for (const pin of mergedPins) {
+  const movementsByLocationId = new Map<string, CharacterLocationPin[]>();
+  for (const pin of confirmedPins) {
     const list = movementsByLocationId.get(pin.locationId) ?? [];
-    list.push({ characterName: pin.characterName, chapterNumber: pin.chapterNumber });
+    list.push(pin);
     movementsByLocationId.set(pin.locationId, list);
   }
   const povName = input.povCharacter?.trim() || undefined;
   const derivedDisclosure = loadLocationDerivedDisclosureInputs(storage, {
     bookId,
     locations,
-    aliasToLocationId: aliasIndex,
+    aliasToLocationId: locationIdentity.aliasToLocationId,
+    resolveLocationId: locationIdentity.resolve,
+    locationEntities,
+    staleChapters,
     movementsByLocationId,
     throughChapter: effectiveChapter,
     ...(povName ? { povCharacter: povName } : {}),
@@ -658,8 +729,8 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
       chapter: effectiveChapter,
     });
     if (povName) {
+      // 读者获准知晓并不意味着角色知晓，角色只能用自己的到访和知情账。
       povDisclosureByLoc[loc.id] = resolveDisclosureState({
-        ...(override ? { override } : {}),
         derived: derivedDisclosure.povByLocationId.get(loc.id) ?? { isLocation: true },
         chapter: effectiveChapter,
       });
@@ -768,6 +839,7 @@ export async function resolveWorldProjection(input: ResolveWorldProjectionInput)
   return {
     map: projectedMap,
     ...(asOfChapter !== undefined ? { asOfChapter } : {}),
+    ...(staleChapters.length > 0 ? { staleChapters } : {}),
     maxChapter,
     ...(currentStoryDay !== undefined ? { currentStoryDay } : {}),
     ...(currentCalendarLabel !== undefined ? { currentCalendarLabel } : {}),

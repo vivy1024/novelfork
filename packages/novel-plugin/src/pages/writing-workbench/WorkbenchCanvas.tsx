@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, lazy, Suspense } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, lazy, Suspense } from "react";
 import { createPortal } from "react-dom";
 import type { RefObject } from "react";
 import {
@@ -11,28 +11,30 @@ import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
 import { Badge } from "@/components/ui/badge";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Save, FileText, AlertCircle, BookOpen, Loader2, GitCompare, ChevronUp } from "lucide-react";
+import { Save, FileText, AlertCircle, BookOpen, Loader2, GitCompare } from "lucide-react";
 import { fetchJson } from "@/hooks/use-api";
 import { resourceNeedsDetailHydration } from "./ResourceDetailLoader";
 import { useResourceAutosave, type SaveResource } from "./use-resource-autosave";
+import { ChapterLocationContext } from "./ide/chapter-location";
+import { ChapterConflict } from "./ChapterConflict";
+import type { AcceptSnapshot, ChapterSnapshot } from "./use-resource-autosave";
+import { chapterNodePath } from "./ChapterDirectorySidebar";
 import { ResourceViewer } from "./resource-viewers";
 import type { LiveChapterStreamInfo, SelectionCandidate } from "./resource-viewers/ChapterEditor";
 import { useNarrativeStructure } from "./useNarrativeStructure";
 import type { MentionEntity } from "./ide/EntityMentionExtension";
-import { summarizeStyleProfile } from "./resource-viewers/style-profile-summary";
 import { isChapterWorkflowNode } from "./chapter-workflow-node";
 import { ChapterActionsBar } from "./ChapterActionsBar";
 import { ResourceHistoryPanel, type ResourceHistoryEntry } from "./ResourceHistoryPanel";
 import { saveEditorState, getEditorState } from "./ide/editor-state-cache";
 
 import { JingweiEntryEditor, type JingweiEntrySavePayload } from "./JingweiEntryEditor";
-import type { ChapterStageStatus } from "./ChapterDirectorySidebar";
+import { getChapterStageDisplay, resolveOverviewChapterStatus, type ChapterStageStatus } from "./chapter-stage-display";
 import { NewBookGuide, type GuidedSetupOutcome } from "./NewBookGuide";
 import { containsChapterNode, markNewBookGuideCompleted, useNewBookGuideCompleted } from "./new-book-guide-state";
 import { StatusBar } from "./StatusBar";
 import { ChapterToolbar } from "./ChapterToolbar";
 import { QualityCenterPanel } from "./panels/QualityCenterPanel";
-import { QualityPanel } from "./panels/QualityPanel";
 import type { ToolPanelId } from "./useWorkbenchResources";
 // Lazy-loaded tool panels
 const ChapterSettlementBanner = lazy(() => import("./ChapterSettlementBanner").then(m => ({ default: m.ChapterSettlementBanner })));
@@ -50,6 +52,8 @@ export interface WorkbenchCanvasContext extends CanvasContext {
   activeResourceId: string | null;
   activeKind: WorkbenchResourceKind | null;
   dirty: boolean;
+  forgetDraft?: () => void;
+  flushDraft?: () => Promise<boolean>;
   readonly saving?: boolean;
   contentPreview: string;
 }
@@ -152,6 +156,7 @@ async function sendNarratorRequest(send: (message: string) => Promise<void> | vo
 
 function ChapterStatusBar({
   chapterNumber,
+  showChapterNumber = true,
   content,
   targetWords,
   language,
@@ -162,6 +167,7 @@ function ChapterStatusBar({
   revision,
 }: {
   chapterNumber?: number;
+  showChapterNumber?: boolean;
   content: string;
   targetWords?: number;
   language: LengthLanguage;
@@ -178,20 +184,15 @@ function ChapterStatusBar({
   const progressLabel = typeof delta === "number"
     ? delta === 0 ? "正好达到目标" : delta > 0 ? `超出 ${delta.toLocaleString()} ${unit}` : `还差 ${Math.abs(delta).toLocaleString()} ${unit}`
     : "暂无目标字数";
-  const stageBadge = stage === "uncommitted"
-    ? { label: "阶段：草稿未入库", className: "border-warning/40 bg-warning/10 text-warning" }
-    : stage === "unsettled"
-      ? { label: "阶段：已入库 · 待结算", className: "border-info/40 bg-info/10 text-info" }
-      : stage === "stale"
-        ? { label: "阶段：已改稿 · 记忆过期", className: "border-warning/40 bg-warning/10 text-warning" }
-        : stage === "fresh"
-          ? { label: "阶段：已入库并结算", className: "border-primary/30 bg-primary/10 text-primary" }
-          : null;
+  const stageDisplay = getChapterStageDisplay(stage);
+  const stageBadge = stageDisplay?.badgeLabel && stageDisplay.badgeClassName
+    ? { label: stageDisplay.badgeLabel, className: stageDisplay.badgeClassName }
+    : null;
 
   return (
-    <div data-testid="chapter-status-bar" className="shrink-0 border-b border-border/70 bg-muted/20 px-4 py-1.5">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-muted-foreground">
-        {typeof chapterNumber === "number" ? <span>第 {chapterNumber} 章</span> : null}
+    <div data-testid="chapter-status-bar" className="shrink-0 bg-muted/20 px-3 py-1.5 tabular-nums">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted-foreground">
+        {showChapterNumber && typeof chapterNumber === "number" ? <span>第 {chapterNumber} 章</span> : null}
         {stageBadge ? (
           <Badge variant="outline" className={`h-4 px-1.5 text-2xs ${stageBadge.className}`} data-testid="chapter-stage-badge">
             {stageBadge.label}
@@ -200,7 +201,7 @@ function ChapterStatusBar({
         {stage === "uncommitted" && typeof chapterNumber === "number" && onSendToNarrator ? (
           <button
             type="button"
-            className="font-medium text-primary hover:underline"
+            className="min-h-8 rounded px-1 font-medium text-primary hover:underline focus-visible:ring-2"
             data-testid="chapter-stage-commit-btn"
             onClick={() => {
               sendNarratorRequest(onSendToNarrator, `第 ${chapterNumber} 章正文已写入磁盘但尚未正式入库，请调用 ${toWireToolName("chapter.commit")} 完成审计校验、正式入库与章后记忆结算。`);
@@ -212,7 +213,7 @@ function ChapterStatusBar({
         {(stage === "unsettled" || stage === "stale") && onOpenMemoryTab ? (
           <button
             type="button"
-            className="font-medium text-primary hover:underline"
+            className="min-h-8 rounded px-1 font-medium text-primary hover:underline focus-visible:ring-2"
             data-testid="chapter-stage-memory-btn"
             onClick={onOpenMemoryTab}
           >
@@ -310,10 +311,15 @@ export interface JingweiActionHandlers {
 export interface WorkbenchCanvasProps {
   node: WorkbenchResourceNode | null;
   nodes?: readonly WorkbenchResourceNode[];
+  loreEntries?: readonly WorkbenchResourceNode[];
   bookId?: string;
   repositoryPath?: string;
   runtimeFetch?: (input: string, init?: RequestInit) => Promise<unknown>;
   onSave: SaveResource;
+  draftOwnerId?: string;
+  draftPane?: "split";
+  onChapterSnapshot?: AcceptSnapshot;
+  onRetryDetail?: (node: WorkbenchResourceNode) => void;
   /** 章节移入回收站或覆盖恢复期间，暂停受影响稿纸的编辑与保存。 */
   mutationPaused?: boolean;
   onCanvasContextChange?: (context: WorkbenchCanvasContext) => void;
@@ -354,8 +360,6 @@ export interface WorkbenchCanvasProps {
   liveChapterStream?: LiveChapterStreamInfo | null;
   /** 按章号索引的章节生命周期阶段（未入库 / 未结算 / 记忆过期 / 已闭环）。 */
   chapterStageSummary?: Readonly<Record<number, ChapterStageStatus>>;
-  /** 从本章质检伴随板打开全书质检与分析大盘。 */
-  onOpenQualityDashboard?: () => void;
   /** 从内嵌工作流进度条跳转到完整工作流画布。 */
   onOpenWorkflowStudio?: () => void;
   /** 从设定详情页「在世界地图定位」跳转到设定图谱 › 世界地图并聚焦该条目。 */
@@ -370,7 +374,7 @@ export interface WorkbenchCanvasProps {
   onCreateFirstChapter?: () => void;
 }
 
-export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runtimeFetch, onSave, mutationPaused = false, onCanvasContextChange = () => undefined, onGuideComplete, chapterActions, jingweiActions, toolbarSlotRef, isActive = true, onJumpToChapter, onOpenWriteView, onOpenJingweiEntry, onOpenEntityDetail, onOpenEntityDrawer, onPromoteOutline, onSendToNarrator, onOpenResourceNode, narratorId, selectionCandidate, onDismissSelectionCandidate, liveChapterStream, chapterStageSummary, onOpenQualityDashboard, onOpenWorkflowStudio, onLocateEntryOnWorldMap, worldMapFocusEntryId, loreTreesPreferredKind, studioCleanChrome = false, onCreateFirstChapter }: WorkbenchCanvasProps) {
+export function WorkbenchCanvas({ node, nodes = [], loreEntries, bookId, repositoryPath, runtimeFetch, onSave, draftOwnerId, draftPane, onChapterSnapshot, onRetryDetail, mutationPaused = false, onCanvasContextChange = () => undefined, onGuideComplete, chapterActions, jingweiActions, toolbarSlotRef, isActive = true, onJumpToChapter, onOpenWriteView, onOpenJingweiEntry, onOpenEntityDetail, onOpenEntityDrawer, onPromoteOutline, onSendToNarrator, onOpenResourceNode, narratorId, selectionCandidate, onDismissSelectionCandidate, liveChapterStream, chapterStageSummary, onOpenWorkflowStudio, onLocateEntryOnWorldMap, worldMapFocusEntryId, loreTreesPreferredKind, studioCleanChrome = false, onCreateFirstChapter }: WorkbenchCanvasProps) {
   const chapterStream = node?.kind === "chapter" && liveChapterStream?.chapterNumber === node.metadata?.chapterNumber ? liveChapterStream : null;
   const isLiveWrite = chapterStream?.toolName === "Write";
   // 执笔和章节目录变更期间，不允许编辑器再加入自动保存队列。
@@ -378,27 +382,48 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
   const saveNode = useMemo(() => node && writesPaused
     ? { ...node, capabilities: { ...node.capabilities, readonly: true, edit: false } }
     : node, [node, writesPaused]);
-  const { resourceKey, content, dirty, saving, saveError, saveConflict, setContent, save: handleSave, setSaveError } = useResourceAutosave(saveNode, bookId, onSave);
+  const manuscriptId = typeof node?.metadata?.manuscriptId === "string" || node?.metadata?.manuscriptId === null ? node.metadata.manuscriptId : undefined;
+  const locationRequest = useContext(ChapterLocationContext);
+  const { resourceKey, sourcePending, content, dirty, saving, saveError, saveConflict, setContent, save: handleSave, flushAndVerify, setSaveError,
+    forgetDraft, recovered, backupError, externalRevision, restoreChapter, resolveConflict } = useResourceAutosave(saveNode, bookId, onSave, {
+      ownerId: draftOwnerId, pane: draftPane, onSnapshot: onChapterSnapshot,
+      restore: (commitSha, expectedHash) => fetchJson<ChapterSnapshot>(
+        `/api/books/${encodeURIComponent(bookId ?? "")}/chapters/${node?.metadata?.chapterNumber}/restore`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ commitSha, expectedHash, expectedManuscriptId: manuscriptId }) },
+      ),
+    });
   const [historyEntries, setHistoryEntries] = useState<ResourceHistoryEntry[] | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [variantsOpen, setVariantsOpen] = useState(false);
-  // 本章上下文栏：开合与宽度按书记住（见 chapter-context-rail-state.ts）。没存过时先按展开渲染，
-  // 量到编辑区宽度后再按「稿面放不放得下」决定默认开合，作者一旦动过就以作者为准。
-  // 已启用预设提供写法指南；尚未升级的旧书继续兼容统计摘要。
+  // 文风预设里作者确认的写法指南；统计指纹只作写后对照，不注入。
   const [styleProfileSummary, setStyleProfileSummary] = useState<string | undefined>(undefined);
   const isChapterNode = Boolean(node && isChapterWorkflowNode(node));
-  // 正文提及高亮的名单：叙事结构快照里的经纬实体（规范名 + 别名）；只在打开章节时读取。
+  // 经纬是本书已登记身份的来源；旧书的叙事快照可补充别名与未绑定实体。
   const { state: narrativeStructure } = useNarrativeStructure(isChapterNode ? bookId : undefined);
-  const mentionEntities = useMemo<readonly MentionEntity[]>(() => (
-    narrativeStructure.status === "ready"
-      ? (narrativeStructure.data.entities ?? []).map((entity) => ({
-        name: entity.canonicalName,
-        ...(entity.aliases ? { aliases: entity.aliases } : {}),
-        entityType: entity.entityType,
-      }))
-      : []
-  ), [narrativeStructure]);
+  const mentions = useMemo(() => {
+    const byName = new Map<string, MentionEntity>();
+    const ids = new Map<string, string | undefined>();
+    const types: Record<string, string> = { characters: "character", locations: "location", factions: "faction", organizations: "organization", items: "item", props: "prop" };
+    if (isChapterNode) for (const entry of loreEntries ?? []) {
+      const meta = entry.metadata;
+      const entityType = types[String(meta?.category)];
+      const name = entry.title.trim();
+      if (!entityType || !name || (meta?.status && meta.status !== "confirmed")) continue;
+      const aliases = Array.isArray(meta?.aliases) ? meta.aliases.filter((a): a is string => typeof a === "string") : [];
+      ids.set(name, ids.has(name) ? undefined : String(meta?.entryId ?? entry.id.replace(/^jingwei-entry:/, "")));
+      byName.set(name, { name, entityType, aliases });
+    }
+    if (isChapterNode && narrativeStructure.status === "ready") {
+      for (const entity of narrativeStructure.data.entities ?? []) {
+        const name = entity.canonicalName;
+        const entry = byName.get(name);
+        byName.set(name, { name, entityType: entry?.entityType ?? entity.entityType,
+          aliases: [...new Set([...(entry?.aliases ?? []), ...(entity.aliases ?? [])])] });
+      }
+    }
+    return { entities: [...byName.values()], ids };
+  }, [isChapterNode, loreEntries, narrativeStructure]);
   useEffect(() => {
     if (!bookId || !isChapterNode) {
       setStyleProfileSummary(undefined);
@@ -409,11 +434,10 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
     setStyleProfileSummary(undefined);
     const reloadStyle = () => {
       const currentRequest = ++requestId;
-      void fetchJson<{ profile?: unknown; guideText?: string; source?: string }>(`/api/books/${encodeURIComponent(bookId)}/style/profile`)
+      void fetchJson<{ guideText?: string }>(`/api/books/${encodeURIComponent(bookId)}/style/preset`)
         .then((data) => {
           if (!cancelled && currentRequest === requestId) {
-            setStyleProfileSummary(data?.source === "preset"
-              ? data.guideText?.trim() || undefined : summarizeStyleProfile(data?.profile));
+            setStyleProfileSummary(data?.guideText?.trim() || undefined);
           }
         })
         .catch(() => {
@@ -445,9 +469,11 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
       openTabs: node ? [toOpenResourceTab(node, dirty)] : [],
       dirty,
       saving,
+      forgetDraft,
+      flushDraft: flushAndVerify,
       contentPreview: content.slice(0, 500),
     });
-  }, [content, dirty, saving, node, onCanvasContextChange]);
+  }, [content, dirty, saving, forgetDraft, flushAndVerify, node, onCanvasContextChange]);
 
   // ide:save 自定义事件监听（必须在所有 early return 之前声明，避免 hooks 数量变化）
   useEffect(() => {
@@ -505,6 +531,7 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
           bookId={bookId}
           bookTitle={nodes.find(n => n.kind === "book")?.title ?? bookId}
           nodes={nodes}
+          chapterStageSummary={chapterStageSummary}
           currentChapter={resolveCurrentChapter(nodes)}
           onGuideComplete={onGuideComplete}
           onJumpToChapter={onJumpToChapter}
@@ -559,7 +586,7 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center" data-testid="canvas-migrated-hint">
         <p className="text-sm font-medium text-foreground">这个视图已搬进右侧陪写抽屉。</p>
-        <p className="text-xs text-muted-foreground">用右栏「大纲与伏笔」「设定与地图」「手机与体检」页签，或底部入口打开漫剧工坊与世界地图。</p>
+        <p className="text-xs text-muted-foreground">用右栏「大纲与伏笔」「设定与地图」「手机与体检」页签，或底部入口打开工作流与世界地图。</p>
       </div>
     );
   }
@@ -572,11 +599,12 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
   const toolbarButtons = (
     <div className="flex items-center gap-1.5">
       {saveError && !saveConflict && <span role="alert" className="text-xs text-destructive truncate max-w-48">保存失败：{saveError}</span>}
-      <Button aria-label="保存" title="保存" size="sm" disabled={readonly || needsHydration || !dirty || saving || saveConflict} onClick={handleSave}>
+      {toolbarSlotRef && !readonly && !needsHydration && <span role="status" className="text-2xs text-muted-foreground">{saving ? "保存中" : saveConflict ? "待核对" : dirty ? "未保存" : "已保存"}</span>}
+      <Button variant="ghost" aria-label="保存" title="保存" size="sm" className="min-h-8 min-w-8" disabled={readonly || needsHydration || !dirty || saving || saveConflict} onClick={handleSave}>
         {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
       </Button>
       {isChapterWorkflowNode(node) && (
-        <Button size="sm" variant="ghost" className="gap-1" onClick={() => setVariantsOpen(true)} title="生成变体">
+        <Button size="sm" variant="ghost" className="min-h-8 min-w-8 gap-1" aria-label="生成变体" onClick={() => setVariantsOpen(true)} title="生成变体">
           <GitCompare className="size-3.5" />
         </Button>
       )}
@@ -586,7 +614,7 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
   const contextChapterNumber = typeof node.metadata?.chapterNumber === "number" ? node.metadata.chapterNumber : undefined;
 
   return (
-    <div className="flex h-full flex-col min-h-0">
+    <div data-draft-pane={draftPane} className="flex h-full flex-col min-h-0">
       {/* Header（IDE 模式下 toolbar 通过 portal 渲染到 EditorTabs 右侧） */}
       {!toolbarSlotRef && (
         <header data-testid="workbench-resource-header" className="shrink-0 border-b border-border px-4 py-2">
@@ -617,7 +645,7 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
       {isActive && toolbarSlotRef && toolbarSlotRef.current && createPortal(toolbarButtons, toolbarSlotRef.current)}
 
       {/* Alerts */}
-      {needsHydration && (
+      {needsHydration && !hydrateError && (
         <div role="alert" className="shrink-0 flex items-center gap-2 bg-warning/10 px-4 py-2 text-xs text-warning">
           <Loader2 className="size-3.5 animate-spin" />
           章节详情未加载，正在加载内容...
@@ -627,6 +655,7 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
         <div className="shrink-0 flex items-center gap-2 bg-destructive/10 px-4 py-2 text-xs text-destructive">
           <AlertCircle className="size-3.5" />
           加载失败：{hydrateError}
+          {onRetryDetail && <Button variant="ghost" size="sm" onClick={() => onRetryDetail(node)}>重新读取</Button>}
         </div>
       )}
 
@@ -669,6 +698,7 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
 
       {isChapterWorkflowNode(node) && (
         <ChapterStatusBar
+          showChapterNumber={!toolbarSlotRef}
           chapterNumber={typeof node.metadata?.chapterNumber === "number" ? node.metadata.chapterNumber : undefined}
           content={content}
           targetWords={resolveChapterWordTarget(node, nodes)}
@@ -680,15 +710,15 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
         />
       )}
 
-      {saveConflict && (
-        <p role="alert" className="shrink-0 bg-warning/10 px-3 py-2 text-xs text-foreground">
-          {saveError} 未保存的正文仍在稿纸中。请先复制本地改动，再打开最新正文比对。
-        </p>
-      )}
+      {backupError && <p role="alert" className="bg-warning/10 px-3 py-2 text-xs">浏览器无法管理临时稿，请在离开前保存或复制正文。</p>}
+      {saveConflict && <ChapterConflict key={resourceKey} bookId={bookId} chapterNumber={contextChapterNumber}
+        path={chapterNodePath(node)} manuscriptId={manuscriptId} content={content} notice={saveError} recovered={recovered}
+        disabled={saving || readonly || writesPaused} onEdit={setContent} onResolve={resolveConflict} />}
 
       {/* Editor + 本章上下文侧栏 */}
       <div ref={containerRef} className="flex-1 min-h-0 overflow-y-auto">
-        <div className="h-full">
+        <ChapterLocationContext.Provider value={sourcePending ? null : locationRequest}>
+          <div className="h-full">
           {needsHydration ? null : node.kind === "jingwei-entry" && jingweiActions && !node.metadata?.fileName ? (() => {
             // 角色类目 → 酒馆风格大屏角色卡（参考 SillyTavern）
             const entryCategory = typeof node.metadata?.category === "string" ? node.metadata.category : "";
@@ -733,10 +763,13 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
               </div>
             );
           })() : (
-            <ResourceViewer key={resourceKey} node={{ ...(saveNode ?? node), content }} bookId={bookId} language={resolveBookLanguage(nodes)} onSendToNarrator={onSendToNarrator} styleProfileSummary={styleProfileSummary} mentionEntities={mentionEntities} onOpenEntity={onOpenEntityDetail} onContentChange={setContent}
+            <ResourceViewer key={resourceKey} node={{ ...(saveNode ?? node), content }} bookId={bookId} language={resolveBookLanguage(nodes)} onSendToNarrator={onSendToNarrator} styleProfileSummary={styleProfileSummary} mentionEntities={mentions.entities} onOpenEntity={onOpenEntityDrawer ? (name) => onOpenEntityDrawer(name, mentions.ids.get(name)) : onOpenEntityDetail} onContentChange={setContent}
               selectionCandidate={typeof node.metadata?.chapterNumber === "number" && selectionCandidate?.chapterNumber === node.metadata.chapterNumber ? selectionCandidate : null}
               onDismissSelectionCandidate={onDismissSelectionCandidate}
               liveChapterStream={chapterStream}
+              draftOwnerId={draftOwnerId}
+              externalRevision={externalRevision}
+              onRestoreChapter={restoreChapter}
               studioCleanChrome={studioCleanChrome}
               onTabComplete={bookId && isChapterWorkflowNode(node) ? async (currentContent, cursorPosition) => {
               const chapterNumber = typeof node.metadata?.chapterNumber === "number" ? node.metadata.chapterNumber : undefined;
@@ -754,6 +787,7 @@ export function WorkbenchCanvas({ node, nodes = [], bookId, repositoryPath, runt
             } : undefined} />
           )}
         </div>
+        </ChapterLocationContext.Provider>
 
       </div>
 
@@ -808,6 +842,7 @@ function DefaultCockpitViewWithGuide({
   bookId,
   bookTitle,
   nodes,
+  chapterStageSummary,
   currentChapter,
   onGuideComplete,
   onJumpToChapter,
@@ -818,6 +853,7 @@ function DefaultCockpitViewWithGuide({
   bookId: string;
   bookTitle: string;
   nodes?: readonly WorkbenchResourceNode[];
+  chapterStageSummary?: Readonly<Record<number, ChapterStageStatus>>;
   currentChapter?: number;
   onGuideComplete?: (outcome?: GuidedSetupOutcome) => void;
   onJumpToChapter?: (chapterNumber: number, quote?: string) => void;
@@ -838,7 +874,7 @@ function DefaultCockpitViewWithGuide({
   }, [bookId, onGuideComplete]);
 
   if (guideCompleted) {
-    return <DefaultCockpitView bookId={bookId} currentChapter={currentChapter} onJumpToChapter={onJumpToChapter} />;
+    return <DefaultCockpitView bookId={bookId} chapterStageSummary={chapterStageSummary} currentChapter={currentChapter} onJumpToChapter={onJumpToChapter} />;
   }
 
   if (!studioCleanChrome) {
@@ -921,30 +957,18 @@ interface OverviewStats {
   chapterCount: number;
 }
 
-function StatCard({ label, value, sub, className, active, onClick }: {
-  label: string; value: string; sub?: string; className?: string;
-  active?: boolean; onClick?: () => void;
-}) {
+function StatCard({ label, value, sub }: { label: string; value: string; sub: string }) {
   return (
-    <div
-      className={`rounded-lg border bg-card p-3 transition-colors ${onClick ? "cursor-pointer hover:border-primary/50 hover:bg-accent/30" : ""} ${active ? "border-primary/60 bg-primary/5" : "border-border"} ${className ?? ""}`}
-      onClick={onClick}
-    >
-      <div className="flex items-center justify-between">
-        <div className="text-2xs text-muted-foreground">{label}</div>
-        {onClick && active ? <ChevronUp className="size-3 text-muted-foreground" /> : null}
-      </div>
-      <div className="text-lg font-semibold mt-0.5">{value}</div>
-      {sub && <div className="text-2xs text-muted-foreground mt-0.5">{sub}</div>}
+    <div className="rounded-lg bg-card p-3 tabular-nums">
+      <div className="text-2xs text-muted-foreground">{label}</div>
+      <div className="mt-0.5 text-lg font-semibold">{value}</div>
+      <div className="text-2xs text-muted-foreground">{sub}</div>
     </div>
   );
 }
 
-type ExpandedPanel = "quality" | null;
-
-function DefaultCockpitView({ bookId, currentChapter, onJumpToChapter }: { bookId: string; currentChapter?: number; onJumpToChapter?: (chapterNumber: number) => void }) {
+function DefaultCockpitView({ bookId, currentChapter, onJumpToChapter, chapterStageSummary }: { bookId: string; chapterStageSummary?: Readonly<Record<number, ChapterStageStatus>>; currentChapter?: number; onJumpToChapter?: (chapterNumber: number) => void }) {
   const [stats, setStats] = useState<OverviewStats | null>(null);
-  const [expandedPanel, setExpandedPanel] = useState<ExpandedPanel>(null);
 
   // Fetch overview stats
   useEffect(() => {
@@ -955,20 +979,13 @@ function DefaultCockpitView({ bookId, currentChapter, onJumpToChapter }: { bookI
     return () => { active = false; };
   }, [bookId]);
 
-  const togglePanel = useCallback((panel: ExpandedPanel) => {
-    setExpandedPanel(prev => prev === panel ? null : panel);
-  }, []);
-
   return (
     <div className="flex h-full flex-col min-h-0">
-      {/* 状态卡片网格（作品总览）—— StatCard 点击展开对应面板 */}
       {stats && (
         <div className="shrink-0 grid grid-cols-3 gap-2 px-3 pt-3 pb-2">
           <StatCard
             label="章节进度" value={`${stats.chapterCount} 章`}
             sub={`目标 ${stats.volumeProgress.total} · ${stats.volumeProgress.percent}%`}
-            active={expandedPanel === "quality"}
-            onClick={() => togglePanel("quality")}
           />
           <StatCard
             label="伏笔回收" value={`${stats.foreshadowing.recoveryRate}%`}
@@ -991,26 +1008,9 @@ function DefaultCockpitView({ bookId, currentChapter, onJumpToChapter }: { bookI
         </div>
       )}
 
-      {/* 可展开的详情面板（Task D: StatCard 点击联动）；伏笔详情已收敛至侧栏「伏笔账本」唯一入口 */}
-      {expandedPanel && (
-        <div className="shrink-0 border-b border-border px-3 pb-2">
-          <div className="rounded-lg border border-border bg-card p-3">
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="text-xs font-semibold text-foreground">质量监控</h3>
-              <button type="button" aria-label="收起面板" onClick={() => setExpandedPanel(null)} className="text-muted-foreground hover:text-foreground transition-colors">
-                <ChevronUp className="size-3.5" />
-              </button>
-            </div>
-            <Suspense fallback={<ToolPanelLoading />}>
-              {expandedPanel === "quality" && <QualityPanel bookId={bookId} />}
-            </Suspense>
-          </div>
-        </div>
-      )}
-
       {/* 主区域：驾驶舱概览（近期章节结果 + 待处理伏笔，与左侧经纬视图不重复） */}
       <div className="flex-1 min-h-0 overflow-y-auto">
-        <CockpitOverview bookId={bookId} />
+        <CockpitOverview bookId={bookId} chapterStageSummary={chapterStageSummary} />
       </div>
 
       {/* 底部状态条（纯信息展示，设置入口已移至 ActivityBar） */}
@@ -1025,13 +1025,14 @@ function DefaultCockpitView({ bookId, currentChapter, onJumpToChapter }: { bookI
 
 interface CockpitListItem {
   id: string;
+  chapterNumber?: number;
   text?: string;
   title?: string;
   sourceChapter?: number;
   status?: string;
 }
 
-function CockpitOverview({ bookId }: { bookId: string }) {
+function CockpitOverview({ bookId, chapterStageSummary }: { bookId: string; chapterStageSummary?: Readonly<Record<number, ChapterStageStatus>> }) {
   const [chapterResults, setChapterResults] = useState<CockpitListItem[]>([]);
   const [hooks, setHooks] = useState<CockpitListItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1067,7 +1068,7 @@ function CockpitOverview({ bookId }: { bookId: string }) {
             {chapterResults.map(item => (
               <li key={item.id} className="rounded-md bg-muted/40 p-2 text-xs">
                 <div className="font-medium text-foreground">{item.title || item.id}</div>
-                <div className="mt-1 text-2xs text-muted-foreground">状态：{item.status || 'unknown'}</div>
+                <div className="mt-1 text-2xs text-muted-foreground">状态：{resolveOverviewChapterStatus(item, chapterStageSummary)}</div>
               </li>
             ))}
           </ul>

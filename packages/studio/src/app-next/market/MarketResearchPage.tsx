@@ -664,16 +664,17 @@ export function MarketResearchPage() {
   const analysis = snapshotsQuery.data?.analysis;
 
   return (
-    <div className="mx-auto flex h-full min-h-0 w-full max-w-7xl flex-col gap-4 overflow-auto p-6" data-testid="market-research-page">
+    <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-auto" data-testid="market-research-page">
+      <div className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-5 p-6 sm:px-8">
       {/* 顶部标题栏 */}
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/70 pb-4">
         <div>
-          <h1 className="flex items-center gap-2 text-xl font-semibold">
+          <h1 className="nf-display flex items-center gap-2 text-2xl font-semibold tracking-tight text-foreground">
             <TrendingUp className="size-5 text-primary" />
             市场风向
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            扫一次起点、番茄的公开榜单，结果留在本机。
+            采集起点与番茄公开榜单快照，分析热门题材、黄金三章节奏与市场分布（结果保存在本机）。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -1267,6 +1268,7 @@ export function MarketResearchPage() {
           </CardContent>
         </Card>
       ) : null}
+      </div>
     </div>
   );
 }

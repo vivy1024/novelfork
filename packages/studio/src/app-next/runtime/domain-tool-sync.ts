@@ -1,4 +1,22 @@
-import type { WritingProgressScope } from "@vivy1024/novelfork-novel-plugin/pages";
+import {
+  writingProgressBookId,
+  writingProgressMatchesScope,
+  type WritingProgressDetail,
+  type WritingProgressScope,
+} from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench/writing-progress-event";
+
+export const LIVE_CHAPTER_REFRESH_REASON = "narrator-chapter-write";
+
+/** 只处理会影响当前目录的外部变更；无范围的旧事件仍按全书刷新。 */
+export function shouldReloadWorkspaceForProgress(event: Event, bookId: string): boolean {
+  const source = writingProgressBookId(event);
+  if (source && source !== bookId) return false;
+  const reason = (event as CustomEvent<WritingProgressDetail>).detail?.reason;
+  // 保存已合入回包，结果卡挂载不是新写入，工具和流式写入由完成回调决定是否先重拉。
+  if (reason === "chapter-save" || reason === "chapter.commit" || reason === LIVE_CHAPTER_REFRESH_REASON
+    || reason?.startsWith("narrator-tool:")) return false;
+  return writingProgressMatchesScope(event, ["chapter", "settings"]);
+}
 
 export interface CompletedDomainToolSyncEvent {
   readonly toolName: string;

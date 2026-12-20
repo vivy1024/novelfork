@@ -54,6 +54,7 @@ export interface Plane2DSurfaceLayerProps {
 
 export interface Plane2DCharacterTrack {
   readonly characterName: string;
+  readonly staleSinceChapter?: number;
   readonly points: readonly { readonly pos: Pos2D; readonly chapterNumber: number }[];
 }
 
@@ -251,17 +252,23 @@ export const Plane2DSurfaceLayer = memo(function Plane2DSurfaceLayer({
                     transition: transitionMs > 0 ? `transform ${transitionMs}ms var(--motion-map-ease-out, ease-out)` : "none",
                   }}
                 >
-                  <circle r={5} fill={color} fillOpacity={0.9} stroke="var(--background)" strokeWidth={1.5} />
+                  <circle
+                    r={5}
+                    fill={track.staleSinceChapter ? "var(--background)" : color}
+                    fillOpacity={0.9}
+                    stroke={track.staleSinceChapter ? "var(--warning)" : "var(--background)"}
+                    strokeWidth={1.5}
+                  />
                   <text
                     x={8}
                     y={-8}
-                    fontSize={11}
+                    className="text-2xs tabular-nums"
                     fill="var(--foreground)"
                     stroke="var(--background)"
                     strokeWidth={3}
                     paintOrder="stroke"
                   >
-                    {track.characterName}
+                    {track.characterName}{track.staleSinceChapter ? (track.staleSinceChapter === track.points.at(-1)?.chapterNumber ? "（手标待复核）" : "（上次确认）") : ""}
                   </text>
                 </g>
               </g>

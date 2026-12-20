@@ -1,12 +1,17 @@
 export const USER_SETTINGS_API_PATH = "/api/settings/user";
 export const PROXY_API_PATH = "/api/proxy";
 export const PROVIDERS_API_PATH = "/api/providers";
+export const MEDIA_PROVIDERS_API_PATH = "/api/media-providers";
 export const PROVIDER_STATUS_API_PATH = "/api/providers/status";
 export const PROVIDER_MODELS_API_PATH = "/api/providers/models";
 export const PROVIDER_SUMMARY_API_PATH = "/api/providers/summary";
 export const BOOKS_API_PATH = "/api/books";
 export const BOOK_CREATE_API_PATH = "/api/books/create";
 export const SAMPLE_BOOK_API_PATH = "/api/novelfork/books/sample";
+export const STUDY_SCOPE_API_PATH = "/api/novelfork/study";
+export const STUDY_CHAT_API_PATH = "/api/novelfork/study/chat";
+export const STUDY_CHAT_CANCEL_API_PATH = "/api/novelfork/study/chat/cancel";
+export const STUDY_THREADS_API_PATH = "/api/novelfork/study/threads";
 export const SESSIONS_API_PATH = "/api/sessions";
 export const NARRATORS_API_PATH = "/api/narrators";
 export const WORKTREE_API_PATH = "/api/worktree";
@@ -68,6 +73,12 @@ export function buildNarratorsApiPath(
 	...segments: readonly ApiPathSegment[]
 ): string {
 	return joinApiPath(NARRATORS_API_PATH, segments);
+}
+
+export function buildStudyThreadsApiPath(
+	...segments: readonly ApiPathSegment[]
+): string {
+	return joinApiPath(STUDY_THREADS_API_PATH, segments);
 }
 
 export function buildWorktreeStatusApiPath(worktreePath: string): string {

@@ -71,8 +71,7 @@ describe("candidate and draft removal", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, chapterNumber: 1, mode: "new" }),
       });
-      expect(response.status).toBe(410);
-      expect(await response.json()).toMatchObject({ code: "WRITING_RESOURCE_TRANSITION_REMOVED" });
+      expect(response.status).toBe(404);
     }
   });
 
@@ -97,8 +96,7 @@ describe("candidate and draft removal", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ target, content: "正文", sourceMode: "rewrite" }),
       });
-      expect(apply.status).toBe(410);
-      expect(await apply.json()).toMatchObject({ code: "WRITING_MODE_APPLY_REPOSITION_REQUIRED" });
+      expect(apply.status).toBe(404);
     }
   });
 });

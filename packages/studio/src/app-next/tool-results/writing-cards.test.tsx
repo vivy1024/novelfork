@@ -290,37 +290,9 @@ describe("publish.check 投稿风险自检卡", () => {
   });
 });
 
-describe("publish.export 发布包卡", () => {
-  it("展示写出目录、包含项和未混入的内容", () => {
-    render(<>{renderToolResult({
-      toolName: "publish.export",
-      result: {
-        renderer: "publish.export",
-        data: {
-          ok: true,
-          outputDir: "export/publish",
-          files: ["README.md", "book.json", "catalog.md", "chapters/0001_山门.md", "publish-advice.md"],
-          chapters: [{ number: 1, title: "山门", fileName: "0001_山门.md", wordCount: 2200 }],
-          included: ["作品信息", "目录", "章节正文", "投稿准备建议"],
-          excluded: ["附件 / 图片 / 音视频", "Narrative Memory（facts/events/logs）"],
-          adviceIncluded: true,
-          adviceStatus: "has-warnings",
-        },
-      },
-    })}</>);
-
-    expect(screen.getByTestId("tool-result-publish-export")).toBeTruthy();
-    expect(screen.getByText("发布包已写出")).toBeTruthy();
-    expect(screen.getByText("export/publish")).toBeTruthy();
-    expect(screen.getByText("作品信息")).toBeTruthy();
-    expect(screen.getByText("投稿建议状态：has-warnings（仅供人工复核）")).toBeTruthy();
-    expect(screen.getByText(/未混入：附件/)).toBeTruthy();
-  });
-});
-
 describe("卡片健壮性", () => {
   it("载荷缺失时退回 generic 而不是崩", () => {
-    for (const renderer of ["write.preflight", "book.dissect", "outline.volume", "compliance.publish-readiness", "publish.export"]) {
+    for (const renderer of ["write.preflight", "book.dissect", "outline.volume", "compliance.publish-readiness"]) {
       cleanup();
       render(<>{renderToolResult({ toolName: renderer, result: { renderer, data: null } })}</>);
       expect(screen.getByTestId("tool-result-generic")).toBeTruthy();
@@ -377,7 +349,7 @@ describe("chapter.commit 结果卡", () => {
               "审计仍有必须先改或建议修订的问题，建议人工复核后再发布。",
             ],
           },
-          settlementDispatch: { toolName: "memory.settle", ok: false, dispatched: "tool-call" },
+          settlementDispatch: { toolName: "memory.settle", ok: false },
           settlementError: "第12章正文已保存。叙事记忆还没跟上这一章。",
         },
       },
@@ -423,6 +395,55 @@ describe("chapter.commit 结果卡", () => {
     expect(screen.getByText("已有 11 章进度，但近章摘要为空。")).toBeTruthy();
     expect(screen.getByText(/补结算近章记忆/)).toBeTruthy();
     expect(screen.queryByText("审计通过")).toBeNull();
+  });
+
+  it("蓝图兑现栏：问题项在前带正文证据，兑现项收进折叠，注明未经模型判定与严格验收", () => {
+    render(<>{renderToolResult({
+      toolName: "chapter.commit",
+      result: {
+        renderer: "pipeline.chapter-result",
+        data: {
+          title: "账房对质",
+          chapterNumber: 3,
+          wordCount: 3100,
+          auditPassed: false,
+          strictAcceptance: true,
+          blueprintFulfillment: {
+            summary: "蓝图兑现：兑现 1 / 未兑现 1 / 触犯禁区 1（未经模型判定）",
+            modelLayer: { status: "skipped", note: "当前会话没有可用模型，这次只做了确定性检查。" },
+            counts: { fulfilled: 1, partial: 0, unfulfilled: 1, violated: 1, unchecked: 0 },
+            items: [
+              { id: "s1.infoPayload.1", sceneIndex: 1, kind: "infoPayload", target: "门规折旧率上限 12%", verdict: "fulfilled", layer: "deterministic", evidence: "年折旧率不得超过12%。" },
+              { id: "s1.forbid.1", sceneIndex: 1, kind: "forbid", target: "严禁提前暴露「黑市买家」", verdict: "violated", layer: "deterministic", evidence: "那位黑市买家正等着。" },
+              { id: "s2.character.1", sceneIndex: 2, kind: "character", target: "苏晚", verdict: "unfulfilled", layer: "deterministic" },
+            ],
+          },
+        },
+      },
+    })}</>);
+
+    const section = screen.getByTestId("pipeline-blueprint-fulfillment");
+    expect(section.textContent).toContain("兑现 1 / 未兑现 1 / 触犯禁区 1");
+    expect(section.textContent).toContain("严格验收");
+    expect(section.textContent).toContain("没有可用模型");
+    expect(screen.getByText("触犯禁区")).toBeTruthy();
+    expect(screen.getByText("正文：「那位黑市买家正等着。」")).toBeTruthy();
+    expect(screen.getByText("第2场 · 出场人物")).toBeTruthy();
+    expect(screen.getByText("其余 1 项")).toBeTruthy();
+  });
+
+  it("触犯禁区被严格验收拦下时给出对应恢复建议", () => {
+    render(<>{renderToolResult({
+      toolName: "chapter.commit",
+      result: {
+        renderer: "pipeline.chapter-result",
+        ok: false,
+        error: "blueprint-forbid-violated",
+        data: { ok: false, code: "blueprint-forbid-violated", error: "第3章没有保存：触犯蓝图禁区（严格验收）。", explanation: "发生了什么：触犯了「黑市买家」。" },
+      },
+    })}</>);
+    expect(screen.getByText("正文触犯了蓝图禁区")).toBeTruthy();
+    expect(screen.getByText(/改掉触犯禁区的段落/)).toBeTruthy();
   });
 });
 

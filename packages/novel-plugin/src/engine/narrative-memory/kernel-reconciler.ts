@@ -71,7 +71,7 @@ export interface KernelReconcilerInput {
 
 export type KernelReconcilerResult =
   | { readonly ok: true; readonly kernel: CharacterKernel }
-  | { readonly ok: false; readonly reason: "skipped-disabled" | "skipped-no-fields" | "llm-failed" | "parse-failed"; readonly error?: string };
+  | { readonly ok: false; readonly reason: "skipped-disabled" | "skipped-no-fields" | "skipped-newer-kernel" | "llm-failed" | "parse-failed"; readonly error?: string };
 
 function activeFields(): readonly KernelFieldSpec[] {
   return DEFAULT_KERNEL_FIELDS.filter((field) => field.llmExtract);
@@ -150,6 +150,8 @@ export async function reconcileCharacterKernel(input: KernelReconcilerInput): Pr
   }
 
   const existing = getCharacterKernel(input.storage, input.bookId, characterId);
+  // 回算旧章不能把未来字段喂给模型、合并后再冒充旧章内核，也不能覆盖当前版本。
+  if (existing && existing.updatedChapter > input.chapterNumber) return { ok: false, reason: "skipped-newer-kernel" };
   const system = DEFAULT_RECONCILE_PROMPT;
   const user = buildUserPrompt({ ...input, characterId }, fields, existing);
 
@@ -202,6 +204,9 @@ export async function reconcileCharacterKernel(input: KernelReconcilerInput): Pr
     updatedAt: now,
     origin: existing?.origin === "manual" ? "manual" : "settle",
   };
+  // 生成期间可能已完成更晚章节的结算。
+  const latest = getCharacterKernel(input.storage, input.bookId, characterId);
+  if (latest && latest.updatedChapter > input.chapterNumber) return { ok: false, reason: "skipped-newer-kernel" };
   const saved = upsertCharacterKernel(input.storage, kernel);
   return { ok: true, kernel: saved };
 }

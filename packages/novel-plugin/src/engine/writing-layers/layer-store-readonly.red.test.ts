@@ -4,8 +4,7 @@
  * 锁的语义：resolveWritingLayers / loadWritingLayerRevisions（GET /writing-layers 背后的读取）
  * 不得落盘任何内容——既不写迁移记账文件 story/.layer-authority-migration.json，
  * 也不把旧版 story/current_focus.md、story/book_rules.md 的内容写进经纬（section/entry）。
- * 迁移只发生在：产品启动整批执行、写管线（write-preflight / pipeline-write-service）、
- * 设定文件导入 POST，以及测试里显式调用 ensureLayerAuthorityMigrated。
+ * 迁移只发生在产品启动整批执行与绑定书时（runLayerAuthorityMigration）。
  */
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -77,12 +76,10 @@ describe("写作层读取零隐式写", () => {
     expect(await listTree(bookRoot)).toEqual(treeBefore);
     expect(await createStoryJingweiEntryRepository(storage).listByBook(bookId)).toEqual(entriesBefore);
     expect(await createStoryJingweiSectionRepository(storage).listByBook(bookId)).toEqual(sectionsBefore);
-    // 旧文件内容没有落库，但读取按迁移后的样子只读预演：作者首次打开设置不会看到空白。
+    // 读路径只认经纬：未迁移的旧文件不参与展示（迁移在产品启动 / 绑定书时执行）。
     const resolved = await resolveWritingLayers({ bookRoot, storage, bookId });
-    expect(resolved.bookDesign.currentFocus).toContain("主角下山复仇");
-    expect(resolved.bookRuleEntries.map((rule) => rule.content)).toEqual([expect.stringContaining("不写流水账")]);
-    expect(await listTree(bookRoot)).toEqual(treeBefore);
-    expect(await createStoryJingweiEntryRepository(storage).listByBook(bookId)).toEqual(entriesBefore);
+    expect(resolved.bookDesign.currentFocus).toBe("");
+    expect(resolved.bookRuleEntries).toEqual([]);
   });
 
   it("作者意图文件照常只读返回，revision 读取不产生任何文件", async () => {

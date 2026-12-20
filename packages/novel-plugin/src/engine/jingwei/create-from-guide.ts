@@ -11,6 +11,7 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { generateEntryKey } from "./entry-identity.js";
 import { createStoryJingweiEntryRepository } from "./repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "./repositories/section-repo.js";
+import { createJingweiPremiseRepository } from "./repositories/premise-repo.js";
 import type { GenreTemplate } from "./genre-templates.js";
 import { randomUUID } from "node:crypto";
 
@@ -75,6 +76,16 @@ async function ensureSection(
   return id;
 }
 
+// 兼容老向导写进普通条目的前提；有正式故事基线时始终以它为准。
+export async function guidedPremise(bookId: string, storage: StorageDatabase): Promise<string> {
+  const existing = await createJingweiPremiseRepository(storage).getByBook(bookId);
+  if (existing) return existing.logline;
+  const sections = await createStoryJingweiSectionRepository(storage).listByBook(bookId);
+  const section = sections.find((item) => item.builtinKind === "premise" || item.key === "premise");
+  if (!section) return "";
+  const entries = await createStoryJingweiEntryRepository(storage).listBySection(bookId, section.id);
+  return entries.find((entry) => entry.title === "核心前提")?.contentMd ?? "";
+}
 export async function createJingweiEntriesFromGuide(
   bookId: string,
   answers: GuidedSetupAnswers,
@@ -87,6 +98,12 @@ export async function createJingweiEntriesFromGuide(
 
   const createEntry = async (category: string, categoryName: string, title: string, contentMd: string, customFields: Record<string, unknown> = {}) => {
     const sectionId = await ensureSection(sectionRepo, bookId, category, categoryName);
+    // 分步保存失败后允许原样重试；不以向导内容覆盖作者编辑过的条目。
+    const existing = (await entryRepo.listBySection(bookId, sectionId)).find((entry) => entry.title === title);
+    if (existing) {
+      if (existing.contentMd === contentMd && Object.entries(customFields).every(([key, value]) => existing.customFields?.[key] === value)) return;
+      throw new Error(`「${title}」已有不同内容，请在经纬中核对，或清空向导中的对应输入后重试。`);
+    }
     const ts = now();
     await entryRepo.create({
       id: `entry-${category}-${makeId()}`,
@@ -117,7 +134,16 @@ export async function createJingweiEntriesFromGuide(
   // 故事前提（premise）
   const premise = answerValue(answers.premise);
   if (premise) {
-    await createEntry("premise", "故事基线", "核心前提", premise);
+    const prior = await guidedPremise(bookId, storage);
+    if (prior && prior !== premise) throw new Error("故事基线已变更，请重新打开向导核对。");
+    if (!prior) {
+      const ts = now();
+      await createJingweiPremiseRepository(storage).create({
+        id: `premise-${makeId()}`, bookId, logline: premise, themeJson: "[]", tone: "",
+        targetReaders: "", uniqueHook: "", genreTagsJson: "[]", createdAt: ts, updatedAt: ts,
+      });
+      created++;
+    }
   }
 
   // 主角（characters）
@@ -160,15 +186,11 @@ export async function createJingweiEntriesFromGuide(
     if (powerSystem) {
       await createEntry("power-system", "能力体系", "力量体系", powerSystem);
     }
-
-    // 第一卷大纲骨架（outline）
-    const premiseText = premise ?? "待规划";
-    await createEntry("outline", "卷纲/大纲", "第一卷", [
-      `## 核心冲突\n${premiseText}`,
-      `## 章节规划\n- 第1章：开篇\n- 第2章：日常\n- 第3章：变故\n- 第4-5章：应对\n- 第6-8章：发展\n- 第9-10章：第一卷高潮`,
-      protagonist ? `## 主角弧线\n起点：${protagonist}\n终点：待规划` : "",
-    ].filter(Boolean).join("\n\n"));
   }
+
+  // 只保存作者填入的骨架；仅切换写作法不能顺带编造卷纲。
+  const skeleton = answerValue(answers.storySkeleton);
+  if (skeleton) await createEntry("outline", "卷纲/大纲", "第一卷", skeleton);
 
   return { created };
 }

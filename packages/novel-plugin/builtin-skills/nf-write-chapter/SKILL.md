@@ -81,11 +81,12 @@ checks:
 
 ## 操作（NovelFork）
 
-1. `chapter_preflight` 确认可写，读取 `writingState`（区分 `intent=new/continue/revise`、`commitMode` 与 `requiresConfirmation`）、本章召回包（返回结果里 recall 字段的文本）和目标路径（`targetChapterPath`）；预检不过就停。用 Skill 读取相关写作技能。
+1. `chapter_preflight` 确认可写，读取 `writingState`（区分 `intent=new/continue/revise`、`commitMode` 与 `requiresConfirmation`）、本章召回包（返回结果里 recall 字段的文本）和目标路径（`targetChapterPath`）；预检不过就停。一章只预检一次：结果与召回包记在本会话本章的写章记录里，之后的蓝图与提交只核对这份记录。用 Skill 读取相关写作技能。
 2. `jingwei_read` 查出场角色/地点/规则；需要补看某一栏（如角色近况）再用 `memory_read`。禁止现编设定。
-3. 新章用 `chapter_blueprint` 校验并缓存本章蓝图（含 beatBudget）：仅当作者明确要求先审细纲或 `writingState.requiresConfirmation=true` 时，通过 `EnterPlanMode` + `ExitPlanMode`（`mode="inline"`，直接传 `planMarkdown`）呈作者审阅后再写；否则直接动笔。若 `writingState.intent=continue`，先 `Read` 草稿尾段对齐文脉后续写；若 `intent=revise`，未经作者明确确认重写/精修前严禁覆盖已有正式章。
-4. **以召回包和蓝图为依据**，用原生 `Write` / `Edit` 写入预检的 `targetChapterPath`（写作台实时呈现草稿，勿自行拼路径或无故覆盖作者手改）；写完后调 `chapter_commit`（`mode` 按 `writingState.commitMode` 传 `new` 或 `revision`）完成审计、正式入库、自动 Git 记录并结算。召回过期就重新预检，其他阻断按提示用原生 `Edit` 修正后重调 `chapter_commit`，不把落盘草稿当成完稿。
-5. 同轮收尾：结算失败用 `memory_settle` 传 chapterNumber；从正文提取的新设定用 `jingwei_write` 直接写入（layer=dynamic）；结算返回的伏笔建议与故事走向提示，用 AskUserQuestion 一次问清作者，作者说不要的用 `memory_events`（action=reject_suggestion）记下。
+3. 新章用 `chapter_blueprint` 提交本章蓝图（含 beatBudget），蓝图写进同一份写章记录。每场写清 `outcome`、`valueTurn`（from→to）、`microBeats`、`infoPayloads`，需要守住的底牌写进 `forbid`，主角目标写进 `protagonistGoal`，章末要埋的钩子写进最后一场的 `hooks_planted`——入库时按这些逐项验收。本书开了严格验收时 `microBeats` / `infoPayloads` / `valueTurn` 缺一场都会被拒。仅当作者明确要求先审细纲或 `writingState.requiresConfirmation=true` 时，通过 `EnterPlanMode` + `ExitPlanMode`（`mode="inline"`，直接传 `planMarkdown`）呈作者审阅后再写；否则直接动笔。若 `writingState.intent=continue`，先 `Read` 草稿尾段对齐文脉后续写；若 `intent=revise`，未经作者明确确认重写/精修前严禁覆盖已有正式章。
+4. **以召回包和蓝图为依据**，用原生 `Write` / `Edit` 写入预检的 `targetChapterPath`（写作台实时呈现草稿，勿自行拼路径或无故覆盖作者手改）；写完后调 `chapter_commit`（`mode` 按 `writingState.commitMode` 传 `new` 或 `revision`）完成审计、蓝图兑现验收、正式入库、自动 Git 记录并结算。**不要传 sceneSpec**：新章的蓝图由工具从写章记录取，模型另传的会被忽略。召回过期（`recall-outdated`，写作期间有旧章被改稿或重结算）就重新预检后核对正文再提交；其他阻断按提示用原生 `Edit` 修正后重调 `chapter_commit`，不把落盘草稿当成完稿。
+5. 看 `chapter_commit` 结果里的 `blueprintFulfillment`：「未兑现」是建议修订，「触犯禁区」必须先改；严格验收下触犯禁区不会保存（`blueprint-forbid-violated`）。修订后用 `mode="revision"` 再提交。
+6. 同轮收尾：结算失败用 `memory_settle` 传 chapterNumber；从正文提取的新设定用 `jingwei_write` 直接写入（layer=dynamic）；结算返回的伏笔建议与故事走向提示，用 AskUserQuestion 一次问清作者，作者说不要的用 `memory_events`（action=reject_suggestion）记下。
 
 ## 禁止
 

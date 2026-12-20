@@ -11,8 +11,19 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { extractQueryTokens, loadKnowledgeBookGuidance } from "./knowledge-recall.js";
+import { extractQueryTokens, focusedKnowledgeExcerpt, loadKnowledgeBookGuidance } from "./knowledge-recall.js";
 
+it("专项横评读取第七个手写小节，长条目保留命中处，模型材料不超过 2500 字", () => {
+  const unrelated = Array.from({ length: 6 }, (_, i) => `## 无关${i}\n略。`).join("\n");
+  const essence = `${unrelated}\n## 练习\n${"甲".repeat(3200)}人物对白中的停顿。${"乙".repeat(3200)}`;
+  const catalog = "## 对白\n让称谓随距离改变。\n## 转场\n不要送入的例子。";
+  const result = focusedKnowledgeExcerpt(essence, catalog, ["对白"]);
+  expect(result?.excerpt.length).toBeLessThanOrEqual(2500);
+  expect(result?.excerpt).toContain("人物对白中的停顿");
+  expect(result?.excerpt).toContain("让称谓随距离改变");
+  expect(result?.excerpt).not.toMatch(/无关|不要送入/u);
+  expect(focusedKnowledgeExcerpt(essence, catalog, ["悬念"])).toBeNull();
+});
 const tempDirs: string[] = [];
 
 afterEach(async () => {

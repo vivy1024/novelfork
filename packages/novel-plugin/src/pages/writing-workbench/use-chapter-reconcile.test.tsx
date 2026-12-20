@@ -33,6 +33,20 @@ afterEach(() => {
 });
 
 describe("useChapterReconcile", () => {
+it("从首屏水位补齐挂载前的保存与非正文变更，无变化不刷新", async () => {
+  const onChanges = vi.fn();
+  fetchJson.mockResolvedValueOnce(feed(6, [change], { workspaceStamp: "b" }))
+    .mockResolvedValueOnce(feed(6, [], { workspaceStamp: "b" }))
+    .mockResolvedValueOnce(feed(6, [], { workspaceStamp: "c" }));
+  renderHook(() => useChapterReconcile("book", onChanges, 1000, { epoch: "epoch-1", revision: 5, workspaceStamp: "a" }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(fetchJson).toHaveBeenCalledWith("/api/books/book/chapters/reconcile?since=5&workspace=1", { method: "POST" });
+  expect(onChanges).toHaveBeenLastCalledWith([change], { reset: false });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(onChanges).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(onChanges).toHaveBeenCalledTimes(2);
+});
   it("挂载时先取基准修订号，之后带上它轮询，有变更才回调", async () => {
     fetchJson
       .mockResolvedValueOnce(feed(4))

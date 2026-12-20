@@ -29,8 +29,11 @@ import { NarrativeEventSchema, type NarrativeEvent } from "../engine/narrative-m
 import { foreshadowPhase } from "../engine/narrative-memory/foreshadow-phase.js";
 import { scoreChapterTension, TENSION_UNEVALUATED, type TensionDimensions } from "./chapter-tension-scoring.js";
 import {
+  chapterContentFingerprint,
   decideChapterSettlementIdempotency,
   isTerminalSettlementStatus,
+  startChapterSettlementAttempt,
+  type ChapterSettlementAttempt,
   readChapterSettlementRecord,
   recordChapterSettlement,
   withChapterSettlementAttempt,
@@ -66,6 +69,8 @@ import { withChapterIndexLock } from "../engine/writing-resource/chapter-index-l
 
 export type ChapterSettlementOptions = Readonly<{
   storage?: StorageDatabase;
+  /** 读正文/检查模型时已登记的尝试；直接调用服务时自行登记。 */
+  attempt?: ChapterSettlementAttempt;
   llmExtractor?: ChapterEventExtractorInput["llmExtractor"];
   now?: () => Date;
   /** Trusted absolute book root for loading book.json narrativeMemory config. */
@@ -803,12 +808,28 @@ function assertSettlementLedgerUnchanged(
 
 export async function settleConfirmedChapter(input: ChapterSettlementInput, options: ChapterSettlementOptions = {}): Promise<ChapterSettlementResult> {
   const storage = options.storage ?? getStorageDatabase();
+  const attempt = options.attempt ?? startChapterSettlementAttempt(storage, input.bookId, input.chapterNumber);
+  attempt.bindContent(chapterContentFingerprint(input.content));
   return withChapterSettlementAttempt(storage, input.bookId, input.chapterNumber, async (signal) => {
     try {
       const result = await settleChapter(input, options, storage, signal);
-      if (!signal.aborted) return result;
+      if (!signal.aborted) {
+        if (result.status === "failed") {
+          attempt.fail({
+            step: result.error?.startsWith("settlement-extract") ? "模型抽取章后事实" : "执行章后结算",
+            code: result.error ?? "settlement-failed",
+            message: result.explanation?.whatHappened ?? result.warnings[0] ?? "章后事实抽取未完成。",
+          });
+        } else {
+          attempt.clear();
+        }
+        return result;
+      }
     } catch (error) {
-      if (!signal.aborted) throw error;
+      if (!signal.aborted) {
+        attempt.fail({ step: "执行章后结算", code: "settlement-exception", message: error instanceof Error ? error.message : String(error) });
+        throw error;
+      }
     }
     return failed(input, "chapter-replaced-during-settlement", {
       whatHappened: `第${input.chapterNumber}章在结算期间被回收或恢复，本次结算已中止。`,

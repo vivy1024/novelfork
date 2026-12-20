@@ -179,8 +179,16 @@ export interface WorkflowGraphRecipe {
   readonly edges: readonly WorkflowGraphEdge[];
   readonly resultStrategy: NovelWorkflowResultStrategy;
   readonly maxRetries: number;
-  /** 画布上节点的位置；缺位置的节点由 layoutWorkflowGraph 自动排版。运行时不使用。 */
-  readonly layout?: { readonly positions: Readonly<Record<string, WorkflowNodePosition>> };
+  /**
+   * 画布上节点的位置；缺位置的节点由 layoutWorkflowGraph 自动排版。运行时不使用。
+   * pinned：作者手动拖动过的节点，自动排版时保持原位不动。
+   */
+  readonly layout?: WorkflowGraphLayout;
+}
+
+export interface WorkflowGraphLayout {
+  readonly positions: Readonly<Record<string, WorkflowNodePosition>>;
+  readonly pinned?: readonly string[];
 }
 
 /** 线性方案（schemaVersion 1）：工序数组 + 终审开关。只在读取旧文件与定义内置方案时出现。 */
@@ -675,15 +683,19 @@ export function applyWorkflowOps(recipe: WorkflowGraphRecipe, ops: readonly Work
   }
 
   const positions = recipe.layout?.positions;
+  const alive = new Set(nodes.map((node) => node.id));
   const keptPositions = positions
-    ? Object.fromEntries(Object.entries(positions).filter(([id]) => nodes.some((node) => node.id === id)))
+    ? Object.fromEntries(Object.entries(positions).filter(([id]) => alive.has(id)))
     : undefined;
+  const keptPinned = recipe.layout?.pinned?.filter((id) => alive.has(id));
   const next: WorkflowGraphRecipe = {
     ...recipe,
     ...meta,
     nodes,
     edges,
-    ...(keptPositions ? { layout: { positions: keptPositions } } : {}),
+    ...(keptPositions
+      ? { layout: { positions: keptPositions, ...(keptPinned && keptPinned.length > 0 ? { pinned: keptPinned } : {}) } }
+      : {}),
   };
   return { ok: true, recipe: next, issues: checkWorkflowGraph(next) };
 }
@@ -703,6 +715,7 @@ function pickStepFields(raw: Record<string, unknown>): PickResult {
   const known = new Set([
     "id", "type", "label", "kind", "enabled", "executionMode", "agentId", "agentRef", "modelOverride", "thinkingEffort", "tools", "skills",
     "knowledgeScope", "artifactPort", "customPrompt", "parallelSubagents", "requiresApproval", "approver", "onFailure", "outcomes", "maxAutoReturns",
+    "strictAcceptance",
   ]);
   for (const [key, field] of Object.entries(raw)) {
     if (!known.has(key)) {
@@ -719,6 +732,7 @@ function pickStepFields(raw: Record<string, unknown>): PickResult {
     switch (key) {
       case "enabled":
       case "requiresApproval":
+      case "strictAcceptance":
         if (typeof field !== "boolean") return fail(`${key} 必须是布尔值`, `给 ${key} true 或 false`);
         value[key] = field;
         break;

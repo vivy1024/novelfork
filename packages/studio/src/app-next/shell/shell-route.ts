@@ -75,6 +75,10 @@ export const LEGACY_SETTINGS_SECTION_PATHS: Readonly<Record<string, string>> = {
 
 /** 某个原页入口的路由；`path` 缺省为入口根路径。 */
 export function runtimePageRoute(section: RuntimePageSection, path?: string): RuntimePageRoute {
+  // 旧的全局选书入口没有可信的当前书籍，回到设置首页，不根据地址或最近访问猜书。
+  if (section === "settings" && path && /^\/settings\/host\/book-runtime(?:[/?#]|$)/u.test(path)) {
+    return { kind: "settings" };
+  }
   // section 是入口联合类型，逐个入口展开的对象类型 TypeScript 推不出来，这里一次性收窄。
   return (path === undefined ? { kind: section } : { kind: section, path }) as RuntimePageRoute;
 }

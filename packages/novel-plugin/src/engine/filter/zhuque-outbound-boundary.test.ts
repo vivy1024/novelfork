@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const PIPELINE_FILE = join(process.cwd(), "src/handlers/pipeline-write-service.ts");
+const PIPELINE_FILE = join(process.cwd(), "src/handlers/chapter-commit-service.ts");
 
 describe("Zhuque outbound boundary (T-10)", () => {
   it("the automatic write pipeline never references the filter engine or Zhuque config", async () => {

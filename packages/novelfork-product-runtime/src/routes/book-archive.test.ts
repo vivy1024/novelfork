@@ -47,12 +47,15 @@ beforeAll(async () => {
 	sourceBookId = operation.bookId;
 	createdBooks.push(sourceBookId);
 	const base = `/api/books/${encodeURIComponent(sourceBookId)}`;
-	for (const title of ["山门", "夜雨"]) {
+	for (const [title, content] of [["山门", "# 第1章 山门\n\n林远走上青石台阶。\n"], ["夜雨", "# 第2章 夜雨\n\n苏晚把铜钱按在林远掌心。\n"]]) {
 		const created = await app.request(`${base}/workspace/chapters`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title }) });
 		expect(created.status).toBe(201);
+		const { resource: { metadata } } = await json<{ resource: { metadata: { chapterNumber: number; chapterContentHash: string } } }>(created);
+		const saved = await app.request(`${base}/chapters/${metadata.chapterNumber}`, {
+			method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ content, expectedHash: metadata.chapterContentHash }),
+		});
+		expect(saved.status).toBe(200);
 	}
-	await app.request(`${base}/chapters/1`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "# 第1章 山门\n\n林远走上青石台阶。\n" }) });
-	await app.request(`${base}/chapters/2`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "# 第2章 夜雨\n\n苏晚把铜钱按在林远掌心。\n" }) });
 	const entry = await json<{ entry: { id: string } }>(await app.request(`${base}/jingwei/entries`, {
 		method: "POST", headers: { "content-type": "application/json" },
 		body: JSON.stringify({ category: "characters", title: "林远", contentMd: "药童出身。" }),
@@ -119,10 +122,10 @@ describe("项目档案产品路由", () => {
 		// 新书出现在作品列表里，章节可读、可继续写。
 		const books = await json<{ books: Array<{ id: string }> }>(await app.request("/api/novelfork/books"));
 		expect(books.books.map((book) => book.id)).toContain(newBookId);
-		const chapter = await json<{ content: string }>(await app.request(`/api/books/${encodeURIComponent(newBookId)}/chapters/2`));
+		const chapter = await json<{ content: string; chapterContentHash: string }>(await app.request(`/api/books/${encodeURIComponent(newBookId)}/chapters/2`));
 		expect(chapter.content).toContain("铜钱");
 		const saved = await app.request(`/api/books/${encodeURIComponent(newBookId)}/chapters/2`, {
-			method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "# 第2章 夜雨\n\n苏晚把铜钱按在林远掌心。后山见。\n" }),
+			method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ content: "# 第2章 夜雨\n\n苏晚把铜钱按在林远掌心。后山见。\n", expectedHash: chapter.chapterContentHash }),
 		});
 		expect(saved.status).toBe(200);
 		const created = await app.request(`/api/books/${encodeURIComponent(newBookId)}/workspace/chapters`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "后山" }) });

@@ -206,6 +206,24 @@ describe("jingwei.read scope=spatial", () => {
     expect(result.summary).toContain("大炎王朝");
   });
 
+  it("交通枢纽的地点摘要按游标分页，默认不把全图塞入模型上下文", async () => {
+    const bookRoot = await bookRootWithMap((map) => {
+      for (let i = 1; i <= 120; i++) {
+        map.locations.push({ id: `pier-${i}`, name: `第${i}号渡口`, kind: "city" });
+        map.edges.push(makeEdge({ id: `ferry-${i}`, fromLocationId: "B", toLocationId: `pier-${i}`, distance: i }));
+      }
+    });
+    const read = async (offset: number) => {
+      const result = await handleJingweiRead({ bookId: "book-1", scope: "spatial", bookRoot, spatialAction: "location", location: "白帝城", offset });
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(8192);
+      if (!result.ok || !("data" in result)) throw new Error("expected data");
+      return (result.data as {location: {nextOffset: number; adjacentLocations: { locationId: string }[]}}).location;
+    };
+    const first = await read(0);
+    expect(first.nextOffset).toBe(5);
+    const second = await read(first.nextOffset);
+    expect(new Set([...first.adjacentLocations, ...second.adjacentLocations].map((loc) => loc.locationId)).size).toBe(10);
+  });
   it("audit：全量体检与按角色过滤", async () => {
     const bookRoot = await bookRootWithMap((map) => {
       map.characterPins.push(

@@ -9,7 +9,6 @@ import {
   joinBookRulesRaw,
   layerAuthorityNotices,
   listAuthoritativeBookRules,
-  previewLayerAuthorityMigration,
   readAuthoritativeCurrentFocus,
   readLayerAuthorityMarker,
   type AuthoritativeBookRule,
@@ -38,7 +37,7 @@ export interface BookDesignDocuments {
   readonly volumeOutline: string;
   readonly styleProfileRaw: string;
   readonly styleGuideText?: string;
-  readonly stylePresetSource?: "preset" | "legacy" | "none";
+  readonly stylePresetSource?: "preset" | "none";
 }
 
 export interface ResolvedWritingLayers {
@@ -239,29 +238,23 @@ interface AuthorityLayers {
 }
 
 /**
- * 读经纬里的当前聚焦与写作规则。这条路径必须只读（浏览零隐式写）：
- * 旧版 story/current_focus.md、story/book_rules.md 的一次性迁移不在读路径里跑——
- * 它在产品启动时整批执行（reconcileLayerAuthorityMigration），写管线
- * （write-preflight / pipeline-write-service）、设定导入 POST 与收起提示 POST 也各有显式兜底。
- * 还没迁移的存量书在这里走只读预演：按迁移后的样子展示（旧聚焦 / 旧规则照常可见、提示照常出现），
- * 但不写经纬、不写记账文件。
+ * 读经纬里的当前聚焦与写作规则。这条路径只读：
+ * 旧版 story/current_focus.md、story/book_rules.md 由产品启动 / 绑定书时一次性迁进经纬，
+ * 读写路径都只认经纬与迁移记账（提示条）。
  */
 async function loadAuthorityLayers(bookRoot: string, input: WritingLayerAuthorityInput): Promise<AuthorityLayers> {
   const storage = input.storage;
   const bookId = input.bookId?.trim();
   if (!storage || !bookId) return { currentFocus: "", rules: [], notices: [] };
-  const preview = await previewLayerAuthorityMigration({ storage, bookId, bookRoot }).catch(() => null);
-  const marker = preview?.marker ?? await readLayerAuthorityMarker(bookRoot);
+  const marker = await readLayerAuthorityMarker(bookRoot);
   let currentFocus = "";
   try {
     currentFocus = readAuthoritativeCurrentFocus(storage, bookId);
   } catch {
     currentFocus = "";
   }
-  if (!currentFocus && preview?.currentFocus) currentFocus = preview.currentFocus;
   const rules = await listAuthoritativeBookRules(storage, bookId).catch(() => [] as AuthoritativeBookRule[]);
-  const withPreview = preview?.bookRule ? [...rules, preview.bookRule] : rules;
-  return { currentFocus, rules: withPreview, notices: layerAuthorityNotices(marker) };
+  return { currentFocus, rules, notices: layerAuthorityNotices(marker) };
 }
 
 /** 本书规则（结构化，供审稿 / 修稿用）：来自经纬「写作规则」里生效的条目。 */

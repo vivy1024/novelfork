@@ -1,24 +1,27 @@
 import { useEditor, EditorContent, BubbleMenu } from "@tiptap/react";
 import { createDocument, Extension } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
+import { TextSelection } from "@tiptap/pm/state";
 import { Slice, type Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { ReplaceStep, type Mappable } from "@tiptap/pm/transform";
 import StarterKit from "@tiptap/starter-kit";
 import Placeholder from "@tiptap/extension-placeholder";
 import { Markdown } from "tiptap-markdown";
-import { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import { useContext, useEffect, useMemo, useRef, useState, useCallback } from "react";
 import type { Editor } from "@tiptap/react";
 import {
   countChapterLength,
   resolveLengthCountingMode,
   type LengthLanguage,
 } from "@vivy1024/novelfork-core/utils/length-metrics";
-import { History, Loader2, RotateCcw, ScanSearch, Smartphone, Sparkles } from "lucide-react";
+import { Loader2, RotateCcw } from "lucide-react";
+import { ChapterEditorPaperBar } from "./ChapterEditorPaperBar";
 import { CHINESE_PARAGRAPH_INDENT, formatChineseNovelProse, type ChapterMarkdownParser } from "./chapter-format";
 import { applyParagraphDiffHunks, computeParagraphDiffHunks } from "./paragraph-diff";
 import { fetchJson } from "@/hooks/use-api";
-import { SearchExtension, scrollToCurrentMatch } from "../ide/SearchExtension";
-import { ENTITY_MENTION_REFRESH, EntityMentionExtension, type MentionEntity } from "../ide/EntityMentionExtension";
+import { findMatches, SearchExtension } from "../ide/SearchExtension";
+import { ChapterLocationContext, RETURN_TO_MANUSCRIPT_EVENT } from "../ide/chapter-location";
+import { buildMentionIndex, findMentionsInText, ENTITY_MENTION_REFRESH, EntityMentionExtension, type MentionEntity } from "../ide/EntityMentionExtension";
 import { ANNOTATION_REFRESH, AnnotationExtension } from "../ide/AnnotationExtension";
 import { buildBatchAnnotationNarratorMessage, type ChapterAnnotation } from "../chapter-annotations";
 import { useChapterAnnotations } from "../use-chapter-annotations";
@@ -707,6 +710,10 @@ interface ChapterEditorProps {
   liveChapterStream?: LiveChapterStreamInfo | null;
   readonly?: boolean;
   onContentChange?: (content: string) => void;
+  onRestoreChapter?: import("../use-resource-autosave").RestoreChapter;
+  draftOwnerId?: string;
+  manuscriptId?: string | null;
+  externalRevision?: number;
   placeholder?: string;
   /** 编辑器的 accessible name */
   ariaLabel?: string;
@@ -728,7 +735,7 @@ interface ChapterEditorProps {
   onDismissSelectionCandidate?: () => void;
   /** 正文语言，决定长度按中文字符或英文单词统计。 */
   language?: LengthLanguage;
-  /** 全书文风基准摘要（由宿主从 style/profile 读取透传），注入划词 AI prompt。 */
+  /** 全书文风基准摘要（由宿主从 style/preset 的写法指南读取透传），注入划词 AI prompt。 */
   styleProfileSummary?: string;
   /** 正文里要高亮的经纬实体（规范名 + 别名），由宿主从叙事结构快照传入。 */
   mentionEntities?: readonly MentionEntity[];
@@ -741,6 +748,10 @@ export function ChapterEditor({
   readonly: resourceReadonly,
   liveChapterStream,
   onContentChange,
+  onRestoreChapter,
+  draftOwnerId,
+  manuscriptId,
+  externalRevision,
   placeholder,
   ariaLabel = "章节正文",
   showMinimap = false,
@@ -776,6 +787,22 @@ export function ChapterEditor({
   const [reading, setReading] = useState(false);
   const [liveText, setLiveText] = useState(content);
   const [searchMode, setSearchMode] = useState<"search" | "replace" | null>(null);
+  const locationRequest = useContext(ChapterLocationContext);
+  const [searchSeed, setSearchSeed] = useState({ seq: 0, query: "" });
+  const [locateNotice, setLocateNotice] = useState<{
+    readonly kind: "missing" | "ambiguous";
+    readonly quote: string;
+    readonly count: number;
+  } | null>(null);
+  const savedReturnViewportRef = useRef<{ scrollTop: number; from: number; to: number }>({
+    scrollTop: 0,
+    from: 1,
+    to: 1,
+  });
+  const showMatch = useCallback((query: string, mode: "search" | "replace") => {
+    setSearchSeed(prev => ({ seq: prev.seq + 1, query }));
+    setSearchMode(mode);
+  }, []);
   const isExternalUpdate = useRef(false);
   // 编辑前保留原始 Markdown（如分隔线写法、单换行和代码块），改动后再用文档的新序列化。
   const markdownSnapshot = useRef<{ doc: Editor["state"]["doc"]; markdown: string } | null>(null);
@@ -856,27 +883,14 @@ export function ChapterEditor({
   const editorInstanceRef = useRef<Editor | null>(null);
 
   const restoreChapterCommit = useCallback(async (sha: string) => {
-    const activeEditor = editorInstanceRef.current;
-    if (!bookId || !chapterNumber || !activeEditor) return;
+    if (!onRestoreChapter || readonly) return;
     setHistoryRestoring(sha);
     setHistoryError(null);
     try {
-      const data = await fetchJson<{ ok?: boolean; content?: string; restoredFromSha?: string; summary?: string }>(
-        `/api/books/${encodeURIComponent(bookId)}/chapters/${chapterNumber}/restore`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ commitSha: sha }),
-        },
-      );
-      if (typeof data.content === "string") {
-        isExternalUpdate.current = true;
-        activeEditor.commands.setContent(data.content);
-        markdownSnapshot.current = { doc: activeEditor.state.doc, markdown: data.content };
-        isExternalUpdate.current = false;
-        onContentChange?.(data.content);
-        setCleanNotice(data.summary ?? `已恢复至历史版本 ${data.restoredFromSha ?? sha.slice(0, 7)}（已生成新恢复记录，可随时切回）。`);
-      }
+      // 保存会话推进正文、指纹和文件缓存，不把已恢复的内容再当成一次输入。
+      const notice = await onRestoreChapter(sha);
+      if (!editorInstanceRef.current || !notice) return;
+      setCleanNotice(notice);
       setHistoryPreview(null);
       setConfirmRestoreSha(null);
       void loadChapterHistory();
@@ -885,7 +899,7 @@ export function ChapterEditor({
     } finally {
       setHistoryRestoring(null);
     }
-  }, [bookId, chapterNumber, onContentChange, loadChapterHistory]);
+  }, [onRestoreChapter, readonly, loadChapterHistory]);
 
   const metaLeakHits = useMemo(() => (showPaperBar ? scanMetaLeaks(liveText || content) : []), [showPaperBar, liveText, content]);
   const wordFreqItems = useMemo(
@@ -960,7 +974,8 @@ export function ChapterEditor({
     annotations,
     persistAnnotations,
     syncNotice: annotationSyncNotice,
-  } = useChapterAnnotations(bookId, chapterNumber);
+  annotationRecovery,
+  } = useChapterAnnotations(bookId, chapterNumber, draftOwnerId, manuscriptId);
   const annotationsRef = useRef<readonly ChapterAnnotation[]>(annotations);
   annotationsRef.current = annotations;
 
@@ -981,7 +996,8 @@ export function ChapterEditor({
         transformCopiedText: true,
       }),
       MarkdownParagraphIndent,
-      SearchExtension,
+      // TipTap 扩展实例持有可变 storage，分屏与保活标签不能共用查询。
+      SearchExtension.configure({}),
       EntityMentionExtension.configure({
         getEntities: () => mentionEntitiesRef.current,
         onOpen: (name) => onOpenEntityRef.current?.(name),
@@ -1022,7 +1038,22 @@ export function ChapterEditor({
         return true;
       },
     },
+    onSelectionUpdate: ({ editor: ed }) => {
+      if (ed.isDestroyed || ed.view.dom.closest('[inert], [aria-hidden="true"]')) return;
+      savedReturnViewportRef.current = {
+        scrollTop: editorRef.current?.scrollTop ?? savedReturnViewportRef.current.scrollTop,
+        from: ed.state.selection.from,
+        to: ed.state.selection.to,
+      };
+    },
     onUpdate: ({ editor: ed, transaction }) => {
+      if (!ed.isDestroyed && !ed.view.dom.closest('[inert], [aria-hidden="true"]')) {
+        savedReturnViewportRef.current = {
+          scrollTop: editorRef.current?.scrollTop ?? savedReturnViewportRef.current.scrollTop,
+          from: ed.state.selection.from,
+          to: ed.state.selection.to,
+        };
+      }
       if (isExternalUpdate.current || isLiveWrite) return;
 
       // 整章操作及其撤销沿用原始 Markdown，其余输入照常序列化。
@@ -1066,13 +1097,16 @@ export function ChapterEditor({
     }
   }, [editor, readonly, reading]);
 
-  // Sync external content changes
+  // 外部换版不能用长度差判断：同长度改字也必须与新指纹同步。
+  const appliedRevision = useRef(externalRevision);
   useEffect(() => {
     if (!editor) return;
+    const forceSync = appliedRevision.current !== externalRevision;
+    appliedRevision.current = externalRevision;
     const currentMd = readChapterMarkdown(editor);
     if (content !== currentMd) {
       // If user is editing, do not swallow composition/letters unless it's a huge external change (e.g. Git load)
-      if (editor.isFocused && Math.abs((content || "").length - currentMd.length) < 50) {
+      if (!forceSync && editor.isFocused && Math.abs((content || "").length - currentMd.length) < 50) {
         return;
       }
       isExternalUpdate.current = true;
@@ -1083,7 +1117,7 @@ export function ChapterEditor({
       setWordCount(countWords(content, language));
       setLiveText(editor.getText());
     }
-  }, [editor, content, language, readChapterMarkdown]);
+  }, [editor, content, language, externalRevision, readChapterMarkdown]);
 
   // Initial word count and language changes both use the original Markdown source.
   useEffect(() => {
@@ -1118,23 +1152,110 @@ export function ChapterEditor({
 
   const handleCloseSearch = useCallback(() => {
     setSearchMode(null);
+    setSearchSeed(prev => ({ ...prev, query: "" }));
   }, []);
 
+  const locateQuoteWithPrecision = useCallback((rawQuote: string) => {
+    if (!editor || editor.isDestroyed) return;
+    const trimmed = rawQuote.trim();
+    if (!trimmed) return;
+    const matches = findMatches(editor.state.doc, trimmed);
+    if (matches.length === 1) {
+      setLocateNotice(null);
+      showMatch(trimmed, "search");
+      return;
+    }
+    if (matches.length === 0) {
+      // 若原句跨越行内样式（粗体/斜体），按段落纯文本再验一次唯一性
+      const blockHit = locateCandidateRange(editor.state.doc, trimmed);
+      if (typeof blockHit === "object") {
+        setLocateNotice(null);
+        editor.chain().clearSearch().setTextSelection(blockHit).scrollIntoView().run();
+        setSearchMode(null);
+        return;
+      }
+      if (blockHit === "multiple") {
+        editor.chain().clearSearch().run();
+        setSearchMode(null);
+        setLocateNotice({ kind: "ambiguous", quote: trimmed, count: 2 });
+        return;
+      }
+      editor.chain().clearSearch().run();
+      setSearchMode(null);
+      setLocateNotice({ kind: "missing", quote: trimmed, count: 0 });
+      return;
+    }
+    // 多处命中时不乱选第一处，显式提示歧义并允许作者按需打开搜索逐处核对
+    editor.chain().clearSearch().run();
+    setSearchMode(null);
+    setLocateNotice({ kind: "ambiguous", quote: trimmed, count: matches.length });
+  }, [editor, showMatch]);
+
+  useEffect(() => {
+    setLocateNotice(null);
+  }, [bookId, chapterNumber]);
+
+  useEffect(() => {
+    const scroller = editorRef.current;
+    if (!scroller) return;
+    const onScroll = () => {
+      if (scroller.closest('[inert], [aria-hidden="true"]')) return;
+      savedReturnViewportRef.current = {
+        ...savedReturnViewportRef.current,
+        scrollTop: scroller.scrollTop,
+      };
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", onScroll);
+  }, [editor]);
+
+  useEffect(() => {
+    if (!editor) return;
+    const onReturnToManuscript = () => {
+      if (
+        editor.isDestroyed
+        || editor.view.dom.closest('[inert], [aria-hidden="true"], [data-draft-pane="split"]')
+      ) {
+        return;
+      }
+      const saved = savedReturnViewportRef.current;
+      const maxPos = Math.max(1, editor.state.doc.content.size - 1);
+      const from = Math.min(Math.max(1, saved.from), maxPos);
+      const to = Math.min(Math.max(from, saved.to), maxPos);
+      if (editor.state.selection.from !== from || editor.state.selection.to !== to) {
+        editor.view.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, from, to)));
+      }
+      if (typeof Range !== "undefined" && typeof Range.prototype.getClientRects === "function") {
+        (editor.view.dom as HTMLElement).focus?.({ preventScroll: true });
+      }
+      if (editorRef.current) {
+        editorRef.current.scrollTop = saved.scrollTop;
+        const targetTop = saved.scrollTop;
+        requestAnimationFrame(() => {
+          if (editorRef.current) editorRef.current.scrollTop = targetTop;
+        });
+      }
+    };
+    window.addEventListener(RETURN_TO_MANUSCRIPT_EVENT, onReturnToManuscript);
+    return () => window.removeEventListener(RETURN_TO_MANUSCRIPT_EVENT, onReturnToManuscript);
+  }, [editor]);
+
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || !locationRequest) return;
+    if (locationRequest.bookId !== bookId || locationRequest.chapterNumber !== chapterNumber) return;
+    locateQuoteWithPrecision(locationRequest.quote);
+    locationRequest.consumed();
+  }, [editor, locationRequest, bookId, chapterNumber, locateQuoteWithPrecision]);
   useEffect(() => {
     if (!editor) return;
     const onLocate = (event: Event) => {
       const quote = (event as CustomEvent<{ quote?: string }>).detail?.quote?.trim();
-      if (!quote) return;
-      setSearchMode("search");
-      editor.chain().setSearchQuery(quote).run();
-      const container = editor.view.dom.closest(".chapter-editor");
-      if (container) {
-        requestAnimationFrame(() => scrollToCurrentMatch(editor, container as HTMLElement));
-      }
+      if (!quote || editor.isDestroyed || editor.view.dom.closest('[inert], [aria-hidden="true"], [data-draft-pane="split"]') || !editor.view.dom.getClientRects().length) return;
+      locateQuoteWithPrecision(quote);
     };
     window.addEventListener(LOCATE_IN_EDITOR_EVENT, onLocate);
     return () => window.removeEventListener(LOCATE_IN_EDITOR_EVENT, onLocate);
-  }, [editor]);
+  }, [editor, locateQuoteWithPrecision]);
 
   if (!editor) return null;
 
@@ -1240,13 +1361,16 @@ export function ChapterEditor({
   };
 
   const locateMention = (entity: MentionEntity) => {
-    let found = false;
+    const index = buildMentionIndex(mentionEntities ?? []);
+    let selection: { from: number; to: number } | undefined;
     editor.state.doc.descendants((node, pos) => {
-      if (found || !node.isTextblock) return false;
-      const hits = [entity.name, ...(entity.aliases ?? [])].map((name) => ({ name, index: node.textContent.indexOf(name) })).filter((hit) => hit.name.length >= 2 && hit.index >= 0).sort((a, b) => a.index - b.index);
-      const hit = hits[0]; if (hit) { found = true; editor.chain().focus().setTextSelection({ from: pos + 1 + hit.index, to: pos + 1 + hit.index + hit.name.length }).scrollIntoView().run(); }
+      if (selection) return false;
+      if (!node.isText) return true;
+      const hit = findMentionsInText(node.textContent, index).find(match => match.entity === entity);
+      if (hit) selection = { from: pos + hit.start, to: pos + hit.end };
       return false;
     });
+    if (selection) editor.chain().focus().setTextSelection(selection).scrollIntoView().run();
   };
   return (
     <div
@@ -1260,12 +1384,31 @@ export function ChapterEditor({
     >
       <style>{`.chapter-editor .chapter-editor-wrapper { background-color: var(--background); padding: 14px 16px 28px; }
 .chapter-editor .chapter-editor__content { max-width: 680px; margin: 0 auto; min-height: calc(100% - 8px); border-radius: var(--radius-md, 8px); border: 1px solid color-mix(in srgb, var(--border) 82%, transparent); background-color: var(--nf-paper, var(--card)); box-shadow: var(--shadow-sm); padding: 20px 28px 40px; transition: max-width 0.18s ease, background-color 0.25s ease; }
-.chapter-editor .chapter-editor__content .tiptap { outline: none; min-height: 460px; font-family: var(--font-prose, serif); font-size: var(--prose-size, 16px); line-height: 2rem; }
-.chapter-editor .chapter-editor__content .tiptap p { line-height: 2rem; margin-block: 0; }
-.chapter-editor[data-paper-mode="lines"] .chapter-editor__content .tiptap { background-image: repeating-linear-gradient(to bottom, transparent 0, transparent calc(2rem - 1px), var(--nf-grid, color-mix(in srgb, var(--border) 60%, transparent)) calc(2rem - 1px), var(--nf-grid, color-mix(in srgb, var(--border) 60%, transparent)) 2rem); background-size: 100% 2rem; }
-.chapter-editor[data-paper-mode="grid"] .chapter-editor__content .tiptap { background-image: linear-gradient(to right, color-mix(in srgb, var(--nf-grid, var(--border)) 72%, transparent) 1px, transparent 1px), repeating-linear-gradient(to bottom, transparent 0, transparent calc(2rem - 1px), var(--nf-grid, color-mix(in srgb, var(--border) 65%, transparent)) calc(2rem - 1px), var(--nf-grid, color-mix(in srgb, var(--border) 65%, transparent)) 2rem); background-size: 1.5rem 2rem, 100% 2rem; }
+.chapter-editor .chapter-editor__content .tiptap { outline: none; min-height: 460px; font-family: var(--font-prose, serif); font-size: var(--prose-size, 16px); line-height: var(--prose-line-height, 2); }
+.chapter-editor .chapter-editor__content .tiptap p { line-height: inherit; margin-block: 0; }
+/* 让每个文本块从自己的行框起算，标题、段间距和窄屏内边距不会让下一段错行。 */
+.chapter-editor[data-paper-lines="true"] .tiptap :is(p,h1,h2,h3,h4,h5,h6) {
+  --paper-rule: linear-gradient(to bottom, transparent calc(100% - 1px), var(--nf-grid, var(--border)) 0);
+  background-image: var(--paper-rule);
+  background-origin: content-box;
+  background-clip: content-box;
+  background-size: 100% 1lh;
+}
+.chapter-editor[data-paper-mode="grid"] .tiptap :is(p,h1,h2,h3,h4,h5,h6) {
+  background-image: linear-gradient(to right, color-mix(in srgb, var(--nf-grid, var(--border)) 72%, transparent) 1px, transparent 1px), var(--paper-rule);
+  background-size: 1.5em 1lh, 100% 1lh;
+}
 .chapter-editor[data-mobile-width="true"] .chapter-editor__content { max-width: 380px; padding-inline: 16px; border-radius: 14px; border-color: var(--primary); }
-.chapter-editor[data-reading="true"] .tiptap { caret-color: transparent; }`}</style>
+.chapter-editor[data-reading="true"] .tiptap { caret-color: transparent; }
+.chapter-editor { container: manuscript / inline-size; }
+@container manuscript (max-width: 560px) {
+  .chapter-editor .chapter-editor-wrapper { padding: 0; }
+  .chapter-editor .chapter-editor__content { border: 0; border-radius: 0; box-shadow: none; padding: 0; }
+  .chapter-editor .chapter-editor__content .tiptap { padding: 1rem clamp(12px, 4cqi, 20px) 30vh; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chapter-editor .chapter-editor__content { transition: none; }
+}`}</style>
       {activeStream ? (
         <div className="flex shrink-0 items-center gap-2 border-b border-border bg-primary/10 px-4 py-2 text-xs text-primary">
           <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-current motion-safe:animate-pulse" />
@@ -1281,110 +1424,42 @@ export function ChapterEditor({
           ) : null}
         </div>
       ) : null}
-      {showPaperBar && <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border bg-card/85 px-2.5 py-1 text-xs text-muted-foreground" role="toolbar" aria-label="码字工具条">
-        <button
-          type="button"
-          data-testid="chapter-format-btn"
-          className="rounded px-2 text-xs min-h-8 hover:bg-muted disabled:opacity-50"
-          disabled={readonly || reading}
-          onClick={formatChapter}
-          title="统一正文段首缩进、标点与段间空行（纯规则，可撤销）"
-        >一键排版</button>
-        <button
-          type="button"
-          data-testid="chapter-gentle-review-btn"
-          className="rounded px-2 text-xs min-h-8 hover:bg-muted hover:text-foreground disabled:opacity-50"
-          disabled={!onSendToNarrator || !chapterNumber || !liveText.trim() || isLiveWrite || sendingGentleReview}
-          onClick={() => void sendGentleReview()}
-        >看看哪里能更好</button>
-        <BubbleButton disabled={readonly || reading} onClick={() => editor.chain().focus().setHorizontalRule().run()}>分隔线</BubbleButton>
-        <BubbleButton onClick={() => setSearchMode("replace")}>查找替换</BubbleButton>
-        <button
-          type="button"
-          disabled={readonly || reading || cleaning}
-          data-testid="zero-token-clean-btn"
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 hover:bg-muted disabled:opacity-50"
-          onClick={() => void runZeroTokenClean()}
-          title="不调用 AI，按固定规则去掉常见 AI 腔和空洞连接词；先预览，确认后再应用"
-        >
-          {cleaning ? <Loader2 className="size-3 animate-spin" /> : <Sparkles className="size-3 text-primary" strokeWidth={1.65} />}
-          <span>快速清理（不调用 AI）</span>
-        </button>
-        <button
-          type="button"
-          aria-pressed={lensOpen}
-          data-testid="chapter-prose-lens-btn"
-          className="inline-flex items-center gap-1 rounded px-2 py-1 hover:bg-muted aria-pressed:bg-primary/12 aria-pressed:font-semibold aria-pressed:text-primary"
-          onClick={() => setLensOpen((prev) => !prev)}
-          title="不调用 AI，扫描本章高频重复词、疲劳动作套话和误写进正文的写作术语"
-        >
-          <ScanSearch className="size-3" strokeWidth={1.65} />
-          <span>词频透镜</span>
-          {groupedMetaLeaks.length > 0 ? (
-            <span className="rounded-full bg-destructive/15 px-1.5 py-0 text-2xs font-semibold text-destructive">
-              穿帮 {metaLeakHits.length}
-            </span>
-          ) : null}
-        </button>
-        {auditIssues.length > 0 ? (
-          <span className="rounded-full bg-destructive/12 px-2 py-0.5 text-2xs font-medium text-destructive" title="点击正文中波浪线即可打开原地修改建议">
-            审稿 {auditIssues.length} 处
-          </span>
-        ) : null}
-
-        <div className="ml-auto flex flex-wrap items-center gap-1.5">
-          <div className="inline-flex items-center rounded border border-border/80 bg-background/70 p-0.5" role="group" aria-label="稿纸模式">
-            {(
-              [
-                { id: "none", label: "无稿纸" },
-                { id: "lines", label: "横格" },
-                { id: "grid", label: "方格" },
-              ] as const
-            ).map((mode) => (
-              <button
-                key={mode.id}
-                type="button"
-                aria-pressed={paperMode === mode.id}
-                className="rounded px-1.5 py-0.5 text-2xs transition-colors hover:bg-muted aria-pressed:bg-primary/12 aria-pressed:font-semibold aria-pressed:text-primary"
-                onClick={() => {
-                  setPaperMode(mode.id);
-                  savePaperMode(mode.id);
-                }}
-              >
-                {mode.label}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            aria-pressed={mobileWidth}
-            className="inline-flex items-center gap-1 rounded border border-border/70 bg-background/60 px-2 py-0.5 text-2xs hover:bg-muted aria-pressed:border-primary/40 aria-pressed:bg-primary/10 aria-pressed:font-semibold aria-pressed:text-primary"
-            onClick={() => {
-              const next = !mobileWidth;
-              setMobileWidth(next);
-              paperStorageSet("novelfork:mobile-width", next ? 1 : 0);
-            }}
-            title="模拟手机阅读宽度（380px），核查网文分段密度"
-          >
-            <Smartphone className="size-3" strokeWidth={1.65} />
-            <span>手机宽</span>
-          </button>
-          <button type="button" aria-pressed={reading} className="rounded px-2 py-0.5 text-2xs hover:bg-muted aria-pressed:font-semibold aria-pressed:text-primary" onClick={() => setReading(!reading)}>{reading ? "返回码字" : "阅读本章"}</button>
-          {bookId && chapterNumber ? (
-            <button
-              type="button"
-              aria-pressed={historyOpen}
-              data-testid="chapter-history-btn"
-              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-2xs hover:bg-muted aria-pressed:bg-primary/12 aria-pressed:font-semibold aria-pressed:text-primary"
-              onClick={toggleHistoryDrawer}
-              title="查看本章 Git 版本历史并一键恢复任意旧版"
-            >
-              <History className="size-3" strokeWidth={1.65} />
-              <span>版本历史</span>
-            </button>
-          ) : null}
-        </div>
-      </div>}
+      {annotationRecovery && (
+        <details className="shrink-0 bg-warning/10 px-3 py-2 text-xs">
+          <summary className="cursor-pointer">旁批未写入当前稿，展开复制留存</summary>
+          <textarea aria-label="未写入的旁批" readOnly value={annotationRecovery.text} onFocus={event => event.currentTarget.select()} className="min-h-16 w-full bg-background p-2" />
+          <button type="button" className="min-h-8 rounded px-2 hover:bg-muted" onClick={annotationRecovery.discard}>已留存，清除这份备份</button>
+        </details>
+      )}
+      {showPaperBar && (
+        <ChapterEditorPaperBar
+          canEdit={!readonly && !reading}
+          reading={reading}
+          cleaning={cleaning}
+          lensOpen={lensOpen}
+          historyOpen={historyOpen}
+          paperMode={paperMode}
+          mobileWidth={mobileWidth}
+          leakCount={metaLeakHits.length}
+          auditCount={auditIssues.length}
+          onFormat={formatChapter}
+          onInsertRule={() => editor.chain().focus().setHorizontalRule().run()}
+          onFind={() => setSearchMode("replace")}
+          onToggleReading={() => setReading(!reading)}
+          onClean={runZeroTokenClean}
+          onReview={onSendToNarrator && chapterNumber && liveText.trim() && !isLiveWrite && !sendingGentleReview ? sendGentleReview : undefined}
+          onToggleLens={() => setLensOpen((prev) => !prev)}
+          onToggleHistory={bookId && chapterNumber ? toggleHistoryDrawer : undefined}
+          onPaperModeChange={(mode) => {
+            setPaperMode(mode);
+            savePaperMode(mode);
+          }}
+          onMobileWidthChange={(next) => {
+            setMobileWidth(next);
+            paperStorageSet("novelfork:mobile-width", next ? 1 : 0);
+          }}
+        />
+      )}
       {showPaperBar && historyOpen && bookId && chapterNumber ? (
         <div
           className="space-y-2 border-b border-border bg-card/85 px-3 py-2 text-xs"
@@ -1439,7 +1514,7 @@ export function ChapterEditor({
                         <span className="inline-flex items-center gap-1">
                           <button
                             type="button"
-                            disabled={readonly || historyRestoring !== null}
+                            disabled={readonly || !onRestoreChapter || historyRestoring !== null}
                             data-testid={`chapter-history-restore-confirm-${commit.shortSha}`}
                             className="inline-flex items-center gap-0.5 rounded bg-destructive px-1.5 py-0.5 text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50"
                             onClick={() => void restoreChapterCommit(commit.sha)}
@@ -1448,9 +1523,7 @@ export function ChapterEditor({
                             <span>
                               {historyRestoring === commit.sha
                                 ? "恢复中…"
-                                : liveText !== content
-                                  ? "覆盖未保存并恢复"
-                                  : "确认恢复"}
+                                : "确认恢复"}
                             </span>
                           </button>
                           <button
@@ -1464,7 +1537,7 @@ export function ChapterEditor({
                       ) : (
                         <button
                           type="button"
-                          disabled={readonly || historyRestoring !== null}
+                          disabled={readonly || !onRestoreChapter || historyRestoring !== null}
                           data-testid={`chapter-history-restore-${commit.shortSha}`}
                           className="inline-flex items-center gap-0.5 rounded bg-primary px-1.5 py-0.5 text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
                           onClick={() => setConfirmRestoreSha(commit.sha)}
@@ -1538,6 +1611,44 @@ export function ChapterEditor({
           <button type="button" className="hover:text-foreground" onClick={() => setCleanNotice(null)}>关闭</button>
         </div>
       ) : null}
+      {locateNotice ? (
+        <div
+          role="status"
+          data-testid="chapter-locate-notice"
+          data-locate-kind={locateNotice.kind}
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-warning/35 bg-warning/10 px-3 py-1.5 text-xs text-foreground"
+        >
+          <span className="min-w-0 flex-1">
+            {locateNotice.kind === "missing"
+              ? `原句可能已修改或不在本章，未能精确定位：「${locateNotice.quote.slice(0, 36)}${locateNotice.quote.length > 36 ? "…" : ""}」`
+              : `原句在本章出现 ${locateNotice.count} 处，存在歧义，未自动跳到第一处：「${locateNotice.quote.slice(0, 36)}${locateNotice.quote.length > 36 ? "…" : ""}」`}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {locateNotice.kind === "ambiguous" ? (
+              <button
+                type="button"
+                data-testid="chapter-locate-open-search"
+                className="min-h-8 rounded-md border border-border bg-card px-2.5 text-2xs font-medium text-foreground hover:bg-muted"
+                onClick={() => {
+                  const q = locateNotice.quote;
+                  setLocateNotice(null);
+                  showMatch(q, "search");
+                }}
+              >
+                逐处搜索（{locateNotice.count} 处）
+              </button>
+            ) : null}
+            <button
+              type="button"
+              data-testid="chapter-locate-dismiss"
+              className="min-h-8 rounded-md px-2 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground"
+              onClick={() => setLocateNotice(null)}
+            >
+              知道了
+            </button>
+          </div>
+        </div>
+      ) : null}
       {showPaperBar && lensOpen ? (
         <div
           className="space-y-1.5 border-b border-border bg-card/75 px-3 py-2 text-2xs"
@@ -1563,14 +1674,7 @@ export function ChapterEditor({
                   key={`leak-${item.term}`}
                   type="button"
                   title={item.suggestion}
-                  onClick={() => {
-                    setSearchMode("replace");
-                    editor.chain().setSearchQuery(item.term).run();
-                    const container = editor.view.dom.closest(".chapter-editor");
-                    if (container) {
-                      requestAnimationFrame(() => scrollToCurrentMatch(editor, container as HTMLElement));
-                    }
-                  }}
+                  onClick={() => showMatch(item.term, "replace")}
                   className="inline-flex items-center gap-1 rounded-full border border-destructive/40 bg-destructive/10 px-2 py-0.5 font-medium text-destructive hover:bg-destructive/15"
                 >
                   <span>{item.term}</span>
@@ -1589,14 +1693,7 @@ export function ChapterEditor({
                   key={`freq-${item.term}`}
                   type="button"
                   title={item.category === "fatigue" ? `网文高频疲劳套话 · 示例：${item.sampleQuote}` : `本章高频实词 · 示例：${item.sampleQuote}`}
-                  onClick={() => {
-                    setSearchMode("replace");
-                    editor.chain().setSearchQuery(item.term).run();
-                    const container = editor.view.dom.closest(".chapter-editor");
-                    if (container) {
-                      requestAnimationFrame(() => scrollToCurrentMatch(editor, container as HTMLElement));
-                    }
-                  }}
+                  onClick={() => showMatch(item.term, "replace")}
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 transition-colors ${
                     item.category === "fatigue"
                       ? "border-warning/45 bg-warning/10 font-medium text-warning hover:bg-warning/15"
@@ -1696,7 +1793,7 @@ export function ChapterEditor({
 
       {/* Floating search bar */}
       {!isLiveWrite && searchMode && (
-        <SearchBar editor={editor} mode={searchMode} onClose={handleCloseSearch} />
+        <SearchBar key={searchSeed.seq} initialQuery={searchSeed.query} editor={editor} mode={searchMode} onClose={handleCloseSearch} />
       )}
 
       {/* 原地 PopConfirm 审稿建议气泡：点击正文波浪线时在旁边弹出，不切走焦点 */}

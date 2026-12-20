@@ -8,9 +8,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { readChapterIndex } from "../engine/writing-resource/chapter-layout.js";
 import { createWritingResourceService } from "../engine/writing-resource/service.js";
-import { clearChapterSettlementTransient, resolveBookWritingStateSummary, resolveChapterWritingState } from "./chapter-writing-state.js";
+import { createWriteReadinessRouter } from "../routes/write-readiness.js";
+import { handleMemorySettleChapter } from "./memory-settle-chapter.js";
+import { handleMemorySettleRange } from "./memory-settle-range.js";
+import { resolveBookWritingStateSummary, resolveChapterWritingState } from "./chapter-writing-state.js";
 import { executeRuntimeDomainTool } from "./runtime-domain-tools.js";
-import { clearCachedSceneSpecs, type SceneSpec } from "./scene-spec-handler.js";
+import type { SceneSpec } from "./scene-spec-handler.js";
+import { resetWritingSessionRecordsForTest } from "./writing-session-record.js";
 import { handleWritePreflight } from "./write-preflight.js";
 
 const bookId = "book-commit-reconcile";
@@ -49,8 +53,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  clearCachedSceneSpecs(bookId);
-  clearChapterSettlementTransient(bookId);
+  resetWritingSessionRecordsForTest();
   closeStorageDatabase();
   await rm(bookRoot, { recursive: true, force: true });
 });
@@ -58,6 +61,15 @@ afterEach(async () => {
 function tool(toolName: string, input: Record<string, unknown>) {
   const context: ToolExecutionContext = { projectRoot: bookRoot, sessionId, enabledPluginIds: [], resourceBindings: {} };
   return executeRuntimeDomainTool(toolName, input, { bookId, root: bookRoot }, context);
+}
+
+/** 本会话先预检再提交蓝图：蓝图只能写进本会话本章已通过的写章记录。 */
+async function planChapter(chapterNumber: number, sceneSpec: SceneSpec) {
+  const preflight = await handleWritePreflight({ bookId, bookRoot, sessionId, chapterNumber, userDirectives: blueprint.protagonistGoal, buildRecall: true });
+  expect(preflight.ok, JSON.stringify(preflight.blockers)).toBe(true);
+  const planned = await tool("chapter.blueprint", { chapterNumber, userDirectives: blueprint.protagonistGoal, sceneSpec });
+  expect(planned?.ok, planned?.summary).toBe(true);
+  return planned;
 }
 
 function resourceService() {
@@ -77,12 +89,35 @@ function readWritingState() {
 }
 
 describe("chapter.commit 与磁盘章节对账", () => {
+  it("GET /write/state 只读，摘要和当前章同时识别补算成功与未对账的外部改写", async () => {
+    await writeFile(join(bookRoot, filePath), prose, "utf8");
+    const router = createWriteReadinessRouter({ resolveBookRoot: () => bookRoot });
+    const check = async (settlementStatus: string) => {
+      const expected = { settlementStatus, ...(settlementStatus === "settle-failed" ? {} : { settlementError: null }) };
+      storage.sqlite.exec("PRAGMA query_only = ON");
+      try {
+        const response = await router.request(`/api/books/${bookId}/write/state?chapterNumber=1`);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ ok: true, summary: { chapters: [expected] }, writingState: expected });
+      } finally {
+        storage.sqlite.exec("PRAGMA query_only = OFF");
+      }
+    };
+    await check("never-settled");
+    expect((await handleMemorySettleChapter({ bookId, bookRoot, chapterNumber: 1, storage })).ok).toBe(false);
+    await check("settle-failed");
+    const result = await handleMemorySettleRange({
+      bookId, bookRoot, storage, fromChapter: 1, toChapter: 1,
+      llmExtractor: async () => [{ eventType: "location_changed", subject: "沈砚", predicate: "抵达", object: "桥栏", evidenceText: prose, confidence: 0.9, source: "settle" }],
+    });
+    expect(result.chaptersSettled).toBe(1);
+    await check("settled");
+    await writeFile(join(bookRoot, filePath), `${prose}\n又下起了雨。`, "utf8");
+    await check("stale");
+  });
+
   it.each(["new", undefined] as const)("合法缓存蓝图：对账后以 mode=%s 首次正式提交", async (mode) => {
-    const preflight = await handleWritePreflight({ bookId, bookRoot, sessionId, chapterNumber: 1, userDirectives: blueprint.protagonistGoal, buildRecall: true });
-    expect(preflight.ok).toBe(true);
-    expect(preflight.recall).toBeDefined();
-    const planned = await tool("chapter.blueprint", { chapterNumber: 1, userDirectives: blueprint.protagonistGoal, sceneSpec: blueprint });
-    expect(planned?.ok, planned?.summary).toBe(true);
+    await planChapter(1, blueprint);
     await reconcileDiskChapter();
 
     const before = await readWritingState();
@@ -109,29 +144,32 @@ describe("chapter.commit 与磁盘章节对账", () => {
   });
 
   it("内联蓝图和不同的直传正文不能覆盖磁盘手稿", async () => {
+    await planChapter(1, blueprint);
     await reconcileDiskChapter();
-    const result = await tool("chapter.commit", { chapterNumber: 1, mode: "new", sceneSpec: blueprint, content: "不能覆盖原稿。" });
+    const result = await tool("chapter.commit", { chapterNumber: 1, mode: "new", content: "不能覆盖原稿。" });
     expect(result).toMatchObject({ error: "chapter-conflict" });
     expect(await readFile(join(bookRoot, filePath), "utf8")).toBe(prose);
   });
 
   it("本章的对账登记不算前文，其他尚未结算的章节仍触发召回门禁", async () => {
     const nextBlueprint = { ...blueprint, chapter: 2, title: "出城" };
-    const planned = await tool("chapter.blueprint", { chapterNumber: 2, userDirectives: blueprint.protagonistGoal, sceneSpec: nextBlueprint });
-    expect(planned?.ok, planned?.summary).toBe(true);
     await resourceService().create(bookId, { type: "chapter", status: "accepted", title: blueprint.title, chapterNumber: 1, content: prose });
     const nextFilePath = "chapters/卷01/0002_出城.md";
     await writeFile(join(bookRoot, nextFilePath), prose, "utf8");
     await resourceService().reconcileChapters(bookId);
 
+    // 第 1 章已入库却未结算：预检被拦（阻断码进写章记录），蓝图与提交都读到同一份阻断快照。
+    const preflight = await handleWritePreflight({ bookId, bookRoot, sessionId, chapterNumber: 2, userDirectives: blueprint.protagonistGoal, buildRecall: true });
+    expect(preflight.blockers.map((item) => item.code)).toContain("empty-recent-progress");
+    const planned = await tool("chapter.blueprint", { chapterNumber: 2, userDirectives: blueprint.protagonistGoal, sceneSpec: nextBlueprint });
+    expect(planned).toMatchObject({ ok: false, error: "context-not-ready" });
     const result = await tool("chapter.commit", { filePath: nextFilePath, mode: "new" });
-    expect(result).toMatchObject({ error: "context-not-ready" });
+    expect(result?.ok).toBe(false);
     expect((await readChapterIndex(bookRoot))[1]).toMatchObject({ number: 2, diskRegistrationOnly: true });
   });
 
   it("同号正式稿仍拒绝省略 mode 的缓存蓝图提交", async () => {
-    const planned = await tool("chapter.blueprint", { chapterNumber: 1, userDirectives: blueprint.protagonistGoal, sceneSpec: blueprint });
-    expect(planned?.ok, planned?.summary).toBe(true);
+    await planChapter(1, blueprint);
     await resourceService().create(bookId, { type: "chapter", status: "accepted", title: blueprint.title, chapterNumber: 1, content: prose });
 
     const result = await tool("chapter.commit", { chapterNumber: 1, content: "不能用新章覆盖的正文。" });

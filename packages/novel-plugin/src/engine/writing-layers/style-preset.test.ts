@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { composeStyleGuide, createStylePreset, StylePresetSchema } from "./style-preset.js";
-import { loadStylePreset, saveStylePreset, updateStyleFingerprint } from "./style-preset-store.js";
+import { loadStylePreset, migrateLegacyStyleProfile, saveStylePreset, updateStyleFingerprint } from "./style-preset-store.js";
 import { resolveWritingLayers } from "./layer-store.js";
 import { analyzeStyle } from "../agents/style-analyzer.js";
 
@@ -45,13 +45,14 @@ describe("本书文风预设", () => {
     expect(StylePresetSchema.safeParse(preset).success).toBe(false);
   });
 
-  it("旧指纹只读兼容，作者保存后转入新预设，旧文件保留且不再生效", async () => {
+  it("旧指纹经一次性迁移转入新预设，旧文件保留且不再生效", async () => {
     const root = await book();
     const legacy = join(root, "story", "style_profile.json");
     await writeFile(legacy, JSON.stringify(fingerprint));
+    expect((await loadStylePreset(root)).source).toBe("none");
+    expect(await migrateLegacyStyleProfile(root)).toBe("migrated");
     const old = await loadStylePreset(root);
-    expect(old.source).toBe("legacy");
-    await expect(readFile(join(root, "story", "style_preset.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(old.source).toBe("preset");
     const preset = old.preset!;
     preset.bookVoice.tone = "冷静";
     await saveStylePreset(root, preset, old.revision);
@@ -85,18 +86,17 @@ describe("本书文风预设", () => {
     expect((await loadStylePreset(root)).preset?.name).toBe(first.name);
   });
 
-  it("旧分析器指纹无需对白占比，显式保存完整保留旧统计扩展字段", async () => {
+  it("旧分析器指纹无需对白占比，迁移后完整保留旧统计扩展字段", async () => {
     const root = await book();
     const legacy = join(root, "story", "style_profile.json");
     const profile = analyzeStyle("风停了。他推开门，又把手缩了回来。", "作者旧稿");
     const raw = JSON.stringify(profile);
     await writeFile(legacy, raw);
-    const old = await loadStylePreset(root);
-    expect(old.preset?.fingerprint).toEqual(profile);
-    expect(old.preset?.fingerprint?.dialogueRatio).toBeUndefined();
-    const saved = await saveStylePreset(root, old.preset, old.revision);
-    expect(saved.source).toBe("preset");
-    expect((await loadStylePreset(root)).preset?.fingerprint).toEqual(profile);
+    expect(await migrateLegacyStyleProfile(root)).toBe("migrated");
+    const migrated = await loadStylePreset(root);
+    expect(migrated.source).toBe("preset");
+    expect(migrated.preset?.fingerprint).toEqual(profile);
+    expect(migrated.preset?.fingerprint?.dialogueRatio).toBeUndefined();
     expect(await readFile(legacy, "utf8")).toBe(raw);
   });
 
@@ -156,17 +156,25 @@ describe("本书文风预设", () => {
     expect(await readFile(path, "utf8")).toBe("broken");
   });
 
-  it.each(["style_profile.json", "style_preset.json"])("%s 的 JSON 合法但字段损坏时拒绝读取与写入", async (filename) => {
+  it("style_preset.json 的 JSON 合法但字段损坏时拒绝读取与写入", async () => {
     const root = await book();
-    const path = join(root, "story", filename);
-    const raw = JSON.stringify(filename === "style_profile.json"
-      ? { ...fingerprint, vocabularyDiversity: "损坏" }
-      : { ...createStylePreset(), generalRules: "损坏" });
+    const path = join(root, "story", "style_preset.json");
+    const raw = JSON.stringify({ ...createStylePreset(), generalRules: "损坏" });
     await writeFile(path, raw);
     await expect(loadStylePreset(root)).rejects.toMatchObject({ code: "STYLE_PRESET_CORRUPTED" });
     await expect(resolveWritingLayers({ bookRoot: root })).rejects.toMatchObject({ code: "STYLE_PRESET_CORRUPTED" });
     await expect(saveStylePreset(root, createStylePreset(), null)).rejects.toMatchObject({ code: "STYLE_PRESET_CORRUPTED" });
     await expect(updateStyleFingerprint(root, fingerprint)).rejects.toMatchObject({ code: "STYLE_PRESET_CORRUPTED" });
+    expect(await readFile(path, "utf8")).toBe(raw);
+  });
+
+  it("style_profile.json 的 JSON 合法但字段损坏时迁移拒绝，不生成预设、不改旧文件", async () => {
+    const root = await book();
+    const path = join(root, "story", "style_profile.json");
+    const raw = JSON.stringify({ ...fingerprint, vocabularyDiversity: "损坏" });
+    await writeFile(path, raw);
+    await expect(migrateLegacyStyleProfile(root)).rejects.toMatchObject({ code: "STYLE_PRESET_CORRUPTED" });
+    await expect(readFile(join(root, "story", "style_preset.json"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(path, "utf8")).toBe(raw);
   });
 

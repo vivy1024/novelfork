@@ -121,7 +121,7 @@ function Harness({
   readonly onChange?: (value: number | null) => void;
 }) {
   const [chapter, setChapter] = useState<number | null>(initial);
-  const [mode, setMode] = useState<"author" | "pov">("author");
+  const [mode, setMode] = useState<"author" | "reader" | "pov">("author");
   return (
     <ChapterScrubber
       perspectiveMode={mode}

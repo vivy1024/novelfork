@@ -9,7 +9,6 @@
 import { describe, expect, test } from "bun:test";
 import { NOVEL_LEARNING_CONTRIBUTION, NOVEL_RUNTIME_CONTRIBUTION } from "@vivy1024/novelfork-novel-plugin";
 import { BUNDLED_WRITING_SKILLS } from "../../../novel-plugin/src/engine/writing-skills/bundled-skills.generated";
-import { buildHumanizeMessage, buildPolishMessage } from "../../../novel-plugin/src/pages/writing-workbench/self-review-handoff";
 import { NovelRuntimeAdapter, type NovelRuntimeBindingResolver } from "./runtime-adapter";
 import { toRuntimeToolName } from "./runtime-host-adapter";
 
@@ -46,17 +45,6 @@ describe("面向模型的文本只点名模型可见的工具", () => {
 		expect(mentionedToolNames("先 chapter.list，再 `chapter_list`、jingwei_*；看 story/volume_outline.md 与 hooks_planted"))
 			.toEqual(["chapter.list", "chapter_list", "jingwei_*"]);
 		expect(invisible("先 chapter.list，再 chapter_list，jingwei_* 也行，chapter_nope 不行")).toEqual(["chapter.list", "chapter_nope"]);
-	});
-
-	test("自审交接消息（人文化 / 通篇润色）", () => {
-		const issue = {
-			paragraph: 1, paragraphStart: 0, paragraphEnd: 6, start: 1, end: 3, matchedText: "不禁",
-			evidence: "他不禁抬头。", ruleId: "deletable-term", reason: "套词", source: "deslop-edit" as const,
-		};
-		for (const message of [buildHumanizeMessage(1, [issue]), buildPolishMessage(1)]) {
-			expect(mentionedToolNames(message).length).toBeGreaterThan(0);
-			expect(invisible(message), message).toEqual([]);
-		}
 	});
 
 	test.each(BUNDLED_WRITING_SKILLS.map((skill) => [skill.slug, skill] as const))("技能 %s", (_slug, skill) => {

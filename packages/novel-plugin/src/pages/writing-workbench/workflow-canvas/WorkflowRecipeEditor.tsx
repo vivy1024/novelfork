@@ -5,6 +5,10 @@
  * - 焦点稳定：仅按 recipe.id 切换状态，保存递增 revision 时绝不销毁重建编辑器或丢失当前选中/输入框焦点。
  * - 画布内闭环：工序里点击「编辑帮手 →」直接在右侧滑出 SubagentSideDrawer 编辑并保存帮手版本。
  * - 实时同步：无未保存改动时静默感知叙述者通过 workflow.manage 写入的新版本并刷新画布。
+ * - AI 提议先审阅再生效：叙述者改已发布方案只生成提议；打开方案或收到刷新事件时拉取，
+ *   作者无未保存修改时自动进入差异审阅（三色高亮 + 被删节点幽灵显示 + 逐项拒绝），
+ *   有未保存修改时只提示，不覆盖；提议同时常驻在版本抽屉顶部。
+ * - 视口按方案记在浏览器里；自动排版用分层布局，作者拖过的节点（pinned）保持原位。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -30,13 +34,27 @@ import {
   applyWorkflowOps,
   checkWorkflowGraph,
   END_NODE_ID,
-  layoutWorkflowGraph,
+  LAYOUT_LANE_GAP,
+  LAYOUT_RANK_GAP,
+  nextEdges,
+  WORKFLOW_NODE_WIDTH,
   type WorkflowGraphOp,
   type WorkflowGraphRecipe,
   type WorkflowNodePosition,
   type WorkflowNodeType,
   type WorkflowRecipeStatus,
 } from "../../../engine/workflows/workflow-graph.js";
+import { canvasViewportKey } from "../canvas-kit/viewport";
+import { layeredLayout } from "../canvas-kit/layered-layout";
+import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
+import { WorkflowProposalReviewPanel } from "./WorkflowProposalReviewPanel";
+import {
+  proposalHighlights,
+  proposalReviewGraph,
+  proposalReviewItems,
+  type ProposalReviewItem,
+  type WorkflowProposalResponse,
+} from "./workflow-proposal-review";
 import {
   addedId,
   addNodeOps,
@@ -86,6 +104,11 @@ export interface WorkflowRecipeEditorProps {
   readonly onDirtyChange?: (dirty: boolean) => void;
   /** 右上角悬浮配置面板初始是否展开（全屏画布建议 false 让画布完整露出，点节点自动弹开）。 */
   readonly defaultInspectorOpen?: boolean;
+  /** 本书 id：用于视口记忆与监听叙述者工具完成后的刷新事件。 */
+  readonly bookId?: string;
+  /** 递增时（聊天结果卡「打开差异预览」）强制打开 AI 提议差异审阅；处理后调用 onOpenProposalHandled 让父组件归零。 */
+  readonly openProposalSeq?: number;
+  readonly onOpenProposalHandled?: () => void;
 }
 
 class RecipeRequestError extends Error {
@@ -120,6 +143,9 @@ export function WorkflowRecipeEditor({
   onReload,
   onDirtyChange,
   defaultInspectorOpen = true,
+  bookId,
+  openProposalSeq = 0,
+  onOpenProposalHandled,
 }: WorkflowRecipeEditorProps) {
   const isBuiltinRecipe = externalLedger?.isBuiltin ?? false;
   const isUnsavedNew = recipe.revision === 0 && !isBuiltinRecipe;
@@ -142,6 +168,15 @@ export function WorkflowRecipeEditor({
   const [runtimeModels, setRuntimeModels] = useState<readonly RuntimeModelOption[]>([]);
   const [availableSkills, setAvailableSkills] = useState<readonly RuntimeSkillOption[]>([]);
   const [fitViewKey, setFitViewKey] = useState(0);
+  const [focusRequest, setFocusRequest] = useState<{ readonly id: string; readonly seq: number } | null>(null);
+
+  // AI 提议差异审阅
+  const [proposalData, setProposalData] = useState<WorkflowProposalResponse | null>(null);
+  const [reviewing, setReviewing] = useState(false);
+  const [rejectedIds, setRejectedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewError, setReviewError] = useState<{ message: string; explanation?: Explanation; conflict: boolean } | null>(null);
+  const autoOpenedProposalRef = useRef<string | null>(null);
 
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
@@ -239,6 +274,11 @@ export function WorkflowRecipeEditor({
       setProblem(null);
       setSaveError(null);
       setSyncNotice(null);
+      setProposalData(null);
+      setReviewing(false);
+      setRejectedIds(new Set());
+      setReviewError(null);
+      autoOpenedProposalRef.current = null;
       setFitViewKey((k) => k + 1);
       return;
     }
@@ -249,6 +289,51 @@ export function WorkflowRecipeEditor({
 
   useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
 
+  // AI 提议：打开方案、收到叙述者工具刷新事件、轮询与窗口聚焦时拉取。
+  const loadProposal = useCallback(async () => {
+    if (isUnsavedNew) return;
+    const body = await fetchJsonSafe(`${apiBase}/workflow-recipes/${encodeURIComponent(recipe.id)}/proposal`);
+    if (!body || typeof body !== "object" || !("proposal" in body)) return;
+    const data = body as WorkflowProposalResponse;
+    setProposalData(data.proposal ? data : null);
+  }, [apiBase, recipe.id, isUnsavedNew]);
+
+  useEffect(() => {
+    void loadProposal();
+  }, [loadProposal]);
+
+  useWritingProgressRefresh(bookId, () => void loadProposal(), { scopes: ["workflow"], debounceMs: 150 });
+
+  const proposal = proposalData?.proposal ?? null;
+  const proposalId = proposal?.proposalId ?? null;
+
+  // 新提议到达：作者没有未保存修改时自动进入差异审阅；有未保存修改时只提示，不覆盖。
+  useEffect(() => {
+    if (!proposalId) {
+      setReviewing(false);
+      setRejectedIds(new Set());
+      return;
+    }
+    if (autoOpenedProposalRef.current === proposalId) return;
+    if (dirtyRef.current) return;
+    autoOpenedProposalRef.current = proposalId;
+    setRejectedIds(new Set());
+    setReviewError(null);
+    setPreviewState(null);
+    setReviewing(true);
+  }, [proposalId, dirty]);
+
+  // 聊天结果卡「打开差异预览」：强制打开（作者先前点过「稍后再审」也重新打开）。
+  useEffect(() => {
+    if (openProposalSeq <= 0) return;
+    onOpenProposalHandled?.();
+    void loadProposal();
+    if (dirtyRef.current) return;
+    setPreviewState(null);
+    setReviewing(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只响应请求序号
+  }, [openProposalSeq]);
+
   // 画布实时同步（P3/P4）：无本地未保存修改且已持久化时，后台静默感知叙述者通过 workflow.manage 写入的新版本。
   const currentRevisionRef = useRef(ledger?.ledgerRevision ?? recipe.revision);
   currentRevisionRef.current = ledger?.ledgerRevision ?? recipe.revision;
@@ -256,7 +341,9 @@ export function WorkflowRecipeEditor({
     if (isUnsavedNew) return;
     let active = true;
     const poll = async () => {
-      if (!active || dirtyRef.current || previewState !== null) return;
+      if (!active) return;
+      void loadProposal();
+      if (dirtyRef.current || previewState !== null) return;
       const body = await fetchJsonSafe(`${apiBase}/workflow-recipes/${encodeURIComponent(recipe.id)}/versions`);
       if (!active || !body || typeof body !== "object") return;
       const nextLedger = (body as { ledger?: WorkflowRecipeLedgerClientView }).ledger;
@@ -274,11 +361,23 @@ export function WorkflowRecipeEditor({
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [apiBase, recipe.id, isUnsavedNew, previewState, onSaved]);
+  }, [apiBase, recipe.id, isUnsavedNew, previewState, onSaved, loadProposal]);
 
-  const activeRecipe = previewState?.recipe ?? working;
-  const editable = previewState === null;
-  const issues = useMemo(() => checkWorkflowGraph(activeRecipe), [activeRecipe]);
+  const inReview = reviewing && proposal !== null && proposalData !== null && previewState === null;
+  const reviewGraph = useMemo(
+    () => (inReview && proposalData && proposal ? proposalReviewGraph(proposalData.base, proposal) : null),
+    [inReview, proposalData, proposal],
+  );
+  const reviewHighlights = useMemo(() => (inReview && proposal ? proposalHighlights(proposal.changes) : undefined), [inReview, proposal]);
+  const reviewItems = useMemo(
+    () => (proposalData && proposal ? proposalReviewItems(proposalData.base, proposal) : []),
+    [proposalData, proposal],
+  );
+
+  const activeRecipe = reviewGraph?.recipe ?? previewState?.recipe ?? working;
+  const editable = previewState === null && !inReview;
+  // 差异审阅时幽灵节点不参与结构检查：只看提议后的图。
+  const issues = useMemo(() => checkWorkflowGraph(inReview && proposal ? proposal.proposed : activeRecipe), [activeRecipe, inReview, proposal]);
 
   // 执行者 id → 画布节点上的可读中文名（同时覆盖历史别名如 writer / novel-continuity-auditor）。
   const canvasAgentLabels = useMemo(() => {
@@ -324,7 +423,9 @@ export function WorkflowRecipeEditor({
     const positions = positionsOf(current);
     const previous = positions[id];
     if (previous && previous.x === position.x && previous.y === position.y) return;
-    commit({ ...current, layout: { positions: { ...positions, [id]: position } } });
+    // 作者拖过的节点记为 pinned：自动排版不再移动它。
+    const pinned = [...new Set([...(current.layout?.pinned ?? []), id])];
+    commit({ ...current, layout: { positions: { ...positions, [id]: position }, pinned } });
   }, [commit, editable]);
 
   const addNode = (type: Exclude<WorkflowNodeType, "start">) => {
@@ -336,16 +437,39 @@ export function WorkflowRecipeEditor({
       setProblem(result.explanation);
       return;
     }
-    commit({ ...result.recipe, layout: { positions: placeNewNode(working, result.recipe, id, anchor) } });
+    const pinned = result.recipe.layout?.pinned;
+    commit({ ...result.recipe, layout: { positions: placeNewNode(working, result.recipe, id, anchor), ...(pinned?.length ? { pinned } : {}) } });
     setProblem(null);
     handleSelect({ kind: "node", id });
+    // 不重新适配全图（保留作者的视口），只把视口移到新节点。
+    setFocusRequest((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  /** 自动排版：分层布局，作者拖过的（pinned）节点保持原位。 */
+  const autoLayout = () => {
+    if (!editable) return;
+    const pinnedIds = new Set(working.layout?.pinned ?? []);
+    const current = positionsOf(working);
+    const result = layeredLayout(
+      working.nodes.map((node) => ({
+        id: node.id,
+        width: WORKFLOW_NODE_WIDTH[node.type],
+        height: 72,
+        pinned: pinnedIds.has(node.id),
+        ...(current[node.id] ? { position: current[node.id] } : {}),
+      })),
+      nextEdges(working).map((edge) => ({ source: edge.source, target: edge.target })),
+      { rankGap: LAYOUT_RANK_GAP, laneGap: LAYOUT_LANE_GAP, defaultHeight: 72 },
+    );
+    const pinned = [...pinnedIds].filter((id) => id in result.positions);
+    commit({ ...working, layout: { positions: result.positions, ...(pinned.length > 0 ? { pinned } : {}) } });
     setFitViewKey((key) => key + 1);
   };
 
-  const autoLayout = () => {
-    if (!editable) return;
-    commit({ ...working, layout: { positions: layoutWorkflowGraph({ ...working, layout: undefined }) } });
-    setFitViewKey((key) => key + 1);
+  /** 解除全部固定：下一次自动排版重排所有节点。 */
+  const unpinAll = () => {
+    if (!editable || !working.layout?.pinned?.length) return;
+    commit({ ...working, layout: { positions: working.layout.positions } });
   };
 
   const expectedRevision = ledger?.ledgerRevision ?? recipe.revision;
@@ -430,6 +554,97 @@ export function WorkflowRecipeEditor({
     void loadCatalogs();
   };
 
+  const proposalUrl = `${apiBase}/workflow-recipes/${encodeURIComponent(recipe.id)}/proposal`;
+
+  const toggleReject = (id: string) => {
+    setRejectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const focusProposalItem = (item: ProposalReviewItem) => {
+    if (item.target === "meta") return;
+    const kind = item.target === "node" ? "node" : "edge";
+    setSelection({ kind, id: item.id });
+    if (kind === "node") setFocusRequest((prev) => ({ id: item.id, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  const reviewFailure = (error: unknown, fallback: string) => {
+    const explanation = error instanceof RecipeRequestError ? error.explanation : undefined;
+    const code = error instanceof RecipeRequestError ? error.code : undefined;
+    setReviewError({
+      message: error instanceof Error ? error.message : fallback,
+      ...(explanation ? { explanation } : {}),
+      conflict: code === "revision-conflict" || code === "proposal-changed" || code === "proposal-not-found",
+    });
+  };
+
+  const acceptProposal = async () => {
+    if (!proposal || !proposalData) return;
+    setReviewBusy(true);
+    setReviewError(null);
+    try {
+      const body = await sendRecipeRequest<{ recipe: WorkflowGraphRecipe; ledger: WorkflowRecipeLedgerClientView; rev: number; unchanged: boolean }>(
+        `${proposalUrl}/accept`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ proposalId: proposal.proposalId, expectedRevision: proposalData.ledgerRevision, rejectedIds: [...rejectedIds] }),
+        },
+      );
+      setProposalData(null);
+      setReviewing(false);
+      setRejectedIds(new Set());
+      setSelection(null);
+      setLedger(body.ledger);
+      setWorking(body.recipe);
+      setDirty(false);
+      dirtyRef.current = false;
+      setSyncNotice(body.unchanged ? "已拒绝全部改动，方案未变" : `已接受 AI 提议，生效版本 v${body.rev}`);
+      onSaved(body.recipe, body.ledger);
+    } catch (error) {
+      reviewFailure(error, "接受提议失败");
+    } finally {
+      setReviewBusy(false);
+    }
+  };
+
+  const rejectAllProposal = async () => {
+    if (!proposal) return;
+    setReviewBusy(true);
+    setReviewError(null);
+    try {
+      await sendRecipeRequest(`${proposalUrl}?proposalId=${encodeURIComponent(proposal.proposalId)}`, { method: "DELETE" });
+      setProposalData(null);
+      setReviewing(false);
+      setRejectedIds(new Set());
+      setSelection(null);
+      setSyncNotice("已拒绝 AI 提议，方案未变");
+    } catch (error) {
+      reviewFailure(error, "拒绝提议失败");
+    } finally {
+      setReviewBusy(false);
+    }
+  };
+
+  const reloadProposal = () => {
+    setReviewError(null);
+    setRejectedIds(new Set());
+    autoOpenedProposalRef.current = null;
+    void loadProposal();
+    onReload();
+  };
+
+  const openProposalReview = () => {
+    if (!proposal || dirty) return;
+    setPreviewState(null);
+    setReviewError(null);
+    setReviewing(true);
+  };
+
   const isDraft = activeRecipe.status === "draft";
   const publishable = issues.length === 0;
   const toolButton = "inline-flex items-center gap-1 rounded border border-border bg-background/90 px-2 py-1 text-2xs hover:bg-muted disabled:opacity-50";
@@ -494,10 +709,15 @@ export function WorkflowRecipeEditor({
               <Flag className="size-3" />
               终点
             </button>
-            <button type="button" className={toolButton} onClick={autoLayout} disabled={!editable} title="自动整理节点布局">
+            <button type="button" className={toolButton} onClick={autoLayout} disabled={!editable} title="自动整理节点布局（拖动过的节点保持原位）">
               <LayoutGrid className="size-3" />
               排版
             </button>
+            {editable && (working.layout?.pinned?.length ?? 0) > 0 ? (
+              <button type="button" className={toolButton} onClick={unpinAll} title="解除拖动固定，下次排版重排全部节点" data-testid="workflow-unpin-all">
+                解除固定
+              </button>
+            ) : null}
           </div>
         </div>
 
@@ -542,7 +762,7 @@ export function WorkflowRecipeEditor({
               </button>
             )
           ) : null}
-          {isDraft ? (
+          {inReview ? null : isDraft ? (
             <>
               <button type="button" className={toolButton} onClick={() => void save("draft")} disabled={busy || !dirty || !editable}>
                 <Save className="size-3" />
@@ -616,10 +836,18 @@ export function WorkflowRecipeEditor({
         </div>
       ) : null}
 
+      {proposal && !inReview && dirty ? (
+        <div role="status" className="shrink-0 rounded-md border border-primary/30 bg-primary/5 p-2 text-xs text-foreground" data-testid="workflow-proposal-waiting">
+          <span className="font-medium">叙述者提交了一份修改提议。</span>
+          你有未保存的修改，先保存或放弃，再在版本抽屉里打开差异审阅；提议不会覆盖你的修改。
+        </div>
+      ) : null}
+
       {/* 主无限画布 + 右上角悬浮双页配置抽屉 */}
       <div className="relative min-h-[420px] flex-1 overflow-hidden rounded-lg border border-border bg-[var(--nf-paper,var(--background))]">
         <WorkflowCanvas
           fitViewKey={fitViewKey}
+          focusRequest={focusRequest}
           recipe={activeRecipe}
           issues={issues}
           editable={editable}
@@ -628,8 +856,27 @@ export function WorkflowRecipeEditor({
           onSelect={handleSelect}
           onOps={applyOps}
           onMoveNode={moveNode}
+          {...(bookId ? { viewportKey: canvasViewportKey(bookId, "workflow", recipe.id) } : {})}
+          {...(reviewHighlights ? { highlights: reviewHighlights } : {})}
+          selectionEndpoint={isUnsavedNew ? null : `${apiBase}/workflow-recipes/${encodeURIComponent(recipe.id)}/selection`}
           className="h-full min-h-[420px]"
         />
+
+        {inReview && proposal ? (
+          <WorkflowProposalReviewPanel
+            proposal={proposal}
+            items={reviewItems}
+            rejectedIds={rejectedIds}
+            busy={reviewBusy}
+            error={reviewError}
+            onToggleReject={toggleReject}
+            onFocusItem={focusProposalItem}
+            onAccept={() => void acceptProposal()}
+            onRejectAll={() => void rejectAllProposal()}
+            onClose={() => setReviewing(false)}
+            onReload={reloadProposal}
+          />
+        ) : null}
 
         {inspectorOpen ? (
           <aside
@@ -698,10 +945,14 @@ export function WorkflowRecipeEditor({
         previewRev={previewState?.rev ?? null}
         dirty={dirty}
         onPreviewVersion={(rev, snapshot) => {
+          if (rev !== null && snapshot) setReviewing(false);
           setPreviewState(rev !== null && snapshot ? { rev, recipe: snapshot } : null);
         }}
         onLedgerMutated={handleLedgerMutated}
         {...(onCopiedNewRecipe ? { onCopiedNewRecipe } : {})}
+        pendingProposal={proposal ? { counts: proposal.counts, stale: proposal.stale, ...(proposal.note ? { note: proposal.note } : {}) } : null}
+        reviewingProposal={inReview}
+        onOpenProposal={openProposalReview}
       />
 
       {/* 画布内右侧滑出帮手编辑器 */}

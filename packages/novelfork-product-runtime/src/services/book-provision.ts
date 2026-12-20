@@ -1,3 +1,5 @@
+import { readChapterManuscriptId } from "../../../novel-plugin/src/engine/chapter-annotations/store";
+import { workspaceSnapshot, type WorkspaceSnapshot } from "./workspace-snapshot";
 import { randomUUID } from "node:crypto";
 import {
 	cp,
@@ -38,6 +40,9 @@ import { and, desc, eq } from "@vivy1024/narrafork-runtime-bridge/runtime-db";
 // The private Runtime tsconfig maps only the plugin root. Keep direct source
 // imports limited to novel-plugin domain services rather than copying their
 // SQLite and resource contracts into Runtime code.
+import { guidedPremise } from "../../../novel-plugin/src/engine/jingwei/create-from-guide";
+import { getBookWritingMethod, getWritingMethod } from "../../../novel-plugin/src/engine/writing-methods/registry";
+import { handleWritingMethod } from "../../../novel-plugin/src/handlers/writing-method-handler";
 import { createBookRepository } from "../../../novel-plugin/src/engine/jingwei/repositories/book-repo";
 import {
 	createJingweiEntriesFromGuide,
@@ -98,6 +103,7 @@ import {
 } from "./book-binding";
 import { resolveRuntimeOwnerUserId } from "./book-project-owner";
 import { ensureBookSnapshotExclude } from "./book-snapshot-exclude";
+import { migrateLegacyBookData } from "./legacy-book-data-migration";
 import { isHistoricalBuiltInNovelistPrompt } from "./legacy-narrator-prompt-migration";
 
 type ProvisionState =
@@ -147,8 +153,8 @@ export type ProductBookBasicSettingsPatch = {
 	targetChapters?: number | null;
 	arcTrackingMode?: "off" | "rule" | "llm";
 	customSensitiveWords?: string;
-	/** null 表示删除该字段、回到默认阈值。 */
-	foreshadowDebtThresholds?: { watchChapters: number; overdueChapters: number } | null;
+	/** 严格验收（默认关）：见 core BookConfigSchema.strictAcceptance。 */
+	strictAcceptance?: boolean;
 };
 
 export type ProductActor = { userId: string; role: "admin" | "user" };
@@ -164,12 +170,14 @@ export type GuidedSetupAnswer = {
 };
 
 export type GuidedSetupInput = {
+	expectedMethodId?: string | undefined;
 	answers: Record<string, GuidedSetupAnswer>;
 };
 
 export type GuidedSetupResult = {
 	ok: true;
 	bookId: string;
+	writingMethodId: string;
 	createdEntries: number;
 	genre: string;
 	complexity: "light" | "medium" | "heavy";
@@ -496,11 +504,6 @@ const WORKSPACE_CAPABILITIES: RuntimeEntityCapabilities = {
 	interrupt: false,
 };
 
-const CHAPTER_RESOURCE_CAPABILITIES: RuntimeEntityCapabilities = {
-	...READ_ONLY_CAPABILITIES,
-	update: true,
-};
-
 const MAX_WORKSPACE_CONTENT_LENGTH = 2_000_000;
 
 type ControlledChapterFile = {
@@ -529,6 +532,7 @@ export interface ReconciledChapterSummary {
  * - `truncated`：轮询方落后太多，部分变更已不在流水里，应整体刷新。
  */
 export interface ChapterChangeFeedRead {
+readonly workspaceStamp?: string;
 	readonly epoch: string;
 	readonly revision: number;
 	readonly changes: ReconciledChapterSummary[];
@@ -881,34 +885,30 @@ async function listMarkdownResources(
 		const absoluteDir = join(bookRoot, relativeDir);
 		const entries = await readdir(absoluteDir, { withFileTypes: true }).catch(() => []);
 		for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+			if (folder === "chapters" && entry.name === "_discarded") continue;
 			const relativePath = join(relativeDir, entry.name);
 			if (entry.isDirectory()) {
 				await walk(folder, relativePath);
 				continue;
 			}
 			if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
+			// 正式章只由章域扫描提供；不能从补充资源扫描重新捡回废稿。
+			if (folder === "chapters" && parseChapterFileName(entry.name)) continue;
 			const content = await readFile(join(bookRoot, relativePath), "utf8").catch(() => null);
 			if (content === null) continue;
 			const normalizedPath = relativePath.replaceAll("\\", "/");
-			const parsedChapter = folder === "chapters" ? parseChapterFileName(entry.name) : null;
-			const chapter = parsedChapter
-				? { ...parsedChapter, relativePath: normalizedPath }
-				: null;
 			const heading = /^#\s+(.+)$/mu.exec(content)?.[1]?.trim();
 			resources.push({
-				id: chapter ? chapterResourceId(chapter.number) : `${folder}:${normalizedPath}`,
-				kind: chapter ? "chapter" : folder,
-				title: chapter ? chapterTitle(chapter, content) : heading || basename(entry.name, ".md"),
+				id: `${folder}:${normalizedPath}`,
+				kind: folder,
+				title: heading || basename(entry.name, ".md"),
 				content,
 				path: normalizedPath,
 				metadata: {
 					bookId,
 					fileName: folder === "chapters" ? normalizedPath : entry.name,
-					...(chapter ? { chapterNumber: chapter.number, isChapter: true } : {}),
 				},
-				capabilities: chapter
-					? { ...CHAPTER_RESOURCE_CAPABILITIES }
-					: { ...READ_ONLY_CAPABILITIES },
+				capabilities: { ...READ_ONLY_CAPABILITIES },
 			});
 		}
 	};
@@ -1130,7 +1130,7 @@ function parseGuidedChapterWordCount(raw: string | null): number | null {
 	const digits = raw.match(/\d{3,6}/u)?.[0];
 	if (!digits) return null;
 	const n = Number(digits);
-	if (!Number.isSafeInteger(n) || n < 500 || n > 100_000) return null;
+	if (!Number.isSafeInteger(n) || n < 1000 || n > 100_000) return null;
 	return n;
 }
 
@@ -1400,8 +1400,13 @@ function isChapterPath(relativePath: string): boolean {
 	return path === "chapters" || path.startsWith("chapters/");
 }
 
-function isChapterMarkdown(path: string): boolean {
-	return isChapterPath(path) && /\.md$/iu.test(path) && !path.split("/").includes("_discarded");
+function workspaceChapterFile(target: { relativePath: string; canonicalRelativePath: string }) {
+	for (const path of [target.canonicalRelativePath, target.relativePath]) {
+		if (!isChapterPath(path) || path.split("/").includes("_discarded")) continue;
+		const parsed = parseChapterFileName(path);
+		if (parsed) return { path, chapterNumber: parsed.number };
+	}
+	return null;
 }
 
 function affectsWorkspaceChapters(path: string): boolean {
@@ -1490,11 +1495,18 @@ async function readChapterIndexReadOnly(bookRoot: string): Promise<ChapterIndexR
 	return parsed.filter(isChapterIndexRecord).filter((record) => resolveChapterFile(record.fileName) !== null);
 }
 
+function readWorkspaceSnapshot(root: string, bookId: string) {
+	const versions = getStorageDatabase().sqlite.prepare(
+		"SELECT id, version, updated_at FROM writing_resource WHERE book_id = ? AND deleted_at IS NULL ORDER BY id",
+	).all(bookId);
+	return workspaceSnapshot(root, versions);
+}
 async function scanChapterWorkspaceView(
 	bookId: string,
 	bookRoot: string,
 	countingMode: LengthCountingMode,
 	chapterNumber?: number,
+	snapshot?: WorkspaceSnapshot,
 ): Promise<ChapterWorkspaceView> {
 	const index = await readChapterIndexReadOnly(bookRoot);
 	const indexedByNumber = new Map<number, ChapterIndexRecord>();
@@ -1510,16 +1522,17 @@ async function scanChapterWorkspaceView(
 		if ((chapterNumber !== undefined && file.number !== chapterNumber) || seen.has(file.number)) continue;
 		seen.add(file.number);
 		const absolutePath = join(bookRoot, file.relativePath);
-		const content = await readFile(absolutePath, "utf8").catch(() => null);
-		if (content === null) continue;
-		const info = await stat(absolutePath).catch(() => null);
-		const modifiedAt = info ? Math.floor(info.mtimeMs) : null;
-		const contentHash = chapterContentFingerprint(content);
-		const wordCount = chapterWordCount(content, countingMode);
-
 		const entry = indexedByNumber.get(file.number);
-		// 索引记录的位置必须与磁盘现状一致才沿用标题等元数据；索引指着别处（平铺迁移前）时按未索引处理。
 		const indexedHere = entry && normalizeChapterRelativePath(entry.fileName) === file.chapterRelativePath ? entry : null;
+		const observed = snapshot?.files.get(normalizeChapterRelativePath(file.relativePath));
+		// 目录预览只用可信索引。新章、改过或缺索引的章现场读；不下发预览值作为写入基准。
+		const preview = observed && indexedHere?.fileModifiedAt === observed.mtime && indexedHere.contentHash && indexedHere.title
+			? indexedHere : null;
+		const content = preview ? "" : await readFile(absolutePath, "utf8").catch(() => null);
+		if (content === null) continue;
+		const modifiedAt = observed?.mtime ?? await stat(absolutePath).then(info => Math.floor(info.mtimeMs)).catch(() => null);
+		const contentHash = preview ? preview.contentHash : chapterContentFingerprint(content);
+		const wordCount = preview ? preview.wordCount : chapterWordCount(content, countingMode);
 		const pending = indexedHere
 			? (typeof indexedHere.contentHash !== "string"
 				|| indexedHere.contentHash !== contentHash
@@ -1553,6 +1566,7 @@ async function scanChapterWorkspaceView(
 			metadata: {
 				fileName: normalizeChapterRelativePath(file.chapterRelativePath),
 				chapterPath: normalizeChapterRelativePath(join(CHAPTERS_DIRECTORY, file.chapterRelativePath)),
+				...(snapshot ? { chapterStamp: observed?.stamp ?? "unknown", detailSource: "list-preview" } : {}),
 			},
 			createdAt: updatedAtMs,
 			updatedAt: updatedAtMs,
@@ -1574,10 +1588,18 @@ async function listWorkspaceResourcesReadOnly(
 	bookId: string,
 	bookRoot: string,
 	countingMode: LengthCountingMode,
+	snapshot?: WorkspaceSnapshot,
+	chapterNumber?: number,
 ): Promise<ChapterWorkspaceView> {
-	const view = await scanChapterWorkspaceView(bookId, bookRoot, countingMode);
+	const view = await scanChapterWorkspaceView(bookId, bookRoot, countingMode, chapterNumber, snapshot);
 	// 不传 resolveBookDir：service.list 只读 SQLite，不触文件存储（也就不会物化/迁移/写索引）。
-	const databaseResources = await createWritingResourceService({ storage: getStorageDatabase() }).list(bookId);
+	const databaseResources = await withChapterIndexLock(bookRoot, async () => {
+		const rows = await createWritingResourceService({ storage: getStorageDatabase() }).list(bookId, { chapterNumber });
+		// 升级前回收的章节可能仍有正式库行。清空回收站也会退役这些行，两处必须在同一把锁内读取。
+		if (!rows.some((row) => row.type === "chapter" && row.status === "accepted")) return rows;
+		const recycled = new Set((await listTrashedChapters(bookRoot)).map((entry) => entry.chapterNumber));
+		return rows.filter((row) => !(row.status === "accepted" && row.type === "chapter" && row.chapterNumber && recycled.has(row.chapterNumber)));
+	});
 	const merged = new Map<string, WritingResource>();
 	for (const resource of view.resources) {
 		merged.set(`accepted-chapter:${resource.chapterNumber}`, resource);
@@ -1609,11 +1631,12 @@ async function listWorkspaceResourcesReadOnly(
  * 只用 stat 判断，未改动的章节不读正文。拿不准（索引读不到或损坏、目录列不出）一律返回 true，
  * 交给加锁的落库路径按原逻辑处理（含坏索引改名留底与报错）。
  */
-async function chapterReconcilePending(bookRoot: string): Promise<boolean> {
+async function chapterReconcilePending(bookRoot: string, snapshot?: WorkspaceSnapshot): Promise<boolean> {
 	const chaptersRoot = join(bookRoot, CHAPTERS_DIRECTORY);
 	// 与 readChapterIndex 同一套越界过滤；解析器惰性求 realpath，整轮预检共用一个。
 	const resolveChapterFile = createChapterFileResolver(chaptersRoot);
 	let index: ChapterIndexRecord[];
+	const resolved = new Map<string, string>();
 	let files: Awaited<ReturnType<typeof listChapterFiles>>;
 	try {
 		const raw = await readFile(join(chaptersRoot, CHAPTER_INDEX_FILE), "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -1622,7 +1645,11 @@ async function chapterReconcilePending(bookRoot: string): Promise<boolean> {
 		});
 		const parsed: unknown = raw === null ? [] : JSON.parse(raw);
 		if (!Array.isArray(parsed)) return true;
-		index = parsed.filter(isChapterIndexRecord).filter((record) => resolveChapterFile(record.fileName) !== null);
+		index = parsed.filter(isChapterIndexRecord).filter((entry) => {
+			const path = resolveChapterFile(entry.fileName);
+			if (path) resolved.set(entry.fileName, path);
+			return path !== null;
+		});
 		files = await listChapterFiles(bookRoot);
 	} catch {
 		return true;
@@ -1636,14 +1663,18 @@ async function chapterReconcilePending(bookRoot: string): Promise<boolean> {
 		if (normalizeChapterRelativePath(existing.fileName) !== file.chapterRelativePath && !existing.fileName.includes("/")) return true;
 	}
 
-	for (const entry of index) {
-		const absolutePath = resolveChapterFile(entry.fileName);
-		if (!absolutePath) continue;
-		const info = await stat(absolutePath).catch(() => null);
-		if (!info?.isFile()) continue;
-		const modifiedAt = Math.floor(info.mtimeMs);
-		const observedAt = typeof entry.fileModifiedAt === "number" ? entry.fileModifiedAt : Date.parse(entry.updatedAt);
-		if (typeof entry.contentHash !== "string" || !Number.isFinite(observedAt) || modifiedAt > observedAt) return true;
+	// 初检复用工作区观察戳；锁内复检仍从磁盘重新取样，按批次短路。
+	for (let i = 0; i < index.length; i += 48) {
+		const pending = await Promise.all(index.slice(i, i + 48).map(async entry => {
+			const absolutePath = resolved.get(entry.fileName);
+			if (!absolutePath) return false;
+			const observed = snapshot?.files.get(`chapters/${normalizeChapterRelativePath(entry.fileName)}`);
+			const modifiedAt = observed?.mtime ?? await stat(absolutePath).then(info => info.isFile() ? Math.floor(info.mtimeMs) : null).catch(() => null);
+			if (modifiedAt === null) return false;
+			const observedAt = typeof entry.fileModifiedAt === "number" ? entry.fileModifiedAt : Date.parse(entry.updatedAt);
+			return typeof entry.contentHash !== "string" || !Number.isFinite(observedAt) || modifiedAt > observedAt;
+		}));
+		if (pending.some(Boolean)) return true;
 	}
 	return false;
 }
@@ -1677,7 +1708,7 @@ function workspaceResourceId(resource: WritingResource): string {
 	return `${resource.type}:${resource.id}`;
 }
 
-function toWorkspaceWritingResource(resource: WritingResource): ProductWorkspaceResource {
+function toWorkspaceWritingResource(resource: WritingResource, manuscriptId?: string | null): ProductWorkspaceResource {
 	const editable = resource.status === "accepted";
 	const chapterFileName = typeof resource.metadata.fileName === "string"
 		? resource.metadata.fileName.replaceAll("\\", "/").replace(/^chapters\//u, "")
@@ -1694,6 +1725,7 @@ function toWorkspaceWritingResource(resource: WritingResource): ProductWorkspace
 		path: workspacePath,
 		metadata: {
 			...resource.metadata,
+			...(manuscriptId !== undefined ? { manuscriptId } : {}),
 			...(resource.type === "chapter" && editable ? { chapterContentHash: proseSha256(resource.content) } : {}),
 			bookId: resource.bookId,
 			resourceId: resource.id,
@@ -1817,12 +1849,16 @@ export class NovelForkProductBookService {
 		bookId: string,
 		actor: ProductActor,
 		since?: number,
+		includeWorkspace = false,
 	): Promise<ChapterChangeFeedRead> {
 		const { root, config, operation } = await this.getReadyBookRoot(bookId, actor, { upgradeLegacyNarrator: true });
-		if (await chapterReconcilePending(root)) {
+		let snapshot = includeWorkspace ? await readWorkspaceSnapshot(root, operation.bookId) : undefined;
+		if (await chapterReconcilePending(root, snapshot)) {
 			await this.reconcileBookChapters(operation.bookId, root, config);
+			if (snapshot) snapshot = await readWorkspaceSnapshot(root, operation.bookId);
 		}
-		return this.readChapterChangeFeed(operation.bookId, since);
+		const feed = this.readChapterChangeFeed(operation.bookId, since);
+		return snapshot ? { ...feed, workspaceStamp: snapshot.stamp } : feed;
 	}
 
 	async listReadyBooks(actor: ProductActor): Promise<ProductBookSummary[]> {
@@ -2600,7 +2636,6 @@ export class NovelForkProductBookService {
 				updatedAt: now(),
 			};
 			if (patch.targetChapters === null) delete next.targetChapters;
-			if (patch.foreshadowDebtThresholds === null) delete next.foreshadowDebtThresholds;
 			const nextTitle = typeof next.title === "string" ? next.title.trim() : "";
 			if (!nextTitle) throw new ValidationError("Book title must not be empty");
 			next.title = nextTitle;
@@ -2643,10 +2678,13 @@ export class NovelForkProductBookService {
 		await this.getReadyBookRoot(bookId, actor);
 	}
 
-	/**
-	 * Apply NewBookGuide answers: update book.json metadata and seed jingwei entries.
-	 * This endpoint was lost when Studio server was retired; the frontend still posts here.
-	 */
+	/** 向导展示正式生效的方法和现有故事基线，不保存额外的向导快照。 */
+	async getGuidedSetup(bookId: string, actor: ProductActor) {
+		const { root, config } = await this.getTrustedBookConfiguration(bookId, actor);
+		const { method } = await getBookWritingMethod(root);
+		const premise = await guidedPremise(bookId, getStorageDatabase());
+		return { method, premise, genre: String(config.genre ?? "") };
+	}
 	async applyGuidedSetup(
 		bookId: string,
 		input: GuidedSetupInput,
@@ -2654,76 +2692,92 @@ export class NovelForkProductBookService {
 	): Promise<GuidedSetupResult> {
 		const { root } = await this.getReadyBookRoot(bookId, actor, { upgradeLegacyNarrator: true });
 		const answers = normalizeGuidedSetupAnswers(input.answers);
-		const aiTaste = guidedAnswerText(answers.aiTasteLevel);
-		const writingPhilosophy = guidedAnswerText(answers.writingPhilosophy);
-		const tone = guidedAnswerText(answers.tone);
+		return withBookConfigLock(root, async () => {
+			const methodId = guidedAnswerText(answers.writingMethod);
+			const { method } = await getBookWritingMethod(root);
+			if (methodId && input.expectedMethodId !== undefined && input.expectedMethodId !== method.id && methodId !== method.id) {
+				throw new ValidationError("写作法已在别处变更，未覆盖新选择，请重新打开向导核对。");
+			}
+			if (methodId && !(await getWritingMethod(methodId, root))) {
+				throw new ValidationError("所选写作法不可用，尚未保存，请重新选择。");
+			}
+			const aiTaste = guidedAnswerText(answers.aiTasteLevel);
+			const writingPhilosophy = guidedAnswerText(answers.writingPhilosophy);
+			const tone = guidedAnswerText(answers.tone);
 
-		// 锁内重读最新 book.json，答案缺省的字段沿用锁内读到的当前值。
-		const nextConfig = (await updateBookConfigExplained(root, (config) => {
-			const genre = guidedAnswerText(answers.genre) ?? String(config.genre ?? "未分类");
-			const chapterWordCount =
-				parseGuidedChapterWordCount(guidedAnswerText(answers.chapterWordCount)) ??
-				(typeof config.chapterWordCount === "number" ? config.chapterWordCount : 3000);
-			const platform = mapGuidedPlatform(guidedAnswerText(answers.platform)) ??
-				(typeof config.platform === "string" ? config.platform : "other");
-			const next: Record<string, unknown> = {
-				...config,
+			// 锁内重读最新 book.json，答案缺省的字段沿用锁内读到的当前值。
+			const nextConfig = (await updateBookConfigExplained(root, (config) => {
+				const genre = guidedAnswerText(answers.genre) ?? String(config.genre ?? "未分类");
+				const chapterWordCount =
+					parseGuidedChapterWordCount(guidedAnswerText(answers.chapterWordCount)) ??
+					(typeof config.chapterWordCount === "number" ? config.chapterWordCount : 3000);
+				const platform = mapGuidedPlatform(guidedAnswerText(answers.platform)) ??
+					(typeof config.platform === "string" ? config.platform : "other");
+				const next: Record<string, unknown> = {
+					...config,
+					genre,
+					platform,
+					chapterWordCount,
+					complexity: getGenreTemplate(genre).complexity,
+					status: config.status === "incubating" ? "outlining" : config.status,
+					updatedAt: now(),
+				};
+				if (aiTaste) next.aiTasteLevel = aiTaste;
+				if (writingPhilosophy) next.writingPhilosophy = writingPhilosophy;
+				if (tone) next.tone = tone;
+				return next;
+			})) as Record<string, unknown>;
+			const genre = nextConfig.genre as string;
+			const platform = nextConfig.platform as string;
+			const template = getGenreTemplate(genre);
+
+			let created: number;
+			try {
+				({ created } = await createJingweiEntriesFromGuide(bookId, answers, template, getStorageDatabase()));
+			} catch (error) {
+				throw new ValidationError(`基础设置已保存，经纬写入未完成，请核对后重试。${error instanceof Error && error.message.includes("核对") ? error.message : ""}`);
+			}
+			// 人类可读副本不参与写作法生效判断。
+			await appendGuidedStoryNotes(root, answers).catch(() => undefined);
+			if (methodId) {
+				const result = await handleWritingMethod({ action: "set", methodId, expectedMethodId: method.id }, { bookId, bookRoot: root });
+				if (!result.ok) throw new ValidationError(`基础设置与经纬已保存，写作法切换失败，请重试。${result.summary}`);
+			}
+			const current = await getBookWritingMethod(root);
+			if (methodId && (current.fallback || current.method.id !== methodId)) {
+				throw new ValidationError("基础设置与经纬已保存，写作法回读不一致，请核对后重试。");
+			}
+
+			// 按答案挑 Writing Skills 建议。这里刻意不写项目 Skill 文件：
+			// 每个添加的 Skill 都会持续影响后续每一章的生成，需作者确认后再由
+			// 作者在写作台「技能文风」勾选后同步到 `.novelfork/skills`。
+			const recommendation = await this.recommendWritingSkillsForGuidedSetup({
 				genre,
 				platform,
-				chapterWordCount,
-				complexity: getGenreTemplate(genre).complexity,
-				status: config.status === "incubating" ? "outlining" : config.status,
-				updatedAt: now(),
+				complexity: template.complexity,
+				...(tone ? { tone } : {}),
+				...(aiTaste ? { aiTasteLevel: aiTaste } : {}),
+				...(writingPhilosophy ? { writingPhilosophy } : {}),
+			});
+			this.invalidateWorkspaceFileTree(normalizeBookId(bookId));
+
+			return {
+				ok: true,
+				bookId,
+				writingMethodId: current.method.id,
+				createdEntries: created,
+				genre,
+				complexity: template.complexity,
+				recommendedWritingSkills: recommendation.recommended.map((item) => ({
+					id: item.id,
+					slug: item.slug,
+					name: item.name,
+					kind: item.kind,
+					reason: item.reason,
+				})),
+				matchedGenreCluster: recommendation.matchedGenreCluster,
 			};
-			if (aiTaste) next.aiTasteLevel = aiTaste;
-			if (writingPhilosophy) next.writingPhilosophy = writingPhilosophy;
-			if (tone) next.tone = tone;
-			return next;
-		})) as Record<string, unknown>;
-		const genre = nextConfig.genre as string;
-		const platform = nextConfig.platform as string;
-		const template = getGenreTemplate(genre);
-
-		// Best-effort story notes so the workbench has human-readable seeds even when
-		// SQLite jingwei is empty or later re-imported.
-		await appendGuidedStoryNotes(root, answers).catch(() => undefined);
-
-		const storage = getStorageDatabase();
-		const { created } = await createJingweiEntriesFromGuide(
-			bookId,
-			answers as GuidedSetupAnswers,
-			template,
-			storage,
-		);
-
-		// 按答案挑 Writing Skills 建议。这里刻意不写项目 Skill 文件：
-		// 每个添加的 Skill 都会持续影响后续每一章的生成，需作者确认后再由
-		// 作者在写作台「技能文风」勾选后同步到 `.novelfork/skills`。
-		const recommendation = await this.recommendWritingSkillsForGuidedSetup({
-			genre,
-			platform,
-			complexity: template.complexity,
-			...(tone ? { tone } : {}),
-			...(aiTaste ? { aiTasteLevel: aiTaste } : {}),
-			...(writingPhilosophy ? { writingPhilosophy } : {}),
 		});
-		this.invalidateWorkspaceFileTree(normalizeBookId(bookId));
-
-		return {
-			ok: true,
-			bookId,
-			createdEntries: created,
-			genre,
-			complexity: template.complexity,
-			recommendedWritingSkills: recommendation.recommended.map((item) => ({
-				id: item.id,
-				slug: item.slug,
-				name: item.name,
-				kind: item.kind,
-				reason: item.reason,
-			})),
-			matchedGenreCluster: recommendation.matchedGenreCluster,
-		};
 	}
 
 	/**
@@ -2973,7 +3027,7 @@ export class NovelForkProductBookService {
 		};
 	}
 
-	async readWorkspaceFile(bookId: string, rawPath: string, actor: ProductActor): Promise<{ path: string; content: string; chapterContentHash?: string }> {
+	async readWorkspaceFile(bookId: string, rawPath: string, actor: ProductActor): Promise<{ path: string; content: string; chapterContentHash?: string; manuscriptId?: string | null }> {
 		const { root } = await this.getReadyBookRoot(bookId, actor);
 		const target = await resolveWorkspacePath(root, rawPath, { requireExisting: true });
 		const info = await stat(target.absolutePath);
@@ -2987,13 +3041,14 @@ export class NovelForkProductBookService {
 				"建议怎么做：把设定拆成多个较小的 Markdown 文件，或先用外部编辑器处理后再回到工作台。",
 			].join("\n"));
 		}
-		const content = await readFile(target.absolutePath, "utf8");
-		return {
-			path: target.relativePath,
-			content,
-			...(isChapterMarkdown(target.relativePath) || isChapterMarkdown(target.canonicalRelativePath)
-				? { chapterContentHash: proseSha256(content) } : {}),
-		};
+		const chapter = workspaceChapterFile(target);
+		if (!chapter) return { path: target.relativePath, content: await readFile(target.absolutePath, "utf8") };
+		// 回收/换稿也持有同一章域锁，正文与旁批身份必须读自同一稿件。
+		return withChapterIndexLock(root, async () => {
+			const manuscriptId = await readChapterManuscriptId(root, chapter.chapterNumber);
+			const content = await readFile(target.absolutePath, "utf8");
+			return { path: target.relativePath, content, chapterContentHash: proseSha256(content), manuscriptId };
+		});
 	}
 
 	/**
@@ -3008,7 +3063,8 @@ export class NovelForkProductBookService {
 		content: string,
 		actor: ProductActor,
 		mode: WorkspaceFileWriteMode = "overwrite",
-	): Promise<{ path: string }> {
+		expectedHash?: string,
+	): Promise<{ path: string; chapterContentHash?: string }> {
 		const contentBytes = typeof content === "string" ? Buffer.byteLength(content, "utf8") : 0;
 		if (typeof content !== "string" || contentBytes > MAX_WORKSPACE_FILE_BYTES) {
 			const sizeKb = Math.ceil(contentBytes / 1024);
@@ -3019,7 +3075,7 @@ export class NovelForkProductBookService {
 				"建议怎么做：拆分文件后分别保存，或先在外部编辑器中整理。",
 			].join("\n"));
 		}
-		const { root, operation, config } = await this.getReadyBookRoot(bookId, actor, { upgradeLegacyNarrator: true });
+		const { root, operation, config } = await this.getReadyBookRoot(bookId, actor);
 		const normalizedPath = normalizeWorkspacePath(rawPath);
 		assertMutableWorkspacePath(normalizedPath);
 		return withWorkspaceChapterMutation(root, [normalizedPath], async () => {
@@ -3029,12 +3085,22 @@ export class NovelForkProductBookService {
 				throw error;
 			});
 			if (info && !info.isFile()) throw new ValidationError("workspace path must identify a file");
-			if (mode === "overwrite" && !info && (isChapterMarkdown(target.relativePath) || isChapterMarkdown(target.canonicalRelativePath))) {
-				throw chapterContentConflict();
+			const chapter = workspaceChapterFile(target);
+			if (mode === "create" && info) throw workspacePathExistsError(target.relativePath);
+			if (mode === "overwrite" && chapter) {
+				if (!expectedHash) throw chapterContentConflict("missing-baseline");
+				if (!info) throw chapterContentConflict();
+				// 读取实际文件，不用归一化的索引指纹。路径联接也必须在书根内，且不可跨章读取。
+				const actual = await resolveWorkspacePath(root, normalizedPath, { requireExisting: true });
+				const original = await readFile(actual.absolutePath, "utf8").catch((error: NodeJS.ErrnoException) => {
+					if (error.code === "ENOENT") throw chapterContentConflict();
+					throw error;
+				});
+				if (proseSha256(original) !== expectedHash) throw chapterContentConflict();
 			}
+			if (operation.narratorId) await this.ensureProductNarratorWriteMode(operation.narratorId);
 			await mkdir(dirname(target.absolutePath), { recursive: true });
 			if (mode === "create") {
-				if (info) throw workspacePathExistsError(target.relativePath);
 				// 独占占位，避免两次新建覆盖同一文件。
 				try {
 					await writeFile(target.absolutePath, "", { encoding: "utf8", flag: "wx" });
@@ -3059,9 +3125,16 @@ export class NovelForkProductBookService {
 			this.invalidateWorkspaceFileTree(operation.bookId);
 			// 文件网关直接写章节文件，在同一把可重入锁内对账补上附带动作。
 			if (isChapterPath(target.relativePath) || isChapterPath(target.canonicalRelativePath)) {
-				await this.reconcileBookChapters(operation.bookId, root, config);
+				const changes = await this.reconcileBookChapters(operation.bookId, root, config);
+				// 仅换行变化时，结算对账按归一化指纹跳过，但其他窗口的原样编辑基准已经失效。
+				if (chapter && !changes.some((change) => change.chapterNumber === chapter.chapterNumber)) {
+					this.recordChapterChanges(operation.bookId, [{
+						...chapter, kind: mode === "create" ? "created" : "modified",
+						wordCount: chapterWordCount(content, bookCountingMode(config)),
+					}]);
+				}
 			}
-			return { path: target.relativePath };
+			return { path: target.relativePath, ...(chapter ? { chapterContentHash: proseSha256(content) } : {}) };
 		});
 	}
 
@@ -3103,21 +3176,30 @@ export class NovelForkProductBookService {
 		});
 	}
 
+	async readWorkspaceChapter(bookId: string, actor: ProductActor, number: number) {
+		const { operation, root, config } = await this.getReadyBookRoot(bookId, actor);
+		const view = await listWorkspaceResourcesReadOnly(operation.bookId, root, bookCountingMode(config), undefined, number);
+		const chapter = view.resources.find(row => row.type === "chapter" && row.status === "accepted" && row.chapterNumber === number);
+		return chapter ? toWorkspaceWritingResource(chapter) : null;
+	}
 	async getWorkspace(
 		bookId: string,
 		actor: ProductActor,
+		metadataOnly = false,
 	): Promise<{
 		book: ProductBookSummary;
 		resources: ProductWorkspaceResource[];
 		capabilities: RuntimeEntityCapabilities;
-		/** 磁盘与索引不一致、等待显式对账落库的章节数；浏览本身不落盘，界面对作者可见。 */
 		pendingReconcile: number;
+		draftOwnerId: string;
+		chapterCursor?: { epoch: string; revision: number; workspaceStamp: string };
 	}> {
 		const { operation, root, config } = await this.getReadyBookRoot(bookId, actor);
-		// 浏览是只读的：章节对账后的视图在内存里算出（正文现读、字数现算、指纹现比），不落盘。
-		// 真正落库由写作台轮询的显式 POST …/chapters/reconcile 或任一保存动作完成。
-		const view = await listWorkspaceResourcesReadOnly(operation.bookId, root, bookCountingMode(config));
-		const resources = view.resources.map(toWorkspaceWritingResource);
+		// 先取游标再读目录；扫描期间并发写入也能在下一轮补到。
+		const { epoch, revision } = this.readChapterChangeFeed(operation.bookId, undefined);
+		const snapshot = metadataOnly ? await readWorkspaceSnapshot(root, operation.bookId) : undefined;
+		const view = await listWorkspaceResourcesReadOnly(operation.bookId, root, bookCountingMode(config), snapshot);
+		const resources = view.resources.map((resource) => toWorkspaceWritingResource(resource));
 		const resourceIds = new Set(resources.map((resource) => resource.id));
 
 		const addReadOnlyFile = async (
@@ -3162,6 +3244,8 @@ export class NovelForkProductBookService {
 			resources,
 			capabilities: { ...WORKSPACE_CAPABILITIES },
 			pendingReconcile: view.pendingReconcile,
+			draftOwnerId: actor.userId,
+			...(snapshot ? { chapterCursor: { epoch, revision, workspaceStamp: snapshot.stamp } } : {}),
 		};
 	}
 
@@ -3170,52 +3254,45 @@ export class NovelForkProductBookService {
 		resourceId: string,
 		content: string,
 		actor: ProductActor,
-		options: { expectedHash?: string; requireChapterHash?: boolean } = {},
+		options: { expectedHash?: string; expectedManuscriptId?: string | null } = {},
 	): Promise<{ resource: ProductWorkspaceResource }> {
 		if (typeof content !== "string" || content.length > MAX_WORKSPACE_CONTENT_LENGTH) {
 			throw new ValidationError(
 				`workspace content must be at most ${MAX_WORKSPACE_CONTENT_LENGTH} characters`,
 			);
 		}
-		const { root, config, operation } = await this.getReadyBookRoot(bookId, actor, { upgradeLegacyNarrator: true });
+		const { root, config, operation } = await this.getReadyBookRoot(bookId, actor);
 		const countingMode = bookCountingMode(config);
 		const service = createDomainWritingResourceService(bookId, root, countingMode);
 		const chapterMatch = /^chapter:(\d{1,9})$/u.exec(resourceId);
 		const updated = await withChapterIndexLock(root, async () => {
-			const chapterNumber = chapterMatch ? Number(chapterMatch[1]) : undefined;
-			if (chapterNumber !== undefined) {
-				if (options.requireChapterHash && options.expectedHash === undefined) {
-					throw chapterContentConflict("missing-baseline");
-				}
-				// 正式查找可能迁移卷布局、补索引或物化遗留数据库章节；先在只读视图校验，
-				// 这样过期请求不落盘，已进入回收站的旧数据库行也不会被迟到的保存重新物化。
-				const legacy = await createWritingResourceService({ storage: getStorageDatabase() }).findAcceptedChapter(bookId, chapterNumber);
-				if (options.expectedHash !== undefined || legacy) {
-					const { resources: [disk] } = await scanChapterWorkspaceView(bookId, root, countingMode, chapterNumber);
-					const recycled = !disk && legacy && (await listTrashedChapters(root)).some((entry) => entry.chapterNumber === chapterNumber);
-					const base = disk ?? (recycled ? null : legacy);
-					if (options.expectedHash !== undefined && (!base || proseSha256(base.content) !== options.expectedHash)) {
-						throw chapterContentConflict();
-					}
-					if (recycled) throw new NotFoundError("Writable workspace resource", resourceId);
-				}
+			// 正式查找会迁移卷布局、建索引、物化旧稿。包括原始数据库 ID 在内，先只读解析身份。
+			const database = createWritingResourceService({ storage: getStorageDatabase() });
+			const stored = chapterMatch ? null : await database.getById(bookId, rawWritingResourceId(resourceId));
+			const chapterNumber = chapterMatch ? Number(chapterMatch[1])
+				: stored?.type === "chapter" && stored.status === "accepted" ? stored.chapterNumber : null;
+			if (!chapterNumber) throw new NotFoundError("Writable workspace resource", resourceId);
+			if (!options.expectedHash) throw chapterContentConflict("missing-baseline");
+			// 回收后同号同文的空稿也可能有相同指纹。null 是初代，只有旧客户端省略身份。
+			const manuscriptId = await readChapterManuscriptId(root, chapterNumber);
+			if (options.expectedManuscriptId !== undefined && options.expectedManuscriptId !== manuscriptId) throw chapterContentConflict();
+			const { resources: [disk] } = await scanChapterWorkspaceView(bookId, root, countingMode, chapterNumber);
+			const base = disk ?? await database.findAcceptedChapter(bookId, chapterNumber);
+			if (!base || proseSha256(base.content) !== options.expectedHash ||
+				(!disk && (await listTrashedChapters(root)).some((entry) => entry.chapterNumber === chapterNumber))) {
+				throw chapterContentConflict();
 			}
-			const current = chapterNumber !== undefined
-				? await service.findAcceptedChapter(bookId, chapterNumber)
-				: await service.getById(bookId, rawWritingResourceId(resourceId));
-			if (!current || current.status !== "accepted") {
-				if (chapterNumber !== undefined && options.expectedHash !== undefined) throw chapterContentConflict();
-				throw new NotFoundError("Writable workspace resource", resourceId);
-			}
-			if (current.type === "chapter") {
-				if (options.expectedHash === undefined && options.requireChapterHash) throw chapterContentConflict("missing-baseline");
-				if (options.expectedHash !== undefined && proseSha256(current.content) !== options.expectedHash) throw chapterContentConflict();
-			}
-			return service.update(bookId, current.id, { content });
+			const current = await service.findAcceptedChapter(bookId, chapterNumber);
+			if (!current || proseSha256(current.content) !== options.expectedHash) throw chapterContentConflict();
+			if (operation.narratorId) await this.ensureProductNarratorWriteMode(operation.narratorId);
+			const saved = await service.update(bookId, current.id, { content });
+			const resource = toWorkspaceWritingResource(saved, manuscriptId);
+			this.recordChapterChanges(bookId, [{ chapterNumber, path: resource.path, kind: "modified", wordCount: saved.wordCount }]);
+			return resource;
 		});
 		await updateBookTimestamp(root);
 		this.invalidateWorkspaceFileTree(operation.bookId);
-		return { resource: toWorkspaceWritingResource(updated) };
+		return { resource: updated };
 	}
 
 	async createWorkspaceChapter(
@@ -3233,16 +3310,17 @@ export class NovelForkProductBookService {
 				: undefined;
 		const service = createDomainWritingResourceService(bookId, root, bookCountingMode(config));
 		const { resource, reused } = await withChapterIndexLock(root, async () => {
-			const chapters = await service.list(bookId, { type: "chapter" });
+			const chapters = await service.list(bookId, { type: "chapter", status: "accepted" });
 			if (requestedNumber !== undefined) {
 				const existing = chapters.find((chapter) => chapter.chapterNumber === requestedNumber);
 				if (existing) {
 					// 指定章号已有手稿时直接返回现有章节，绝不覆盖已有正文
-					return { resource: existing, reused: true };
+					return { resource: toWorkspaceWritingResource(existing, await readChapterManuscriptId(root, requestedNumber)), reused: true };
 				}
 			}
 			const chapterNumber =
 				requestedNumber ?? (chapters.reduce((max, chapter) => Math.max(max, chapter.chapterNumber ?? 0), 0) + 1);
+			const manuscriptId = await readChapterManuscriptId(root, chapterNumber);
 			const isEnglish = config.language === "en";
 			const title =
 				requestedTitle || (isEnglish ? `Chapter ${chapterNumber}` : `第 ${chapterNumber} 章`);
@@ -3255,13 +3333,15 @@ export class NovelForkProductBookService {
 				source: "runtime:workspace",
 				metadata: {},
 			});
-			return { resource: created, reused: false };
+			const resource = toWorkspaceWritingResource(created, manuscriptId);
+			this.recordChapterChanges(bookId, [{ chapterNumber, path: resource.path, kind: "created", wordCount: created.wordCount }]);
+			return { resource, reused: false };
 		});
 		if (!reused) {
 			await updateBookTimestamp(root);
 			this.invalidateWorkspaceFileTree(operation.bookId);
 		}
-		return { resource: toWorkspaceWritingResource(resource) };
+		return { resource };
 	}
 
 	canAccessBinding(
@@ -3565,6 +3645,8 @@ export class NovelForkProductBookService {
 			: null;
 		// 参考原著、表格、导出稿不进 Runtime 的工作区快照（外部目录也写：文件在 Runtime 私有的 .narrafork/ 下，不碰作者的 .gitignore）。
 		await ensureBookSnapshotExclude(root);
+		// 导入 / 外挂进来的旧书在绑定时就迁掉旧数据（旧伏笔阈值、旧文风指纹、旧写作层），不必等下次启动。
+		await migrateLegacyBookData(root, operation.bookId, getStorageDatabase());
 		let current = operation;
 		// Runtime 0.9 起没有 chapters：叙述者直接以 context_project_id 归属项目。
 		// runtime_chapter_id 列保留在产品库里只为兼容旧记录，不再写入新值。

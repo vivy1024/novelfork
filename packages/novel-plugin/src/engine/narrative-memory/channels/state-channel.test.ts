@@ -125,6 +125,30 @@ describe("state channel", () => {
     }
   });
 
+  it("过期章不参与推断实体、槽位回放和 Runtime 快照；只保留上次确认的位置", async () => {
+    const storage = await createStorage();
+    try {
+      const location = { subject: "韩立", predicate: "位置", category: "location", sourceType: "event" } as const;
+      upsertNarrativeFact(storage, fact({ ...location, id: "old", object: "南港", sourceChapter: 1, validUntilChapter: 3 }));
+      upsertNarrativeFact(storage, fact({ ...location, id: "stale", object: "新南港", sourceChapter: 3 }));
+      upsertNarrativeFact(storage, fact({ ...location, id: "future", object: "北港", sourceChapter: 6 }));
+      const input = { storage, bookId: "book-1", currentChapter: 6, runtimeSnapshot: snapshot() };
+      for (const entities of [["韩立"], []]) {
+        const result = await createStateChannel().run({ ...input, entities, staleChapters: [3] });
+        expect(result.cards.map((card) => card.sourceId)).toContain("old");
+        expect(result.cards.find((card) => card.sourceId === "old")?.content).toContain("上次确认");
+        expect(JSON.stringify(result.cards)).not.toMatch(/小瓶|新南港|北港/u);
+      }
+      const restored = await createStateChannel().run({ ...input, staleChapters: [] });
+      expect(JSON.stringify(restored.cards)).toContain("新南港");
+      expect(JSON.stringify(restored.cards)).toContain("小瓶");
+      const first = await createStateChannel().run({ ...input, currentChapter: 1, entities: ["韩立"] });
+      expect(first.cards).toEqual([]);
+    } finally {
+      storage.close();
+    }
+  });
+
   it("returns warning and skipped status when state channel has no candidates", async () => {
     const storage = await createStorage();
     try {
@@ -133,6 +157,58 @@ describe("state channel", () => {
       expect(result.status).toBe("skipped");
       expect(result.cards).toEqual([]);
       expect(result.warnings?.[0]).toContain("state channel 为空");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("filters out lagging RuntimeStateSnapshot facts that were retired or superseded in the ledger", async () => {
+    const storage = await createStorage();
+    try {
+      // 台账中第 5 章已把「持有 小瓶」作废（validUntilChapter = 11），并把「境界」更新为「筑基期」
+      upsertNarrativeFact(storage, fact({
+        id: "retired-bottle",
+        subject: "韩立",
+        predicate: "持有",
+        object: "小瓶",
+        category: "character_state",
+        validFromChapter: 3,
+        validUntilChapter: 11,
+        sourceChapter: 3,
+      }));
+      upsertNarrativeFact(storage, fact({
+        id: "realm-new",
+        subject: "韩立",
+        predicate: "境界",
+        object: "筑基期",
+        category: "character_state",
+        validFromChapter: 9,
+        sourceChapter: 9,
+      }));
+
+      const laggingSnapshot: RuntimeStateSnapshot = {
+        ...snapshot(),
+        currentState: {
+          chapter: 11,
+          facts: [
+            { subject: "韩立", predicate: "持有", object: "小瓶", validFromChapter: 3, validUntilChapter: null, sourceChapter: 3 },
+            { subject: "韩立", predicate: "修为", object: "练气期", validFromChapter: 2, validUntilChapter: null, sourceChapter: 2 },
+            { subject: "韩立", predicate: "停留", object: "临界关闭态", validFromChapter: 1, validUntilChapter: 11, sourceChapter: 1 },
+          ],
+        },
+      };
+
+      const result = await createStateChannel().run({
+        storage,
+        bookId: "book-1",
+        currentChapter: 12,
+        entities: ["韩立"],
+        runtimeSnapshot: laggingSnapshot,
+      });
+
+      const text = result.cards.map((card) => `${card.title}\n${card.content}`).join("\n");
+      expect(text).toContain("筑基期");
+      expect(text).not.toMatch(/小瓶|练气期|临界关闭态/u);
     } finally {
       storage.close();
     }

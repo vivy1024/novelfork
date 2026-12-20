@@ -2,25 +2,21 @@ import type { ReactNode } from "react";
 
 import { BookDissectCard } from "./BookDissectCard";
 import { ChapterAuditCard } from "./ChapterAuditCard";
-import { ChapterRevisionCard } from "./ChapterRevisionCard";
 import { CockpitSnapshotCard } from "./CockpitSnapshotCard";
 import { DomainWriteResultCard } from "./DomainWriteResultCard";
 import { GenericToolResultRenderer } from "./GenericToolResultCard";
-import { GuidedPlanCard } from "./GuidedPlanCard";
 import { LoreProposalCard } from "./LoreProposalCard";
 import { LoreTreeCard } from "./LoreTreeCard";
 import { MediaAssetToolCard } from "./MediaAssetToolCard";
 import { MemoryEventsCard } from "./MemoryEventsCard";
 import { MemoryReadCard } from "./MemoryReadCard";
 import { MemorySettleCard } from "./MemorySettleCard";
-import { NarrativeLineCard } from "./NarrativeLineCard";
 import { OutlineVolumeCard } from "./OutlineVolumeCard";
 import { PipelineChapterResultCard } from "./PipelineChapterResultCard";
-import { PublishExportCard } from "./PublishExportCard";
 import { PublishReadinessCard } from "./PublishReadinessCard";
-import { QuestionnaireCard } from "./QuestionnaireCard";
 import { SceneSpecCard } from "./SceneSpecCard";
 import { SelectionCandidateCard } from "./SelectionCandidateCard";
+import { SpatialReadCard } from "./SpatialReadCard";
 import { WorkflowProgressRenderer } from "./WorkflowProgressCard";
 import { WritePreflightCard } from "./WritePreflightCard";
 import { asRecord, getToolResultArtifact, getToolResultData, type ToolResultRenderer, type ToolResultRendererContext } from "./types";
@@ -29,19 +25,14 @@ const customRenderers = new Map<string, ToolResultRenderer>();
 
 export const RESERVED_TOOL_RESULT_RENDERERS = [
   "cockpit",
-  "questionnaire",
-  "guided",
-  "narrative",
   "workflow",
   "pipeline",
   "write-preflight",
   "book-dissect",
   "outline-volume",
   "publish-readiness",
-  "publish-export",
   "scene-spec",
   "selection-candidate",
-  "chapter-revision",
   "lore-update-proposal",
   "chapter-audit",
   "memory-read",
@@ -55,19 +46,14 @@ export const RESERVED_TOOL_RESULT_RENDERERS = [
 
 const DEFAULT_RENDERERS: Record<(typeof RESERVED_TOOL_RESULT_RENDERERS)[number], ToolResultRenderer> = {
   cockpit: CockpitSnapshotCard,
-  questionnaire: QuestionnaireCard,
-  guided: GuidedPlanCard,
-  narrative: NarrativeLineCard,
   workflow: WorkflowProgressRenderer,
   pipeline: PipelineChapterResultCard,
   "write-preflight": WritePreflightCard,
   "book-dissect": BookDissectCard,
   "outline-volume": OutlineVolumeCard,
   "publish-readiness": PublishReadinessCard,
-  "publish-export": PublishExportCard,
   "scene-spec": SceneSpecCard,
   "selection-candidate": SelectionCandidateCard,
-  "chapter-revision": (context) => <ChapterRevisionCard {...context} />,
   "lore-update-proposal": (context) => <LoreProposalCard {...context} />,
   "chapter-audit": ChapterAuditCard,
   "memory-read": MemoryReadCard,
@@ -75,7 +61,7 @@ const DEFAULT_RENDERERS: Record<(typeof RESERVED_TOOL_RESULT_RENDERERS)[number],
   "memory-graph": LoreTreeCard,
   "memory-events": MemoryEventsCard,
   "memory-settle": MemorySettleCard,
-  "lore-tree": LoreTreeCard,
+  "lore-tree": (context) => SpatialReadCard(context) ?? LoreTreeCard(context),
   "media-asset": MediaAssetToolCard,
   "domain-write": DomainWriteResultCard,
 };
@@ -83,11 +69,6 @@ const DEFAULT_RENDERERS: Record<(typeof RESERVED_TOOL_RESULT_RENDERERS)[number],
 const EXACT_RUNTIME_RENDERERS: Record<string, (typeof RESERVED_TOOL_RESULT_RENDERERS)[number]> = {
   cockpit: "cockpit",
   "cockpit.snapshot": "cockpit",
-  questionnaire: "questionnaire",
-  guided: "guided",
-  narrative: "narrative",
-  // 保留历史叙事线结果使用的 renderer 声明。
-  "narrative.line": "narrative",
   workflow: "workflow",
   pipeline: "pipeline",
   "pipeline.chapter-result": "pipeline",
@@ -113,16 +94,12 @@ const EXACT_RUNTIME_RENDERERS: Record<string, (typeof RESERVED_TOOL_RESULT_RENDE
   "outline-volume": "outline-volume",
   "publish-readiness": "publish-readiness",
   "compliance.publish-readiness": "publish-readiness",
-  "publish.export": "publish-export",
-  "publish-export": "publish-export",
   "scene.spec": "scene-spec",
   "scene-spec": "scene-spec",
   "chapter.propose_selection": "selection-candidate",
   "chapter.selection-candidate": "selection-candidate",
   "selection-candidate": "selection-candidate",
   "chapter_propose_selection": "selection-candidate",
-  "chapter.revision": "chapter-revision",
-  "chapter-revision": "chapter-revision",
   "lore.update-proposal": "lore-update-proposal",
   "lore-update-proposal": "lore-update-proposal",
   "chapter.audit": "chapter-audit",

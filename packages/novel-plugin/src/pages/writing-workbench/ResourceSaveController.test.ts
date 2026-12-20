@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { saveResourceAndHydrate } from "./ResourceSaveController";
+import { applyResourceDetailToNode, loadResourceDetailState } from "./ResourceDetailLoader";
 import type { WorkbenchResourceNode } from "./useWorkbenchResources";
 
 function node(overrides: Partial<WorkbenchResourceNode> = {}): WorkbenchResourceNode {
@@ -16,18 +17,54 @@ function node(overrides: Partial<WorkbenchResourceNode> = {}): WorkbenchResource
 }
 
 describe("ResourceSaveController", () => {
-  it("RED: 保存章节后必须重新读取详情并返回服务端回读正文", async () => {
+  it("章节连续保存只推进本次回执确认的基准，不用另一窗口刚写入的版本", async () => {
+    const opened = "a".repeat(64);
+    const acknowledged = "b".repeat(64);
     const resource = {
-      saveChapter: vi.fn(async () => ({ ok: true, data: { ok: true } })),
-      getChapter: vi.fn(async () => ({ ok: true, data: { chapterNumber: 1, filename: "0001.md", content: "服务端回读正文" } })),
+      saveChapter: vi.fn(async () => ({ ok: true, data: { ok: true, chapterContentHash: acknowledged } })),
+      getChapter: vi.fn(async () => ({ ok: true, data: { chapterNumber: 1, filename: "0001.md", content: "旧正文", chapterContentHash: opened } })),
     };
+    const initial = node();
+    const detail = await loadResourceDetailState(resource as never, "book-1", initial);
+    const saved = await saveResourceAndHydrate(resource as never, "book-1", applyResourceDetailToNode(initial, detail), "新正文");
+    expect(resource.saveChapter).toHaveBeenCalledWith("book-1", 1, { content: "新正文", expectedHash: opened });
+    expect(saved.content).toBe("新正文");
+    expect(saved.metadata).toMatchObject({ detailSource: "detail", filename: "0001.md", chapterContentHash: acknowledged });
+    await saveResourceAndHydrate(resource as never, "book-1", saved, "再改");
+    expect(resource.saveChapter).toHaveBeenLastCalledWith("book-1", 1, { content: "再改", expectedHash: acknowledged });
+    expect(resource.getChapter).toHaveBeenCalledTimes(1);
+  });
 
-    const saved = await saveResourceAndHydrate(resource as never, "book-1", node(), "新正文");
+  it("打开时没有基准，不能临时取得最新版指纹覆盖新稿", async () => {
+    const resource = { saveChapter: vi.fn(), getChapter: vi.fn() };
+    await expect(saveResourceAndHydrate(resource as never, "book-1", node(), "旧窗口正文")).rejects.toThrow(/缺少打开章节时的版本/);
+    expect(resource.saveChapter).not.toHaveBeenCalled();
+    expect(resource.getChapter).not.toHaveBeenCalled();
+  });
 
-    expect(resource.saveChapter).toHaveBeenCalledWith("book-1", 1, { content: "新正文" });
-    expect(resource.getChapter).toHaveBeenCalledWith("book-1", 1);
-    expect(saved.content).toBe("服务端回读正文");
-    expect(saved.metadata).toMatchObject({ detailSource: "detail", filename: "0001.md" });
+  it("文件树保存传递打开时的基准，回执推进后不丢失下一次冲突说明", async () => {
+    const expectedHash = "a".repeat(64);
+    const chapterContentHash = "b".repeat(64);
+    const path = "chapters/卷01/0001_开篇.md";
+    const opened = node({ metadata: { isFile: true, filePath: path, chapterContentHash: expectedHash } });
+    const send = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ path, chapterContentHash }))
+      .mockResolvedValueOnce(Response.json({ error: { code: "CHAPTER_CONTENT_CONFLICT", message: "正文已变化，请对照合并。" } }, { status: 409 }));
+    try {
+      const saved = await saveResourceAndHydrate({} as never, "book-1", opened, "新稿");
+      expect(send).toHaveBeenCalledWith("/api/books/book-1/files", expect.objectContaining({
+        method: "PUT", body: JSON.stringify({ path, content: "新稿", expectedHash }),
+      }));
+      expect(saved.metadata?.chapterContentHash).toBe(chapterContentHash);
+      await expect(saveResourceAndHydrate({} as never, "book-1", saved, "再改")).rejects.toMatchObject({
+        status: 409, code: "CHAPTER_CONTENT_CONFLICT", message: "正文已变化，请对照合并。",
+      });
+      expect(send).toHaveBeenLastCalledWith("/api/books/book-1/files", expect.objectContaining({
+        method: "PUT", body: JSON.stringify({ path, content: "再改", expectedHash: chapterContentHash }),
+      }));
+    } finally {
+      send.mockRestore();
+    }
   });
 
   it("RED: preview 或未 hydrate 资源禁止保存，避免空预览覆盖正式正文", async () => {

@@ -8,8 +8,7 @@
  *
  * 旧版把前两者写在 story/current_focus.md、story/book_rules.md。现在不再有任何代码写这两个文件，
  * 也不再从它们读取写作上下文；存量书按下列规则迁移一次（幂等、绝不覆盖经纬里已有的非空值）。
- * 迁移只在产品启动整批、写管线与显式 POST 里执行；浏览路径只做只读预演（previewLayerAuthorityMigration），
- * 展示迁移后的样子但不落库：
+ * 迁移只在产品启动整批与绑定书（导入 / 外挂）时执行一次；读写路径都只认经纬与迁移记账：
  *   - 只有文件有内容 → 写进经纬（作者亲手写的内容，按已确认处理）；
  *   - 两边内容相同 → 什么都不做；
  *   - 两边都有且不同 → 保留经纬；聚焦记一条提示（附旧内容，作者可抄回罗盘），
@@ -383,64 +382,10 @@ async function migrateBookRules(storage: StorageDatabase, bookId: string, fileRa
   return decision.marker;
 }
 
-/** 预演里迁入规则的占位 id：真正迁移后由经纬条目 id 取代。 */
-export const PREVIEW_LEGACY_BOOK_RULE_ID = "legacy-preview:book_rules";
-
-export interface LayerAuthorityPreview {
-  /** 已落盘的记账 + 尚未迁移字段的预演结果（供提示条展示）。 */
-  readonly marker: LayerAuthorityMarker;
-  /** 预演为 migrated 的当前聚焦：迁移后罗盘会读到的内容。 */
-  readonly currentFocus?: string;
-  /** 预演为 migrated 的本书规则：迁移后会生效的那条规则。 */
-  readonly bookRule?: AuthoritativeBookRule;
-}
-
-/**
- * 只读预演（浏览零隐式写）：对旧文件 revision 与记账不符、还没迁移的字段，按与迁移完全相同的判定
- * 算出结果，但不写经纬、不写记账。浏览路径用它展示「迁移后的样子」，存量书首次打开设置不会看到空白；
- * 真正落库只在产品启动整批、写管线与显式 POST（含收起提示）里发生。
- */
-export async function previewLayerAuthorityMigration(input: EnsureLayerAuthorityInput): Promise<LayerAuthorityPreview> {
-  let marker = await readLayerAuthorityMarker(input.bookRoot);
-  let currentFocus: string | undefined;
-  let bookRule: AuthoritativeBookRule | undefined;
-  for (const field of Object.keys(MIGRATORS) as LayerAuthorityField[]) {
-    let fileRaw: string | null;
-    try {
-      fileRaw = await readLegacyFile(join(input.bookRoot, MIGRATORS[field].path));
-    } catch {
-      continue; // 读不出（占用 / 权限）：这次按没有旧文件展示。
-    }
-    const revision = fileRevision(fileRaw);
-    if (marker[field]?.fileRevision === revision) continue;
-    try {
-      if (field === "currentFocus") {
-        const decision = decideCurrentFocus(input.storage, input.bookId, fileRaw);
-        marker = { ...marker, currentFocus: { fileRevision: revision, ...decision.marker } };
-        if (decision.marker.outcome === "migrated" && decision.legacy) {
-          currentFocus = serializeCurrentFocusDoc({ ...emptyCurrentFocus(), goal: decision.legacy });
-        }
-      } else {
-        const decision = await decideBookRules(input.storage, input.bookId, fileRaw);
-        marker = { ...marker, bookRules: { fileRevision: revision, ...decision.marker } };
-        if (decision.create?.status === "confirmed") {
-          bookRule = { id: PREVIEW_LEGACY_BOOK_RULE_ID, title: MIGRATED_BOOK_RULES_TITLE, content: decision.create.content };
-        }
-      }
-    } catch {
-      // 判定失败（书不在库里等）：按没有旧文件展示。
-    }
-  }
-  return { marker, ...(currentFocus ? { currentFocus } : {}), ...(bookRule ? { bookRule } : {}) };
-}
-
 const MIGRATORS: Record<LayerAuthorityField, { path: string; run: typeof migrateCurrentFocus }> = {
   currentFocus: { path: LEGACY_CURRENT_FOCUS_RELATIVE_PATH, run: migrateCurrentFocus },
   bookRules: { path: LEGACY_BOOK_RULES_RELATIVE_PATH, run: migrateBookRules },
 };
-
-/** 同一进程内同一本书只迁移一次（按存储实例 + 书 + 书根）。 */
-const inFlight = new WeakMap<object, Map<string, Promise<LayerAuthorityMarker>>>();
 
 export interface EnsureLayerAuthorityInput {
   readonly storage: StorageDatabase;
@@ -449,35 +394,18 @@ export interface EnsureLayerAuthorityInput {
 }
 
 /**
- * 惰性迁移入口：任何读取当前聚焦 / 本书规则的服务端路径在读之前调用。永不抛错——
- * 迁移失败（书不在库里、文件被占用）只是这次不迁，下次读取再试，写作照常只读经纬。
+ * 一次性迁移入口（产品启动整批、绑定书时调用）。永不抛错——
+ * 迁移失败（书不在库里、文件被占用）只是这次不迁，不记账，下次启动或重新绑定再试。
  */
 export async function ensureLayerAuthorityMigrated(input: EnsureLayerAuthorityInput): Promise<LayerAuthorityMarker> {
-  const absolute = resolve(input.bookRoot);
-  const key = `${input.bookId}\0${process.platform === "win32" ? absolute.toLowerCase() : absolute}`;
-  let perStorage = inFlight.get(input.storage.sqlite);
-  if (!perStorage) {
-    perStorage = new Map();
-    inFlight.set(input.storage.sqlite, perStorage);
+  try {
+    return (await runLayerAuthorityMigration(input)).marker;
+  } catch {
+    return { version: 1 } as LayerAuthorityMarker;
   }
-  const existing = perStorage.get(key);
-  // 已迁过：记账可能被作者「知道了」改过，每次从盘上重读（很小的一份 JSON）。
-  if (existing) return existing.then(() => readLayerAuthorityMarker(input.bookRoot));
-  const task = runLayerAuthorityMigration(input)
-    .then((result) => {
-      // 没迁完（文件被占用、书还没进库）：不缓存，下次读取再试。
-      if (!result.complete) perStorage!.delete(key);
-      return result.marker;
-    })
-    .catch(() => {
-      perStorage!.delete(key);
-      return { version: 1 } as LayerAuthorityMarker;
-    });
-  perStorage.set(key, task);
-  return task;
 }
 
-/** 不走进程内缓存的迁移本体（测试与重跑用）。complete=false 表示有字段这次没处理成。 */
+/** 迁移本体。complete=false 表示有字段这次没处理成。 */
 export async function runLayerAuthorityMigration(input: EnsureLayerAuthorityInput): Promise<{ readonly marker: LayerAuthorityMarker; readonly complete: boolean }> {
   let marker = await readLayerAuthorityMarker(input.bookRoot);
   let changed = false;

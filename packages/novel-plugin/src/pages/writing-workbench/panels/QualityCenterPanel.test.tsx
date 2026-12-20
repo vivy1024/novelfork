@@ -1,8 +1,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../BookHealthSummary", () => ({
-  BookHealthSummary: ({ bookId }: { bookId: string }) => <div data-testid="mock-book-health">{bookId}</div>,
+vi.mock("../LiteHealthAndFactsPanel", () => ({
+  LiteHealthAndFactsPanel: () => <div data-testid="facts" />,
 }));
 vi.mock("../NarrativeConsistencyPanel", () => ({
   NarrativeConsistencyPanel: ({
@@ -43,21 +43,17 @@ describe("QualityCenterPanel 质量中心（F2 收敛）", () => {
     onOpenJingweiEntry: vi.fn(() => true),
   };
 
-  it("默认显示趋势分区（原质量监控图表）", () => {
+  it("旧入口仅显示事实与一致性，不再挂载评分、趋势或健康大盘", () => {
     render(<QualityCenterPanel {...props} />);
-    expect(screen.getByTestId("quality-center-panel")).toBeTruthy();
-    expect(screen.getByTestId("quality-center-trend")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "事实核对" })).toBeTruthy();
+    expect(screen.getByTestId("facts")).toBeTruthy();
+    expect(screen.queryByTestId("quality-center-trend")).toBeNull();
     expect(screen.queryByTestId("quality-center-metrics")).toBeNull();
+    expect(screen.queryByRole("tab")).toBeNull();
   });
 
-  it("其余分区可切换，指标/一致性各自渲染对应子面板", () => {
+  it("保留事实跳章与经纬定位", () => {
     render(<QualityCenterPanel {...props} />);
-
-    fireEvent.click(screen.getByRole("tab", { name: /指标/ }));
-    expect(screen.getByTestId("quality-center-metrics")).toBeTruthy();
-    expect(screen.getByTestId("mock-book-health").textContent).toBe("book-1");
-
-    fireEvent.click(screen.getByRole("tab", { name: /一致性体检/ }));
     const consistency = screen.getByTestId("mock-consistency");
     expect(consistency.textContent).toBe("book-1");
     // 一致性分区透传章节锚点与跳转回调
@@ -71,18 +67,5 @@ describe("QualityCenterPanel 质量中心（F2 收敛）", () => {
     render(<QualityCenterPanel {...props} />);
     expect(screen.queryByRole("tab", { name: /文风检测/ })).toBeNull();
     expect(screen.queryByTestId("quality-center-style")).toBeNull();
-  });
-
-  it("tab 具备 aria-selected 状态且不落入 Button default 实心主色主题覆盖", () => {
-    render(<QualityCenterPanel {...props} />);
-    const tabs = screen.getAllByRole("tab");
-    expect(tabs).toHaveLength(3);
-    for (const tab of tabs) {
-      expect(tab.getAttribute("data-variant")).not.toBe("default");
-    }
-    const trendTab = screen.getByRole("tab", { name: /趋势/ });
-    expect(trendTab.getAttribute("aria-selected")).toBe("true");
-    fireEvent.click(screen.getByRole("tab", { name: /指标/ }));
-    expect(trendTab.getAttribute("aria-selected")).toBe("false");
   });
 });

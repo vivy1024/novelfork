@@ -12,9 +12,13 @@ import {
   NOVEL_READY_RUNTIME_TOOL_NAMES,
   NOVEL_RUNTIME_TOOL_CATALOG,
 } from "./handlers/tool-registry.js";
-import { recordWriteRecall } from "./handlers/recall-token.js";
+import { seedWritingSessionRecordForTest } from "./handlers/writing-session-record.js";
 import { createBookRepository } from "./engine/jingwei/repositories/book-repo.js";
 import { ensureNarrativeMemorySchema } from "./engine/narrative-memory/storage.js";
+import { createEmptyWorldMap, saveWorldMap, buildPreflightSpatialSummary } from "./engine/world-map/index.js";
+import { chapterContentFingerprint, ensureSettlementLedgerSchema } from "./engine/narrative-memory/settlement-idempotency.js";
+import { createWorldMapRouter } from "./routes/world-map.js";
+import type { RouterContext } from "./routes/context.js";
 import { NOVEL_RUNTIME_CONTRIBUTION } from "./runtime-contribution.js";
 import { NOVEL_PLUGIN_MANIFEST } from "./index.js";
 
@@ -81,6 +85,8 @@ const DETERMINISTIC_ASSISTANT_MARKERS = [
   "状态追踪分析师",
   "事实提取专家",
   "小说内容解构专家",
+  // chapter.commit 的蓝图兑现验收：只判定正文是否兑现蓝图并摘证据句，不产出正文或修改建议。
+  "章节蓝图验收员",
 ];
 
 /** 会被记进 generatedSystems 的、属于「内部另起创作 Agent」的系统提示标记。 */
@@ -365,7 +371,9 @@ describe("novel Runtime contribution", () => {
   it("精简的模型 schema 只去掉展示，完整校验 schema 随贡献一起交给宿主", () => {
     const definitions = new Map((NOVEL_RUNTIME_CONTRIBUTION.tools ?? []).map((entry) => [entry.definition.name, entry.definition]));
     const trimmed = [...definitions.values()].filter((definition) => definition.validationInputSchema).map((definition) => definition.name);
-    expect(trimmed.sort()).toEqual(["chapter.audit", "chapter.commit", "chapter.preflight"]);
+    // chapter.commit 的蓝图只认本会话写章记录，参数里没有 sceneSpec，也就无需精简版 schema。
+    expect(trimmed.sort()).toEqual(["chapter.audit", "chapter.preflight"]);
+    expect(definitions.get("chapter.commit")!.inputSchema.properties).not.toHaveProperty("sceneSpec");
     for (const name of trimmed) {
       const definition = definitions.get(name)!;
       const model = definition.inputSchema.properties as Record<string, Record<string, unknown>>;
@@ -460,6 +468,165 @@ describe("novel Runtime contribution", () => {
     });
   });
 
+  it("真实空间工具、地图接口、写前共用已绑定书籍的有效位置；改稿、删除与还原均重算", async () => {
+    const bookId = "trusted";
+    const content = "许穗抵达新南港。";
+    const { projectRoot, bookRoot } = await createBook(bookId, content);
+    const storage = initializeStorageDatabase({ databasePath: join(projectRoot, "novelfork.db") });
+    try {
+      runStorageMigrations(storage);
+      ensureNarrativeMemorySchema(storage);
+      ensureSettlementLedgerSchema(storage);
+      const now = new Date();
+      await createBookRepository(storage).create({ id: bookId, name: "潮汐簿", jingweiMode: "dynamic", currentChapter: 1, createdAt: now, updatedAt: now });
+      // 旧夹具缺失 updatedAt，会被正式索引解析器过滤。本例建立可核验的索引。
+      await writeFile(join(bookRoot, "chapters", "index.json"), JSON.stringify([{
+        number: 1, title: "第一章", fileName: "卷01/0001-test.md", wordCount: content.length, updatedAt: now.toISOString(),
+      }]));
+      const map = createEmptyWorldMap();
+      map.locations.push({ id: "p", name: "新南港", kind: "port", x: 0, y: 0 });
+      map.characterPins.push({ id: "future", characterName: "许穗", locationId: "p", chapterNumber: 9, source: "author" });
+      await saveWorldMap(bookRoot, { map });
+      const db = storage.sqlite;
+      db.prepare(`INSERT INTO narrative_entity (id,book_id,canonical_name,entity_type,aliases_json,attrs_json,first_chapter,last_chapter,lifecycle,source,confidence,created_at,updated_at) VALUES ('e',?,'许穗','character','[]','{}',1,1,'active','settlement',1,?,?)`).run(bookId, +now, +now);
+      db.prepare(`INSERT INTO narrative_state_change (id,book_id,entity_id,fluent,new_value,chapter_number,evidence_text,confidence,recorded_at) VALUES ('s',?,'e','位置','新南港',1,?,1,?)`).run(bookId, content, +now);
+      db.prepare(`INSERT INTO narrative_chapter_settlement (book_id,chapter_number,content_fingerprint,settled_at,settlement_count,event_ids_json) VALUES (?,1,?,?,1,'[]')`).run(bookId, chapterContentFingerprint(content), now.toISOString());
+      const router = createWorldMapRouter({} as RouterContext, { storage, resolveBookRoot: () => bookRoot });
+      const url = `/api/books/${bookId}/world-map/projection?asOfChapter=`;
+      const check = async (valid: boolean) => {
+        const result = await tool("jingwei.read").handler({ scope: "spatial", spatialAction: "overview", chapterNumber: 1 }, context(projectRoot, { bookId, root: bookRoot }));
+        expect(result.data).toMatchObject({ overview: { characterPinCount: valid ? 1 : 0 } });
+        const location = await tool("jingwei.read").handler({ scope: "spatial", spatialAction: "location", chapterNumber: 1, location: "新南港" }, context(projectRoot, { bookId, root: bookRoot }));
+        expect(location.data).toMatchObject({ location: {
+          lastKnown: valid ? [{ characterName: "许穗", chapterNumber: 1, source: "narrative-memory" }] : [],
+          staleChapters: valid ? [] : [1],
+        } });
+        const response = await router.request(url + "1");
+        expect(response.status).toBe(200);
+        const { projection } = await response.json();
+        const summary = await buildPreflightSpatialSummary(bookRoot, { chapterNumber: 2, storage, bookId });
+        expect(projection.characterPositions.map((p: { source: string }) => p.source)).toEqual(valid ? ["narrative-memory"] : []);
+        expect(summary?.characterLocations.map((p) => p.pinSource) ?? []).toEqual(valid ? ["narrative-memory"] : []);
+      };
+      await check(true);
+      const file = join(bookRoot, "chapters", "卷01", "0001-test.md");
+      await writeFile(file, "许穗没有上船。");
+      await check(false);
+      await rm(file);
+      await check(false);
+      await writeFile(file, content);
+      await check(true);
+      expect((await router.request(url + "1junk")).status).toBe(400);
+    } finally {
+      closeStorageDatabase();
+    }
+  });
+  it("断桥：真实读写工具按各人所信寻路，作者和读者各自回看；改稿不抹除独立见闻", async () => {
+    const bookId = "bridge";
+    const { projectRoot, bookRoot } = await createBook(bookId, "序章");
+    const ctx = context(projectRoot, { bookId, root: bookRoot });
+    const storage = initializeStorageDatabase({ databasePath: join(projectRoot, "novelfork.db") });
+    try {
+      runStorageMigrations(storage);
+      ensureNarrativeMemorySchema(storage);
+      ensureSettlementLedgerSchema(storage);
+      const now = new Date();
+      await createBookRepository(storage).create({ id: bookId, name: "潮汐簿", jingweiMode: "dynamic", currentChapter: 16, createdAt: now, updatedAt: now });
+      const db = storage.sqlite;
+      const texts = new Map([
+        [12, "沈掌柜亲眼看见石桥断了。"], [13, "许穗收到来信，信里说石桥还能走。她不知水下藏着秘密。"],
+        [14, "另一岸，断桥清晰可见。"], [16, "许穗亲眼看见断桥，停下脚步。"],
+      ]);
+      const records = [];
+      for (const [number, content] of texts) {
+        const fileName = `卷01/${String(number).padStart(4, "0")}-test.md`;
+        await writeFile(join(bookRoot, "chapters", fileName), content);
+        records.push({ number, fileName, title: `第${number}章`, wordCount: content.length, updatedAt: now.toISOString() });
+        db.prepare(`INSERT INTO narrative_chapter_settlement (book_id,chapter_number,content_fingerprint,settled_at,settlement_count,event_ids_json) VALUES (?,?,?,?,1,'[]')`).run(bookId, number, chapterContentFingerprint(content), now.toISOString());
+      }
+      await writeFile(join(bookRoot, "chapters", "index.json"), JSON.stringify(records));
+      for (const [id, name] of [["xu", "许穗"], ["shen", "沈掌柜"]] as const) {
+        db.prepare(`INSERT INTO narrative_entity (id,book_id,canonical_name,entity_type,aliases_json,attrs_json,first_chapter,last_chapter,lifecycle,source,confidence,created_at,updated_at) VALUES (?,?,?,'character','[]','{}',1,16,'active','settlement',1,?,?)`).run(id, bookId, name, +now, +now);
+      }
+      const map = createEmptyWorldMap();
+      map.locations.push({ id: "a", name: "南岸", kind: "city", summary: "水下的秘密" }, { id: "b", name: "北岸", kind: "city" });
+      map.edges.push({ id: "bridge", fromLocationId: "a", toLocationId: "b", bidirectional: true, distance: 1, terrain: "road" });
+      const { revision } = await saveWorldMap(bookRoot, { map });
+      const write = async (chapterNumber: number, observer: unknown, passable: boolean, action = "learn", replacesEventId?: string) => {
+        const reply = await tool("jingwei.write").handler({ action: "map", mapAction: "record_belief", expectedRevision: revision,
+          reason: "依据本章原文记录独立情报", belief: { observer, chapterNumber, claim: { routeId: "bridge", passable },
+            evidenceText: texts.get(chapterNumber), action, source: chapterNumber === 13 ? "letter" : "witness", replacesEventId } }, ctx);
+        expect(reply.data, JSON.stringify(reply)).toMatchObject({ eventId: expect.any(String) });
+        return (reply.data as { eventId: string }).eventId;
+      };
+      await write(12, "objective", false);
+      await write(12, { characterId: "shen" }, false);
+      const letter = await write(13, { characterId: "xu" }, true, "misbelief");
+      await write(14, "reader", false);
+      await write(16, { characterId: "xu" }, false, "correct", letter);
+      const read = (chapterNumber: number, observer: string, povCharacter?: string, spatialAction = "path") =>
+        tool("jingwei.read").handler({ scope: "spatial", spatialAction, chapterNumber, observer, povCharacter,
+          compareChapter: 13, fromLocation: "南岸", toLocation: "北岸", routeId: "bridge" }, ctx);
+      const path = (reachable: boolean) => ({ path: { reachable } });
+      expect((await read(13, "author")).data).toMatchObject(path(false));
+      const authorRecords = await read(13, "author", undefined, "evidence");
+      expect(authorRecords.data).toMatchObject({ evidence: { records: [
+        { observerName: "客观记录", claim: { passable: false } },
+        { observerName: "沈掌柜", source: "witness" },
+        { observerName: "许穗", source: "letter", action: "misbelief" },
+      ] } });
+      expect((await read(13, "character", "沈掌柜")).data).toMatchObject(path(false));
+      expect((await read(14, "reader")).data).toMatchObject(path(false));
+      for (const chapter of [13, 14, 15]) {
+        const xu = await read(chapter, "character", "xu");
+        expect(xu.data).toMatchObject(path(true));
+        expect(JSON.stringify(xu)).not.toMatch(/误信|秘密|沈掌柜|断桥|不可通行|misbelief/);
+      }
+      const evidence = await read(13, "character", "许穗", "evidence");
+      expect(evidence.data).toMatchObject({ evidence: { records: [{ source: "letter", claim: { passable: true } }] } });
+      expect(JSON.stringify(evidence)).not.toMatch(/误信|秘密|沈掌柜|断桥|不可通行|misbelief|eventId|revision/);
+      expect((await read(16, "character", "xu")).data).toMatchObject(path(false));
+      expect((await read(16, "character", "xu", "changes")).data).toMatchObject({ changes: {
+        before: { records: [{ claim: { passable: true } }] }, after: { records: [{ claim: { passable: false } }] },
+      } });
+      const router = createWorldMapRouter({} as RouterContext, { storage, resolveBookRoot: () => bookRoot });
+      const response = await router.request(`/api/books/${bookId}/world-map/projection?asOfChapter=13&pov=xu`);
+      const body = await response.json();
+      expect(body.projection.map.edges).toMatchObject([{ id: "bridge", terrain: "road" }]);
+      expect(JSON.stringify(body)).not.toMatch(/误信|秘密|沈掌柜|断桥|不可通行|misbelief|evidenceText/);
+      expect(JSON.stringify(body)).not.toMatch(/continuity|sourcesUsed|staleChapters|geoRegistration/);
+      for (const [chapter, observer, ref] of [[13, "character", "xu"], [14, "reader", undefined]] as const) {
+        const overview = await read(chapter, observer, ref, "overview");
+        expect(overview.data).toMatchObject({ overview: { locationCount: 2, edgeCount: 1 } });
+        expect(JSON.stringify(overview)).not.toMatch(/issueCount|issuePreview|体检|跨章矛盾|travelSpeeds|revision/);
+      }
+      const rehearse = async (request: Record<string, unknown>) => {
+        const res = await router.request(`/api/books/${bookId}/world-map/rehearsal`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()).scene;
+      };
+      const start = { asOfChapter: 13, povCharacter: "xu", locationId: "a", branch: "a" };
+      const opened = await rehearse({ ...start, action: "open" });
+      expect(JSON.stringify(opened)).not.toMatch(/误信|秘密|沈掌柜|断桥|不可通行|misbelief|evidenceText/);
+      const move = opened.choices.find((choice: {kind: string}) => choice.kind === "move");
+      expect(move).toBeDefined();
+      const step = await rehearse({ ...start, action: "choose", choiceId: move.id,
+        baseRevision: opened.baseRevision, version: opened.version });
+      expect(step.outcome.kind).toBe("blocked");
+      expect((await rehearse({ ...start, branch: "b", action: "open" })).step).toBe(0);
+      expect((await read(13, "character", "xu")).data).toMatchObject(path(true));
+      await writeFile(join(bookRoot, "chapters", "卷01", "0012-test.md"), "石桥平安无事。");
+      expect((await rehearse({ ...start, action: "open" })).stale).toBe(true);
+      expect((await read(13, "author")).data).toMatchObject(path(true));
+      expect((await read(14, "reader")).data).toMatchObject(path(false));
+      expect((await read(16, "character", "xu")).data).toMatchObject(path(false));
+      expect((await read(13, "author", undefined, "scene")).data).toMatchObject({ scene: { staleChapters: [12] } });
+    } finally {
+      closeStorageDatabase();
+    }
+  });
   it("writes only a book-compliant complete chapter in the trusted binding", async () => {
     const trusted = await createBook("trusted", "旧正文");
     const storage = initializeStorageDatabase({ databasePath: join(trusted.projectRoot, "novelfork.db") });
@@ -469,16 +636,17 @@ describe("novel Runtime contribution", () => {
     const content = "新的正文。".repeat(600);
     try {
       // 旧夹具索引缺少 updatedAt，即使服务只能从磁盘找到第 1 章，也不能按默认 new 覆盖手稿。
+      seedWritingSessionRecordForTest({ sessionId: "session-1", bookId: "trusted", chapterNumber: 1, sceneSpec: { ...chapterSceneSpec, chapter: 1 } });
       const conflict = await tool("chapter.commit").handler(
-        { chapterNumber: 1, content, sceneSpec: { ...chapterSceneSpec, chapter: 1 } },
+        { chapterNumber: 1, content },
         context(trusted.projectRoot, { bookId: "trusted", root: trusted.bookRoot }),
       );
       expect(conflict).toMatchObject({ ok: false, error: "chapter-conflict" });
 
       // 第 2 章尚未写盘，允许直传正文；第 1 章的事件为新章提供前文。
-      recordWriteRecall({ sessionId: "session-1", bookId: "trusted", chapterNumber: 2, packageFingerprint: "test" });
+      seedWritingSessionRecordForTest({ sessionId: "session-1", bookId: "trusted", chapterNumber: 2, sceneSpec: { ...chapterSceneSpec, chapter: 2 } });
       const result = await tool("chapter.commit").handler(
-        { chapterNumber: 2, content, sceneSpec: { ...chapterSceneSpec, chapter: 2 } },
+        { chapterNumber: 2, content },
         context(trusted.projectRoot, { bookId: "trusted", root: trusted.bookRoot }),
       );
 
@@ -504,9 +672,9 @@ describe("novel Runtime contribution", () => {
     seedAppliedEvent(storage, 1);
     try {
       const content = "不卡字数限制的自由长度正文内容。";
-      recordWriteRecall({ sessionId: "session-1", bookId: "trusted", chapterNumber: 2, packageFingerprint: "test" });
+      seedWritingSessionRecordForTest({ sessionId: "session-1", bookId: "trusted", chapterNumber: 2, sceneSpec: { ...chapterSceneSpec, chapter: 2 } });
       const result = await tool("chapter.commit").handler(
-        { chapterNumber: 2, content, sceneSpec: { ...chapterSceneSpec, chapter: 2 } },
+        { chapterNumber: 2, content },
         context(trusted.projectRoot, { bookId: "trusted", root: trusted.bookRoot }),
       );
 
@@ -765,7 +933,7 @@ describe("novel Runtime contribution", () => {
 
       const chapterText = "林舟沿石阶向上，青铜铃在风里发出清响。".repeat(150);
       const committed = await tool("chapter.commit").handler(
-        { chapterNumber: 4, sceneSpec: submittedSpec, content: chapterText },
+        { chapterNumber: 4, content: chapterText },
         trustedContext,
       );
       expect(committed.data).toMatchObject({ chapterNumber: 4 });
@@ -841,10 +1009,9 @@ describe("novel Runtime contribution", () => {
       },
     };
     try {
-      recordWriteRecall({ sessionId: "session-1", bookId: "trusted", chapterNumber: 2, packageFingerprint: "test" });
+      seedWritingSessionRecordForTest({ sessionId: "session-1", bookId: "trusted", chapterNumber: 2, sceneSpec: { ...chapterSceneSpec, chapter: 2 } });
       const written = await tool("chapter.commit").handler({
         chapterNumber: 2,
-        sceneSpec: { ...chapterSceneSpec, chapter: 2 },
         content,
       }, trustedContext);
       expect(written.data).toMatchObject({ chapterNumber: 2 });

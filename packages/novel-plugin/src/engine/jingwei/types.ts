@@ -101,6 +101,8 @@ export interface StoryJingweiEntryRecord {
   lifecycle: JingweiEntryLifecycle;
   status: JingweiEntryStatus;
   version: number;
+  /** 仅 update 的本次返回携带，不持久化到条目或复用于后续读取。 */
+  readonly writeBeforeRevisionId?: string;
   tags: string[];
   aliases: string[];
   relatedChapterNumbers: number[];

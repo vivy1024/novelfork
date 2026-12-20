@@ -95,6 +95,52 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		expect(await workspace.json()).toMatchObject({ resources: expect.arrayContaining([expect.objectContaining({ path: "jingwei/source-material.md", content: "# 已有经纬资料\n\n必须从外部 workspace 读取。\n" })]) });
 	});
 
+	test("地图、人物与伏笔证据入口通过本书绑定鉴权，不向其他账号暴露内容", async () => {
+		if (!bookId) throw new Error("gateway fixture missing");
+		const app = productApp(owner);
+		const other = productApp(outsider);
+		const base = `/api/books/${bookId}`;
+		const routes = [
+			["world-map/evidence?observer=author&locationId=missing", 404, { code: "WORLD_MAP_NOT_FOUND" }],
+			["narrative-memory/knowledge?perspective=pov&entryId=missing&chapter=1", 200, { status: "empty", knows: [] }],
+			["narrative-structure/foreshadowing/missing/evidence?chapter=1", 404, { error: "foreshadow-not-found" }],
+		] as const;
+		for (const [path, status, shape] of routes) {
+			const response = await app.request(`${base}/${path}`);
+			expect(response.status).toBe(status);
+			expect(await response.json()).toMatchObject(shape);
+			const denied = await other.request(`${base}/${path}`);
+			expect([403, 404]).toContain(denied.status);
+			expect(await denied.text()).not.toMatch(/foreshadow-not-found|WORLD_MAP_NOT_FOUND|"knows"/u);
+		}
+	});
+
+	test("向导与正式写作法共用生效配置；同书重试不重复建档，旧页面和其他账号不能覆盖", async () => {
+		if (!bookId) throw new Error("gateway fixture missing");
+		const app = productApp(owner);
+		const path = `/api/books/${bookId}/guided-setup`;
+		const before = await (await app.request(path)).json() as { method: { id: string } };
+		const submit = (id: string) => app.request(path, {
+			method: "POST", headers: { "content-type": "application/json" },
+			body: JSON.stringify({ expectedMethodId: before.method.id, answers: {
+				writingMethod: { mode: "preset", value: id },
+				premise: { mode: "custom", value: "雾港的灯塔从未熄灭" },
+				protagonist: { mode: "custom", value: "苏晚" },
+			} }),
+		});
+		expect((await submit("invalid-method")).ok).toBe(false);
+		expect(await (await submit("mckee-three-act")).json()).toMatchObject({ ok: true, writingMethodId: "mckee-three-act", createdEntries: 2 });
+		expect(await (await submit("mckee-three-act")).json()).toMatchObject({ ok: true, createdEntries: 0 });
+		expect((await submit("snowflake")).ok).toBe(false);
+		expect(await (await app.request(path)).json()).toMatchObject({ method: { id: "mckee-three-act" }, premise: "雾港的灯塔从未熄灭" });
+		expect(await (await app.request(`/api/books/${bookId}/writing-method`)).json()).toMatchObject({ method: { id: "mckee-three-act" } });
+		const query = `/api/books/${bookId}/search?q=${encodeURIComponent("苏晚")}`;
+		expect(await (await app.request(query)).json()).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ kind: "entry", title: "主角" })]), unavailable: [] });
+		for (const endpoint of [path, query, `/api/books/${bookId}/cover`]) {
+			expect([403, 404]).toContain((await productApp(outsider).request(endpoint)).status);
+		}
+	});
+
 	test("文风预设经真实产品路由存到绑定的外部书籍目录，统计更新保留作者指南", async () => {
 		if (!bookId) throw new Error("gateway fixture missing");
 		const app = productApp(owner);
@@ -240,7 +286,7 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		}
 
 		const read = await app.request(`/api/books/${bookId}/files/read?path=${encodeURIComponent("chapters/0001_设备故障.md")}`);
-		expect(await read.json()).toEqual({ path: "chapters/0001_设备故障.md", content: "# 第 1 章\n", chapterContentHash: expect.stringMatching(/^[\da-f]{64}$/u) });
+		expect(await read.json()).toEqual({ path: "chapters/0001_设备故障.md", content: "# 第 1 章\n", chapterContentHash: expect.stringMatching(/^[\da-f]{64}$/u), manuscriptId: null });
 		expect((await app.request(`/api/books/${bookId}/files/read?path=../outside.txt`)).status).toBe(400);
 		expect((await productApp(outsider).request(`/api/novelfork/books/${bookId}`, { method: "DELETE" })).status).toBe(404);
 		await access(externalBookRoot);
@@ -359,7 +405,7 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		await access(join(externalBookRoot, ".novelfork", "skills", skillSlug, "SKILL.md"));
 	});
 
-	test("foreshadow thresholds are validated, saved to book.json and can be reset", async () => {
+	test("book settings reject the retired foreshadow threshold field; unmigrated books still resolve it through the pacing profile", async () => {
 		if (!bookId) throw new Error("gateway fixture missing");
 		const app = productApp(owner);
 		const put = (body: unknown) => app.request(`/api/books/${bookId}`, {
@@ -373,32 +419,20 @@ describe("NovelFork trusted narrator binding gateway", () => {
 		expect((await put({ chapterWordCount: 999 })).status).toBe(400);
 		expect(await readBook()).toMatchObject({ chapterWordCount: 3200 });
 
-		// 临近提醒不小于超期、非整数都被拒绝，book.json 不变。
-		for (const invalid of [
-			{ watchChapters: 12, overdueChapters: 12 },
-			{ watchChapters: 2.5, overdueChapters: 12 },
-			{ watchChapters: 0, overdueChapters: 12 },
-		]) {
-			expect((await put({ foreshadowDebtThresholds: invalid })).status).toBe(400);
-		}
+		// 旧伏笔阈值字段已停止写入：书籍设置接口按未知字段拒收，book.json 不变。
+		expect((await put({ foreshadowDebtThresholds: { watchChapters: 8, overdueChapters: 30 } })).status).toBe(400);
 		expect(await readBook()).not.toHaveProperty("foreshadowDebtThresholds");
 
-		const saved = await put({ foreshadowDebtThresholds: { watchChapters: 8, overdueChapters: 30 } });
-		expect(saved.status).toBe(200);
-		expect(await readBook()).toMatchObject({ foreshadowDebtThresholds: { watchChapters: 8, overdueChapters: 30 } });
-
-		// 外部工作区的书：叙事结构快照必须经可信绑定读到同一个 book.json，而不是回落默认值。
+		// 启动后才外挂进来、还没迁移的书：叙事结构快照经可信绑定读到同一个 book.json，并按节奏档案折算旧值。
+		await writeFile(join(externalBookRoot, "book.json"), JSON.stringify({ ...(await readBook()), foreshadowDebtThresholds: { watchChapters: 8, overdueChapters: 30 } }), "utf8");
 		const snapshot = await app.request(`/api/books/${bookId}/narrative-structure`);
 		expect(snapshot.status).toBe(200);
 		expect(await snapshot.json()).toMatchObject({ foreshadowThresholds: { watchChapters: 8, overdueChapters: 30 } });
 
-		// null = 恢复默认：字段从 book.json 删除，其余设置保留。
-		expect((await put({ foreshadowDebtThresholds: null })).status).toBe(200);
-		const reset = await readBook();
-		expect(reset).not.toHaveProperty("foreshadowDebtThresholds");
-		expect(reset).toMatchObject({ chapterWordCount: 3200 });
+		// 没有旧字段也没有覆写时回到节奏档案的规则默认（伏笔留意 1 万字、逾期 3 万字，按本书每章字数换算）。
+		const { foreshadowDebtThresholds: _legacy, ...withoutLegacy } = await readBook();
+		await writeFile(join(externalBookRoot, "book.json"), JSON.stringify(withoutLegacy), "utf8");
 		const resetSnapshot = await app.request(`/api/books/${bookId}/narrative-structure`);
-		// 恢复默认后回到节奏档案的规则默认（伏笔留意 1 万字、逾期 3 万字，按本书每章字数换算）。
 		expect(await resetSnapshot.json()).toMatchObject({ foreshadowThresholds: foreshadowDebtThresholdsForBook({ chapterWordCount: 3200 }) });
 	});
 
@@ -508,14 +542,14 @@ describe("NovelFork trusted narrator binding gateway", () => {
 			body: JSON.stringify({ title: "对账测试" }),
 		});
 		expect(created.status).toBe(201);
-		const { chapter } = await created.json() as { chapter: { path: string; metadata: { chapterNumber?: number } } };
+		const { chapter } = await created.json() as { chapter: { path: string; metadata: { chapterContentHash: string } } };
 		const chapterNumber = Number(/\/(\d+)_/u.exec(chapter.path)?.[1]);
 		expect(chapterNumber).toBeGreaterThan(0);
 
 		const saved = await app.request(`/api/books/${bookId}/chapters/${chapterNumber}`, {
 			method: "PUT",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ content: `# 对账测试\n\n${"字".repeat(200)}` }),
+			body: JSON.stringify({ content: `# 对账测试\n\n${"字".repeat(200)}`, expectedHash: chapter.metadata.chapterContentHash }),
 		});
 		expect(saved.status).toBe(200);
 
@@ -563,14 +597,15 @@ describe("NovelFork trusted narrator binding gateway", () => {
 			body: JSON.stringify({ title: "指定章号手写", chapterNumber: 9 }),
 		});
 		expect(explicitCreated.status).toBe(201);
-		const explicitBody = await explicitCreated.json() as { chapter: { id: string; content: string; metadata?: { chapterNumber?: number } } };
+		const explicitBody = await explicitCreated.json() as { chapter: { id: string; metadata: { chapterContentHash: string } } };
 		expect(explicitBody.chapter.id).toBe("chapter:9");
 
-		await app.request(`/api/books/${bookId}/chapters/9`, {
+		const written = await app.request(`/api/books/${bookId}/chapters/9`, {
 			method: "PUT",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ content: "# 指定章号手写\n\n手写第一段不可丢失" }),
+			body: JSON.stringify({ content: "# 指定章号手写\n\n手写第一段不可丢失", expectedHash: explicitBody.chapter.metadata.chapterContentHash }),
 		});
+		expect(written.status).toBe(200);
 		const duplicateOpen = await app.request(`/api/books/${bookId}/chapters`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },

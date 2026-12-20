@@ -32,6 +32,9 @@ export type ResourceViewerKind =
   | "generic";
 
 export interface ResourceViewerRenderOptions {
+  onRestoreChapter?: import("../use-resource-autosave").RestoreChapter;
+  draftOwnerId?: string;
+  externalRevision?: number;
   onContentChange?: (content: string) => void;
   onTabComplete?: (currentContent: string, cursorPosition: number) => Promise<string | null>;
   bookId?: string;
@@ -108,6 +111,10 @@ function renderChapterEditor(node: WorkbenchResourceNode, options: ResourceViewe
       content={node.content ?? ""}
       readonly={readonly}
       onContentChange={options.onContentChange}
+      onRestoreChapter={options.onRestoreChapter}
+      draftOwnerId={options.draftOwnerId}
+      manuscriptId={typeof node.metadata?.manuscriptId === "string" || node.metadata?.manuscriptId === null ? node.metadata.manuscriptId : undefined}
+      externalRevision={options.externalRevision}
       placeholder={`在此编辑${editableLabels[node.kind] ?? "内容"}…`}
       ariaLabel={editableLabels[node.kind] ?? "资源正文"}
       bookId={options.bookId}

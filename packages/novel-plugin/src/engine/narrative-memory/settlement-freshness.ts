@@ -1,19 +1,18 @@
 /**
  * 章节结算新鲜度（T4.2 正文接纳）。
  *
- * 任何入口改了章节正文（写作台、Runtime 编辑器与文件回退、Agent 写工具、外部编辑器），
- * 章节对账都会把最新正文指纹写进 chapters/index.json 的 contentHash；结算台账记着结算时的指纹。
- * 两者用同一个 chapterContentFingerprint，比较即可判断记忆是否过期。
+ * 任何入口都可能在章节对账前改写正文。按磁盘文件计算 chapterContentFingerprint，
+ * 与台账记录的结算指纹比较，不依赖索引中的旧指纹，也不作为保存时的原文哈希。
  *
  * 状态是现算的派生视图，不落盘：过期的章，其事实、事件与经纬章摘要都视为可能过期，
  * 直到重新结算。
  */
 
-import type { StorageDatabase } from "@vivy1024/novelfork-core";
+import type { LengthCountingMode, StorageDatabase } from "@vivy1024/novelfork-core";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { listChapterFiles, readChapterIndex } from "../writing-resource/chapter-layout.js";
-import { chapterContentFingerprint } from "./settlement-idempotency.js";
+import { chapterTitleFromContent, chapterWordCount, listChapterFiles, readChapterIndex, type ChapterFileEntry } from "../writing-resource/chapter-layout.js";
+import { chapterContentFingerprint, readSettlementVersions } from "./settlement-idempotency.js";
 
 export type ChapterSettlementFreshnessStatus = "fresh" | "stale" | "unsettled" | "uncommitted" | "unknown";
 
@@ -29,6 +28,8 @@ export interface ChapterSettlementFreshness {
 export interface BookSettlementFreshness {
   readonly chapters: readonly ChapterSettlementFreshness[];
   readonly staleChapters: readonly number[];
+  /** 台账尚在，但正文或索引缺失；与已证实改稿的 stale 分开显示，召回时同样不能采信。 */
+  readonly unverifiableChapters?: readonly number[];
   readonly unsettledChapters: readonly number[];
   /** 磁盘已有章节文件但尚未经 chapter.commit 登记进 chapters/index.json 的章号。 */
   readonly uncommittedChapters: readonly number[];
@@ -42,7 +43,7 @@ export interface BookSettlementFreshness {
 // - 回退工具若把修改时间改回旧值，状态变更时间（ctime）仍会前进，照样判为变化；
 // - 换文件（原子写入 rename、回退重建）文件号一般会变，也判为变化。
 // 剩余风险：在同一 100ns 时间片内写入等长的不同内容且 ctime 也落在同一时间片——正常编辑不会发生。
-// 作为兜底，最近 RECENT_ALWAYS_REREAD 个章号每次仍重读正文（正在写的那几章最容易被连续改动），不依赖身份戳。
+// 新鲜度检查兜底重读最近 RECENT_ALWAYS_REREAD 个章号；写章摘要按戳复用，单章写前校验始终重读目标章。
 // 缓存放在进程内，按书分区，最多保留 MAX_CACHED_BOOKS 本书（LRU），单本书最多 MAX_CACHED_FILES 个文件。
 
 const RECENT_ALWAYS_REREAD = 3;
@@ -56,14 +57,19 @@ interface FileStamp {
   readonly ino: bigint;
 }
 
-interface CachedFingerprint {
-  readonly stamp: FileStamp;
-  readonly fingerprint: string;
+interface ChapterFileSummary {
+  readonly title: string;
+  readonly wordCount: number;
+  readonly countingMode: LengthCountingMode;
+  readonly modifiedAt: string;
+  /** 换行与首尾空白归一化后的结算指纹，不可当作保存时的正文版本。 */
+  readonly settlementFingerprint: string;
 }
 
-const fingerprintCache = new Map<string, Map<string, CachedFingerprint>>();
+type FileCache = Map<string, { stamp: FileStamp; summary: ChapterFileSummary }>;
+const fingerprintCache = new Map<string, FileCache>();
 
-function bookCache(bookRoot: string): Map<string, CachedFingerprint> {
+function bookCache(bookRoot: string): FileCache {
   let cache = fingerprintCache.get(bookRoot);
   if (cache) {
     fingerprintCache.delete(bookRoot);
@@ -84,48 +90,61 @@ export function clearSettlementFreshnessCache(): void {
   fingerprintCache.clear();
 }
 
-/**
- * 读一个章节文件的正文指纹；身份戳没变时复用缓存。读不到返回 null（缺失或损坏）。
- * forceRead：不看缓存，必须读盘（最近几章兜底）。
- */
-async function fileFingerprint(cache: Map<string, CachedFingerprint>, path: string, forceRead: boolean): Promise<string | null> {
+async function readFileSummary(
+  cache: FileCache, path: string, file: ChapterFileEntry, mode: LengthCountingMode | undefined, forceRead: boolean,
+): Promise<ChapterFileSummary | null> {
   const info = await stat(path, { bigint: true }).catch(() => null);
   if (!info?.isFile()) {
     cache.delete(path);
     return null;
   }
-  const stamp: FileStamp = { size: info.size, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, ino: info.ino };
   const cached = cache.get(path);
-  if (!forceRead && cached && sameStamp(cached.stamp, stamp)) return cached.fingerprint;
+  // 新鲜度视图只消费指纹，不因计数口径不同驱逐写章摘要。
+  const countingMode = mode ?? cached?.summary.countingMode ?? "zh_chars";
+  if (!forceRead && cached && cached.summary.countingMode === countingMode && sameStamp(cached.stamp, info)) {
+    return cached.summary;
+  }
 
   const content = await readFile(path, "utf8").catch(() => null);
   if (content === null) {
     cache.delete(path);
     return null;
   }
-  const fingerprint = chapterContentFingerprint(content);
-  // 读的过程中文件又被改了：这次结果按读到的内容算，但不缓存，下次重新读
+  const summary = {
+    title: chapterTitleFromContent(file, content),
+    wordCount: chapterWordCount(content, countingMode),
+    countingMode,
+    modifiedAt: info.mtime.toISOString(),
+    settlementFingerprint: chapterContentFingerprint(content),
+  };
+  // 读的过程中文件又被改了：这次结果按读到的内容算，但不缓存，下次重新读。
   const after = await stat(path, { bigint: true }).catch(() => null);
-  if (after && sameStamp(stamp, { size: after.size, mtimeNs: after.mtimeNs, ctimeNs: after.ctimeNs, ino: after.ino })) {
-    cache.delete(path);
-    if (cache.size >= MAX_CACHED_FILES) cache.clear();
-    cache.set(path, { stamp, fingerprint });
-  } else {
-    cache.delete(path);
+  cache.delete(path);
+  if (after && sameStamp(info, after)) {
+    const { size, mtimeNs, ctimeNs, ino } = info;
+    if (cache.size >= MAX_CACHED_FILES) cache.delete(cache.keys().next().value!);
+    cache.set(path, { stamp: { size, mtimeNs, ctimeNs, ino }, summary });
   }
-  return fingerprint;
+  return summary;
 }
 
-/** 台账表是否已存在（只读探测，绝不 CREATE——T4.4：GET 路径严格零写入）。 */
-function settlementLedgerTableExists(storage: StorageDatabase): boolean {
-  try {
-    const row = storage.sqlite
-      .prepare<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'narrative_chapter_settlement'")
-      .get();
-    return Boolean(row);
-  } catch {
-    return false;
+/** 按相对路径保留同号文件各自的摘要；冷启动限制并发，避免打开上千个文件句柄。 */
+export async function readChapterFileSummaries(
+  bookRoot: string, files: readonly ChapterFileEntry[],
+  options: { countingMode?: LengthCountingMode; forceReadNumbers?: ReadonlySet<number> } = {},
+): Promise<ReadonlyMap<string, ChapterFileSummary>> {
+  const cache = bookCache(bookRoot);
+  const summaries = new Map<string, ChapterFileSummary>();
+  const pending = files.values();
+  async function worker() {
+    for (const file of pending) {
+      const summary = await readFileSummary(cache, join(bookRoot, file.relativePath), file,
+        options.countingMode, options.forceReadNumbers?.has(file.number) ?? false);
+      if (summary) summaries.set(file.relativePath, summary);
+    }
   }
+  await Promise.all(Array.from({ length: Math.min(files.length, 32) }, worker));
+  return summaries;
 }
 
 export async function readBookSettlementFreshness(
@@ -133,37 +152,21 @@ export async function readBookSettlementFreshness(
   bookId: string,
   bookRoot: string,
 ): Promise<BookSettlementFreshness> {
-  // T4.4：本函数只读。台账表由首次结算（写路径）经 ensureSettlementLedgerSchema 创建；
-  // 表尚不存在等于「一章都没结算过」，直接按未结算处理，不在 GET 里 CREATE TABLE。
-  const ledgerExists = settlementLedgerTableExists(storage);
-  const index = await readChapterIndex(bookRoot);
-  const rows = ledgerExists
-    ? storage.sqlite
-      .prepare<{ chapter_number: number; content_fingerprint: string; settled_at: string }>(
-        "SELECT chapter_number, content_fingerprint, settled_at FROM narrative_chapter_settlement WHERE book_id = ?",
-      )
-      .all(bookId)
-    : [];
-  const settledByChapter = new Map(rows.map((row) => [row.chapter_number, row] as const));
+  const [index, files] = await Promise.all([readChapterIndex(bookRoot, { readOnly: true }), listChapterFiles(bookRoot)]);
+  const settledByChapter = readSettlementVersions(storage, bookId);
 
-  // 指纹按磁盘正文现算，不信索引里的 contentHash：回退改了文件后索引仍可能是回退前的旧值（对账还没跑）。
-  // 磁盘正文的指纹按文件身份戳缓存（见上），文件被动过就重读，所以回退同样能识别。
-  // 按章号而非索引 fileName 找文件，使回退造成的改名或移动也能被识别；同号多份时取排序后的第一份，结果确定。
-  const diskFileByNumber = new Map<number, string>();
-  const diskTitleByNumber = new Map<number, string>();
-  for (const file of await listChapterFiles(bookRoot)) {
-    if (!diskFileByNumber.has(file.number)) {
-      diskFileByNumber.set(file.number, join(bookRoot, file.relativePath));
-      diskTitleByNumber.set(file.number, file.title || `第${file.number}章`);
-    }
+  // 回退可能改名、移动文件，索引里的 contentHash/fileName 未必已同步；同号多份时取排序后的第一份。
+  const diskFileByNumber = new Map<number, ChapterFileEntry>();
+  for (const file of files) {
+    if (!diskFileByNumber.has(file.number)) diskFileByNumber.set(file.number, file);
   }
-
-  const cache = bookCache(bookRoot);
   const indexedNumbers = new Set(index.map((entry) => entry.number));
   const sorted = [...index].sort((a, b) => a.number - b.number);
   const recentNumbers = new Set(sorted.slice(-RECENT_ALWAYS_REREAD).map((entry) => entry.number));
+  const settledFiles = [...diskFileByNumber.values()].filter((file) => indexedNumbers.has(file.number) && settledByChapter.has(file.number));
+  const summaries = await readChapterFileSummaries(bookRoot, settledFiles, { forceReadNumbers: recentNumbers });
 
-  const indexedChapters = await Promise.all(sorted.map(async (entry): Promise<ChapterSettlementFreshness> => {
+  const indexedChapters = sorted.map((entry): ChapterSettlementFreshness => {
     const settled = settledByChapter.get(entry.number);
     const base = {
       chapterNumber: entry.number,
@@ -171,36 +174,47 @@ export async function readBookSettlementFreshness(
       ...(entry.updatedAt ? { updatedAt: entry.updatedAt } : {}),
     };
     if (!settled) return { ...base, status: "unsettled" };
-    const diskPath = diskFileByNumber.get(entry.number);
-    const fingerprint = diskPath ? await fileFingerprint(cache, diskPath, recentNumbers.has(entry.number)) : null;
+    const file = diskFileByNumber.get(entry.number);
+    const summary = file && summaries.get(file.relativePath);
     // 正文读不到（缺失或损坏）：如实标「未知」，不冒充新鲜或过期。
-    if (fingerprint === null) {
-      return { ...base, status: "unknown", settledAt: settled.settled_at };
-    }
+    if (!summary) return { ...base, status: "unknown", settledAt: settled.settledAt };
     return {
       ...base,
-      status: fingerprint === settled.content_fingerprint ? "fresh" : "stale",
-      settledAt: settled.settled_at,
+      status: summary.settlementFingerprint === settled.contentFingerprint ? "fresh" : "stale",
+      settledAt: settled.settledAt,
     };
-  }));
+  });
 
   // 磁盘已由原生 Write 写出但尚未 chapter.commit 登记进 index.json 的章节：如实标为 uncommitted（未入库）。
   const uncommittedEntries: ChapterSettlementFreshness[] = [];
-  for (const [chapterNumber, title] of diskTitleByNumber.entries()) {
+  for (const [chapterNumber, file] of diskFileByNumber) {
     if (indexedNumbers.has(chapterNumber)) continue;
     uncommittedEntries.push({
       chapterNumber,
-      title,
+      title: file.title || `第${chapterNumber}章`,
       status: "uncommitted",
     });
   }
 
   const chapters = [...indexedChapters, ...uncommittedEntries].sort((a, b) => a.chapterNumber - b.chapterNumber);
 
+  const unverifiableChapters = [
+    ...indexedChapters.filter((chapter) => chapter.status === "unknown").map((chapter) => chapter.chapterNumber),
+    ...[...settledByChapter.keys()].filter((number) => !indexedNumbers.has(number)),
+  ];
   return {
     chapters,
+    ...(unverifiableChapters.length ? { unverifiableChapters } : {}),
     staleChapters: chapters.filter((chapter) => chapter.status === "stale").map((chapter) => chapter.chapterNumber),
     unsettledChapters: chapters.filter((chapter) => chapter.status === "unsettled").map((chapter) => chapter.chapterNumber),
     uncommittedChapters: chapters.filter((chapter) => chapter.status === "uncommitted").map((chapter) => chapter.chapterNumber),
   };
+}
+
+/** 写作与地图共享证据边界。没有台账的手工记录不因本章尚未结算而失效。 */
+export async function readInvalidSettlementChapters(
+  storage: StorageDatabase, bookId: string, bookRoot: string,
+): Promise<readonly number[]> {
+  const result = await readBookSettlementFreshness(storage, bookId, bookRoot);
+  return [...result.staleChapters, ...(result.unverifiableChapters ?? [])].sort((a, b) => a - b);
 }

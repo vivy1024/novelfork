@@ -3,6 +3,7 @@ import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 // 叙事记忆零参数化：bulk_approve 不再需要读本书配置（被取代旧状态永远关闭，见 reducer.ts）。
 import { narrativeFactSlotKey, normalizeSlotPart } from "../engine/narrative-memory/slot-key.js";
+import { ORDINARY_MEMORY_SQL, RESERVED_PREDICATE_EXPLANATION, RESERVED_PREDICATE_MESSAGE, WORLD_BELIEF_PREDICATE } from "../engine/narrative-memory/event-scope.js";
 import { applyNarrativeEvents } from "../engine/narrative-memory/reducer.js";
 import {
   ensureNarrativeMemorySchema,
@@ -221,6 +222,9 @@ function isIntegerOrNull(value: unknown): value is number | null {
 }
 
 function validatePatchValue(kind: Extract<MemoryEntryKind, "fact" | "event">, key: string, value: unknown): ToolFailure | undefined {
+  if (key === "predicate" && typeof value === "string" && value.trim() === WORLD_BELIEF_PREDICATE) {
+    return fail("invalid-patch", RESERVED_PREDICATE_MESSAGE, { explanation: RESERVED_PREDICATE_EXPLANATION });
+  }
   const requiredEventField = kind === "event" && ["chapterNumber", "eventType", "subject", "predicate", "object", "evidenceText", "confidence", "source", "riskLevel"].includes(key);
   if (requiredEventField && (value === null || value === undefined || (typeof value === "string" && value.trim() === ""))) {
     return fail("invalid-patch", `${key} 是 event 必填字段，不能为 null 或空值。`);
@@ -423,12 +427,12 @@ function vectorSelect(): string {
 }
 
 function getFact(storage: StorageDatabase, bookId: string, id: string): FactRecord | undefined {
-  const row = storage.sqlite.prepare(`${factSelect()} WHERE book_id = ? AND id = ?`).get(bookId, id);
+  const row = storage.sqlite.prepare(`${factSelect()} WHERE ${ORDINARY_MEMORY_SQL} AND book_id = ? AND id = ?`).get(bookId, id);
   return row ? factFromRow(row) : undefined;
 }
 
 function getEvent(storage: StorageDatabase, bookId: string, id: string): EventRecord | undefined {
-  const row = storage.sqlite.prepare(`${eventSelect()} WHERE book_id = ? AND id = ?`).get(bookId, id);
+  const row = storage.sqlite.prepare(`${eventSelect()} WHERE ${ORDINARY_MEMORY_SQL} AND book_id = ? AND id = ?`).get(bookId, id);
   return row ? eventFromRow(row) : undefined;
 }
 
@@ -463,7 +467,7 @@ function listFacts(storage: StorageDatabase, input: MemoryListInput): FactRecord
   if (chapterClause) clauses.push(chapterClause);
   const limit = clampLimit(input.limit, 50, 500);
   const offset = clampOffset(input.offset);
-  const rows = storage.sqlite.prepare(`${factSelect()} WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC, id ASC LIMIT ? OFFSET ?`).all(...params, limit, offset);
+  const rows = storage.sqlite.prepare(`${factSelect()} WHERE ${ORDINARY_MEMORY_SQL} AND ${clauses.join(" AND ")} ORDER BY updated_at DESC, id ASC LIMIT ? OFFSET ?`).all(...params, limit, offset);
   return rows.map(factFromRow);
 }
 
@@ -481,7 +485,7 @@ function listEvents(storage: StorageDatabase, input: MemoryListInput): EventReco
   if (chapterClause) clauses.push(chapterClause);
   const limit = clampLimit(input.limit, 50, 500);
   const offset = clampOffset(input.offset);
-  const rows = storage.sqlite.prepare(`${eventSelect()} WHERE ${clauses.join(" AND ")} ORDER BY chapter_number DESC, created_at DESC, id ASC LIMIT ? OFFSET ?`).all(...params, limit, offset);
+  const rows = storage.sqlite.prepare(`${eventSelect()} WHERE ${ORDINARY_MEMORY_SQL} AND ${clauses.join(" AND ")} ORDER BY chapter_number DESC, created_at DESC, id ASC LIMIT ? OFFSET ?`).all(...params, limit, offset);
   return rows.map(eventFromRow);
 }
 
@@ -602,8 +606,8 @@ export async function handleMemoryStats(input: MemoryStatsInput, storageOverride
   const bookId = requireBookId(input);
   if (isToolResult(bookId)) return bookId;
   const storage = getStorage(storageOverride);
-  const factRows = storage.sqlite.prepare(`SELECT layer, category, updated_at AS updatedAt FROM narrative_fact WHERE book_id = ?`).all(bookId) as any[];
-  const eventRows = storage.sqlite.prepare(`SELECT status, chapter_number AS chapterNumber, created_at AS createdAt, applied_at AS appliedAt FROM narrative_event WHERE book_id = ?`).all(bookId) as any[];
+  const factRows = storage.sqlite.prepare(`SELECT layer, category, updated_at AS updatedAt FROM narrative_fact WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL}`).all(bookId) as any[];
+  const eventRows = storage.sqlite.prepare(`SELECT status, chapter_number AS chapterNumber, created_at AS createdAt, applied_at AS appliedAt FROM narrative_event WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL}`).all(bookId) as any[];
   const logRows = storage.sqlite.prepare(`SELECT created_at AS createdAt FROM narrative_retrieval_log WHERE book_id = ?`).all(bookId) as any[];
   const vectorRows = storage.sqlite.prepare(`SELECT vector_updated_at AS updatedAt FROM narrative_context_vector WHERE book_id = ?`).all(bookId) as any[];
   const byKind = { fact: factRows.length, event: eventRows.length, log: logRows.length, vector: vectorRows.length };

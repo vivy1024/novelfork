@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import { createBookRepository } from "../engine/jingwei/repositories/book-repo.js";
+import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import { insertDissectionStaging } from "../engine/jingwei/dissection-staging.js";
 import { createJingweiRouter } from "./jingwei.js";
 import { confirmBookCreationStep, readBookCreationState } from "../engine/book-creation/state.js";
@@ -203,6 +204,32 @@ describe("Jingwei canonical entry routes", () => {
     expect(row.category).toBe("characters");
   });
 
+  it("写入后再改稿，旧卡或拼接凭据均拒绝；并发撤销只成功一次", async () => {
+    const { id } = await postEntry();
+    const repo = createStoryJingweiEntryRepository(storage);
+    const ai = await repo.update("book-1", id, { source: "agent-write", contentMd: "机器稿" });
+    const revisions = await repo.listRevisions("book-1", id);
+    const revisionId = revisions[0]!.id;
+    const author = await repo.update("book-1", id, { contentMd: "作者定稿" });
+    const undo = (revisionId: string, expectedVersion: number) => request(`/entries/${id}/revert`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ revisionId, expectedVersion }),
+    });
+    expect((await undo(revisionId, ai!.version)).status).toBe(409);
+    expect(ai!.writeBeforeRevisionId).toBe(revisionId);
+    expect((await undo(revisionId, author!.version)).status).toBe(409);
+    const manual = (manualExpectedVersion: number) => request(`/entries/${id}/revert`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ revisionId, manualExpectedVersion }),
+    });
+    expect((await manual(ai!.version)).status).toBe(409);
+    expect(await repo.getById("book-1", id)).toMatchObject({ contentMd: "作者定稿", version: author!.version });
+    expect(await repo.listRevisions("book-1", id)).toHaveLength(2);
+    const next = await repo.update("book-1", id, { source: "agent-write", contentMd: "再改一次" });
+    const revert = () => undo(next!.writeBeforeRevisionId!, next!.version);
+    const responses = await Promise.all([revert(), revert()]);
+    expect(responses.map(r => r.status).sort()).toEqual([200, 409]);
+    expect((await repo.getById("book-1", id))?.contentMd).toBe("作者定稿");
+    expect(await repo.listRevisions("book-1", id)).toHaveLength(4);
+  });
   it("returns final persisted data and exposes only jingwei_revision history", async () => {
     const created = await postEntry();
     const response = await request(`/entries/${created.id}`, {

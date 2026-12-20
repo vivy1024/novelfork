@@ -1,7 +1,7 @@
 /** 设置页和叙述者共用；在同一把 book.json 锁内停用或恢复原有自定义。 */
 import { BookConfigUnreadableError, updateBookConfig } from "../book-config/book-config-lock.js";
 import type { PacingPresetSelection } from "./presets.js";
-import { capturePacingCustom, readInactivePacingCustom, resolvePacingPresetSelection, restoreInactivePacingCustom } from "./profile.js";
+import { capturePacingCustom, normalizeLegacyPacingConfig, readInactivePacingCustom, resolvePacingPresetSelection, restoreInactivePacingCustom } from "./profile.js";
 
 export type SavePacingPresetResult =
   | {
@@ -15,8 +15,9 @@ export type SavePacingPresetResult =
 export async function savePacingPreset(bookRoot: string, selection: PacingPresetSelection): Promise<SavePacingPresetResult> {
   let previous: PacingPresetSelection | undefined;
   try {
-    const written = await updateBookConfig(bookRoot, (current) => {
-      if (!current) return null;
+    const written = await updateBookConfig(bookRoot, (raw) => {
+      if (!raw) return null;
+      const current = normalizeLegacyPacingConfig(raw);
       previous = resolvePacingPresetSelection(current);
       if (selection === "custom") {
         if (previous === "custom") return null;
@@ -24,7 +25,7 @@ export async function savePacingPreset(bookRoot: string, selection: PacingPreset
         return restored ? { ...restored, updatedAt: new Date().toISOString() } : null;
       }
       const active = capturePacingCustom(current);
-      const { pacingOverrides, foreshadowDebtThresholds, ...rest } = current;
+      const { pacingOverrides, ...rest } = current;
       return {
         ...rest,
         pacingPreset: selection,

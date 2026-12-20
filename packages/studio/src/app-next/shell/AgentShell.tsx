@@ -223,7 +223,7 @@ export function AgentShell({
         </header>
 
         {banner}
-        <main className="flex min-h-0 min-w-0 flex-1 overflow-hidden" data-testid="shell-main">
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" data-testid="shell-main">
           {children}
         </main>
       </div>

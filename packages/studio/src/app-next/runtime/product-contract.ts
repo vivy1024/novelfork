@@ -195,6 +195,12 @@ export interface RuntimeWorkspaceResource {
 }
 
 export interface RuntimeWorkspaceSnapshot {
+  readonly draftOwnerId?: string;
+  readonly chapterCursor?: {
+    readonly epoch: string;
+    readonly revision: number;
+    readonly workspaceStamp: string;
+  };
   readonly book: RuntimeBookSummary;
   readonly resources: readonly RuntimeWorkspaceResource[];
   readonly capabilities: RuntimeEntityCapabilities;
@@ -522,7 +528,16 @@ export function mapRuntimeWorkspaceSnapshot(
   const book = mapBook(root.book);
   if (!book || !Array.isArray(root.resources))
     throw new Error("Runtime workspace response is invalid");
+  const draftOwnerId = asString(root.draftOwnerId);
+  const cursor = asRecord(root.chapterCursor);
+  const epoch = asString(cursor?.epoch);
+  const revision = cursor?.revision;
+  const workspaceStamp = asString(cursor?.workspaceStamp);
   return {
+    ...(draftOwnerId ? { draftOwnerId } : {}),
+    ...(epoch && typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 && workspaceStamp
+      ? { chapterCursor: { epoch, revision, workspaceStamp } }
+      : {}),
     book,
     resources: root.resources
       .map(mapWorkspaceResource)
@@ -1090,11 +1105,11 @@ export function createRuntimeProductClient(
     },
     getWorkspace: async (
       bookId: string,
-      requestOptions: RuntimeRequestOptions = {},
+      requestOptions: RuntimeRequestOptions & { readonly chapters?: "metadata" } = {},
     ): Promise<RuntimeWorkspaceSnapshot> =>
       mapRuntimeWorkspaceSnapshot(
         await runtimeJson<unknown>(
-          buildBookWorkspacePath(bookId),
+          buildBookWorkspacePath(bookId) + (requestOptions.chapters === "metadata" ? "?chapters=metadata" : ""),
           { signal: requestOptions.signal },
           fetchOptions,
         ),
@@ -1123,7 +1138,7 @@ export function createRuntimeProductClient(
       bookId: string,
       resourceId: string,
       content: string,
-      requestOptions: RuntimeRequestOptions & { readonly expectedHash?: string } = {},
+      requestOptions: RuntimeRequestOptions & { readonly expectedHash?: string; readonly expectedManuscriptId?: string | null } = {},
     ): Promise<RuntimeWorkspaceResourceMutation> => {
       if (typeof content !== "string" || content.length > 2_000_000) {
         throw new Error("章节正文必须为长度不超过 2000000 的字符串");
@@ -1134,7 +1149,7 @@ export function createRuntimeProductClient(
           {
             method: "PUT",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ content, expectedHash: requestOptions.expectedHash }),
+            body: JSON.stringify({ content, expectedHash: requestOptions.expectedHash, expectedManuscriptId: requestOptions.expectedManuscriptId }),
             signal: requestOptions.signal,
           },
           fetchOptions,

@@ -185,13 +185,13 @@ export const Plane2DOverlays = memo(function Plane2DOverlays({
 
       {/* 自动图例（放于画布左下角比例尺上方，收紧宽度避免与右下待放置托盘冲突） */}
       {showLegend ? (
-        <div
-          className={`pointer-events-auto absolute left-3 z-10 max-w-[180px] rounded-xl border border-border bg-card/94 p-2 text-2xs shadow-xs backdrop-blur-md ${
+        <details open={typeof window === "undefined" || window.innerWidth >= 780}
+          className={`pointer-events-auto absolute left-3 z-10 max-w-[180px] rounded-xl border border-border max-h-[50dvh] overflow-y-auto bg-card px-2 pb-1 text-2xs shadow-xs backdrop-blur-md ${
             scaleBar ? "bottom-16" : "bottom-3"
           }`}
           data-testid="map-auto-legend"
         >
-          <div className="font-medium text-foreground">图例</div>
+          <summary className="min-h-8 cursor-pointer py-1.5 font-medium text-foreground">图例</summary>
 
           {usedKinds.length > 0 ? (
             <div className="mt-1.5 flex flex-wrap gap-x-2.5 gap-y-1">
@@ -270,7 +270,7 @@ export const Plane2DOverlays = memo(function Plane2DOverlays({
               ) : null}
             </div>
           ) : null}
-        </div>
+        </details>
       ) : null}
     </>
   );

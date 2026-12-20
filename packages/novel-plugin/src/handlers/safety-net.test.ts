@@ -20,7 +20,6 @@ import { createStylePreset } from "../engine/writing-layers/style-preset.js";
 import {
   listStylePresetHistory,
   loadStylePreset,
-  restoreStylePresetFromHistory,
   saveStylePreset,
 } from "../engine/writing-layers/style-preset-store.js";
 import { ensureNarrativeMemorySchema, insertNarrativeFact } from "../engine/narrative-memory/storage.js";
@@ -133,7 +132,7 @@ describe("模块 A：安全撤回网（经纬历史回滚 / 文风与机制卡�
     expect(entryRes.data.entries[0]!.contentMd).toContain("炼气三层");
   });
 
-  it("文风预设覆盖写自动留存历史快照并支持一键恢复", async () => {
+  it("文风预设覆盖写自动留存只读历史快照，快照即覆盖前的版本", async () => {
     const bookRoot = await makeTempDir("nf-style-history-");
     await mkdir(join(bookRoot, "story"), { recursive: true });
     await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: "book-1", title: "测试书" }), "utf8");
@@ -146,12 +145,8 @@ describe("模块 A：安全撤回网（经纬历史回滚 / 文风与机制卡�
 
     const history = await listStylePresetHistory(bookRoot);
     expect(history.length).toBeGreaterThanOrEqual(1);
-
-    const restored = await restoreStylePresetFromHistory(bookRoot, history[0]!.id);
-    expect(restored.preset?.bookVoice.tone).toBe("冷峻白描");
-
-    const current = await loadStylePreset(bookRoot);
-    expect(current.preset?.bookVoice.tone).toBe("冷峻白描");
+    expect(history[0]!.revision).toBe(saved1.revision);
+    expect((await loadStylePreset(bookRoot)).preset?.bookVoice.tone).toBe("第二版误改");
   });
 
   it("机制卡库覆盖写自动留存历史快照并支持一键恢复", async () => {

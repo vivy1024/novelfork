@@ -6,7 +6,7 @@ import type { LengthCountingMode } from "@vivy1024/novelfork-core";
 import { chapterContentFingerprint } from "../narrative-memory/settlement-idempotency.js";
 import type { ChapterContentChange } from "./chapter-change-effects.js";
 import { withChapterIndexLock } from "./chapter-index-lock.js";
-import { resolveChapterFile } from "./chapter-path-guard.js";
+import { createChapterFileResolver } from "./chapter-path-guard.js";
 import {
   CHAPTERS_DIRECTORY,
   chapterWordCount,
@@ -61,17 +61,27 @@ async function reconcileChapterFilesLocked(input: {
   const changes: ReconciledChapterFile[] = [];
   let indexChanged = false;
 
+  const resolveChapterFile = createChapterFileResolver(join(bookRoot, CHAPTERS_DIRECTORY));
+  // 只并行取同批文件身份，正文、审计与索引变更仍按原顺序处理。
+  const stamps = new Map<string, number>();
+  for (let i = 0; i < index.length; i += 48) {
+    await Promise.all(index.slice(i, i + 48).map(async entry => {
+      const path = resolveChapterFile(entry.fileName);
+      if (!path) return;
+      const info = await stat(path).catch(() => null);
+      if (info?.isFile()) stamps.set(path, info.mtimeMs);
+    }));
+  }
   for (const entry of index) {
-    // S1.1：fileName 不可信，越出章节目录的条目跳过（readChapterIndex 已先行过滤，这里再守一层）。
-    const absolutePath = resolveChapterFile(join(bookRoot, CHAPTERS_DIRECTORY), entry.fileName);
+    const absolutePath = resolveChapterFile(entry.fileName);
     if (!absolutePath) continue;
     const relativePath = normalizeChapterRelativePath(join(CHAPTERS_DIRECTORY, entry.fileName));
-    const info = await stat(absolutePath).catch(() => null);
-    if (!info?.isFile()) continue;
+    const mtime = stamps.get(absolutePath);
+    if (mtime === undefined) continue;
 
     const created = !indexedBefore.has(entry.number);
     // 文件修改时间比毫秒更精细，先取整再比，否则每次都会重读。
-    const modifiedAt = Math.floor(info.mtimeMs);
+    const modifiedAt = Math.floor(mtime);
     // 旧索引没有观察时间，退回用 updatedAt 比较。
     const observedAt = typeof entry.fileModifiedAt === "number" ? entry.fileModifiedAt : Date.parse(entry.updatedAt);
     const knownHash = typeof entry.contentHash === "string" ? entry.contentHash : null;

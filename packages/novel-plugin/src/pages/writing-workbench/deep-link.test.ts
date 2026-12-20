@@ -55,3 +55,15 @@ describe("resolveWorkbenchDeepLink", () => {
     expect(resolveWorkbenchDeepLink({ kind: "workbench-deep-link", id: "unknown:1" })).toBeNull();
   });
 });
+
+describe("workflow-proposal 深链", () => {
+  it("字符串与结构化两种形态都解析为打开工作流提议差异审阅，格式化可往返", () => {
+    expect(parseWorkbenchDeepLinkId("workflow-proposal:fanqie")).toEqual({ type: "workflow-proposal", recipeId: "fanqie" });
+    expect(formatWorkbenchDeepLinkId({ type: "workflow-proposal", recipeId: "fanqie" })).toBe("workflow-proposal:fanqie");
+    expect(resolveWorkbenchDeepLink({
+      kind: "workbench-deep-link",
+      id: "workflow-proposal:fanqie",
+      metadata: { label: "打开差异预览", target: { type: "workflow-proposal", recipeId: "fanqie" } },
+    })).toEqual({ target: { type: "workflow-proposal", recipeId: "fanqie" }, label: "打开差异预览" });
+  });
+});

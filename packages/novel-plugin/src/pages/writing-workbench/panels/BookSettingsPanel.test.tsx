@@ -45,9 +45,10 @@ afterEach(() => {
 
 describe("BookSettingsPanel 技能与文风入口", () => {
   const base = "/api/books/book-1/style";
+  // 旧 style_profile.json 已由启动迁移升级为预设；前端只会收到 preset 来源。
   const legacy = {
-    source: "legacy", revision: "legacy-revision", guideText: "",
-    preset: { fingerprint: { avgSentenceLength: 19, vocabularyDiversity: 0.5, sentenceLengthBuckets: [1, 0, 3] } },
+    source: "preset", revision: "migrated-revision", guideText: "",
+    preset: { name: "迁移文风", fingerprint: { avgSentenceLength: 19, vocabularyDiversity: 0.5, sentenceLengthBuckets: [1, 0, 3] }, customConstraints: [], sources: [] },
   };
   const preview = {
     rules: [{ text: "保留这条规则", evidence: "原文证据", origin: "inferred" }, { text: "不采纳的注解", evidence: "作者注解", origin: "note" }],
@@ -87,7 +88,7 @@ describe("BookSettingsPanel 技能与文风入口", () => {
     fetchJson.mockImplementation(async (path: string) => path === `${base}/preset` ? legacy : {});
     const settings = (sectionFocusSeq: number) => <BookSettingsPanel bookId="book-1" onBack={onBack} initialSection="style" sectionFocusSeq={sectionFocusSeq} />;
     const view = render(settings(1));
-    await screen.findByText(/旧版文风基线（只读）/);
+    await screen.findByText("19 字");
     const text = screen.getByLabelText("写法示例文本") as HTMLTextAreaElement;
     fireEvent.change(text, { target: { value: "还没保存的正文。" } });
     fireEvent.mouseDown(screen.getByRole("tab", { name: "写作技能" }), { button: 0, ctrlKey: false });
@@ -104,15 +105,14 @@ describe("BookSettingsPanel 技能与文风入口", () => {
     expect(fetchJson.mock.calls.filter(([path]) => path === `${base}/preset`)).toHaveLength(1);
   });
 
-  it("深链查看只读旧预设和统计基线，展开历史不发写入或模型请求", async () => {
+  it("深链查看迁移后的预设和统计基线，展开历史不发写入或模型请求", async () => {
     fetchJson.mockImplementation(async (path: string) => {
       if (path === `${base}/preset`) return legacy;
       if (path === `${base}/preset/history`) return { history: [{ id: "snapshot-1", revision: "abcdef123456", savedAt: "2026-11-01T00:00:00.000Z" }] };
       return {};
     });
     render(<BookSettingsPanel bookId="book-1" onBack={vi.fn()} initialSection="style" />);
-    expect(await screen.findByText(/旧版文风基线（只读）/)).toBeTruthy();
-    expect(screen.getByText("19 字")).toBeTruthy();
+    expect(await screen.findByText("19 字")).toBeTruthy();
     expect(screen.getByText("句长分布（共 4 句）")).toBeTruthy();
     fireEvent.click(screen.getByText("历史预设版本（只读）"));
     expect(await screen.findByText("版本 abcdef12")).toBeTruthy();
@@ -172,7 +172,7 @@ describe("BookSettingsPanel 技能与文风入口", () => {
         return {};
       });
       render(<BookSettingsPanel bookId="book-1" onBack={vi.fn()} initialSection="style" />);
-      await screen.findByText(/旧版文风基线（只读）/);
+      await screen.findByText("19 字");
       fireEvent.change(screen.getByLabelText("写法示例文本"), { target: { value: "示例正文。" } });
       fireEvent.change(screen.getByLabelText("写法注解（选填）"), { target: { value: "不采纳的注解" } });
       fireEvent.click(screen.getByRole("button", { name: "预览写法" }));
@@ -362,6 +362,22 @@ describe("BookSettingsPanel 写作参数", () => {
     expect(input.min).toBe("1000");
   });
 
+  it("严格验收默认关；打开后说明拒存条件并只 PUT strictAcceptance", async () => {
+    render(<BookSettingsPanel bookId="book-1" onBack={vi.fn()} />);
+    const section = await screen.findByTestId("book-settings-strict-acceptance");
+    const toggle = section.querySelector("[role=switch]") as HTMLButtonElement;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(section.textContent).toContain("关闭时只给修改建议");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(section.textContent).toContain("触犯蓝图禁区");
+    await waitFor(() => {
+      expect(fetchJson.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PUT")).toBe(true);
+    }, { timeout: 4000 });
+    const put = fetchJson.mock.calls.find(([, init]) => (init as RequestInit | undefined)?.method === "PUT")!;
+    expect(JSON.parse(String((put[1] as RequestInit).body))).toEqual({ strictAcceptance: true });
+  });
+
   it("每章字数低于 1000 时就地说明且不保存；改对后保存并派发写作进度事件", async () => {
     const progress = vi.fn();
     window.addEventListener(WRITING_PROGRESS_EVENT, progress);
@@ -389,13 +405,36 @@ describe("BookSettingsPanel 写作参数", () => {
   }, 15000);
 });
 
-describe("BookSettingsPanel 不再放运行环境配置", () => {
-  it("MCP 权限、钩子、项目技能与工具开关已移到「设置 › 书籍运行环境」，本书设置里一处都不出现", async () => {
+describe("BookSettingsPanel 高级设置", () => {
+  it("默认折叠，展开才挂载本书项目设置，收起或切书就卸载", async () => {
+    const panel = (bookId: string) => (
+      <BookSettingsPanel bookId={bookId} onBack={vi.fn()} projectSettingsSlot={<div data-testid="project-slot">{bookId}</div>} />
+    );
+    const view = render(panel("book-a"));
+    const trigger = () => screen.getByRole("button", { name: "高级设置" });
+    await screen.findByPlaceholderText("输入书名");
+    expect(trigger().getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("project-slot")).toBeNull();
+    fireEvent.click(trigger());
+    expect(screen.getByRole("heading", { name: "书籍运行环境" })).toBeTruthy();
+    expect(screen.getByTestId("project-slot").textContent).toBe("book-a");
+    expect(screen.queryByRole("combobox", { name: "选择作品" })).toBeNull();
+    fireEvent.click(trigger());
+    expect(screen.queryByTestId("project-slot")).toBeNull();
+    fireEvent.click(trigger());
+    view.rerender(panel("book-b"));
+    expect(trigger().getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("project-slot")).toBeNull();
+    fireEvent.click(trigger());
+    expect(screen.getByTestId("project-slot").textContent).toBe("book-b");
+  });
+
+  it("没有宿主原生项目设置时，不提供空入口或自行实现权限、钩子与工具开关", async () => {
     render(<BookSettingsPanel bookId="book-1" onBack={vi.fn()} />);
 
     await screen.findByPlaceholderText("输入书名");
     await screen.findByRole("radiogroup", { name: "本书节奏" });
-    expect(document.querySelector('[data-settings-section="runtime-project"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "高级设置" })).toBeNull();
     expect(screen.queryByTestId("runtime-project-settings-mount")).toBeNull();
     const text = document.body.textContent ?? "";
     for (const term of ["MCP", "钩子", "工具与权限", "SKILL.md", "常驻", "写前召回包", "ToolSearch", "StartPipeline"]) {

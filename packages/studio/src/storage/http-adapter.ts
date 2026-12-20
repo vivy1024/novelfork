@@ -3,6 +3,7 @@
  * Used by the current Studio web runtime.
  */
 
+import type { SaveChapterResponse } from "../shared/contracts.js";
 import type {
   ClientStorageAdapter,
   BookSummary,
@@ -42,8 +43,8 @@ export class HttpStorageAdapter implements ClientStorageAdapter {
     return fetchJson<ChapterDetail>(`/books/${bookId}/chapters/${num}`);
   }
 
-  async saveChapter(bookId: string, num: number, content: string): Promise<void> {
-    await putApi(`/books/${bookId}/chapters/${num}`, { content });
+  async saveChapter(bookId: string, num: number, content: string, expectedHash: string) {
+    return putApi<SaveChapterResponse>(`/books/${bookId}/chapters/${num}`, { content, expectedHash });
   }
 
   async approveChapter(bookId: string, num: number): Promise<void> {

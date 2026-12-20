@@ -115,10 +115,10 @@ function visibleChapterFor(currentChapter?: number): number | undefined {
 
 function isFactVisibleAtChapter(fact: { readonly validFromChapter: number; readonly validUntilChapter: number | null; readonly sourceChapter: number }, currentChapter?: number): boolean {
   const visibleChapter = visibleChapterFor(currentChapter);
-  if (visibleChapter === undefined) return true;
+  if (visibleChapter === undefined) return fact.validUntilChapter === null;
   return fact.sourceChapter <= visibleChapter
     && fact.validFromChapter <= visibleChapter
-    && (fact.validUntilChapter === null || fact.validUntilChapter >= visibleChapter);
+    && (fact.validUntilChapter === null || fact.validUntilChapter > visibleChapter);
 }
 
 function isChapterVisible(chapter: number, currentChapter?: number): boolean {

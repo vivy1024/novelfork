@@ -5,26 +5,27 @@
  * - 不新增落盘状态表；每次读取都从已有权威数据源现算：
  *   1. 磁盘章节文件（chapters/**\/*.md）与实际正文字数
  *   2. 章节索引（chapters/index.json）
- *   3. 当前会话蓝图缓存（getCachedSceneSpec）
+ *   3. 写章记录里的蓝图（有会话时只看本会话；无会话的 Studio 视图看任一会话，仅显示不放行）
  *   4. 章后结算台账（narrative_chapter_settlement）+ 进程内瞬态运行/失败状态
  *   5. 章节审计时间（chapter_audit_log）
  *   6. 书籍配置（book.json 的 chapterWordCount / countingMode / interactionMode）与高风险待确认事件
  * - 正文页、筹备页、目录侧栏、章后事实页与叙述者统一消费同一套推导结果，杜绝两套口径分裂。
  */
 
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
-import { getStorageDatabase } from "@vivy1024/novelfork-core";
+import { getStorageDatabase, resolveLengthCountingMode, type LengthCountingMode } from "@vivy1024/novelfork-core";
 
+import { readChapterFileSummaries } from "../engine/narrative-memory/settlement-freshness.js";
+import { countHighRiskPendingNarrativeEvents } from "../engine/narrative-memory/storage.js";
 import {
-  chapterContentFingerprint,
-  readChapterSettlementRecord,
+  readChapterSettlementTransient,
+  readSettlementVersions,
+  type SettlementVersion,
 } from "../engine/narrative-memory/settlement-idempotency.js";
 import {
-  chapterTitleFromContent,
-  chapterWordCount,
   isDiskRegistrationOnly,
   listChapterFiles,
   readChapterIndex,
@@ -32,15 +33,11 @@ import {
   type ChapterIndexRecord,
 } from "../engine/writing-resource/chapter-layout.js";
 import { checkAuditFreshness } from "./audit-freshness.js";
-
-type LengthCountingMode = NonNullable<Parameters<typeof chapterWordCount>[1]>;
 import type { DiagnosticExplanation } from "./diagnostic-explanation.js";
-import { checkHighRiskPendingBeforeWrite } from "./high-risk-pending-gate.js";
-import { getCachedSceneSpec } from "./scene-spec-handler.js";
+import { hasBlueprintInAnySession, readWritingSessionRecord } from "./writing-session-record.js";
 import {
   renderNarratorDispatchMessage,
   type BookWritingStateSummary,
-  type ChapterSettlementErrorInfo,
   type ChapterWritingCommitMode,
   type ChapterWritingIntent,
   type ChapterWritingStage,
@@ -69,62 +66,16 @@ export interface ResolveChapterWritingStateInput extends NarratorDispatchExtras 
   readonly chapterNumber: number;
   readonly targetWordCount?: number;
   readonly blueprintApproved?: boolean;
-  /** 调用方已选定本次蓝图（如 chapter.commit 解析显式或缓存蓝图）；未指定则查询缓存。 */
+  /** 调用方已选定本次蓝图（如 chapter.commit 读到本会话记录里的蓝图）；未指定则查写章记录。 */
   readonly hasBlueprint?: boolean;
+  /**
+   * 叙述者会话 id：给了只看本会话写章记录里的蓝图；不给（Studio 状态接口）时看任一会话，
+   * 结果只用于显示「某会话已有待提交蓝图」，不据此放行提交。
+   */
+  readonly sessionId?: string;
   /** 可选覆盖新章建议相对路径（如按卷目录算出的 chapters/卷01/0012_第12章.md）。 */
   readonly suggestedPathOverride?: string;
   readonly storage?: StorageDatabase;
-}
-
-// ─── 进程内结算瞬态追踪（不落盘，仅表达「正在跑 / 刚卡在哪一步」） ───────────
-
-interface SettlementTransientRecord {
-  readonly state: "settling" | "settle-failed";
-  readonly startedAt: string;
-  readonly error?: ChapterSettlementErrorInfo;
-}
-
-const settlementTransientMap = new Map<string, SettlementTransientRecord>();
-
-function transientKey(bookId: string, chapterNumber: number): string {
-  return `${bookId}::${chapterNumber}`;
-}
-
-export function markChapterSettlementStarted(bookId: string, chapterNumber: number, now = new Date()): void {
-  settlementTransientMap.set(transientKey(bookId, chapterNumber), {
-    state: "settling",
-    startedAt: now.toISOString(),
-  });
-}
-
-export function markChapterSettlementFailed(
-  bookId: string,
-  chapterNumber: number,
-  info: { readonly step: string; readonly code: string; readonly message: string },
-  now = new Date(),
-): void {
-  const failedAt = now.toISOString();
-  settlementTransientMap.set(transientKey(bookId, chapterNumber), {
-    state: "settle-failed",
-    startedAt: failedAt,
-    error: {
-      step: info.step,
-      code: info.code,
-      message: info.message,
-      failedAt,
-    },
-  });
-}
-
-export function clearChapterSettlementTransient(bookId: string, chapterNumber?: number): void {
-  if (typeof chapterNumber === "number") {
-    settlementTransientMap.delete(transientKey(bookId, chapterNumber));
-    return;
-  }
-  const prefix = `${bookId}::`;
-  for (const key of [...settlementTransientMap.keys()]) {
-    if (key.startsWith(prefix)) settlementTransientMap.delete(key);
-  }
 }
 
 // ─── 书籍配置与辅助读取 ───────────────────────────────────────────────────────
@@ -149,9 +100,8 @@ async function readBookWritingMeta(bookRoot: string, overrideTarget?: number): P
         targetWordCount = Math.round(configuredWords);
       }
     }
-    if (parsed.countingMode === "zh_chars") {
-      countingMode = parsed.countingMode;
-    }
+    countingMode = parsed.countingMode === "zh_chars" || parsed.countingMode === "en_words"
+      ? parsed.countingMode : resolveLengthCountingMode(parsed.language === "en" ? "en" : "zh");
     if (parsed.interactionMode === "strict" || parsed.requireBlueprintConfirmation === true) {
       alwaysRequireConfirmation = true;
     }
@@ -187,19 +137,12 @@ function resolveSettlementState(
   bookId: string,
   chapterNumber: number,
   contentFingerprint: string | null,
+  record: SettlementVersion | undefined,
 ): Pick<ChapterWritingState, "settlementStatus" | "settledAt" | "settlementError"> {
-  const transient = settlementTransientMap.get(transientKey(bookId, chapterNumber));
-  const record = (() => {
-    if (!storage || contentFingerprint === null) return null;
-    try {
-      return readChapterSettlementRecord(storage, { bookId, chapterNumber }) ?? null;
-    } catch {
-      return null;
-    }
-  })();
+  const transient = storage && readChapterSettlementTransient(storage, bookId, chapterNumber, contentFingerprint, record);
+  const persisted = !record ? "never-settled" : contentFingerprint === record.contentFingerprint ? "settled" : "stale";
   return {
-    settlementStatus: transient?.state ?? (record === null ? "never-settled"
-      : contentFingerprint === record.contentFingerprint ? "settled" : "stale"),
+    settlementStatus: transient ? (transient.error ? "settle-failed" : "settling") : persisted,
     settledAt: record?.settledAt ?? null,
     settlementError: transient?.error ?? null,
   };
@@ -249,55 +192,55 @@ function readLatestAuditRecord(storage: StorageDatabase | undefined, bookId: str
   }
 }
 
-/**
- * 推导单章权威写章状态（只读现算）。
- */
-export async function resolveChapterWritingState(
-  input: ResolveChapterWritingStateInput,
-): Promise<ChapterWritingState> {
+type BookWritingStateInput = Pick<ResolveChapterWritingStateInput, "bookId" | "bookRoot" | "storage" | "targetWordCount">;
+
+/** 同一次 GET 的摘要和详情共用一轮文件读取与只读台账查询，避免两份结果不同步。 */
+async function readWritingSnapshot(input: BookWritingStateInput, singleChapter?: number) {
   const storage = input.storage ?? (() => {
     try { return getStorageDatabase(); } catch { return undefined; }
   })();
-  const chapterNumber = Math.max(1, Math.trunc(input.chapterNumber));
-  const meta = await readBookWritingMeta(input.bookRoot, input.targetWordCount);
-
-  const [diskFiles, indexEntries] = await Promise.all([
+  const [meta, diskFiles, indexEntries] = await Promise.all([
+    readBookWritingMeta(input.bookRoot, input.targetWordCount),
     safeListDiskChapters(input.bookRoot),
     safeReadChapterIndex(input.bookRoot),
   ]);
+  const selected = singleChapter === undefined ? diskFiles : diskFiles.filter((file) => file.number === singleChapter).slice(0, 1);
+  const summaries = await readChapterFileSummaries(input.bookRoot, selected, {
+    countingMode: meta.countingMode,
+    // 单章写前校验仍从正文读取，不靠缓存决定能否提交。
+    forceReadNumbers: singleChapter === undefined ? undefined : new Set([singleChapter]),
+  });
+  const records = storage && readSettlementVersions(storage, input.bookId, singleChapter);
+  const indexMap = new Map(indexEntries.map((entry) => [entry.number, entry]));
+  return { storage, meta, diskFiles, indexMap, summaries, records };
+}
 
-  const diskEntry = diskFiles.find((file) => file.number === chapterNumber) ?? null;
-  const indexEntry = indexEntries.find((item) => item.number === chapterNumber) ?? null;
+export async function resolveChapterWritingState(input: ResolveChapterWritingStateInput): Promise<ChapterWritingState> {
+  const chapterNumber = Math.max(1, Math.trunc(input.chapterNumber));
+  return chapterWritingState({ ...input, chapterNumber }, await readWritingSnapshot(input, chapterNumber));
+}
 
-  let diskContent = "";
-  let existingWordCount = 0;
-  let resolvedTitle: string | null = indexEntry?.title ?? diskEntry?.title ?? null;
-  let chapterUpdatedAt: string | null = indexEntry?.updatedAt ?? null;
-
-  if (diskEntry) {
-    try {
-      const absPath = join(input.bookRoot, diskEntry.relativePath);
-      diskContent = await readFile(absPath, "utf8");
-      existingWordCount = chapterWordCount(diskContent, meta.countingMode);
-      resolvedTitle = chapterTitleFromContent(diskEntry, diskContent);
-      if (!chapterUpdatedAt) {
-        const st = await stat(absPath);
-        chapterUpdatedAt = st.mtime.toISOString();
-      }
-    } catch {
-      diskContent = "";
-      existingWordCount = indexEntry?.wordCount ?? 0;
-    }
-  }
+function chapterWritingState(
+  input: ResolveChapterWritingStateInput, snapshot: Awaited<ReturnType<typeof readWritingSnapshot>>,
+): ChapterWritingState {
+  const { chapterNumber } = input;
+  const { storage, meta, diskFiles, indexMap, summaries, records } = snapshot;
+  const diskEntry = diskFiles.find((file) => file.number === chapterNumber);
+  const indexEntry = indexMap.get(chapterNumber);
+  const summary = diskEntry && summaries.get(diskEntry.relativePath);
+  const existingWordCount = summary?.wordCount ?? (diskEntry ? indexEntry?.wordCount ?? 0 : 0);
+  const resolvedTitle = summary?.title ?? indexEntry?.title ?? diskEntry?.title ?? null;
+  const chapterUpdatedAt = indexEntry?.updatedAt ?? summary?.modifiedAt ?? null;
 
   const chapterPath = diskEntry?.relativePath ?? (indexEntry ? `chapters/${indexEntry.fileName}` : null);
   const padded = String(chapterNumber).padStart(4, "0");
   const suggestedChapterPath = chapterPath ?? input.suggestedPathOverride ?? `chapters/${padded}_第${chapterNumber}章.md`;
 
-  const hasBlueprint = input.hasBlueprint ?? (getCachedSceneSpec(input.bookId, chapterNumber) !== null);
+  const blueprintSource = resolveBlueprintSource(input, chapterNumber);
+  const hasBlueprint = blueprintSource !== null;
   const continueThreshold = resolveContinueWordThreshold(meta.targetWordCount);
-  const contentFingerprint = existingWordCount > 0 ? chapterContentFingerprint(diskContent) : null;
-  const settlement = resolveSettlementState(storage, input.bookId, chapterNumber, contentFingerprint);
+  const contentFingerprint = summary?.settlementFingerprint ?? null;
+  const settlement = resolveSettlementState(storage, input.bookId, chapterNumber, contentFingerprint, records?.get(chapterNumber));
   const isIndexed = isFormallyIndexed(indexEntry, settlement.settledAt);
   const commitMode = resolveCommitMode(isIndexed, existingWordCount, hasBlueprint);
   const intent: ChapterWritingIntent = existingWordCount <= 0
@@ -312,15 +255,8 @@ export async function resolveChapterWritingState(
   if (chapterNumber <= 3 && intent === "new") {
     confirmationReasons.push(`第 ${chapterNumber} 章属于黄金三章关键开篇`);
   }
-  if (storage) {
-    const highRisk = checkHighRiskPendingBeforeWrite(input.bookId, {
-      storage,
-      chapterNumber,
-      action: "写章",
-    });
-    if (highRisk?.kind === "events-pending") {
-      confirmationReasons.push("存在未裁决的高风险设定/事实变更");
-    }
+  if (storage && countHighRiskPendingNarrativeEvents(storage, input.bookId) > 0) {
+    confirmationReasons.push("存在未裁决的高风险设定/事实变更");
   }
   const requiresConfirmation = confirmationReasons.length > 0;
 
@@ -373,51 +309,48 @@ export async function resolveChapterWritingState(
     ...settlement,
     auditStale,
     readyPrompt,
+    ...(blueprintSource ? { blueprintSource } : {}),
   };
+}
+
+function resolveBlueprintSource(
+  input: ResolveChapterWritingStateInput,
+  chapterNumber: number,
+): "this-session" | "some-session" | null {
+  if (input.hasBlueprint !== undefined) return input.hasBlueprint ? "this-session" : null;
+  if (input.sessionId?.trim()) {
+    const verdict = readWritingSessionRecord({ sessionId: input.sessionId, bookId: input.bookId, chapterNumber, bookRoot: input.bookRoot });
+    return verdict.ok && verdict.record.sceneSpec && verdict.record.blueprintVersion > 0 ? "this-session" : null;
+  }
+  return hasBlueprintInAnySession({ bookId: input.bookId, chapterNumber, bookRoot: input.bookRoot }) ? "some-session" : null;
 }
 
 /**
  * 推导整本书的已写章节状态摘要（供左栏目录与章后事实页统一消费，防止 index.json 未同步时误报「已写 0 章」）。
  */
-export async function resolveBookWritingStateSummary(input: {
-  readonly bookId: string;
-  readonly bookRoot: string;
-  readonly storage?: StorageDatabase;
-}): Promise<BookWritingStateSummary> {
-  const storage = input.storage ?? (() => {
-    try { return getStorageDatabase(); } catch { return undefined; }
-  })();
-  const meta = await readBookWritingMeta(input.bookRoot);
-  const [diskFiles, indexEntries] = await Promise.all([
-    safeListDiskChapters(input.bookRoot),
-    safeReadChapterIndex(input.bookRoot),
-  ]);
+export async function resolveBookWritingStateSummary(input: BookWritingStateInput): Promise<BookWritingStateSummary> {
+  return (await resolveBookWritingState(input)).summary;
+}
 
-  const indexMap = new Map<number, ChapterIndexRecord>();
-  for (const entry of indexEntries) {
-    indexMap.set(entry.number, entry);
-  }
-
+export async function resolveBookWritingState(input: BookWritingStateInput, chapterNumber?: number): Promise<{
+  summary: BookWritingStateSummary;
+  writingState?: ChapterWritingState;
+}> {
+  const snapshot = await readWritingSnapshot(input);
+  const { storage, meta, diskFiles, indexMap, summaries, records } = snapshot;
   const continueThreshold = resolveContinueWordThreshold(meta.targetWordCount);
   const chapters: ChapterWritingStateSummaryItem[] = [];
-
   for (const file of diskFiles) {
-    let content = "";
-    let words = 0;
-    let title = file.title;
-    try {
-      content = await readFile(join(input.bookRoot, file.relativePath), "utf8");
-      words = chapterWordCount(content, meta.countingMode);
-      title = chapterTitleFromContent(file, content);
-    } catch {
-      words = indexMap.get(file.number)?.wordCount ?? 0;
-    }
+    const body = summaries.get(file.relativePath);
+    const words = body?.wordCount ?? indexMap.get(file.number)?.wordCount ?? 0;
+    const title = body?.title ?? file.title;
     if (words <= 0 && !indexMap.has(file.number)) continue;
 
-    const settlement = resolveSettlementState(storage, input.bookId, file.number, words > 0 ? chapterContentFingerprint(content) : null);
+    const settlement = resolveSettlementState(storage, input.bookId, file.number, body?.settlementFingerprint ?? null, records?.get(file.number));
     const isIndexed = isFormallyIndexed(indexMap.get(file.number), settlement.settledAt);
     const intent: ChapterWritingIntent = words < continueThreshold ? "continue" : "revise";
-    const hasBlueprint = getCachedSceneSpec(input.bookId, file.number) !== null;
+    // 目录视图没有会话：任一会话持有待提交蓝图只影响显示，不放行提交。
+    const hasBlueprint = hasBlueprintInAnySession({ bookId: input.bookId, chapterNumber: file.number, bookRoot: input.bookRoot });
     const commitMode = resolveCommitMode(isIndexed, words, hasBlueprint);
 
     let stage: ChapterWritingStage;
@@ -444,11 +377,14 @@ export async function resolveBookWritingStateSummary(input: {
   const maxChapter = chapters.reduce((max, item) => Math.max(max, item.chapterNumber), 0);
 
   return {
-    bookId: input.bookId,
-    writtenChapterCount: chapters.filter((item) => item.wordCount > 0).length,
-    nextChapterNumber: maxChapter + 1,
-    targetWordCount: meta.targetWordCount,
-    chapters,
+    summary: {
+      bookId: input.bookId,
+      writtenChapterCount: chapters.filter((item) => item.wordCount > 0).length,
+      nextChapterNumber: maxChapter + 1,
+      targetWordCount: meta.targetWordCount,
+      chapters,
+    },
+    ...(chapterNumber === undefined ? {} : { writingState: chapterWritingState({ ...input, chapterNumber }, snapshot) }),
   };
 }
 

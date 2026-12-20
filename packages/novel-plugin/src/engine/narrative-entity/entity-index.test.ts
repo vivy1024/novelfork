@@ -73,6 +73,19 @@ describe("splitCompositeSubject", () => {
 });
 
 describe("rebuildNarrativeEntityIndex", () => {
+  it("角色认知不贡献事件参与者、出场时间或知情，即使有同名条目与旧版派生事实", async () => {
+    const person = await entry("许穗", "characters");
+    event("ordinary", 1, "许穗", "南港", "applied", person.id, "location_changed");
+    event("belief", 3, "observer:reader", '{"state":"可渡"}', "applied", person.id, "world_fact_introduced");
+    storage.sqlite.prepare("UPDATE narrative_event SET predicate = 'world-belief:v1' WHERE id = 'belief'").run();
+    fact("legacy", 3, "许穗", "world-belief:v1", "可渡", "world_fact");
+    storage.sqlite.prepare("UPDATE narrative_fact SET source_id = 'belief' WHERE id = 'legacy'").run();
+    rebuildNarrativeEntityIndex(storage, "book-1");
+    expect(storage.sqlite.prepare("SELECT event_id FROM narrative_event_participant").all()).toEqual([{ event_id: "ordinary" }]);
+    expect(count("narrative_knowledge")).toBe(0);
+    expect(storage.sqlite.prepare("SELECT last_chapter FROM narrative_entity").get()).toEqual({ last_chapter: 1 });
+  });
+
   it("实体只来自经纬条目；复合主体拆成两个参与者，不造复合实体", async () => {
     const xue = await entry("薛行之（主角权威版）", "characters", ["薛小爷"]);
     const fang = await entry("方工", "characters");

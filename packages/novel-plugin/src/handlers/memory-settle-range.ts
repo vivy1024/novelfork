@@ -8,7 +8,7 @@ import { getStorageDatabase } from "@vivy1024/novelfork-core";
 
 import type { ChapterSettlementResult } from "../engine/narrative-memory/settlement-risk-gate.js";
 import type { ChapterEventExtractorInput } from "../engine/narrative-memory/chapter-event-extractor.js";
-import { handleChapterRead } from "./chapter-read.js";
+import { readChapterForSettlement } from "./memory-settle-chapter.js";
 import { settleConfirmedChapter } from "./chapter-settlement-service.js";
 import { purgeTransientNoise, type PurgeTransientResult } from "../engine/narrative-memory/purge-transient.js";
 import { refreshNarrativeEntityIndex } from "../engine/narrative-entity/entity-index.js";
@@ -122,13 +122,11 @@ export async function handleMemorySettleRange(input: MemorySettleRangeInput): Pr
     : "";
 
   for (let chapterNumber = fromChapter; chapterNumber <= toChapter; chapterNumber++) {
-    const read = await handleChapterRead(
-      { bookId, chapterNumber },
-      undefined,
-      { bookRoot: input.bookRoot, storage },
-    );
+    const { read, attempt } = await readChapterForSettlement(storage, bookId, input.bookRoot, chapterNumber, dryRun ? null : undefined);
 
     if (!read.ok || !read.data?.content?.trim()) {
+      // 范围中无正文的章只是跳过，不标记为抽取失败。
+      attempt?.clear();
       chaptersSkipped += 1;
       results.push({
         chapterNumber,
@@ -161,6 +159,7 @@ export async function handleMemorySettleRange(input: MemorySettleRangeInput): Pr
       },
       {
         storage,
+        attempt,
         bookRoot: input.bookRoot,
         llmExtractor: input.llmExtractor,
         now: input.now,

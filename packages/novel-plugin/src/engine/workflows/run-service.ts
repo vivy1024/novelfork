@@ -13,7 +13,7 @@
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import type { ChapterLengthRule } from "../../handlers/chapter-length-check.js";
-import { parseSceneSpecValue } from "../../handlers/scene-spec-handler.js";
+import { explainMissingDensityFields, findMissingDensityFields, parseSceneSpecValue } from "../../handlers/scene-spec-handler.js";
 import { replaceChapterScenes, sceneFromSpec } from "../narrative-memory/scene-store.js";
 import { loadWritingSkills } from "../writing-skills/loader.js";
 import { syncProjectWritingSkills } from "../writing-skills/project-storage.js";
@@ -236,6 +236,11 @@ export function validateWorkflowCandidate(
           why: "蓝图会落成该章的场景，章号不对会写到别的章上",
           action: `把 sceneSpec.chapter 改为 ${context.chapterNumber} 后重交`,
         } };
+      }
+      // 工作流落盘按严格验收处理：每场的因果小节拍、信息增量与价值翻转为必填。
+      const densityGaps = findMissingDensityFields(spec);
+      if (densityGaps.length > 0) {
+        return { ok: false, code: "blueprint-density-required", explanation: explainMissingDensityFields(densityGaps, "workflow") };
       }
       return { ok: true, value: { payload: { sceneSpec: spec }, validation: { sceneCount: spec.scenes.length, wordTarget: spec.wordTarget } } };
     }

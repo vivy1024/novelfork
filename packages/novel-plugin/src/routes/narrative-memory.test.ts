@@ -6,7 +6,9 @@ import { createStorageDatabase, type StorageDatabase, runStorageMigrations } fro
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createNarrativeMemoryRouter } from "./narrative-memory.js";
-import { insertNarrativeEvent, insertNarrativeFact, insertRetrievalLog } from "../engine/narrative-memory/storage.js";
+import { insertNarrativeEvent, insertNarrativeFact, insertRetrievalLog, upsertCharacterKernel } from "../engine/narrative-memory/storage.js";
+import { reconcileCharacterKernel } from "../engine/narrative-memory/kernel-reconciler.js";
+import { recordChapterSettlement } from "../engine/narrative-memory/settlement-idempotency.js";
 import type { NarrativeEvent, NarrativeFact, NarrativeRetrievalDiagnostics } from "../engine/narrative-memory/types.js";
 
 const tempDirs: string[] = [];
@@ -73,6 +75,90 @@ function fact(input: Partial<NarrativeFact> & Pick<NarrativeFact, "id" | "subjec
     updatedAt: input.updatedAt ?? "2026-06-22T00:00:00.000Z",
   };
 }
+
+describe("角色内核章末回看", () => {
+  const path = "/api/books/book-1/narrative-memory/kernels";
+  const base = {
+    id: "one", bookId: "book-1", characterId: "白衣", fields: { motivation: "查案" }, entryStatus: "active",
+    evidence: [], updatedChapter: 2, updatedAt: "2026-06-01", origin: "settle",
+  } as const;
+
+  it("只读返回截止章确实留存且有效的内核，不穿透已覆盖版本或错配角色", async () => {
+    const storage = await createStorage();
+    try {
+      const bookRoot = await createBookRoot();
+      const app = createNarrativeMemoryRouter({ storage, resolveBookRoot: () => bookRoot });
+      const detail = `${path}/${encodeURIComponent(base.characterId)}`;
+      const kernel = { ...base, evidence: [] };
+      upsertCharacterKernel(storage, kernel);
+      upsertCharacterKernel(storage, { ...kernel, id: "two", characterId: "未来人", updatedChapter: 4 });
+      upsertCharacterKernel(storage, { ...kernel, id: "three", characterId: "无章", updatedChapter: 0 });
+      upsertCharacterKernel(storage, { ...kernel, id: "four", characterId: "归档", entryStatus: "archived" });
+      upsertCharacterKernel(storage, { ...kernel, id: "five", bookId: "book-2", fields: { motivation: "他书" } });
+      expect(await (await app.request(detail)).json()).toEqual({ kernel });
+      expect(await (await app.request(`${detail}?asOfChapter=2`)).json()).toEqual({ kernel, asOfChapter: 2, latestOnly: true });
+      const response = await app.request(`${path}?asOfChapter=2`);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(await response.json()).toMatchObject({ asOfChapter: 2, latestOnly: true, kernels: [{ characterId: "白衣" }], total: 1 });
+      upsertCharacterKernel(storage, { ...kernel, updatedChapter: 5, fields: { motivation: "未来心理" } });
+      storage.sqlite.exec("PRAGMA query_only = ON");
+      expect(await (await app.request(`${path}?asOfChapter=2`)).json()).toEqual({ asOfChapter: 2, latestOnly: true, kernels: [], total: 0 });
+      const missing = await app.request(`${detail}?asOfChapter=2`);
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual(await (await app.request(`${path}/unknown?asOfChapter=2`)).json());
+      for (const endpoint of [path, detail]) {
+        for (const query of ["asOfChapter=", "asOfChapter=0", "asOfChapter=1e2", "asOfChapter=1&asOfChapter=2", "perspective=pov"]) {
+          const invalid = await app.request(`${endpoint}?${query}`);
+          expect(invalid.status).toBe(400);
+          expect(await invalid.json()).toHaveProperty("explanation");
+        }
+      }
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("无内核表的旧书按章读取不建表；已有结算无法核实正文时不返回该章内核", async () => {
+    const storage = await createStorage();
+    try {
+      const bookRoot = await createBookRoot();
+      const app = createNarrativeMemoryRouter({ storage, resolveBookRoot: () => bookRoot });
+      const byChapter = `${path}?asOfChapter=2`;
+      storage.sqlite.exec("PRAGMA query_only = ON");
+      expect(await (await app.request(byChapter)).json()).toMatchObject({ kernels: [], total: 0 });
+      storage.sqlite.exec("PRAGMA query_only = OFF");
+      upsertCharacterKernel(storage, { ...base, evidence: [] });
+      recordChapterSettlement(storage, { bookId: base.bookId, chapterNumber: 2, contentFingerprint: "old",
+        eventIds: [], settledAt: new Date().toISOString() });
+      storage.sqlite.exec("PRAGMA query_only = ON");
+      for (const router of [app, createNarrativeMemoryRouter({ storage })]) {
+        expect(await (await router.request(byChapter)).json()).toMatchObject({ kernels: [], total: 0 });
+      }
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("重算旧章不向模型泄露未来状态，也不让慢返回覆盖新章", async () => {
+    const storage = await createStorage();
+    try {
+      const input = { storage, bookId: base.bookId, chapterNumber: 1, characterId: base.characterId,
+        config: { enabled: true }, chapterExcerpt: "旧章", relatedRecords: [] };
+      let calls = 0;
+      const generateText = async () => {
+        calls++;
+        upsertCharacterKernel(storage, { ...base, evidence: [] });
+        return { text: '{"fields":{"motivation":"旧章状态"}}' };
+      };
+      for (let i = 0; i < 2; i++) {
+        expect(await reconcileCharacterKernel({ ...input, generateText })).toEqual({ ok: false, reason: "skipped-newer-kernel" });
+      }
+      expect(calls).toBe(1);
+    } finally {
+      storage.close();
+    }
+  });
+});
 
 describe("narrative memory observability router", () => {
   it("章节还没审过时 audit-issues 返回空结果（200），不当作失败", async () => {
@@ -456,6 +542,73 @@ describe("narrative memory observability router", () => {
       const protectPayload = await protect.json() as any;
       expect(protectPayload.deleted).toEqual([]);
       expect(protectPayload.skipped).toEqual(["bulk-a"]);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("手工事实只绑定本书唯一称呼，纠正时重算改名侧且保留旧事实的身份链", async () => {
+    const storage = await createStorage();
+    try {
+      runStorageMigrations(storage);
+      storage.sqlite.exec(`
+        INSERT INTO book (id, name, jingwei_mode, current_chapter, created_at, updated_at)
+          VALUES ('book-1', '本书', 'dynamic', 1, 0, 0), ('book-2', '别书', 'dynamic', 1, 0, 0);
+        INSERT INTO story_jingwei_section (id, book_id, key, name, created_at, updated_at)
+          VALUES ('people', 'book-1', 'characters', '人物', 0, 0), ('places', 'book-1', 'locations', '地点', 0, 0),
+                 ('other', 'book-2', 'characters', '人物', 0, 0);
+        INSERT INTO story_jingwei_entry (id, book_id, section_id, category, title, aliases_json, status, created_at, updated_at)
+          VALUES ('lin', 'book-1', 'people', 'characters', '林渊', '["渊哥","少侠"]', 'confirmed', 0, 0),
+                 ('su', 'book-1', 'people', 'characters', '苏晴', '["少侠"]', 'confirmed', 0, 0),
+                 ('draft', 'book-1', 'people', 'characters', '未确认', '[]', 'needs-review', 0, 0),
+                 ('port', 'book-1', 'places', 'locations', '渡口（城南）', '[]', 'confirmed', 0, 0),
+                 ('archived', 'book-1', 'people', 'characters', '旧角色', '[]', 'confirmed', 0, 0),
+                 ('pending', 'book-1', 'places', 'locations', '待定地址', '[]', 'needs-review', 0, 0),
+                 ('foreign', 'book-2', 'other', 'characters', '别书人物', '["渊哥"]', 'confirmed', 0, 0);
+        UPDATE story_jingwei_entry SET lifecycle = 'archived' WHERE id = 'archived';
+      `);
+      const app = createNarrativeMemoryRouter({ storage });
+      const url = "http://localhost/api/books/book-1/narrative-memory/facts";
+      const write = async (body: Record<string, string>, factId?: string) => {
+        const res = await app.request(factId ? `${url}/${factId}/correct` : url, {
+          method: factId ? "PUT" : "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ...body, bookId: "book-2", subjectEntryId: "foreign", objectEntryId: "foreign" }),
+        });
+        expect(res.status).toBe(200);
+        return await res.json() as { fact: NarrativeFact };
+      };
+      const { fact: first } = await write({ subject: "渊哥", predicate: "位置", object: "渡口", category: "location" });
+      expect(first).toMatchObject({ bookId: "book-1", subject: "渊哥", subjectEntryId: "lin", object: "渡口", objectEntryId: "port" });
+      expect(await (await app.request(`${url}/by-entity?entryId=port`)).json()).toMatchObject({ total: 1 });
+
+      const { fact: second } = await write({ subject: "苏晴", object: "别书人物" }, first.id);
+      expect(second.subjectEntryId).toBe("su");
+      expect(second.objectEntryId).toBeUndefined();
+      expect(await (await app.request(`${url}/by-entity?entryId=lin`)).json()).toMatchObject({ total: 0 });
+      const { fact: third } = await write({ subject: "少侠", object: "未确认" }, second.id);
+      expect(third.subjectEntryId).toBeUndefined();
+      expect(third.objectEntryId).toBeUndefined();
+      const history = await app.request(`${url}/${third.id}/history`);
+      const { items } = await history.json() as { items: NarrativeFact[] };
+      expect(items.map((item) => [item.id, item.subjectEntryId, item.objectEntryId])).toEqual([
+        [first.id, "lin", "port"], [second.id, "su", undefined], [third.id, undefined, undefined],
+      ]);
+
+      const { fact: unknown } = await write({ subject: "林渊（同名者）", predicate: "位置", object: "渡口附近", category: "location" });
+      expect(unknown.subjectEntryId).toBeUndefined();
+      expect(unknown.objectEntryId).toBeUndefined();
+
+      const { fact: excluded } = await write({ subject: "旧角色", predicate: "位置", object: "待定地址", category: "location" });
+      expect(excluded.subjectEntryId).toBeUndefined();
+      expect(excluded.objectEntryId).toBeUndefined();
+
+      // 既有身份链优先于现已歧义的称呼；只在新版本补挂另一侧，不回写历史。
+      insertNarrativeFact(storage, fact({ id: "legacy", subject: "少侠", subjectEntryId: "lin", predicate: "师从", object: "苏晴" }));
+      const { fact: amended } = await write({ predicate: "结识" }, "legacy");
+      expect(amended).toMatchObject({ subjectEntryId: "lin", objectEntryId: "su" });
+      const legacyHistory = await app.request(`${url}/${amended.id}/history`);
+      expect((await legacyHistory.json()).items[0].objectEntryId).toBeUndefined();
     } finally {
       storage.close();
     }

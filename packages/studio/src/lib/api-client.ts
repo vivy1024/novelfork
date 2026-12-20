@@ -63,8 +63,13 @@ export function deriveInvalidationPaths(path: string): ReadonlyArray<string> {
 function formatExplanation(value: unknown): string | null {
   if (typeof value === "string") return value.trim() || null;
   if (!value || typeof value !== "object") return null;
-  const record = value as { whatHappened?: unknown; suggestedAction?: unknown };
-  const parts = [record.whatHappened, record.suggestedAction]
+  const record = value as {
+    whatHappened?: unknown;
+    suggestedAction?: unknown;
+    what?: unknown;
+    next?: unknown;
+  };
+  const parts = [record.whatHappened ?? record.what, record.suggestedAction ?? record.next]
     .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
     .map((part) => part.trim());
   return parts.length > 0 ? parts.join(" ") : null;
@@ -79,13 +84,25 @@ async function readErrorDetails(res: Response): Promise<{ message: string; code?
       const json = await res.json() as {
         error?: unknown;
         explanation?: unknown;
+        summary?: unknown;
         code?: unknown;
       };
       const explanation = formatExplanation(json.explanation);
       if (typeof json.error === "string" && json.error.trim()) {
+        const errText = json.error.trim();
+        const isMachineSlug = /^[a-z0-9_.-]+$/i.test(errText);
         return {
-          message: explanation ? `${json.error.trim()}：${explanation}` : json.error.trim(),
-          code: typeof json.code === "string" && json.code.trim() ? json.code : undefined,
+          message: explanation
+            ? isMachineSlug || explanation === errText
+              ? explanation
+              : `${errText}：${explanation}`
+            : errText,
+          code:
+            typeof json.code === "string" && json.code.trim()
+              ? json.code
+              : isMachineSlug
+                ? errText
+                : undefined,
         };
       }
       if (json.error && typeof json.error === "object") {
@@ -104,6 +121,12 @@ async function readErrorDetails(res: Response): Promise<{ message: string; code?
       if (explanation) {
         return {
           message: explanation,
+          code: typeof json.code === "string" && json.code.trim() ? json.code : undefined,
+        };
+      }
+      if (typeof json.summary === "string" && json.summary.trim()) {
+        return {
+          message: json.summary.trim(),
           code: typeof json.code === "string" && json.code.trim() ? json.code : undefined,
         };
       }
@@ -177,6 +200,23 @@ export async function fetchAuthorizedMediaBlobUrl(
   if (!res.ok) return null;
   const blob = await res.blob();
   return URL.createObjectURL(blob);
+}
+
+/** 鉴权读取本地大文件；不跟随重定向，也不接受整包降级。 */
+export async function fetchAuthorizedRange(path: string, start: number, end: number, size: number, signal: AbortSignal) {
+  const url = buildApiUrl(path);
+  if (!url || start < 0 || end < start || end >= size) throw new Error("本地分段越界");
+  const headers = new Headers({ Range: `bytes=${start}-${end}` });
+  const token = getRuntimeToken();
+  if (token) headers.set("authorization", `Bearer ${token}`);
+  const response = await fetch(url, { headers, signal, redirect: "error", mode: "same-origin" });
+  if (response.status !== 206 || response.headers.get("Content-Range") !== `bytes ${start}-${end}/${size}`) {
+    await response.body?.cancel();
+    throw new Error("本地文件分段不匹配");
+  }
+  const data = await response.arrayBuffer();
+  if (data.byteLength !== end - start + 1) throw new Error("本地文件分段不完整");
+  return data;
 }
 
 /** react-query 缓存键：`["api", "/api/..."]`。前缀 ["api"] 可整树失效。 */

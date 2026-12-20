@@ -14,26 +14,21 @@ import { describe, expect, it } from "vitest";
 import {
   buildForeshadowDebts,
   debtUrgency,
-  DEBT_OVERDUE_CHAPTERS,
-  DEBT_WATCH_CHAPTERS,
+  DEFAULT_FORESHADOW_DEBT_THRESHOLDS,
   foreshadowDebtThresholdsForBook,
   type ForeshadowDebtUrgency,
 } from "./foreshadow-debts";
 
 import {
   computeForeshadowingDebt,
-  FORESHADOWING_DEBT_THRESHOLD,
-  FORESHADOWING_DUE_SOON_THRESHOLD,
   type ForeshadowingDebtLevel,
 } from "../jingwei/foreshadowing-debt";
 
 describe("伏笔债务统一口径一致性验证", () => {
-  it("常量阈值定义 100% 同步", () => {
-    expect(FORESHADOWING_DEBT_THRESHOLD).toBe(DEBT_OVERDUE_CHAPTERS);
-    expect(FORESHADOWING_DUE_SOON_THRESHOLD).toBe(DEBT_WATCH_CHAPTERS);
+  it("规则默认阈值（每章 3000 字）：留意 4 章、逾期 10 章", () => {
     // 节奏档案规则默认（每章 3000 字）：留意 1 万字 → 4 章，逾期 3 万字 → 10 章。
-    expect(DEBT_WATCH_CHAPTERS).toBe(4);
-    expect(DEBT_OVERDUE_CHAPTERS).toBe(10);
+    expect(DEFAULT_FORESHADOW_DEBT_THRESHOLDS.watchChapters).toBe(4);
+    expect(DEFAULT_FORESHADOW_DEBT_THRESHOLDS.overdueChapters).toBe(10);
   });
 
   const levelToUrgency = (level: ForeshadowingDebtLevel): ForeshadowDebtUrgency => {

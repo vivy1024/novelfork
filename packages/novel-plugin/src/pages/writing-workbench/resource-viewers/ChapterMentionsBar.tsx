@@ -3,18 +3,18 @@
  *
  * 纯前端匹配：宿主传入的实体名单（规范名 + 别名）对当前正文做一次扫描，
  * 毫秒级出结果，零网络零 Token。按 人物 / 地点 / 势力·物品 分组展示胶囊；
- * 点击在右栏开设定卡（不切走稿纸），长按需求外的次要操作「定位到正文」
+ * 点击名字打开设定卡并保活稿纸，次要操作「定位到正文」
  * 合并进右键之外的第二颗小按钮——保持每颗胶囊单职责。
  */
 
 import { useMemo } from "react";
 import { Crosshair, User, MapPin, Shield } from "lucide-react";
-import type { MentionEntity } from "../ide/EntityMentionExtension";
+import { buildMentionIndex, findMentionsInText, type MentionEntity } from "../ide/EntityMentionExtension";
 
 export interface ChapterMentionsBarProps {
   readonly entities: readonly MentionEntity[];
   readonly content: string;
-  /** 点击胶囊：在右栏设定卡打开该实体（host 决定开卡方式）。 */
+  /** 点击胶囊：打开该实体的设定卡（host 决定开卡方式）。 */
   readonly onOpenEntity?: (entity: MentionEntity) => void;
   /** 点击定位：滚动到正文中该实体第一次出现的位置。 */
   readonly onLocateEntity?: (entity: MentionEntity) => void;
@@ -33,24 +33,12 @@ export function matchMentionsInText(
   entities: readonly MentionEntity[],
 ): readonly MentionMatch[] {
   if (!content || entities.length === 0) return [];
-  const matches: MentionMatch[] = [];
-  for (const entity of entities) {
-    const names = [entity.name, ...(entity.aliases ?? [])].filter((name) => name && name.length >= 2);
-    let firstOffset = -1;
-    let count = 0;
-    for (const name of names) {
-      let at = content.indexOf(name);
-      while (at !== -1) {
-        count += 1;
-        if (firstOffset === -1 || at < firstOffset) firstOffset = at;
-        at = content.indexOf(name, at + name.length);
-      }
-    }
-    if (count > 0 && firstOffset !== -1) {
-      matches.push({ entity, firstOffset, count });
-    }
+  const matches = new Map<MentionEntity, MentionMatch>();
+  for (const { entity, start } of findMentionsInText(content, buildMentionIndex(entities))) {
+    const previous = matches.get(entity);
+    matches.set(entity, { entity, firstOffset: Math.min(start, previous?.firstOffset ?? start), count: (previous?.count ?? 0) + 1 });
   }
-  return matches.sort((a, b) => a.firstOffset - b.firstOffset);
+  return [...matches.values()].sort((a, b) => a.firstOffset - b.firstOffset);
 }
 
 type MentionGroup = "character" | "location" | "faction-item";
@@ -108,7 +96,7 @@ export function ChapterMentionsBar({
                     type="button"
                     className="inline-flex h-6 items-center gap-1 rounded-l-full pl-2 pr-1 text-2xs text-primary"
                     onClick={() => onOpenEntity?.(match.entity)}
-                    title={`在右栏打开「${match.entity.name}」设定卡（本章出现 ${match.count} 次）`}
+                    title={`打开「${match.entity.name}」设定卡（本章出现 ${match.count} 次）`}
                   >
                     {match.entity.name}
                     {/* 计数不进可访问名：胶囊的名字保持干净的实体名，次数交给 title 说明 */}

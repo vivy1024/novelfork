@@ -31,7 +31,7 @@ const KIND_LABEL: Record<WorkflowCandidateKind, string> = {
 
 const PAYLOAD_SHAPE: Record<WorkflowCandidateKind, string> = {
   "scene-spec":
-    '{ "sceneSpec": { "chapter": 章号, "title": "标题", "wordTarget": 字数, "protagonistGoal": "主角本章主动目标（必填）", "scenes": [{ "characters": [], "location": "", "conflict": "", "mood": "", "outcome": "", "readerEffect": "读者感受变化", "premiseFit": { "source": "premise|mechanism|borrowed", "trace": "戏从哪条前提来" }, "hooks_used": [], "hooks_planted": [] }], "constraints": [] } }',
+    '{ "sceneSpec": { "chapter": 章号, "title": "标题", "wordTarget": 字数, "protagonistGoal": "主角本章主动目标（必填）", "scenes": [{ "characters": [], "location": "", "conflict": "", "mood": "", "outcome": "", "microBeats": ["A 导致 B（必填）"], "infoPayloads": ["本场交付的具体信息（必填）"], "valueTurn": { "from": "开场价值", "to": "收尾价值（必填，不能与 from 相同）" }, "readerEffect": "读者感受变化", "premiseFit": { "source": "premise|mechanism|borrowed", "trace": "戏从哪条前提来" }, "hooks_used": [], "hooks_planted": [] }], "constraints": [] } }',
   prose: '{ "title": "章节标题", "filePath": "chapters/卷XX/XXXX_标题.md" }（先用原生 Write/Edit 写盘，或传 "content"）',
   audit: '{ "passed": true 或 false, "summary": "结论", "issues": [{ "severity": "error | warning | info", "description": "问题与定位" }] }',
   outline:

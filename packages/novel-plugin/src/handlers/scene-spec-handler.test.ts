@@ -47,6 +47,62 @@ describe("scene.spec word target", () => {
   });
 });
 
+describe("scene.spec 严格验收下的密度字段", () => {
+  it("本书开启严格验收时 microBeats / infoPayloads / valueTurn 为必填，缺了直接拒并给三段式说明", async () => {
+    const root = await mkdtemp(join(tmpdir(), "scene-spec-strict-"));
+    try {
+      await writeFile(join(root, "book.json"), JSON.stringify({ id: "book-1", chapterWordCount: 3000, strictAcceptance: true }), "utf8");
+      const rejected = await handleSceneSpec({
+        bookId: "book-1",
+        chapterNumber: 2,
+        userDirectives: "林舟夜探旧巷",
+        skipContextGate: true,
+        bookRoot: root,
+        sceneSpec: spec(2, "夜探", []),
+      });
+      expect(rejected.ok).toBe(false);
+      if (rejected.ok) return;
+      expect(rejected.error).toBe("blueprint-density-required");
+      expect(rejected.summary).toContain("发生了什么：");
+      expect(rejected.summary).toContain("场景 1 缺 microBeats");
+      expect(rejected.summary).toContain("建议怎么做：");
+
+      const accepted = await handleSceneSpec({
+        bookId: "book-1",
+        chapterNumber: 2,
+        userDirectives: "林舟夜探旧巷",
+        skipContextGate: true,
+        bookRoot: root,
+        sceneSpec: {
+          ...spec(2, "夜探", []),
+          scenes: [{
+            ...spec(2, "夜探", []).scenes[0]!,
+            microBeats: ["脚步声逼近", "林舟翻墙躲入仓库"],
+            infoPayloads: ["仓库门锁是新换的"],
+            valueTurn: { from: "暗处", to: "暴露" },
+          }],
+        },
+      });
+      expect(accepted.ok).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("普通模式缺密度字段只提醒，不拒", async () => {
+    const result = await handleSceneSpec({
+      bookId: "book-1",
+      chapterNumber: 2,
+      userDirectives: "林舟夜探旧巷",
+      skipContextGate: true,
+      cockpitSnapshot: { bookConfig: { chapterWordCount: 3000, strictAcceptance: false } },
+      sceneSpec: spec(2, "夜探", []),
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.summary).toContain("密度提示：场景 1 缺 microBeats/infoPayloads/valueTurn");
+  });
+});
+
 describe("scene.spec deterministic contract", () => {
   it("校验 beatBudget 仅作参考提示，不再预告硬拒写", async () => {
     const result = await handleSceneSpec({
@@ -200,6 +256,7 @@ describe("scene.spec deterministic contract", () => {
               infoPayloads: ["外门灵田年折旧率不得超过 12% 的门规条目"],
               reactionPairs: [{ action: "林舟亮出朱砂暗记", reactions: "刘管事脸色惨白失手打翻茶盏；执事长老眼神转冷下令封账" }],
               forbid: ["严禁提前暴露黑市买家真名"],
+              valueTurn: { from: "蒙冤", to: "翻案" },
             },
           ],
           constraints: [],
@@ -220,7 +277,7 @@ describe("scene.spec deterministic contract", () => {
       expect(highDensityRes.data.sceneSpec.gateConstraints).toContain("【作者指定信息增量锚点】灵田年折旧率上限 12%");
       expect(highDensityRes.data.sceneSpec.gateConstraints).toContain("【场景1禁区】严禁提前暴露黑市买家真名");
       expect(highDensityRes.data.sceneSpec.constraints).toHaveLength(0); // 验收项与意图约束分流
-      // 已有 microBeats / infoPayloads 时不再弹低密度提示
+      // microBeats / infoPayloads / valueTurn 齐全时不再弹密度提示
       expect(highDensityRes.summary).not.toContain("密度提示：");
       // 作者显式勾选的机制卡即使处于 needs-review 也优先置顶召回
       expect(highDensityRes.data.planningMechanisms?.[0]?.id).toBe("mech-pinned-unconfirmed");

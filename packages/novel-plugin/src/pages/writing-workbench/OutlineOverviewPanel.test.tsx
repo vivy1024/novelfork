@@ -128,4 +128,73 @@ describe("OutlineOverviewPanel 大纲总览", () => {
     expect(onSendToNarrator).toHaveBeenCalledTimes(1);
     expect(String(onSendToNarrator.mock.calls[0]?.[0] ?? "")).toContain("第一卷卷纲");
   });
+
+  it("P3 · 当前章醒目高亮，切换卷/章节/场景层级与比例缩放时保留选择，支持空卷与百章长卷", async () => {
+    const { fireEvent, render, screen } = await import("@testing-library/react");
+    structureState = {
+      status: "ready" as const,
+      data: {
+        currentChapter: 105,
+        volumes: [
+          {
+            id: "v-empty",
+            title: "序卷 · 未排章空卷",
+            chapterRange: { from: 0, to: 0 },
+            status: "planned",
+            goal: "留待前传补充",
+          },
+          {
+            id: "v-long",
+            title: "第一卷 · 雾港长卷",
+            chapterRange: { from: 1, to: 120 },
+            status: "drafting",
+            goal: "百章连载推进",
+            mainlineBeats: ["起势破局", "中盘暗涌"],
+          },
+        ],
+        chapters: [
+          { number: 1, title: "开篇", wordCount: 3100 },
+          { number: 105, title: "断桥夜潮", wordCount: 3400 },
+        ],
+        scenes: [
+          { id: "sc-105", chapterNumber: 105, ordinal: 1, title: "七号桥墩对峙", summary: "核实断桥真相" },
+        ],
+      },
+    };
+    const { OutlineOverviewPanel } = await import("./OutlineOverviewPanel");
+    const onOpenChapter = vi.fn();
+
+    render(<OutlineOverviewPanel bookId="book-p3" currentChapter={105} onOpenChapter={onOpenChapter} />);
+
+    // 空卷正常渲染提示，不崩溃
+    expect(screen.getByTestId("empty-volume-hint-1")).toBeTruthy();
+
+    // 百章长卷中第 105 章（当前章）即使在折叠态也醒目可见，且可一键展开全部 120 章
+    expect(screen.getByTestId("outline-current-volume-badge").textContent).toContain("第 105 章");
+    const currentSlot = screen.getByTestId("outline-chapter-slot-105");
+    expect(currentSlot.getAttribute("data-current-chapter")).toBe("true");
+    expect(currentSlot.getAttribute("aria-current")).toBe("step");
+
+    // 选中第 105 章后切换场景级、卷级与比例缩放，选择状态始终保留
+    fireEvent.click(currentSlot);
+    expect(onOpenChapter).toHaveBeenCalledWith(105);
+    expect(screen.getByTestId("outline-selection-banner").textContent).toContain("第 105 章");
+
+    fireEvent.click(screen.getByTestId("outline-zoom-scene"));
+    expect(screen.getByTestId("outline-scene-card-105").getAttribute("data-selected")).toBe("true");
+    expect(screen.getByTestId("outline-scene-card-105").textContent).toContain("七号桥墩对峙");
+    expect(screen.getByTestId("outline-selection-banner").textContent).toContain("第 105 章");
+
+    fireEvent.click(screen.getByTestId("outline-scale-minus"));
+    expect(screen.getByTestId("outline-scale-value").textContent).toBe("85%");
+    expect(screen.getByTestId("outline-selection-banner").textContent).toContain("第 105 章");
+
+    fireEvent.click(screen.getByTestId("outline-zoom-volume"));
+    expect(screen.getByText(/1\. 起势破局/)).toBeTruthy();
+    expect(screen.getByTestId("outline-selection-banner").textContent).toContain("第 105 章");
+
+    fireEvent.click(screen.getByTestId("outline-zoom-chapter"));
+    fireEvent.click(screen.getByTestId("volume-expand-all-2"));
+    expect(screen.getByTestId("outline-chapter-slot-65")).toBeTruthy();
+  });
 });

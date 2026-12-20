@@ -60,9 +60,8 @@ export const BookConfigSchema = z.object({
   /** 本书默认工作流方案 id（写作台启动时默认选它）；读写见 novel-plugin 的 book-default-workflow。 */
   defaultWorkflowRecipeId: z.string().optional(),
   /**
-   * 旧版伏笔债务阈值（章）：悬置达到 watchChapters 提醒临近，达到 overdueChapters 判超期。
-   * 节奏档案会把它乘以 chapterWordCount 映射为 foreshadowWatchWords / foreshadowOverdueWords 的作者覆写；
-   * pacingOverrides 同名项优先。缺省时用节奏档案的规则默认（novel-plugin engine/pacing-profile）。
+   * 旧版伏笔债务阈值（章），已停止写入。产品启动时折进 pacingOverrides 并删除；
+   * 这里保留只为 parse 后写回 book.json 时不丢掉尚未迁移的旧值（novel-plugin pacing-profile/legacy-foreshadow-migration）。
    */
   foreshadowDebtThresholds: z.object({
     watchChapters: z.number().int().min(1),
@@ -80,6 +79,11 @@ export const BookConfigSchema = z.object({
    * 作者在「本书设置 › 本书节奏」选，叙述者经 writing.method pace 选；缺省为标准。pacingOverrides 仍优先。
    */
   pacingPreset: z.enum(["brisk", "standard", "slow-burn"]).optional(),
+  /**
+   * 严格验收（默认关）：新章入库时正文触犯蓝图禁区拒绝保存，其余严重审计问题也拒存（等价于 requireFactCheckPass）；
+   * 蓝图里的 microBeats / infoPayloads / valueTurn 变为必填。作者在「本书设置 › 写作参数」开关；工作流落盘工序默认按严格处理。
+   */
+  strictAcceptance: z.boolean().optional(),
 });
 
 export type BookConfig = z.infer<typeof BookConfigSchema>;

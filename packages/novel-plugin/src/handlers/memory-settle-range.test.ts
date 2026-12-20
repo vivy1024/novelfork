@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { createStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { handleMemorySettleChapter } from "./memory-settle-chapter.js";
 import { handleMemorySettleRange } from "./memory-settle-range.js";
+import { resolveBookWritingStateSummary, resolveChapterWritingState } from "./chapter-writing-state.js";
 
 const tempDirs: string[] = [];
 
@@ -67,6 +69,67 @@ function markerExtractor(content: string) {
 }
 
 describe("memory.settle_range", () => {
+  it("单章失败后范围补算和幂等跳过都清除旧错误，试算不改状态，改稿后按新指纹判过期", async () => {
+    const content = "【地点】韩立抵达药园";
+    const { bookRoot, storage } = await createBookWithChapters([{ number: 1, content }]);
+    const input = { bookId: "book-1", bookRoot, storage, chapterNumber: 1 };
+    const range = { ...input, fromChapter: 1, toChapter: 1, llmExtractor: markerExtractor(content) };
+    const check = async (status: string) => {
+      const state = await resolveChapterWritingState(input);
+      const summary = await resolveBookWritingStateSummary(input);
+      expect(state.settlementStatus).toBe(status);
+      expect(summary.chapters[0]).toMatchObject({ settlementStatus: status, settlementError: state.settlementError });
+      if (status === "settle-failed") expect(state.settlementError?.code).toBe("settlement-extractor-unavailable");
+      else expect(state.settlementError).toBeNull();
+    };
+    try {
+      expect((await handleMemorySettleChapter(input)).ok).toBe(false);
+      await handleMemorySettleRange({ ...range, dryRun: true });
+      await check("settle-failed");
+      expect((await handleMemorySettleRange(range)).chaptersSettled).toBe(1);
+      await check("settled");
+      expect((await handleMemorySettleChapter({ ...input, force: true })).ok).toBe(false);
+      await check("settle-failed");
+      expect((await handleMemorySettleRange(range)).chaptersSkipped).toBe(1);
+      await check("settled");
+      await handleMemorySettleChapter({ ...input, force: true });
+      await writeFile(join(bookRoot, "chapters", "0001-ch.md"), `${content}，又离开了。`, "utf8");
+      await check("stale");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it.each(["单章", "范围"])("%s 抽取晚回失败不覆盖随后补算的成功", async (entry) => {
+    const content = "【地点】韩立抵达药园";
+    const { bookRoot, storage } = await createBookWithChapters([{ number: 1, content }]);
+    const input = { bookId: "book-1", bookRoot, storage, chapterNumber: 1, fromChapter: 1, toChapter: 1 };
+    let started!: () => void;
+    let release!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const llmExtractor = async () => { started(); await blocked; throw new Error("旧抽取失败"); };
+    const older = entry === "单章"
+      ? handleMemorySettleChapter({ ...input, llmExtractor })
+      : handleMemorySettleRange({ ...input, llmExtractor });
+    try {
+      await running;
+      expect((await resolveChapterWritingState(input)).settlementStatus).toBe("settling");
+      const newer = await handleMemorySettleRange({ ...input, llmExtractor: markerExtractor(content) });
+      expect(newer.chaptersSettled).toBe(1);
+      release();
+      const result = await older;
+      expect("chaptersFailed" in result ? result.chaptersFailed === 1 : !result.ok).toBe(true);
+      expect((await resolveBookWritingStateSummary(input)).chapters[0]).toMatchObject({
+        settlementStatus: "settled", stage: "settled", settlementError: null, settledAt: expect.any(String),
+      });
+    } finally {
+      release();
+      await older;
+      storage.close();
+    }
+  });
+
   it("dryRun reports chapters with body without writing events", async () => {
     const { bookRoot, storage } = await createBookWithChapters([
       { number: 1, content: "【地点】韩立抵达药园" },

@@ -14,6 +14,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createBookRepository } from "../jingwei/repositories/book-repo.js";
 import { createStoryJingweiEntryRepository } from "../jingwei/repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "../jingwei/repositories/section-repo.js";
+import { rebuildNarrativeEntityIndex } from "../narrative-entity/entity-index.js";
+import { ensureNarrativeMemorySchema } from "../narrative-memory/storage.js";
 import {
   buildSpatialBriefForChapter,
   findShortestPath,
@@ -210,6 +212,88 @@ describe("角色位置投影（消除双写）", () => {
     expect(projection.sourcesUsed.narrativeState).toBe(false);
   });
 
+  it("仅有第 9 章作者手标时，第 1 章没有当前位置与轨迹，但保留全书章轴", async () => {
+    const map = makeBaseMap();
+    map.characterPins.push({ id: "pin-9", characterName: "林舟", locationId: "D", chapterNumber: 9, source: "author" });
+    const projection = await resolveWorldProjection({ storage, bookId: "book-1", map, asOfChapter: 1 });
+    expect(projection.characterPositions).toEqual([]);
+    expect(projection.characterTracks).toEqual({});
+    expect(projection.map.characterPins).toEqual([]);
+    expect(projection.timelineTicks).toEqual([]);
+    expect(projection.maxChapter).toBe(9);
+    expect(map.characterPins).toHaveLength(1);
+  });
+
+  it("第 1 章写前截止为 0，不读取将来的时间、位置、披露、关系、航程或体检", async () => {
+    const map = makeBaseMap();
+    const hero = insertEntity({ name: "林舟", type: "character" });
+    const faction = insertEntity({ name: "青云宗", type: "faction" });
+    insertEntity({ name: "青云城", type: "location" });
+    insertRelation({ subjectId: hero, objectId: faction, predicate: "弟子" });
+    insertStateChange({ entityId: hero, fluent: "所在", newValue: "青云城", chapter: 1 });
+    insertTimeAnchor({ chapter: 11, kind: "relative", expression: "三天后", offsetDays: 3 });
+    map.characterPins.push({ id: "pin-1", characterName: "林舟", locationId: "C", chapterNumber: 1, source: "author" });
+    map.voyages.push({ id: "v1", fromLocationId: "A", toLocationId: "C", departChapter: 1, legs: [], passengers: ["林舟"] });
+    const projection = await resolveWorldProjection({ storage, bookId: "book-1", map, asOfChapter: 0, povCharacter: "林舟", staleChapters: [1] });
+    expect(projection).toMatchObject({
+      asOfChapter: 0, maxChapter: 11, characterPositions: [], characterTracks: {}, timelineTicks: [], activeVoyages: [],
+      map: { characterPins: [], voyages: [] }, continuity: { issues: [] },
+      continuityContext: { characterFactions: {}, chapterStoryDays: {}, simultaneousChapterPairs: [] },
+      sourcesUsed: { narrativeState: false, narrativeRelations: false, storyTime: false },
+    });
+    expect(projection.staleChapters).toBeUndefined();
+    expect(projection.currentStoryDay).toBeUndefined();
+    expect(projection.disclosure.reader.A?.state).toBe("hidden");
+    expect(projection.disclosure.pov?.byLocation.C?.state).toBe("hidden");
+  });
+
+  it("改旧章只保留上次可靠位置，后续有效移动可解除待复核；重结算后重新可见", async () => {
+    const map = makeBaseMap();
+    const hero = insertEntity({ name: "林舟", type: "character" });
+    insertStateChange({ entityId: hero, fluent: "位置", newValue: "青云城", chapter: 1 });
+    insertStateChange({ entityId: hero, fluent: "位置", newValue: "苍澜港", chapter: 3 });
+    insertStateChange({ entityId: hero, fluent: "位置", newValue: "天剑宗", chapter: 6 });
+    map.characterPins.push(
+      { id: "old-3", characterName: "林舟", locationId: "C", chapterNumber: 3, source: "derived" },
+      { id: "future-7", characterName: "林舟", locationId: "D", chapterNumber: 7, source: "derived" },
+    );
+    const input = { storage, bookId: "book-1", map, povCharacter: "林舟", staleChapters: [9, 4, 3, 3, 0] };
+    const old = await resolveWorldProjection({ ...input, asOfChapter: 4 });
+    expect(old.staleChapters).toEqual([3, 4]);
+    expect(old.maxChapter).toBe(7);
+    expect(old.map.characterPins.map((pin) => pin.chapterNumber)).toEqual([1]);
+    expect(old.characterPositions).toMatchObject([{ entityId: hero, chapterNumber: 1, locationId: "A", staleSinceChapter: 3 }]);
+    expect(old.timelineTicks.map((tick) => tick.chapterNumber)).toEqual([1]);
+    expect(old.disclosure.pov?.byLocation.C?.state).toBe("hidden");
+    expect(old.disclosure.reader.C?.state).toBe("hidden");
+    const later = await resolveWorldProjection({ ...input, asOfChapter: 6 });
+    expect(later.characterTracks["林舟"]?.map((pin) => pin.chapterNumber)).toEqual([1, 6]);
+    expect(later.characterPositions[0]?.staleSinceChapter).toBeUndefined();
+    const fresh = await resolveWorldProjection({ ...input, asOfChapter: 4, staleChapters: [] });
+    expect(fresh.characterPositions).toMatchObject([{ chapterNumber: 3, locationId: "C", source: "narrative-memory" }]);
+    expect(fresh.characterPositions[0]?.staleSinceChapter).toBeUndefined();
+    expect(fresh.staleChapters).toBeUndefined();
+  });
+
+  it("过期章作者手标保留且待复核，不作为体检或地点到访的证据", async () => {
+    const map = makeBaseMap();
+    map.characterPins.push(
+      { id: "first", characterName: "林舟", locationId: "A", chapterNumber: 1, source: "author", storyTimeHours: 1 },
+      { id: "review", characterName: "林舟", locationId: "D", chapterNumber: 3, source: "author", storyTimeHours: 1 },
+    );
+    const input = { bookId: "book-1", map, asOfChapter: 3, povCharacter: "林舟" };
+    const fresh = await resolveWorldProjection(input);
+    expect(fresh.continuity.issues.length).toBeGreaterThan(0);
+    const projection = await resolveWorldProjection({ ...input, staleChapters: [3] });
+    expect(projection.characterPositions).toMatchObject([{ locationId: "D", source: "author", chapterNumber: 3, staleSinceChapter: 3 }]);
+    expect(projection.map.characterPins).toEqual(map.characterPins);
+    expect(projection.characterTracks["林舟"]?.[1]?.staleSinceChapter).toBe(3);
+    expect(projection.disclosure.reader.D?.state).toBe("hidden");
+    expect(projection.disclosure.pov?.byLocation.D?.state).toBe("hidden");
+    expect(projection.continuity.issues).toEqual([]);
+    expect(map.characterPins[1]).not.toHaveProperty("staleSinceChapter");
+  });
+
   it("asOfChapter 切片：未来章节的移动不进入投影", async () => {
     const map = makeBaseMap();
     const linzhou = insertEntity({ name: "林舟", type: "character" });
@@ -218,6 +302,72 @@ describe("角色位置投影（消除双写）", () => {
     const projection = await resolveWorldProjection({ storage, bookId: "book-1", map, asOfChapter: 3 });
     expect(projection.characterPositions.find((p) => p.characterName === "林舟")!.locationId).toBe("C");
     expect(projection.characterTracks["林舟"]!).toHaveLength(1);
+  });
+});
+
+describe("过期证据的回放范围", () => {
+  it("先剔除过期锚再推算相对日期，过期相邻章不形成同时章对", async () => {
+    insertTimeAnchor({ chapter: 1, kind: "absolute", expression: "天元三年春", calendarJson: { era: "天元", year: 3, season: "春" } });
+    insertTimeAnchor({ chapter: 2, kind: "relative", expression: "三个月后", offsetDays: 90 });
+    insertTimeAnchor({ chapter: 3, kind: "simultaneous", expression: "与此同时" });
+    insertTimeAnchor({ chapter: 4, kind: "relative", expression: "一天后", offsetDays: 1 });
+    insertTimeAnchor({ chapter: 6, kind: "relative", expression: "两个月后", offsetDays: 60 });
+    const projection = await resolveWorldProjection({ storage, bookId: "book-1", map: makeBaseMap(), asOfChapter: 4, staleChapters: [2] });
+    expect(projection.currentStoryDay).toBe(1);
+    expect(projection.maxChapter).toBe(6);
+    expect(projection.continuityContext.simultaneousChapterPairs).toEqual([]);
+    expect(projection.continuityContext.chapterStoryDays).toEqual({ 1: 0, 3: 0, 4: 1 });
+    expect(projection.timelineTicks.map((tick) => tick.chapterNumber)).toEqual([1, 3, 4]);
+  });
+
+  it("不把未来航程、过期出发或到达当成在航，保留历史航程供体检", async () => {
+    const map = makeBaseMap();
+    const voyage = { fromLocationId: "A", toLocationId: "C", legs: [], passengers: ["林舟"] };
+    map.voyages.push(
+      { ...voyage, id: "past", departChapter: 1, arriveChapter: 2 },
+      { ...voyage, id: "ongoing", departChapter: 2, arriveChapter: 6 },
+      { ...voyage, id: "stale-departure", departChapter: 3 },
+      { ...voyage, id: "stale-arrival", departChapter: 1, arriveChapter: 3 },
+      { ...voyage, id: "future", departChapter: 8 },
+    );
+    const projection = await resolveWorldProjection({ bookId: "book-1", map, asOfChapter: 4, staleChapters: [3, 6] });
+    expect(projection.map.voyages.map((item) => item.id)).toEqual(["past", "ongoing"]);
+    expect(projection.activeVoyages.map((item) => item.voyageId)).toEqual(["ongoing"]);
+    expect(projection.activeVoyages[0]?.arriveChapter).toBeUndefined();
+    expect(projection.maxChapter).toBe(8);
+    expect(map.voyages[1]?.arriveChapter).toBe(6);
+  });
+
+  it("撤去过期章的外交与隶属变更，保留更早的有效关系和后来的独立证据", async () => {
+    const map = makeBaseMap();
+    const hero = insertEntity({ name: "林舟", type: "character" });
+    const faction = insertEntity({ name: "青云宗", type: "faction" });
+    const other = insertEntity({ name: "天剑宗", type: "faction" });
+    insertRelation({ subjectId: hero, objectId: faction, predicate: "弟子", validFrom: 1, validTo: 3 });
+    insertRelation({ subjectId: hero, objectId: other, predicate: "加入", validFrom: 3 });
+    insertRelation({ subjectId: faction, objectId: other, predicate: "结盟", validFrom: 3 });
+    insertRelation({ subjectId: hero, objectId: other, predicate: "效力", validFrom: 5 });
+    const input = { storage, bookId: "book-1", map, staleChapters: [3] };
+    const early = await resolveWorldProjection({ ...input, asOfChapter: 4 });
+    expect(early.continuityContext.characterFactions).toEqual({ 林舟: "fac-f1" });
+    expect(early.factionRelations.every((relation) => relation.source === "map-baseline")).toBe(true);
+    expect(early.map.factions[0]?.relations?.[0]?.stance).toBe("war");
+    const late = await resolveWorldProjection({ ...input, asOfChapter: 5 });
+    expect(late.continuityContext.characterFactions).toEqual({ 林舟: "fac-f2" });
+  });
+
+  it("同名或别名冲突不猜地点，子串不算命中；唯一的磁盘旧名和 ID 仍能定位", async () => {
+    await seedEntry({ id: "entry-a", title: "南港", category: "locations", aliases: ["南码头"] });
+    await seedEntry({ id: "entry-c", title: "南港", category: "locations", aliases: ["南码头"] });
+    const map = makeBaseMap({ entryA: "entry-a", entryC: "entry-c" });
+    const hero = insertEntity({ name: "林舟", type: "character" });
+    for (const [index, value] of ["南港", "南码头", "新天剑宗", "青云城", "entry-c"].entries()) {
+      insertStateChange({ entityId: hero, fluent: "位置", newValue: value, chapter: index + 1 });
+    }
+    const early = await resolveWorldProjection({ storage, bookId: "book-1", map, asOfChapter: 3 });
+    expect(early.characterPositions).toEqual([]);
+    const late = await resolveWorldProjection({ storage, bookId: "book-1", map });
+    expect(late.characterTracks["林舟"]?.map((pin) => pin.locationId)).toEqual(["A", "C"]);
   });
 });
 
@@ -445,6 +595,92 @@ describe("容错降级", () => {
 });
 
 describe("战争迷雾披露三态投影 (Slice 1C)", () => {
+  it("读者揭示不替角色解锁，角色按实体 ID 查自己的到访，正名撞别名不合并", async () => {
+    const map = makeBaseMap();
+    map.locations[0]!.disclosure = { revealedFromChapter: 1 };
+    const hero = insertEntity({ name: "林舟", type: "character", entryId: "hero" });
+    const peer = insertEntity({ name: "林峰", type: "character", entryId: "peer" });
+    storage.sqlite.prepare("INSERT INTO narrative_entity_alias (book_id, alias, entity_id) VALUES ('book-1', '林舟', ?)").run(peer);
+    insertStateChange({ entityId: hero, fluent: "位置", newValue: "苍澜港", chapter: 2 });
+    insertStateChange({ entityId: peer, fluent: "位置", newValue: "天剑宗", chapter: 2 });
+    const input = { storage, bookId: "book-1", map, asOfChapter: 2 };
+    const ambiguous = await resolveWorldProjection({ ...input, povCharacter: "林舟" });
+    expect(ambiguous.disclosure.reader.A?.state).toBe("revealed");
+    expect(Object.values(ambiguous.disclosure.pov!.byLocation).every((item) => item.state === "hidden")).toBe(true);
+    const byId = await resolveWorldProjection({ ...input, povCharacter: hero });
+    expect(byId.disclosure.pov?.byLocation).toMatchObject({ A: { state: "hidden" }, C: { state: "revealed" }, D: { state: "hidden" } });
+  });
+
+  it("地点首现排除过期、未来、异类和同名歧义，强绑定优先", async () => {
+    const map = makeBaseMap({ entryA: "entry-a", entryC: "entry-c" });
+    map.locations[0]!.name = map.locations[1]!.name = "南港";
+    insertEntity({ name: "南港", type: "location" });
+    insertEntity({ name: "天剑宗", type: "faction" });
+    insertEntity({ name: "旧青云城", type: "location", entryId: "entry-a" });
+    const late = insertEntity({ name: "旧苍澜港", type: "location", entryId: "entry-c" });
+    storage.sqlite.prepare("UPDATE narrative_entity SET first_chapter = 4 WHERE id = ?").run(late);
+    const input = { storage, bookId: "book-1", map, asOfChapter: 2 };
+    const fresh = await resolveWorldProjection(input);
+    expect(fresh.disclosure.reader).toMatchObject({ A: { state: "rumored" }, C: { state: "hidden" }, D: { state: "hidden" } });
+    const old = await resolveWorldProjection({ ...input, staleChapters: [1] });
+    expect(Object.values(old.disclosure.reader).every((item) => item.state === "hidden")).toBe(true);
+  });
+
+  it("首现章失效时回放后续独立提及，不偷看未来章；旧实体别名可关联改名后的地点", async () => {
+    ensureNarrativeMemorySchema(storage);
+    const map = makeBaseMap({ entryA: "entry-a" });
+    const location = insertEntity({ name: "青云府", type: "location", entryId: "entry-a" });
+    storage.sqlite.prepare("UPDATE narrative_entity SET aliases_json = ? WHERE id = ?").run('["旧云城"]', location);
+    storage.sqlite.prepare(`
+      INSERT INTO narrative_chapter_mention (book_id, chapter_number, position, entity_name, entry_id)
+      VALUES ('book-1', 3, 0, '旧云城', 'entry-a'), ('book-1', 4, 0, '青云府', 'entry-a')
+    `).run();
+    const hero = insertEntity({ name: "林舟", type: "character" });
+    insertStateChange({ entityId: hero, fluent: "位置", newValue: "旧云城", chapter: 5 });
+    const input = { storage, bookId: "book-1", map, staleChapters: [1, 3] };
+    const before = await resolveWorldProjection({ ...input, asOfChapter: 3 });
+    expect(before.disclosure.reader.A?.state).toBe("hidden");
+    const after = await resolveWorldProjection({ ...input, asOfChapter: 4 });
+    expect(after.disclosure.reader.A).toMatchObject({ state: "rumored", rumoredChapter: 4 });
+    const visited = await resolveWorldProjection({ ...input, asOfChapter: 5 });
+    expect(visited.characterPositions[0]?.locationId).toBe("A");
+  });
+
+  it("实体索引真实派生行按来源事件状态和过期章裁剪，改名后按地点 ID 披露", async () => {
+    ensureNarrativeMemorySchema(storage);
+    await seedEntry({ id: "hero", title: "林舟", category: "characters" });
+    await seedEntry({ id: "entry-c", title: "新南港", category: "locations" });
+    const map = makeBaseMap({ entryC: "entry-c" });
+    const event = storage.sqlite.prepare(`
+      INSERT INTO narrative_event (id, book_id, chapter_number, event_type, subject, predicate, object, evidence_text,
+        confidence, source, status, risk_level, created_at)
+      VALUES (?, 'book-1', ?, 'location_changed', '林舟', '位置', '旧港', '原文', 1.0, 'settle', ?, 'low', ?)
+    `);
+    const fact = storage.sqlite.prepare(`
+      INSERT INTO narrative_fact (id, book_id, subject, predicate, object, category, layer, confidence, source_type, source_id,
+        source_chapter, valid_from_chapter, subject_entry_id, object_entry_id, created_at, updated_at)
+      VALUES (?, 'book-1', '林舟', ?, '旧港', 'location', 'dynamic', 1, 'event', ?, ?, ?, 'hero', 'entry-c', ?, ?)
+    `);
+    for (const [chapter, status, predicate] of [[2, "applied", "听闻"], [3, "rejected", "位置"], [4, "applied", "位置"]] as const) {
+      const id = `e-${chapter}`;
+      event.run(id, chapter, status, now.toISOString());
+      fact.run(`fact:${id}:${"长".repeat(245)}`, predicate, id, chapter, chapter, now.toISOString(), now.toISOString());
+    }
+    rebuildNarrativeEntityIndex(storage, "book-1");
+    // 来源事件已拒绝，即使旧地图仍有派生位置也不能回退到这个位置。
+    map.characterPins.push({ id: "legacy", chapterNumber: 3, characterName: "林舟", locationId: "C", source: "derived" });
+    const input = { storage, bookId: "book-1", map, povCharacter: "林舟" };
+    const early = await resolveWorldProjection({ ...input, asOfChapter: 3 });
+    expect(early.characterPositions).toEqual([]);
+    expect(early.disclosure.pov?.byLocation.C?.state).toBe("rumored");
+    const stale = await resolveWorldProjection({ ...input, staleChapters: [2, 4], asOfChapter: 4 });
+    expect(stale.disclosure.pov?.byLocation.C?.state).toBe("hidden");
+    expect(stale.characterPositions).toEqual([]);
+    const late = await resolveWorldProjection({ ...input, asOfChapter: 4 });
+    expect(late.characterPositions).toMatchObject([{ locationId: "C", chapterNumber: 4 }]);
+    expect(late.disclosure.pov?.byLocation.C?.state).toBe("revealed");
+  });
+
   it("按章号与主角视角正确推导 hidden / rumored / revealed 三态", async () => {
     const map = createEmptyWorldMap();
     map.locations.push(

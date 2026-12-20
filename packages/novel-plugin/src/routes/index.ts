@@ -25,7 +25,6 @@ export { createWritingModesRouter } from "./writing-modes.js";
 export { createStylePresetRouter, type CreateStylePresetRouterOptions } from "./style-preset.js";
 export { createMechanismCardsRouter, type CreateMechanismCardsRouterOptions } from "./mechanism-cards.js";
 export { createStyleDistillationsRouter, type CreateStyleDistillationsRouterOptions } from "./style-distillations.js";
-export { createPipelineRouter, createPipelineRun, updatePipelineStage, completePipelineRun } from "./pipeline.js";
 export { createFilterRouter, type CreateFilterRouterOptions } from "./filter.js";
 export { createComplianceRouter } from "./compliance.js";
 export { createWritingToolsRouter } from "./writing-tools.js";
@@ -45,6 +44,7 @@ export { createCockpitRouter, type CreateCockpitRouterOptions } from "./cockpit.
 export { createNarrativeMemoryRouter } from "./narrative-memory.js";
 export { createManuscriptImportRouter, type CreateManuscriptImportRouterOptions } from "./manuscript-import.js";
 export { createDissectLibraryRouter, type CreateDissectLibraryRouterOptions } from "./dissect-library.js";
+export { createStudyAssistantRouter, type CreateStudyAssistantRouterOptions } from "./study-assistant.js";
 export { createChapterTimelineRouter, type CreateChapterTimelineRouterOptions } from "./chapter-timeline.js";
 export { createEntityGraphRouter, type EntityGraphRouterOptions } from "./entity-graph.js";
 export { createKnowledgeRouter, type KnowledgeRouterOptions } from "./knowledge.js";
@@ -67,6 +67,7 @@ export type {
   AiObservationSuccess,
   AiRequestObserver,
   ContextGovernance,
+  HostTextGenerationRequest,
   RouterContext,
   RuntimeModelStatus,
   SessionLlmOverrides,

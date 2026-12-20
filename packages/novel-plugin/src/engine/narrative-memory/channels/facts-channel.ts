@@ -5,8 +5,7 @@ import type { SceneSpec } from "../../../handlers/scene-spec-handler.js";
 import type { NarrativeRetrievalChannel } from "../channels.js";
 import { expandFactsOneHop, factToContextCard } from "../facts.js";
 import { queryCurrentNarrativeLedger } from "../ledger.js";
-import { isMachineExtractedFactSource } from "../staleness.js";
-import type { NarrativeContextCard, NarrativeFact } from "../types.js";
+import type { NarrativeFact } from "../types.js";
 
 export interface FactsChannelInput {
   readonly storage: StorageDatabase;
@@ -17,7 +16,7 @@ export interface FactsChannelInput {
   readonly entities?: readonly string[];
   readonly maxPerEntity?: number;
   readonly limit?: number;
-  /** 正文在结算后又被改过的章：这些章上结算出的机器事实照样注入，但标明可能过期、以正文为准。 */
+  /** 在筛选一跳种子和折叠槽位前排除这些章的机器事实。 */
   readonly staleChapters?: readonly number[];
 }
 
@@ -55,21 +54,6 @@ function buildReason(subject: string, object: string, queryEntities: readonly st
     : `facts channel 由相关事实一跳扩展：${subject}/${object}`;
 }
 
-/** 机器从正文抽取的事实随来源章节过期；作者手写与导入的事实不随正文改动失效。 */
-function isStaleSourceFact(fact: NarrativeFact, staleChapters: ReadonlySet<number>): boolean {
-  return fact.sourceChapter !== undefined && staleChapters.has(fact.sourceChapter) && isMachineExtractedFactSource(fact.sourceType);
-}
-
-function markStaleFactCard(card: NarrativeContextCard): NarrativeContextCard {
-  return {
-    ...card,
-    content: `${card.content}\n（注意：来源章节正文在结算后被改过，这条事实可能已过期，与正文冲突时以正文为准。）`,
-    tags: [...card.tags, "stale"],
-    priority: card.priority - 20,
-    reason: `${card.reason}；来源章节正文在结算后被改过，事实可能过期，已降低优先级并标注。`,
-  };
-}
-
 export function createFactsChannel(): NarrativeRetrievalChannel<FactsChannelInput> {
   return {
     name: "facts",
@@ -79,8 +63,6 @@ export function createFactsChannel(): NarrativeRetrievalChannel<FactsChannelInpu
         ...collectSceneEntities(input.sceneSpec),
         ...collectSceneTextTerms(input.sceneText),
       ]);
-      const staleChapters = new Set(input.staleChapters ?? []);
-
       let facts: NarrativeFact[];
       let isFallbackRecent = false;
       if (queryEntities.length > 0) {
@@ -88,6 +70,7 @@ export function createFactsChannel(): NarrativeRetrievalChannel<FactsChannelInpu
           bookId: input.bookId,
           entities: queryEntities,
           currentChapter: input.currentChapter,
+          staleChapters: input.staleChapters,
           maxPerEntity: input.maxPerEntity ?? 3,
           limit: input.limit ?? 30,
         });
@@ -101,6 +84,7 @@ export function createFactsChannel(): NarrativeRetrievalChannel<FactsChannelInpu
         const ledger = queryCurrentNarrativeLedger(input.storage, {
           bookId: input.bookId,
           asOfChapter,
+          staleChapters: input.staleChapters,
           limit: Math.min(input.limit ?? 12, 16),
         });
         facts = ledger.items.filter((fact) => fact.predicate !== "情绪");
@@ -116,15 +100,14 @@ export function createFactsChannel(): NarrativeRetrievalChannel<FactsChannelInpu
       const ordered = plotEventIds.size > 0
         ? [...facts.filter(isPlotFact), ...facts.filter((fact) => !isPlotFact(fact))]
         : facts;
-      const cards: NarrativeContextCard[] = ordered.map((fact) => {
+      const cards = ordered.map((fact) => {
         const reason = isFallbackRecent
           ? `facts channel 自动兜底返回近期活跃台账事实：${fact.subject}/${fact.predicate}`
           : buildReason(fact.subject, fact.object, queryEntities);
-        const base = factToContextCard(fact, reason);
-        const card = isPlotFact(fact)
+        const base = factToContextCard(fact, reason, input.staleChapters);
+        return isPlotFact(fact)
           ? { ...base, priority: base.priority + 10, tags: [...base.tags, "plot"], reason: `${base.reason}；主线节点，优先召回。` }
           : base;
-        return isStaleSourceFact(fact, staleChapters) ? markStaleFactCard(card) : card;
       });
 
       if (cards.length === 0) {

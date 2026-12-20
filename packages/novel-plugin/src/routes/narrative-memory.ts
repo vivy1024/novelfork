@@ -22,7 +22,7 @@ import {
   saveNarrativeMemoryConfig,
 } from "../engine/narrative-memory/config.js";
 import { queryCurrentNarrativeLedger } from "../engine/narrative-memory/ledger.js";
-import { readChapterSettlementRecord, chapterContentFingerprint } from "../engine/narrative-memory/settlement-idempotency.js";
+import { readChapterSettlementRecord, chapterContentFingerprint, readSettlementVersions, startChapterSettlementAttempt } from "../engine/narrative-memory/settlement-idempotency.js";
 import { ensureNarrativeMemorySchema, readLatestSettlementArtifact } from "../engine/narrative-memory/storage.js";
 import {
   listLatestAuditIssueSummaries,
@@ -30,7 +30,7 @@ import {
   readLatestAuditIssues,
 } from "../engine/tools/health/audit-log-persist.js";
 import { backfillNarrativeEventEntityIds } from "../engine/narrative-memory/entity-id-backfill.js";
-import { readBookSettlementFreshness } from "../engine/narrative-memory/settlement-freshness.js";
+import { readBookSettlementFreshness, readInvalidSettlementChapters } from "../engine/narrative-memory/settlement-freshness.js";
 import { createRuntimeChapterEventExtractor } from "../engine/narrative-memory/chapter-event-extractor.js";
 import type { HostTextGenerationAvailability } from "./context.js";
 import { rebuildNarrativeEntityIndex } from "../engine/narrative-entity/entity-index.js";
@@ -459,6 +459,8 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
     const bookId = c.req.param("bookId");
     const chapterNumber = Number(c.req.param("chapterNumber"));
     if (!Number.isInteger(chapterNumber) || chapterNumber <= 0) return invalidQuery(c, "章号必须是正整数。");
+    const db = storage();
+    const attempt = startChapterSettlementAttempt(db, bookId, chapterNumber);
     const body = await readJson(c);
     const force = body.force === true;
     const generation = options.resolveTextGeneration
@@ -467,8 +469,7 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
       }))
       : { available: false as const, code: "MODEL_NOT_CONFIGURED", message: "当前宿主没有提供服务端模型能力。", suggestedAction: "在叙述者对话里让它结算本章。" };
     if (!generation.available) {
-      const { markChapterSettlementFailed } = await import("../handlers/chapter-writing-state.js");
-      markChapterSettlementFailed(bookId, chapterNumber, {
+      attempt.fail({
         step: "检查可用文本模型",
         code: generation.code,
         message: generation.message,
@@ -489,14 +490,17 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
         bookId,
         bookRoot: bookRootFor(bookId),
         chapterNumber,
-        storage: storage(),
+        storage: db,
+        attempt,
         llmExtractor: createRuntimeChapterEventExtractor(generation.generateText),
         kernelGenerateText: generation.generateText,
         ...(force ? { force: true } : {}),
       });
       return c.json(result, result.ok ? 200 : 422);
     } catch (error) {
-      return c.json({ error: "resettle-failed", detail: error instanceof Error ? error.message : String(error) }, 500);
+      const detail = error instanceof Error ? error.message : String(error);
+      attempt.fail({ step: "执行章后结算", code: "resettle-failed", message: detail });
+      return c.json({ error: "resettle-failed", detail }, 500);
     }
   });
 
@@ -1241,10 +1245,34 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
     return c.json({ groups, total: groups.reduce((sum, group) => sum + group.facts.length, 0) });
   });
 
+  // 内核没有版本表，章末回看仅返回仍留存的有效版本，不从当前状态反推历史。
+  const kernelQuery = async (c: Context, bookId: string, characterId?: string) => {
+    c.header("Cache-Control", "no-store");
+    const raw = c.req.queries("asOfChapter");
+    const asOfChapter = raw ? Number(raw[0]) : undefined;
+    if (Object.keys(c.req.query()).some(key => key !== "asOfChapter")
+      || (raw && (raw.length !== 1 || !/^[1-9]\d*$/u.test(raw[0]!) || !Number.isSafeInteger(asOfChapter)))) {
+      const explanation = "角色内核仅用于作者工作台。回看时请只指定一个正整数截止章 asOfChapter。";
+      return c.json({ error: "invalid-input", summary: explanation, explanation }, 400);
+    }
+    const db = storage();
+    if (asOfChapter === undefined) {
+      if (characterId === undefined) return { items: listCharacterKernels(db, { bookId }), scope: {} };
+      const current = getCharacterKernel(db, bookId, characterId);
+      return { items: current ? [current] : [], scope: {} };
+    }
+    const root = optionalBookRootFor(bookId);
+    const invalid = new Set(root ? await readInvalidSettlementChapters(db, bookId, root) : readSettlementVersions(db, bookId).keys());
+    const items = listCharacterKernels(db, { bookId, asOfChapter, ...(characterId !== undefined ? { characterIds: [characterId] } : {}) })
+      .filter(item => !invalid.has(item.updatedChapter));
+    return { items, scope: { asOfChapter, latestOnly: true } };
+  };
+
   // 角色内核：全部活跃内核的摘要，供角色册/详情页把"这个角色当前是谁"挂到节点上。
-  app.get(`${base}/kernels`, (c) => {
-    const bookId = c.req.param("bookId");
-    const items = listCharacterKernels(storage(), { bookId });
+  app.get(`${base}/kernels`, async (c) => {
+    const result = await kernelQuery(c, c.req.param("bookId"));
+    if (result instanceof Response) return result;
+    const { items, scope } = result;
     const kernels = items.map((kernel) => ({
       characterId: kernel.characterId,
       entryStatus: kernel.entryStatus,
@@ -1254,16 +1282,22 @@ export function createNarrativeMemoryRouter(options: NarrativeMemoryRouterOption
       updatedAt: kernel.updatedAt,
       origin: kernel.origin,
     }));
-    return c.json({ kernels, total: kernels.length });
+    return c.json({ kernels, total: kernels.length, ...scope });
   });
 
   // 单个角色的完整内核读取。
-  app.get(`${base}/kernels/:characterId`, (c) => {
-    const bookId = c.req.param("bookId");
-    const characterId = c.req.param("characterId");
-    const kernel = getCharacterKernel(storage(), bookId, decodeURIComponent(characterId));
-    if (!kernel) return c.json({ error: "not-found", summary: "该角色没有内核记录。" }, 404);
-    return c.json({ kernel });
+  app.get(`${base}/kernels/:characterId`, async (c) => {
+    const result = await kernelQuery(c, c.req.param("bookId"), c.req.param("characterId"));
+    if (result instanceof Response) return result;
+    const [kernel] = result.items;
+    if (!kernel) {
+      if ("asOfChapter" in result.scope) {
+        const explanation = "截止本章没有可用的角色内核。只保留最近一版，无法还原已覆盖的历史版本。";
+        return c.json({ error: "not-found", summary: explanation, explanation, ...result.scope }, 404);
+      }
+      return c.json({ error: "not-found", summary: "该角色没有内核记录。" }, 404);
+    }
+    return c.json({ kernel, ...result.scope });
   });
 
   // 某 slot 的完整变迁史（含已关闭值），按生效章节升序。

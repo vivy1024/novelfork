@@ -1,0 +1,205 @@
+{
+  "name": "Natural Earth 110m · Washington, D.C. 2024",
+  "file": "world-washington.pmtiles",
+  "version": "1.0.0",
+  "attribution": "Made with Natural Earth. Source: U.S. Census Bureau, 2024 TIGER/Line® Shapefiles.",
+  "archive": "PMTiles v3",
+  "format": "pbf",
+  "tileCompression": "gzip",
+  "minzoom": 0,
+  "maxzoom": 14,
+  "bounds": [
+    -180,
+    -85.05112878,
+    180,
+    85.05112878
+  ],
+  "city": {
+    "name": "Washington, D.C.",
+    "year": 2024,
+    "geoid": "1150000",
+    "center": [
+      -77.0165167,
+      38.9042474
+    ],
+    "bounds": [
+      -77.119759,
+      38.791645,
+      -76.909393,
+      38.995845
+    ],
+    "zoom": 12
+  },
+  "crs": {
+    "geographic": "WGS 84 (EPSG:4326)",
+    "order": [
+      "longitude",
+      "latitude"
+    ],
+    "tiles": "Web Mercator (EPSG:3857), XYZ, MVT extent 4096",
+    "operation": "EPSG:1188 NAD83 to WGS 84 (1)；三参数均为零，转换精度约 4 m，不代表源数据定位精度。",
+    "limits": "按 ±180° 和 Web Mercator 纬度上限裁剪；两极无覆盖。"
+  },
+  "coverage": "z0–6 为全球 1:110,000,000 陆地和城市概览；z7–14 仅华盛顿特区。非行政界线依据，不适用于导航、测绘或历史推断。无在线图源、路线、字体或图标。",
+  "vector_layers": [
+    {
+      "id": "land",
+      "description": "全球陆地轮廓",
+      "geometry": "Polygon",
+      "minzoom": 0,
+      "maxzoom": 6,
+      "fields": {}
+    },
+    {
+      "id": "place",
+      "description": "全球城市（z0–6）及样区内点（全级）；rank 越小越重要，sample 标出样区",
+      "geometry": "Point",
+      "minzoom": 0,
+      "maxzoom": 14,
+      "fields": {
+        "name": "String",
+        "rank": "Number",
+        "sample": "Boolean"
+      }
+    },
+    {
+      "id": "district",
+      "description": "样区行政范围，含水面",
+      "geometry": "Polygon",
+      "minzoom": 7,
+      "maxzoom": 14,
+      "fields": {
+        "name": "String"
+      }
+    },
+    {
+      "id": "water",
+      "description": "样区面状水域；class 为 MTFCC，未命名时 name 为空串",
+      "geometry": "Polygon",
+      "minzoom": 7,
+      "maxzoom": 14,
+      "fields": {
+        "name": "String",
+        "class": "String"
+      }
+    },
+    {
+      "id": "road",
+      "description": "样区道路；class 为 MTFCC，z9–10 仅 S1100/S1200，z11 起包括支路和步道，未命名时 name 为空串",
+      "geometry": "LineString",
+      "minzoom": 9,
+      "maxzoom": 14,
+      "fields": {
+        "name": "String",
+        "class": "String"
+      }
+    },
+    {
+      "id": "landmark",
+      "description": "样区具名地标，保留原始简称；class 为 MTFCC",
+      "geometry": "Point",
+      "minzoom": 12,
+      "maxzoom": 14,
+      "fields": {
+        "name": "String",
+        "class": "String"
+      }
+    }
+  ],
+  "registrationSamples": [
+    {
+      "layer": "landmark",
+      "id": 110331371250,
+      "name": "Lincoln Meml",
+      "coordinates": [
+        -77.050333,
+        38.889714
+      ]
+    },
+    {
+      "layer": "landmark",
+      "id": 110331371249,
+      "name": "Washington Mnmt",
+      "coordinates": [
+        -77.035296,
+        38.889549
+      ]
+    },
+    {
+      "layer": "landmark",
+      "id": 1102652897865,
+      "name": "Dupont Cir",
+      "coordinates": [
+        -77.044143,
+        38.908444
+      ]
+    },
+    {
+      "layer": "road",
+      "id": 1104486823392,
+      "name": "Pennsylvania Ave NW",
+      "coordinates": [
+        -77.03946,
+        38.898813
+      ]
+    }
+  ],
+  "licenses": {
+    "naturalEarth": {
+      "license": "Public domain",
+      "attribution": "Made with Natural Earth.",
+      "url": "https://www.naturalearthdata.com/about/terms-of-use/",
+      "crs": "EPSG:4326",
+      "release": "5.1.2 (2022)"
+    },
+    "census": {
+      "license": "Public domain; acknowledgement required",
+      "attribution": "Source: U.S. Census Bureau, 2024 TIGER/Line® Shapefiles.",
+      "url": "https://www.census.gov/geographies/mapping-files/time-series/geo/tiger-line-file.2024.html",
+      "termsPath": "各源 ZIP 内 *.shp.iso.xml → Use Constraints",
+      "terms": "The TIGER/Line Shapefile products are not copyrighted however TIGER/Line and Census TIGER are registered trademarks of the U.S. Census Bureau. These products are free to use in a product or publication, however acknowledgement must be given to the U.S. Census Bureau as the source.",
+      "crs": "EPSG:4269",
+      "release": "2024 TIGER/Line"
+    }
+  },
+  "sources": {
+    "land": {
+      "license": "naturalEarth",
+      "version": "4.1.0",
+      "url": "https://naturalearth.s3.amazonaws.com/5.1.2/110m_physical/ne_110m_land.zip",
+      "sha256": "1926c621afd6ac67c3f36639bb1236134a48d82226dc675d3e3df53d02d2a3de"
+    },
+    "cities": {
+      "license": "naturalEarth",
+      "version": "5.1.2",
+      "url": "https://naturalearth.s3.amazonaws.com/5.1.2/110m_cultural/ne_110m_populated_places_simple.zip",
+      "sha256": "3f3d99a9a5d84605bb3be07b94c9122b4d69d7545de478b314d75f5b0742afdf"
+    },
+    "district": {
+      "license": "census",
+      "version": "2024",
+      "url": "https://www2.census.gov/geo/tiger/TIGER2024/PLACE/tl_2024_11_place.zip",
+      "sha256": "edb5f856da4c9f0e24da70f875948a9a4b008476adbf85a8c29ab50e2b64a5ed"
+    },
+    "road": {
+      "license": "census",
+      "version": "2024",
+      "url": "https://www2.census.gov/geo/tiger/TIGER2024/ROADS/tl_2024_11001_roads.zip",
+      "sha256": "57db506335e40e1be77b5ce3f8f2678f9413dbad540ef4b8131da3c6e2f1a065"
+    },
+    "water": {
+      "license": "census",
+      "version": "2024",
+      "url": "https://www2.census.gov/geo/tiger/TIGER2024/AREAWATER/tl_2024_11001_areawater.zip",
+      "sha256": "59c456ca5784c103c90ca2d682de176b9758bf9ed3682bc5f3ceb5883f5d9e2a"
+    },
+    "landmark": {
+      "license": "census",
+      "version": "2024",
+      "url": "https://www2.census.gov/geo/tiger/TIGER2024/POINTLM/tl_2024_11_pointlm.zip",
+      "sha256": "918fa825266b212b6d20fd9adda1f4947889000157e0a046dcd2c295ef4cb194"
+    }
+  },
+  "sha256": "bd46cdd8baedfd4cc3f264e9f75ddde8479a89142ee857a1b5ac637aaff5f3e5",
+  "bytes": 948270
+}

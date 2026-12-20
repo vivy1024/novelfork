@@ -93,26 +93,22 @@ describe("写作模式接宿主文本生成", () => {
     expect(generateText.mock.calls[1]![0].maxTokens).toBe(2048);
   });
 
-  it("没有模型时退回提示词预览并说明原因；execute-prompt 直接 422", async () => {
+  it("没有模型时退回提示词预览并说明原因", async () => {
     const root = await tempRoot("nf-host-gen-");
     const app = createWritingModesRouter(routerContext(root, async () => NOT_CONFIGURED));
 
-    const preview = await (await app.request("/api/books/book-a/dialogue/generate", post({ characters: [{ name: "陆沉" }], scene: "雨夜" }))).json();
+    const preview = await (await app.request("/api/books/book-a/inline-write", post({ mode: "polish", selectedText: "雨夜里他没有回头。" }))).json();
     expect(preview).toMatchObject({
       mode: "prompt-preview", reason: "model-unavailable", modelUnavailableCode: "MODEL_NOT_CONFIGURED",
       explanation: { what: NOT_CONFIGURED.message, next: NOT_CONFIGURED.suggestedAction },
     });
     expect(preview.promptPreview).toEqual(expect.any(String));
-
-    const execute = await app.request("/api/books/book-a/writing-modes/execute-prompt", post({ prompt: "写一段雨夜" }));
-    expect(execute.status).toBe(422);
-    expect(await execute.json()).toMatchObject({ code: "MODEL_UNAVAILABLE", explanation: { what: NOT_CONFIGURED.message } });
   });
 
   it("宿主不提供文本生成或读取失败时同样按无模型处理，不碰旧的供应商配置", async () => {
     const root = await tempRoot("nf-host-gen-");
     const noHost = createWritingModesRouter(routerContext(root));
-    expect(await (await noHost.request("/api/books/book-a/outline/branch", post({}))).json()).toMatchObject({
+    expect(await (await noHost.request("/api/books/book-a/inline-write", post({ mode: "polish", selectedText: "x" }))).json()).toMatchObject({
       mode: "prompt-preview", modelUnavailableCode: "MODEL_HOST_UNSUPPORTED", explanation: { what: expect.any(String) },
     });
 
@@ -127,7 +123,7 @@ describe("写作模式接宿主文本生成", () => {
     const app = createWritingModesRouter(routerContext(root, async () => ({
       available: true, model: "anthropic:main", generateText: async () => { throw new Error("上游超时"); },
     })));
-    const response = await app.request("/api/books/book-a/outline/branch/b1/expand", post({ title: "分支" }));
+    const response = await app.request("/api/books/book-a/inline-write", post({ mode: "polish", selectedText: "雨夜里他没有回头。" }));
     expect(response.status).toBe(502);
     expect(await response.json()).toMatchObject({
       code: "MODEL_REQUEST_FAILED", model: "anthropic:main", explanation: { what: expect.stringContaining("上游超时") },

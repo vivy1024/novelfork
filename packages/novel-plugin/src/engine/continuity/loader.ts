@@ -12,6 +12,7 @@ import { listChapterFiles } from "../writing-resource/chapter-layout.js";
 import { DEATH_VALUE_WORDS, excerptSentence } from "./checks-shared.js";
 import { normalizeStateFieldKey } from "./state-fields.js";
 import { loadForeshadowDebtThresholds } from "../narrative-taxonomy/foreshadow-debts-load.js";
+import { ORDINARY_MEMORY_SQL } from "../narrative-memory/event-scope.js";
 import { queryNarrativeFacts } from "../narrative-memory/storage.js";
 import type { NarrativeFact } from "../narrative-memory/types.js";
 import { listScenes } from "../narrative-memory/scene-store.js";
@@ -115,7 +116,7 @@ export async function loadContinuityInput(
 			evidence_text, confidence, source, status, risk_level,
 			subject_entry_id, object_entry_id, caused_by_json, tier, story_decision,
 			created_at, applied_at
-		FROM narrative_event WHERE book_id = ?
+		FROM narrative_event WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL}
 	`).all(bookId) as unknown as {
 		id: string; chapter_number: number; event_type: string; subject: string; predicate: string; object: string;
 		evidence_text: string | null; subject_entry_id: string | null; object_entry_id: string | null;

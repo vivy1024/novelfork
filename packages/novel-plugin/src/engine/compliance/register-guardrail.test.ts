@@ -6,7 +6,7 @@ import { closeStorageDatabase, initializeStorageDatabase, runStorageMigrations, 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { handleChapterAuditV2 } from "../../handlers/chapter-audit-v2.js";
-import { executePipelineWrite } from "../../handlers/pipeline-write-service.js";
+import { commitChapter } from "../../handlers/chapter-commit-service.js";
 import { executeRuntimeDomainTool } from "../../handlers/runtime-domain-tools.js";
 import { createComplianceRouter } from "../../routes/compliance.js";
 import type { RouterContext } from "../../routes/context.js";
@@ -191,9 +191,9 @@ describe("改造目标 5：语域纯洁度与原著专名防泄漏门禁（Regis
       expect.arrayContaining(["眼骸", "青池宗"]),
     );
 
-    // 3. pipeline.write 硬门拦截：出现原著专名「眼骸 / 陆江仙」时以 source-term-leak 打回，不保存污染章节
+    // 3. chapter.commit 硬门拦截：出现原著专名「眼骸 / 陆江仙」时以 source-term-leak 打回，不保存污染章节
     const leakyProse = `林渊盘膝坐在石室中，眼骸忽然闪过一道红光，耳畔仿佛响起陆江仙的叹息。${"夜色渐深，山风呼啸着掠过松林，吹动檐角铜铃。".repeat(20)}`;
-    const writeRes = await executePipelineWrite({
+    const writeRes = await commitChapter({
       bookId: "book-guard",
       content: leakyProse,
       skipContextGate: true,
@@ -216,6 +216,7 @@ describe("改造目标 5：语域纯洁度与原著专名防泄漏门禁（Regis
     }, {
       root,
       bookRoot,
+      dispatchToolCall: async () => ({ ok: true }),
     });
     expect(writeRes.ok).toBe(false);
     if (!writeRes.ok) {

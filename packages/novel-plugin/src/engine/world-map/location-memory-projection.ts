@@ -10,8 +10,11 @@ import { createHash } from "node:crypto";
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core";
 
+import { ORDINARY_MEMORY_SQL } from "../narrative-memory/event-scope.js";
+import { factReplayFilter } from "../narrative-memory/storage.js";
+import { createLocationIdentityIndex } from "./location-identity.js";
 import { loadWorldMap, saveWorldMap, WorldMapError } from "./store.js";
-import type { WorldLocationNode, WorldMapDocument } from "./types.js";
+import type { CharacterLocationPin, WorldLocationNode, WorldMapDocument } from "./types.js";
 
 export interface SettlementLocationEventInput {
   readonly id?: string;
@@ -40,7 +43,10 @@ export interface LocationChapterMemory {
 export interface LocationMemoryProjection {
   readonly locationId: string;
   readonly locationName: string;
+  /** 包含待确认事件与手标的最后一次出现，不代表该章已确认。 */
   readonly lastSeenChapter: number | null;
+  /** 已生效摘要的来源章；无有效依据时为 null。 */
+  readonly lastConfirmedChapter?: number | null;
   readonly latestStateSummary: string | null;
   readonly openChanges: readonly string[];
   readonly chapters: readonly LocationChapterMemory[];
@@ -148,169 +154,229 @@ export async function syncUnplacedLocationsToTray(
   }
 }
 
-interface EventRow {
-  readonly id: string;
-  readonly chapterNumber: number;
-  readonly eventType: string;
-  readonly subject: string;
-  readonly predicate: string;
-  readonly object: string;
-  readonly status: string;
-  readonly evidenceText: string;
-}
-
-interface FactRow {
-  readonly id: string;
-  readonly subject: string;
-  readonly predicate: string;
-  readonly object: string;
-  readonly sourceChapter: number | null;
-  readonly evidenceText: string | null;
-}
-
-/**
- * 纯只读地点记忆投影：地图右侧检查器与 chapter.preflight 共用同一实现。
- */
-export function buildLocationMemoryProjection(input: {
+interface LocationMemoryInput {
   readonly storage: StorageDatabase;
   readonly bookId: string;
   readonly map: WorldMapDocument;
   /** 指定单个地点 ID 时只算该地点；缺省时算地图内所有命中记忆的地点。 */
   readonly locationId?: string;
-  /** 截至哪一章（含）；用于写前预检不剧透未来章节。 */
+  /** 截至哪一章（含）；0 表示还没有前情。 */
   readonly asOfChapter?: number;
-}): readonly LocationMemoryProjection[] {
+  /** 由请求入口一次性计算，投影不读正文、不启动结算。 */
+  readonly staleChapters?: readonly number[];
+}
+
+interface MemoryRow {
+  readonly id: string;
+  readonly chapterNumber: number;
+  readonly subject: string;
+  readonly subjectEntryId: string | null;
+  readonly predicate: string;
+  readonly object: string;
+  readonly objectEntryId: string | null;
+  readonly participants: string | null;
+  readonly status: "pending" | "applied";
+  readonly evidenceText: string | null;
+}
+
+type LocationIndex = ReturnType<typeof createLocationIdentityIndex>;
+
+function parseAliases(json: string): string[] {
+  try {
+    const value: unknown = JSON.parse(json);
+    return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function readLocationIndex(input: LocationMemoryInput, tables: ReadonlySet<string>): LocationIndex {
+  const { storage: { sqlite }, bookId, map } = input;
+  const bindings = map.locations.flatMap((loc) => loc.jingweiEntryId ? [loc.jingweiEntryId] : []);
+  const entries = bindings.length && tables.has("story_jingwei_entry")
+    ? sqlite.prepare<{ id: string; title: string; aliases: string }>(`
+        SELECT id, title, aliases_json AS aliases FROM story_jingwei_entry
+        WHERE book_id = ? AND deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))
+      `).all(bookId, JSON.stringify(bindings))
+    : [];
+  const entities = tables.has("narrative_entity")
+    ? sqlite.prepare<{ id: string; name: string; entryId: string | null; aliases: string }>(`
+        SELECT id, canonical_name AS name, entry_id AS entryId, aliases_json AS aliases FROM narrative_entity
+        WHERE book_id = ? AND entity_type = 'location'
+      `).all(bookId)
+    : [];
+  return createLocationIdentityIndex(map.locations,
+    entries.map((entry) => ({ ...entry, aliases: parseAliases(entry.aliases) })),
+    entities.map((entity) => ({ ...entity, aliases: parseAliases(entity.aliases) })),
+  );
+}
+
+/** SQL 先按书、截止章、有效期与来源裁剪；单点再筛候选。仅探测旧表，不能调用会改库的 ensure。 */
+function readMemoryRows(
+  input: LocationMemoryInput,
+  tables: ReadonlySet<string>,
+  kind: "event" | "fact",
+  maxChapter: number,
+  targetKeys: readonly string[],
+): MemoryRow[] {
+  const { sqlite } = input.storage;
+  const table = kind === "event" ? "narrative_event" : "narrative_fact";
+  if (maxChapter < 1 || !tables.has(table)) return [];
+  const columns = new Set(sqlite.prepare<{ name: string }>(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+  const subjectId = columns.has("subject_entry_id") ? "f.subject_entry_id" : "NULL";
+  const objectId = columns.has("object_entry_id") ? "f.object_entry_id" : "NULL";
+  const linkSource = kind === "fact" && tables.has("narrative_event") && columns.has("source_id");
+  const eventId = kind === "event" ? "f.id" : linkSource ? "src.id" : null;
+  const participants = eventId && tables.has("narrative_event_participant")
+    ? `FROM narrative_event_participant p WHERE p.book_id = f.book_id AND p.event_id = ${eventId}`
+    : null;
+  // 无来源章的旧事实只能按有依据的生效章归档，不能虚构一次第 1 章出场。
+  const chapter = kind === "event" ? "f.chapter_number"
+    : `COALESCE(f.source_chapter, ${linkSource ? "src.chapter_number," : ""} f.valid_from_chapter)`;
+  const replay = kind === "event"
+    ? { sql: "f.status IN ('applied', 'pending') AND f.chapter_number NOT IN stale", params: [] }
+    : factReplayFilter(input.asOfChapter, input.staleChapters, { exclusiveEnd: true });
+  const validSource = linkSource ? `AND (f.source_type <> 'event' OR f.source_id IS NULL
+    OR (src.status = 'applied' AND src.${ORDINARY_MEMORY_SQL}
+      AND src.chapter_number <= cutoff AND src.chapter_number NOT IN stale))` : "";
+  const candidates = input.locationId ? `AND (
+    lower(trim(f.subject)) IN target OR lower(trim(f.object)) IN target
+    OR lower(${subjectId}) IN target OR lower(${objectId}) IN target
+    ${participants ? `OR EXISTS (SELECT 1 ${participants} AND lower(p.entity_id) IN target)` : ""}
+  )` : "";
+  return sqlite.prepare<MemoryRow>(`
+    WITH stale AS (SELECT value FROM json_each(?)), target AS (SELECT value FROM json_each(?))
+    SELECT f.id, ${chapter} AS chapterNumber, f.subject, f.predicate, f.object,
+           ${subjectId} AS subjectEntryId, ${objectId} AS objectEntryId,
+           ${kind === "event" ? "f.status" : "'applied'"} AS status, f.evidence_text AS evidenceText,
+           ${participants ? `(SELECT json_group_array(json_array(p.role, p.entity_id)) ${participants})` : "NULL"} AS participants
+    FROM (SELECT ? AS cutoff) CROSS JOIN ${table} f
+    ${linkSource ? "LEFT JOIN narrative_event src ON f.source_type = 'event' AND src.id = f.source_id AND src.book_id = f.book_id" : ""}
+    WHERE f.book_id = ? AND f.${ORDINARY_MEMORY_SQL} AND ${chapter} BETWEEN 1 AND cutoff
+      AND ${replay.sql} ${validSource} ${candidates}
+    ORDER BY chapterNumber ASC, f.created_at ASC, f.rowid ASC
+  `).all(JSON.stringify(input.staleChapters ?? []), JSON.stringify(targetKeys), maxChapter, input.bookId, ...replay.params);
+}
+
+/** 一条事件可关联两个地点；同一地点命中多次也只记一条。显式条目优先于可重建的参与者索引。 */
+function resolveRowLocations(row: MemoryRow, index: LocationIndex): Set<string> {
+  const result = new Set<string>();
+  const participants: [string, string][] = row.participants ? JSON.parse(row.participants) : [];
+  function addSide(role: string, text: string, entryId: string | null) {
+    const actors = participants.filter(([side]) => side === role);
+    if (!entryId && actors.length) {
+      for (const [, entityId] of actors) {
+        const match = index.idToLocationId.get(entityId);
+        if (match) result.add(match);
+      }
+    } else {
+      const match = index.resolve(text, entryId);
+      if (match) result.add(match);
+    }
+  }
+  addSide("agent", row.subject, row.subjectEntryId);
+  addSide("patient", row.object, row.objectEntryId);
+  return result;
+}
+
+/** 纯只读地点记忆投影：地图右侧检查器与 chapter.preflight 共用同一实现。 */
+export function buildLocationMemoryProjection(input: LocationMemoryInput): readonly LocationMemoryProjection[] {
   const targetLocations = input.locationId
     ? input.map.locations.filter((loc) => loc.id === input.locationId)
     : input.map.locations;
   if (targetLocations.length === 0) return [];
 
-  let events: EventRow[] = [];
-  let facts: FactRow[] = [];
-  try {
-    events = input.storage.sqlite.prepare<EventRow>(`
-      SELECT
-        id,
-        chapter_number AS chapterNumber,
-        event_type AS eventType,
-        subject,
-        predicate,
-        object,
-        status,
-        evidence_text AS evidenceText
-      FROM narrative_event
-      WHERE book_id = ? AND status IN ('applied', 'pending')
-      ORDER BY chapter_number ASC, created_at ASC
-    `).all(input.bookId);
-  } catch {
-    events = [];
+  const tables = new Set(input.storage.sqlite.prepare<{ name: string }>(`
+    SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (
+      'story_jingwei_entry', 'narrative_entity', 'narrative_event_participant', 'narrative_event', 'narrative_fact'
+    )
+  `).all().map((table) => table.name));
+  const index = readLocationIndex(input, tables);
+  const maxChapter = input.asOfChapter ?? Number.MAX_SAFE_INTEGER;
+  const stale = new Set(input.staleChapters);
+  const targetKeys = input.locationId
+    ? [...index.aliasToLocationId, ...index.idToLocationId]
+        .filter(([, id]) => id === input.locationId).map(([key]) => key.toLowerCase())
+    : [];
+  const byLocation = new Map<string, Map<number, LocationMemoryItem[]>>();
+  function append(locationId: string, chapter: number, item: LocationMemoryItem) {
+    if (input.locationId && input.locationId !== locationId) return;
+    const chapters = byLocation.get(locationId) ?? new Map<number, LocationMemoryItem[]>();
+    const items = chapters.get(chapter) ?? [];
+    items.push(item);
+    chapters.set(chapter, items);
+    byLocation.set(locationId, chapters);
   }
 
-  try {
-    facts = input.storage.sqlite.prepare<FactRow>(`
-      SELECT
-        id,
-        subject,
-        predicate,
-        object,
-        source_chapter AS sourceChapter,
-        evidence_text AS evidenceText
-      FROM narrative_fact
-      WHERE book_id = ? AND retired_at IS NULL
-      ORDER BY COALESCE(source_chapter, 0) ASC
-    `).all(input.bookId);
-  } catch {
-    facts = [];
-  }
-
-  const maxChapter = input.asOfChapter;
-  const results: LocationMemoryProjection[] = [];
-
-  for (const loc of targetLocations) {
-    const locName = loc.name.trim();
-    if (!locName) continue;
-
-    const byChapter = new Map<number, LocationMemoryItem[]>();
-    const openChanges: string[] = [];
-    const pushItem = (chapter: number, item: LocationMemoryItem) => {
-      if (maxChapter !== undefined && chapter > maxChapter) return;
-      const list = byChapter.get(chapter) ?? [];
-      list.push(item);
-      byChapter.set(chapter, list);
-    };
-
-    for (const ev of events) {
-      if (maxChapter !== undefined && ev.chapterNumber > maxChapter) continue;
-      const hit = ev.subject === locName
-        || ev.object === locName
-        || ev.subject.includes(locName)
-        || ev.object.includes(locName);
-      if (!hit) continue;
-      const summary = `${ev.subject}${ev.predicate}${ev.object}`;
-      const status = ev.status === "pending" ? "pending" : "applied";
-      pushItem(ev.chapterNumber, {
-        id: ev.id,
-        kind: "event",
-        summary,
-        status,
-        ...(ev.evidenceText?.trim() ? { evidenceText: ev.evidenceText.trim() } : {}),
-      });
-      if (status === "pending") {
-        openChanges.push(`第${ev.chapterNumber}章待确认：${summary}`);
+  for (const kind of ["event", "fact"] as const) {
+    for (const row of readMemoryRows(input, tables, kind, maxChapter, targetKeys)) {
+      for (const locationId of resolveRowLocations(row, index)) {
+        append(locationId, row.chapterNumber, {
+          id: row.id,
+          kind,
+          summary: kind === "event" ? `${row.subject}${row.predicate}${row.object}`
+            : `${row.subject} · ${row.predicate}：${row.object}`,
+          status: row.status,
+          ...(row.evidenceText?.trim() ? { evidenceText: row.evidenceText.trim() } : {}),
+        });
       }
     }
+  }
 
-    for (const fact of facts) {
-      const ch = fact.sourceChapter ?? 1;
-      if (maxChapter !== undefined && ch > maxChapter) continue;
-      const hit = fact.subject === locName || fact.object === locName;
-      if (!hit) continue;
-      pushItem(ch, {
-        id: fact.id,
-        kind: "fact",
-        summary: `${fact.subject} · ${fact.predicate}：${fact.object}`,
-        status: "applied",
-        ...(fact.evidenceText?.trim() ? { evidenceText: fact.evidenceText.trim() } : {}),
-      });
-    }
-
-    for (const pin of input.map.characterPins) {
-      if (pin.locationId !== loc.id) continue;
-      if (maxChapter !== undefined && pin.chapterNumber > maxChapter) continue;
-      pushItem(pin.chapterNumber, {
-        id: pin.id,
-        kind: "pin",
-        summary: `${pin.characterName}位于「${locName}」`,
-        status: pin.source === "author" ? "author" : "derived",
-        ...(pin.note ? { evidenceText: pin.note } : {}),
-      });
-    }
-
-    const sortedChapters: LocationChapterMemory[] = [...byChapter.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([chapterNumber, items]) => ({ chapterNumber, items }));
-
-    if (!input.locationId && sortedChapters.length === 0) continue;
-
-    const lastChapterEntry = sortedChapters[sortedChapters.length - 1];
-    const lastAppliedEventOrFact = [...sortedChapters]
-      .reverse()
-      .flatMap((c) => c.items.map((item) => ({ chapterNumber: c.chapterNumber, item })))
-      .find((entry) => (entry.item.kind === "event" || entry.item.kind === "fact") && entry.item.status === "applied");
-
-    results.push({
-      locationId: loc.id,
-      locationName: locName,
-      lastSeenChapter: lastChapterEntry ? lastChapterEntry.chapterNumber : null,
-      latestStateSummary: lastAppliedEventOrFact
-        ? `第${lastAppliedEventOrFact.chapterNumber}章：${lastAppliedEventOrFact.item.summary}`
-        : lastChapterEntry
-          ? `第${lastChapterEntry.chapterNumber}章：${lastChapterEntry.items[0]!.summary}`
-          : null,
-      openChanges,
-      chapters: sortedChapters,
+  // 单地点请求也必须先看完整地图的同章手标，避免旧派生锚点在另一处复活。
+  const pins = new Map<string, CharacterLocationPin>();
+  for (const pin of input.map.characterPins) {
+    if (pin.chapterNumber > maxChapter || (pin.source !== "author" && stale.has(pin.chapterNumber))) continue;
+    const key = `${pin.characterName}\0${pin.chapterNumber}`;
+    const previous = pins.get(key);
+    if (!previous || (previous.source !== "author" && pin.source === "author")) pins.set(key, pin);
+  }
+  for (const pin of pins.values()) {
+    const locationName = index.nameById.get(pin.locationId);
+    if (!locationName) continue;
+    append(pin.locationId, pin.chapterNumber, {
+      id: pin.id,
+      kind: "pin",
+      summary: `${pin.characterName}位于「${locationName}」`,
+      status: pin.source === "author" ? "author" : "derived",
+      ...(pin.note ? { evidenceText: pin.note } : {}),
     });
   }
 
+  const results: LocationMemoryProjection[] = [];
+  for (const loc of targetLocations) {
+    const byChapter = byLocation.get(loc.id);
+    if (!byChapter && !input.locationId) continue;
+    const chapters = [...(byChapter ?? [])]
+      .sort(([a], [b]) => a - b)
+      .map(([chapterNumber, items]) => ({ chapterNumber, items }));
+    const openChanges: string[] = [];
+    let applied: { chapter: number; summary: string } | undefined;
+    let pin: { chapter: number; summary: string } | undefined;
+    for (const { chapterNumber: chapter, items } of chapters) {
+      for (const item of items) {
+        if (item.status === "pending") {
+          openChanges.push(`第${chapter}章待确认：${item.summary}`);
+        } else if (item.status === "author" && stale.has(chapter)) {
+          openChanges.push(`第${chapter}章待重结算，已保留作者手标，请核对：${item.summary}`);
+        } else if (item.kind === "pin") {
+          pin = { chapter, summary: item.summary };
+        } else {
+          applied = { chapter, summary: item.summary };
+        }
+      }
+    }
+    // 锚点仅在没有已生效的地点变迁时补充出场信息；待确认事件从不兜底。
+    const confirmed = applied ?? pin;
+    results.push({
+      locationId: loc.id,
+      locationName: index.nameById.get(loc.id)!,
+      lastSeenChapter: chapters.at(-1)?.chapterNumber ?? null,
+      lastConfirmedChapter: confirmed?.chapter ?? null,
+      latestStateSummary: confirmed ? `第${confirmed.chapter}章：${confirmed.summary}` : null,
+      openChanges,
+      chapters,
+    });
+  }
   return results;
 }

@@ -1,4 +1,6 @@
 import { NotFoundError, skillService, ValidationError } from "@vivy1024/narrafork-runtime-bridge";
+import { getStorageDatabase } from "@vivy1024/novelfork-core";
+import { searchBook } from "../../../novel-plugin/src/engine/book-search";
 import { planWorkflowTeam, readWorkflowRecipes, workflowTeamIdForBook } from "@vivy1024/novelfork-novel-plugin/engine";
 import {
 	handleProjectWritingSkillDelete,
@@ -6,7 +8,6 @@ import {
 	handleWritingSkillsRead,
 	handleWritingSkillsWrite,
 } from "../../../novel-plugin/src/handlers/writing-skill-handlers";
-import { checkForeshadowDebtThresholds } from "../../../novel-plugin/src/engine/narrative-taxonomy/foreshadow-debts";
 import { Hono } from "hono";
 import { z } from "zod/v4";
 import {
@@ -38,6 +39,7 @@ const guidedSetupAnswerSchema = z
 
 const guidedSetupSchema = z
 	.object({
+		expectedMethodId: z.string().trim().min(1).max(64).optional(),
 		answers: z.record(z.string().trim().min(1).max(80), guidedSetupAnswerSchema),
 	})
 	.strict();
@@ -74,16 +76,7 @@ const bookBasicSettingsPatchSchema = z
 		targetChapters: z.number().int().min(1).max(100_000).nullable().optional(),
 		arcTrackingMode: z.enum(["off", "rule", "llm"]).optional(),
 		customSensitiveWords: z.string().max(50_000).optional(),
-		// 伏笔阈值：null 表示恢复默认。与书籍设置界面共用 checkForeshadowDebtThresholds 这一条规则。
-		foreshadowDebtThresholds: z
-			.object({ watchChapters: z.number(), overdueChapters: z.number() })
-			.strict()
-			.superRefine((value, ctx) => {
-				const checked = checkForeshadowDebtThresholds(value);
-				if (!checked.ok) ctx.addIssue({ code: "custom", message: checked.explanation });
-			})
-			.nullable()
-			.optional(),
+		strictAcceptance: z.boolean().optional(),
 	})
 	.strict()
 	.refine((value) => Object.keys(value).length > 0, "至少提供一项可保存的书籍设置");
@@ -116,6 +109,7 @@ const bookRebindWorkspaceSchema = z
 const workspaceResourceSaveSchema = z.object({
 	content: z.string().max(2_000_000),
 	expectedHash: z.string().regex(/^[a-f\d]{64}$/u).optional(),
+	expectedManuscriptId: z.string().uuid().nullable().optional(),
 }).strict();
 const workspaceChapterCreateSchema = z
 	.object({
@@ -129,6 +123,7 @@ const workspaceFileWriteSchema = z
 		path: z.string().trim().min(1).max(2_000),
 		content: z.string().max(2_000_000),
 		mode: z.enum(WORKSPACE_FILE_WRITE_MODES).optional(),
+		expectedHash: workspaceResourceSaveSchema.shape.expectedHash,
 	})
 	.strict();
 const workspacePathSchema = z.object({ path: z.string().trim().min(1).max(2_000) }).strict();
@@ -300,6 +295,22 @@ bookDomainRoutes.put("/workbench-focus", async (c) => {
 	return c.json({ ok: true, focus: saved });
 });
 
+const searchQuery = z.object({
+	q: z.string().trim().min(1).max(160),
+	offset: z.coerce.number().int().min(0).max(100_000).default(0),
+	limit: z.coerce.number().int().min(1).max(80).default(30),
+});
+
+bookDomainRoutes.get("/search", async (c) => {
+	const bookId = requiredParam(c, "bookId");
+	const { root } = await novelForkProductBookService.getTrustedBookConfiguration(bookId, actor(c));
+	const parsed = searchQuery.safeParse(c.req.query());
+	if (!parsed.success) throw new ValidationError("请输入 1 至 160 字的搜索内容并检查分页参数。");
+	return c.json(await searchBook({ ...parsed.data, bookRoot: root, bookId, storage: getStorageDatabase(), signal: c.req.raw.signal }));
+});
+bookDomainRoutes.get("/guided-setup", async (c) => {
+	return c.json(await novelForkProductBookService.getGuidedSetup(requiredParam(c, "bookId"), actor(c)));
+});
 /** NewBookGuide completion: POST /api/books/:bookId/guided-setup */
 bookDomainRoutes.post("/guided-setup", async (c) => {
 	const parsed = guidedSetupSchema.safeParse(await c.req.json().catch(() => ({})));
@@ -409,13 +420,7 @@ bookDomainRoutes.get("/chapters/:chapterNumber", async (c) => {
 	if (!Number.isSafeInteger(chapterNumber) || chapterNumber < 1) {
 		throw new ValidationError("chapterNumber must be a positive integer");
 	}
-	const workspace = await novelForkProductBookService.getWorkspace(
-		requiredParam(c, "bookId"),
-		actor(c),
-	);
-	const resource = workspace.resources.find(
-		(candidate) => candidate.id === `chapter:${chapterNumber}`,
-	);
+	const resource = await novelForkProductBookService.readWorkspaceChapter(requiredParam(c, "bookId"), actor(c), chapterNumber);
 	if (!resource || typeof resource.content !== "string") {
 		return c.json({ error: "Chapter not found" }, 404);
 	}
@@ -451,6 +456,7 @@ bookDomainRoutes.post("/chapters/reconcile", async (c) => {
 			requiredParam(c, "bookId"),
 			actor(c),
 			since,
+			c.req.query("workspace") === "1",
 		),
 	);
 });
@@ -467,7 +473,7 @@ bookDomainRoutes.put("/chapters/:chapterNumber", async (c) => {
 		`chapter:${chapterNumber}`,
 		parsed.data.content,
 		actor(c),
-		{ expectedHash: parsed.data.expectedHash },
+		{ expectedHash: parsed.data.expectedHash, expectedManuscriptId: parsed.data.expectedManuscriptId },
 	);
 	return c.json({ ok: true, chapterNumber, chapterContentHash: resource.metadata?.chapterContentHash });
 });
@@ -495,7 +501,7 @@ bookDomainRoutes.put("/files", async (c) => {
 	const parsed = workspaceFileWriteSchema.safeParse(await c.req.json());
 	if (!parsed.success) throw new ValidationError(parsed.error.message);
 	return c.json(await novelForkProductBookService.writeWorkspaceFile(
-		requiredParam(c, "bookId"), parsed.data.path, parsed.data.content, actor(c), parsed.data.mode ?? "overwrite",
+		requiredParam(c, "bookId"), parsed.data.path, parsed.data.content, actor(c), parsed.data.mode ?? "overwrite", parsed.data.expectedHash,
 	));
 });
 
@@ -528,9 +534,17 @@ bookDomainRoutes.post("/files/delete", async (c) => {
 export const bookWorkspaceRoutes = forwardErrorsToParent(new Hono());
 
 bookWorkspaceRoutes.get("/", async (c) => {
-	return c.json(
-		await novelForkProductBookService.getWorkspace(requiredParam(c, "bookId"), actor(c)),
-	);
+	const preview = c.req.query("chapters") === "metadata";
+	const workspace = await novelForkProductBookService.getWorkspace(requiredParam(c, "bookId"), actor(c), preview);
+	if (!preview) return c.json(workspace);
+	return c.json({
+		...workspace,
+		resources: workspace.resources.map(resource => {
+			if (resource.metadata.detailSource !== "list-preview") return resource;
+			const { content: _, metadata: { chapterContentHash: _hash, ...metadata }, ...item } = resource;
+			return { ...item, metadata };
+		}),
+	});
 });
 
 // GET /workspace 只返回内存视图、不落盘；磁盘与索引不一致（pendingReconcile > 0）时，
@@ -558,7 +572,7 @@ bookWorkspaceRoutes.put("/resources/:resourceId", async (c) => {
 			requiredParam(c, "resourceId"),
 			parsed.data.content,
 			actor(c),
-			{ expectedHash: parsed.data.expectedHash, requireChapterHash: true },
+			{ expectedHash: parsed.data.expectedHash, expectedManuscriptId: parsed.data.expectedManuscriptId },
 		),
 	);
 });

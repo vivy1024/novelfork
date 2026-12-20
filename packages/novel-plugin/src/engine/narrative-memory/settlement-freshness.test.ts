@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -21,6 +21,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 import { chapterRelativePath, writeChapterIndex } from "../writing-resource/chapter-layout.js";
+import { resolveBookWritingStateSummary, resolveChapterWritingState } from "../../handlers/chapter-writing-state.js";
 import { chapterContentFingerprint, ensureSettlementLedgerSchema } from "./settlement-idempotency.js";
 import { clearSettlementFreshnessCache, readBookSettlementFreshness } from "./settlement-freshness.js";
 
@@ -62,6 +63,13 @@ afterEach(async () => {
   await rm(tempDir, { recursive: true, force: true });
 });
 
+it.each(["{", "{}"])("读取结算边界不隔离或重命名损坏的索引：%s", async (content) => {
+  const path = join(bookRoot, "chapters", "index.json");
+  await mkdir(join(bookRoot, "chapters"), { recursive: true });
+  await writeFile(path, content);
+  await expect(readBookSettlementFreshness(storage, "book-1", bookRoot)).rejects.toMatchObject({ code: "CHAPTER_INDEX_CORRUPT" });
+  expect(await readFile(path, "utf8")).toBe(content);
+});
 describe("readBookSettlementFreshness after a file revert (T-20)", () => {
   it("reports a settled chapter stale when the disk body was reverted but the index still holds the old fingerprint", async () => {
     // 结算时正文为 settledOriginal；之后 Runtime 回退把磁盘正文改成 settledThenReverted。
@@ -152,6 +160,57 @@ describe("readBookSettlementFreshness 指纹缓存（长篇每章写作不再重
     await writeChapterIndex(bookRoot, entries);
     return paths;
   }
+
+  it("写章摘要批量只读台账，与新鲜度共享旧章缓存；改稿后更新标题、字数和结算状态", async () => {
+    const paths = await seedSettledBook();
+    const input = { bookId: "book-1", bookRoot, storage };
+    await readBookSettlementFreshness(storage, input.bookId, bookRoot);
+    readCounter.paths.length = 0;
+    const prepare = vi.spyOn(storage.sqlite, "prepare");
+    const first = await resolveBookWritingStateSummary(input);
+    expect(first.chapters.every((item) => item.settlementStatus === "settled")).toBe(true);
+    expect(prepare.mock.calls.filter(([sql]) => /FROM narrative_chapter_settlement/iu.test(sql))).toHaveLength(1);
+    prepare.mockRestore();
+    expect(readCounter.paths).toEqual([]);
+
+    const changed = "# 新标题\n\nTwo words.";
+    await writeFile(paths.get(3)!, changed, "utf8");
+    readCounter.paths.length = 0;
+    const edited = await resolveBookWritingStateSummary(input);
+    expect(edited.chapters[2]).toMatchObject({ title: "新标题", wordCount: 9, settlementStatus: "stale" });
+    expect(readCounter.paths).toEqual([paths.get(3)]);
+    readCounter.paths.length = 0;
+    expect(await resolveBookWritingStateSummary(input)).toEqual(edited);
+    expect(readCounter.paths).toEqual([]);
+    expect((await readBookSettlementFreshness(storage, input.bookId, bookRoot)).staleChapters).toEqual([3]);
+    expect(readCounter.paths).not.toContain(paths.get(3));
+  });
+
+  it("计数口径改变不沿用旧字数，结算指纹只归一化首尾空白与换行", async () => {
+    const paths = await seedSettledBook();
+    const input = { bookId: "book-1", bookRoot, storage };
+    await writeFile(paths.get(1)!, "# Opening\r\n\r\nTwo words.\r\n");
+    storage.sqlite.prepare("UPDATE narrative_chapter_settlement SET content_fingerprint = ? WHERE chapter_number = 1")
+      .run(chapterContentFingerprint("# Opening\n\nTwo words."));
+    expect((await resolveBookWritingStateSummary(input)).chapters[0]).toMatchObject({ title: "Opening", wordCount: 9, settlementStatus: "settled" });
+    await writeFile(join(bookRoot, "book.json"), JSON.stringify({ language: "en" }));
+    expect((await resolveBookWritingStateSummary(input)).chapters[0]).toMatchObject({ wordCount: 2, settlementStatus: "settled" });
+    expect((await resolveChapterWritingState({ ...input, chapterNumber: 1 })).existingWordCount).toBe(2);
+    await writeFile(join(bookRoot, "book.json"), JSON.stringify({ countingMode: "zh_chars" }));
+    expect((await resolveBookWritingStateSummary(input)).chapters[0]?.wordCount).toBe(9);
+    await writeFile(join(bookRoot, "book.json"), JSON.stringify({ countingMode: "en_words" }));
+    expect((await resolveBookWritingStateSummary(input)).chapters[0]?.wordCount).toBe(2);
+  });
+
+  it("空库查询整书与单章时不初始化台账和记忆表", async () => {
+    await writeChapterFile(1, "开篇", "从这里开始。");
+    const schema = () => storage.sqlite.prepare("SELECT name FROM sqlite_master ORDER BY name").all();
+    const before = schema();
+    const input = { bookId: "book-1", bookRoot, storage };
+    expect((await resolveBookWritingStateSummary(input)).chapters[0]?.settlementStatus).toBe("never-settled");
+    expect((await resolveChapterWritingState({ ...input, chapterNumber: 1 })).settlementStatus).toBe("never-settled");
+    expect(schema()).toEqual(before);
+  });
 
   it("首次读全部；之后只重读最近 3 章，没改的章不读", async () => {
     await seedSettledBook();

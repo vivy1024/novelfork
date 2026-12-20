@@ -25,6 +25,7 @@ import {
   type EntityKnowledgeAnswer,
   type KnowledgeEntity,
 } from "../../narrative-entity/knowledge-index.js";
+import { readWorldBeliefs } from "../../world-map/world-beliefs.js";
 import { estimateTokens } from "../../jingwei/context/token-budget.js";
 import type { NarrativeRetrievalChannel } from "../channels.js";
 import { NarrativeContextCardSchema, type NarrativeContextCard } from "../types.js";
@@ -37,6 +38,7 @@ export interface KnowledgeChannelInput {
   readonly storage: StorageDatabase;
   readonly bookId: string;
   readonly currentChapter?: number;
+  readonly staleChapters?: readonly number[];
   /** 本章出场名单（scene.spec 点名实体 + 用户点选实体），按实体索引归并。 */
   readonly entities?: readonly string[];
   readonly maxEntities?: number;
@@ -64,20 +66,23 @@ function knowledgeCardContent(answer: EntityKnowledgeAnswer, visibleChapter: num
   const anchor = visibleChapter !== undefined ? `截至 ${formatChapter(visibleChapter)}` : "至今";
   const lines: string[] = [];
   if (answer.state.length > 0) {
-    lines.push(`现状（${anchor}，由状态流水回放）：`);
+    lines.push(`状态记录（${anchor}，由状态流水回放）：`);
     for (const item of answer.state) {
-      lines.push(`- ${item.fluent}：${item.value}（${formatChapter(item.chapter)}记）`);
+      const when = item.staleSinceChapter === undefined
+        ? `${formatChapter(item.chapter)}记`
+        : `${formatChapter(item.chapter)}上次确认，${formatChapter(item.staleSinceChapter)}起待复核`;
+      lines.push(`- ${item.fluent}：${item.value}（${when}）`);
     }
   }
   if (answer.unaware.length > 0) {
-    lines.push(`写作禁忌（${anchor}他尚不知道、与剧情有关的事；不要让他主动提及或据此行动）：`);
+    lines.push(`作者写作禁忌（${anchor}未见获悉依据；不是确定不知，不让人物无故据此行动）：`);
     for (const item of answer.unaware) {
       lines.push(`- ${formatChapter(item.chapter)}：${item.subject} · ${item.predicate} → ${item.object}`);
     }
   }
   const content = lines.join("\n");
   const briefParts: string[] = [];
-  if (answer.state.length > 0) briefParts.push(`现状 ${answer.state.length} 条`);
+  if (answer.state.length > 0) briefParts.push(`状态记录 ${answer.state.length} 条`);
   if (answer.unaware.length > 0) briefParts.push(`禁忌 ${answer.unaware.length} 条`);
   const brief = `知情边界（${anchor}）：${briefParts.join("，")}`;
   return { content, brief, summary: content.split("\n").slice(0, 3).join("\n") || brief };
@@ -118,9 +123,27 @@ export function createKnowledgeChannel(): NarrativeRetrievalChannel<KnowledgeCha
       const cards: NarrativeContextCard[] = [];
       const perEntity: Array<{ entityId: string; name: string; stateCount: number; unawareCount: number; cardId: string }> = [];
       for (const entity of picked) {
+        // 角色材料独立成卡，不拼接作者的未知事实、原文和真假标签。
+        if (visibleChapter !== undefined && (entity.firstChapter ?? 0) <= visibleChapter) {
+          const { current } = readWorldBeliefs({ storage: input.storage, bookId: input.bookId,
+            observer: { characterId: entity.id }, asOfChapter: visibleChapter, staleChapters: input.staleChapters });
+          if (current.length) {
+            const lines = [...current].sort((a, b) => b.chapterNumber - a.chapterNumber).slice(0, statePerEntity)
+              .map(({ claim, summary }) => `- ${"routeId" in claim ? `路线 ${claim.routeId}` : `地点 ${claim.locationId}`}：${summary}`);
+            const content = `${entity.name}所信（截至第${visibleChapter}章，仅供该人物行动和对白）：\n${lines.join("\n")}`;
+            cards.push(NarrativeContextCardSchema.parse({
+              id: `belief:${input.bookId}:${entity.id}:${visibleChapter}`, bookId: input.bookId,
+              sourceType: "runtime-state", sourceId: entity.id, channel: "knowledge",
+              title: `个人所信：${entity.name}`, content, brief: content.slice(0, 180),
+              tags: ["character-belief"], entities: [entity.name], priority: 93, importance: 92, accessCount: 0,
+              reason: "该人物截至上一章的有效见闻，不替其他人作判断。", estimatedTokens: Math.max(1, estimateTokens(content)),
+            }));
+          }
+        }
         const answer = queryEntityKnowledge(input.storage, input.bookId, {
           entityId: entity.id,
           ...(visibleChapter !== undefined ? { chapter: visibleChapter } : {}),
+          staleChapters: input.staleChapters,
           unawareLimit: unawarePerEntity,
           stateLimit: statePerEntity,
         });
@@ -137,7 +160,7 @@ export function createKnowledgeChannel(): NarrativeRetrievalChannel<KnowledgeCha
             content,
             summary,
             brief,
-            tags: ["knowledge-boundary", "derived"],
+            tags: ["knowledge-boundary", "derived", "author-only"],
             entities: [entity.name],
             priority: 60,
             importance: 65,

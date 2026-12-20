@@ -101,6 +101,41 @@ function nextCommandId(prefix: string): string {
 // 常用地图编辑命令构造器
 // ---------------------------------------------------------------------------
 
+export function createEarthYearCommand(previous?: number, next?: number): MapCommand {
+  function apply(doc: WorldAtlasDocument, year?: number) {
+    const updated = { ...doc };
+    if (year == null) delete updated.futureEarthYear;
+    else updated.futureEarthYear = year;
+    return updated;
+  }
+  return {
+    id: nextCommandId("earth-year"), label: "调整全书地球背景年份",
+    redo: (doc) => apply(doc, next), undo: (doc) => apply(doc, previous),
+  };
+}
+
+type RegisteredMap = WorldAtlasDocument["maps"][number];
+
+/** 配准仅改变地理参照；撤销不还原其他地图字段，也不改写任何落点。 */
+export function createGeoRegistrationCommand(
+  { id, geoRegistration: previous }: RegisteredMap,
+  registration: NonNullable<RegisteredMap["geoRegistration"]>,
+): MapCommand {
+  const apply = (doc: WorldAtlasDocument, value: RegisteredMap["geoRegistration"]): WorldAtlasDocument => ({
+    ...doc,
+    maps: doc.maps.map((node) => {
+      if (node.id !== id) return node;
+      const updated = { ...node };
+      if (value) updated.geoRegistration = value;
+      else delete updated.geoRegistration;
+      return updated;
+    }),
+  });
+  return {
+    id: nextCommandId("register"), label: "调整地理配准",
+    redo: (doc) => apply(doc, registration), undo: (doc) => apply(doc, previous),
+  };
+}
 /** 落位 / 移动到指定地图坐标（同时维护 parentLocationId 与地图 representsLocationId 一致）。 */
 export function createPlaceLocationCommand(params: {
   readonly locationId: string;
@@ -144,26 +179,56 @@ export function createPlaceLocationCommand(params: {
   };
 }
 
-/** 同图拖拽移动地点坐标。 */
+/** 同图拖拽移动地点坐标：作者亲手摆过的位置自动固定（pinned），AI 写入不再改它的坐标。 */
 export function createMoveLocationCommand(params: {
   readonly locationId: string;
   readonly locationName: string;
   readonly mapId: string;
   readonly fromPos: Pos;
   readonly toPos: Pos;
+  /** 拖动前是否已固定（撤销时还原）。 */
+  readonly fromPinned?: boolean;
 }): MapCommand {
-  const { locationId, locationName, mapId, fromPos, toPos } = params;
-  const apply = (doc: WorldAtlasDocument, pos: Pos): WorldAtlasDocument => ({
+  const { locationId, locationName, mapId, fromPos, toPos, fromPinned } = params;
+  const apply = (doc: WorldAtlasDocument, pos: Pos, pinned: boolean | undefined): WorldAtlasDocument => ({
     ...doc,
-    locations: doc.locations.map((loc) =>
-      loc.id === locationId ? { ...loc, placement: { mapId, pos } } : loc,
-    ),
+    locations: doc.locations.map((loc) => {
+      if (loc.id !== locationId) return loc;
+      const { pinned: _old, ...rest } = loc;
+      return { ...rest, placement: { mapId, pos }, ...(pinned ? { pinned: true } : {}) };
+    }),
   });
   return {
     id: nextCommandId("move"),
     label: `移动地点「${locationName}」`,
-    redo: (doc) => apply(doc, toPos),
-    undo: (doc) => apply(doc, fromPos),
+    redo: (doc) => apply(doc, toPos, true),
+    undo: (doc) => apply(doc, fromPos, fromPinned),
+  };
+}
+
+/** 切换地点或路线的固定状态（固定后 AI 写入不改坐标/路线参数）。 */
+export function createTogglePinnedCommand(params: {
+  readonly target: "location" | "edge";
+  readonly id: string;
+  readonly name: string;
+  readonly pinned: boolean;
+}): MapCommand {
+  const { target, id, name, pinned } = params;
+  const setPinned = <T extends { readonly id: string; readonly pinned?: boolean }>(item: T, value: boolean): T => {
+    if (item.id !== id) return item;
+    const { pinned: _old, ...rest } = item;
+    return (value ? { ...rest, pinned: true } : rest) as T;
+  };
+  const apply = (doc: WorldAtlasDocument, value: boolean): WorldAtlasDocument => (
+    target === "location"
+      ? { ...doc, locations: doc.locations.map((loc) => setPinned(loc, value)) }
+      : { ...doc, edges: doc.edges.map((edge) => setPinned(edge, value)) }
+  );
+  return {
+    id: nextCommandId("pin"),
+    label: `${pinned ? "固定" : "解除固定"}${target === "location" ? "地点" : "路线"}「${name}」`,
+    redo: (doc) => apply(doc, pinned),
+    undo: (doc) => apply(doc, !pinned),
   };
 }
 

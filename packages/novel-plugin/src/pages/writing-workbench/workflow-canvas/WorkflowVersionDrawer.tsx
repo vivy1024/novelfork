@@ -40,6 +40,15 @@ export interface WorkflowVersionDrawerProps {
   readonly onPreviewVersion: (rev: number | null, snapshot: WorkflowGraphRecipe | null) => void;
   readonly onLedgerMutated: (recipe: WorkflowGraphRecipe, ledger: WorkflowRecipeLedgerClientView) => void;
   readonly onCopiedNewRecipe?: (recipe: WorkflowGraphRecipe, ledger: WorkflowRecipeLedgerClientView) => void;
+  /** 待作者审阅的 AI 提议摘要；有提议时抽屉顶部常驻一条「AI 提议（待审）」。 */
+  readonly pendingProposal?: {
+    readonly counts: { readonly created: number; readonly changed: number; readonly removed: number; readonly meta: number };
+    readonly stale: boolean;
+    readonly note?: string;
+  } | null;
+  /** 当前是否正在差异审阅（按钮显示为「审阅中」）。 */
+  readonly reviewingProposal?: boolean;
+  readonly onOpenProposal?: () => void;
 }
 
 function formatTime(iso: string): string {
@@ -62,6 +71,9 @@ export function WorkflowVersionDrawer({
   onPreviewVersion,
   onLedgerMutated,
   onCopiedNewRecipe,
+  pendingProposal = null,
+  reviewingProposal = false,
+  onOpenProposal,
 }: WorkflowVersionDrawerProps) {
   const [open, setOpen] = useState(false);
   const [busyRev, setBusyRev] = useState<number | null>(null);
@@ -179,6 +191,40 @@ export function WorkflowVersionDrawer({
       className="rounded-lg border border-border/80 bg-card/90 text-xs"
       data-testid="workflow-version-drawer"
     >
+      {pendingProposal ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-primary/5 px-3 py-1.5"
+          data-testid="workflow-pending-proposal"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <Bot className="size-3.5 text-primary" />
+            <span className="font-medium text-foreground">AI 提议（待审）</span>
+            <span className="text-2xs text-muted-foreground tabular-nums">
+              新增 {pendingProposal.counts.created} · 修改 {pendingProposal.counts.changed + pendingProposal.counts.meta} · 删除 {pendingProposal.counts.removed}
+            </span>
+            {pendingProposal.stale ? (
+              <span className="text-2xs text-warning">方案已更新，这份提议已过期</span>
+            ) : null}
+            {pendingProposal.note ? (
+              <span className="max-w-[24rem] truncate text-2xs text-muted-foreground" title={pendingProposal.note}>{pendingProposal.note}</span>
+            ) : null}
+          </div>
+          {onOpenProposal ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              className="h-8 px-2.5 text-2xs"
+              disabled={reviewingProposal || dirty}
+              title={dirty ? "先保存或放弃当前修改，再审阅 AI 提议" : undefined}
+              onClick={onOpenProposal}
+              data-testid="workflow-open-proposal"
+            >
+              {reviewingProposal ? "审阅中" : "打开差异审阅"}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
         <button
           type="button"

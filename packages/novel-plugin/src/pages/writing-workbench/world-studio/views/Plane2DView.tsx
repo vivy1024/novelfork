@@ -46,7 +46,8 @@ import {
   type WorldRouteFlowEdge,
 } from "../WorldMapNodes";
 import { Plane2DOverlays, type MeasureOverlayState } from "./Plane2DOverlays";
-import { Plane2DSurfaceLayer } from "./Plane2DSurfaceLayer";
+import { canvasHighlightClass, type CanvasHighlightMap } from "../../canvas-kit";
+import { Plane2DSurfaceLayer, type Plane2DCharacterTrack } from "./Plane2DSurfaceLayer";
 import { usePlane2DInteractions } from "./usePlane2DInteractions";
 
 export type AtlasSelection =
@@ -66,6 +67,8 @@ export interface Plane2DViewProps {
   readonly onSelectionChange: (next: AtlasSelection) => void;
   readonly highlightedEdgeIds?: ReadonlySet<string>;
   readonly justPlacedLocationId?: string | null;
+  /** 合并更新/本章变化高亮（新增/修改/删除/聚焦，canvas-kit 口径）。 */
+  readonly changeHighlights?: CanvasHighlightMap;
   readonly motion: MapMotionProfile;
   readonly transitionMode: "none" | "drill" | "back" | "stack";
   readonly canUndo: boolean;
@@ -84,6 +87,8 @@ export interface Plane2DViewProps {
   readonly onOpenVersionsDrawer: () => void;
   readonly uploadingBasemap?: boolean;
   readonly bottomRightSlot?: React.ReactNode;
+  /** 仅浏览态下隐藏顶中绘图/底图编辑条并锁定节点拖拽，默认 false 保持正式工作台原样。 */
+  readonly hideEditingChrome?: boolean;
 }
 
 function thematicColorForRatio(t: number): string {
@@ -105,6 +110,7 @@ export function Plane2DView({
   onSelectionChange,
   highlightedEdgeIds,
   justPlacedLocationId,
+  changeHighlights,
   motion,
   transitionMode,
   canUndo,
@@ -123,6 +129,7 @@ export function Plane2DView({
   onOpenVersionsDrawer,
   uploadingBasemap = false,
   bottomRightSlot,
+  hideEditingChrome = false,
 }: Plane2DViewProps) {
   const colorMode = useColorScheme();
   const reactFlow = useReactFlow();
@@ -208,43 +215,35 @@ export function Plane2DView({
 
   /** 角色轨迹（阶段 5）：只取落在本图、截至投影章的二维锚点，按章排序。 */
   const characterTrackLines = useMemo(() => {
-    if (!projection) return [] as Array<{ readonly characterName: string; readonly points: readonly { readonly pos: Pos2D; readonly chapterNumber: number }[] }>;
+    const lines: Plane2DCharacterTrack[] = [];
+    if (!projection) return lines;
     const limit = projection.asOfChapter ?? projection.maxChapter;
-    const lines: Array<{ readonly characterName: string; readonly points: readonly { readonly pos: Pos2D; readonly chapterNumber: number }[] }> = [];
     for (const [characterName, track] of Object.entries(projection.characterTracks)) {
       const points = track
-        .filter((item) => item.mapId === currentMap.id && isPos2D(item.pos) && item.chapterNumber <= limit)
-        .map((item) => ({ pos: item.pos as Pos2D, chapterNumber: item.chapterNumber }))
+        .filter((item) => mapLocationIds.has(item.locationId) && item.mapId === currentMap.id && isPos2D(item.pos) && item.chapterNumber <= limit)
         .sort((a, b) => a.chapterNumber - b.chapterNumber);
-      if (points.length > 0) lines.push({ characterName, points });
+      const last = points.at(-1);
+      if (!last) continue;
+      lines.push({
+        characterName,
+        points: points.map((item) => ({ pos: item.pos as Pos2D, chapterNumber: item.chapterNumber })),
+        staleSinceChapter: last.staleSinceChapter,
+      });
     }
     return lines;
-  }, [currentMap.id, projection]);
+  }, [currentMap.id, mapLocationIds, projection]);
 
   const residentsByLocationId = useMemo(() => {
     const map = new Map<string, string[]>();
-    if (projection && projection.characterPositions.length > 0) {
-      for (const pos of projection.characterPositions) {
-        const list = map.get(pos.locationId) ?? [];
-        if (!list.includes(pos.characterName)) list.push(pos.characterName);
-        map.set(pos.locationId, list);
-      }
-      return map;
-    }
-    const latestByChar = new Map<string, { locId: string; chapter: number }>();
-    for (const pin of doc.characterPins) {
-      const prev = latestByChar.get(pin.characterName);
-      if (!prev || pin.chapterNumber >= prev.chapter) {
-        latestByChar.set(pin.characterName, { locId: pin.locationId, chapter: pin.chapterNumber });
-      }
-    }
-    for (const [name, info] of latestByChar) {
-      const list = map.get(info.locId) ?? [];
-      list.push(name);
-      map.set(info.locId, list);
+    for (const pos of projection?.characterPositions ?? []) {
+      // 失效以后的去向未知，只显示历史轨迹，不再挂「当前在场」头像。
+      if (pos.staleSinceChapter !== undefined) continue;
+      const list = map.get(pos.locationId) ?? [];
+      if (!list.includes(pos.characterName)) list.push(pos.characterName);
+      map.set(pos.locationId, list);
     }
     return map;
-  }, [doc.characterPins, projection]);
+  }, [projection]);
 
   const numericAttrKeys = useMemo(() => {
     const keys = new Set<string>();
@@ -298,12 +297,13 @@ export function Plane2DView({
           thematicBadge = `${thematicAttrKey}: ${val}`;
         }
 
+        const highlightClass = canvasHighlightClass(changeHighlights?.get(loc.id));
         return {
           id: loc.id,
           type: "location",
           position: { x, y },
           selected: selection?.kind === "location" && selection.id === loc.id,
-          draggable: activeTool === "select",
+          draggable: perspectiveMode === "author" && !hideEditingChrome && activeTool === "select",
           data: {
             name: loc.name,
             kind: loc.kind,
@@ -319,6 +319,8 @@ export function Plane2DView({
             dimmed: Boolean(spotlightSet && !spotlightSet.has(loc.id)),
             spotlight: Boolean(spotlightSet && spotlightSet.has(loc.id) && focusLocationId !== loc.id),
             justPlaced: justPlacedLocationId === loc.id,
+            pinned: Boolean(loc.pinned),
+            ...(highlightClass ? { highlightClass } : {}),
             disclosure: disclosureByLocationId[loc.id]?.state,
             needsReview: loc.provenance?.status === "needs-review",
             reducedMotion: motion.reduced,
@@ -333,6 +335,8 @@ export function Plane2DView({
     disclosureByLocationId,
     factionById,
     focusLocationId,
+    changeHighlights,
+    hideEditingChrome,
     justPlacedLocationId,
     mapLocations,
     motion.reduced,
@@ -344,10 +348,9 @@ export function Plane2DView({
     thematicRange,
   ]);
 
-  const [flowNodes, setFlowNodes] = useState<WorldLocationFlowNode[]>(computedNodes);
-  useEffect(() => {
-    setFlowNodes(computedNodes);
-  }, [computedNodes]);
+  // 拖拽只临时覆盖本轮计算出的节点；切章时不等 effect 执行才移除上一轮的头像。
+  const [drag, setDrag] = useState({ source: computedNodes, nodes: computedNodes });
+  const flowNodes = drag.source === computedNodes ? drag.nodes : computedNodes;
 
   const flowEdges = useMemo<WorldRouteFlowEdge[]>(() => {
     const visibleIds = new Set(computedNodes.map((n) => n.id));
@@ -359,9 +362,11 @@ export function Plane2DView({
         const connectedToFocus = Boolean(
           focusLocationId && (edge.fromLocationId === focusLocationId || edge.toLocationId === focusLocationId),
         );
+        const edgeHighlightClass = canvasHighlightClass(changeHighlights?.get(edge.id));
         return {
           id: edge.id,
           type: "route",
+          ...(edgeHighlightClass ? { className: edgeHighlightClass } : {}),
           source: edge.fromLocationId,
           target: edge.toLocationId,
           selected: isSelected,
@@ -378,11 +383,14 @@ export function Plane2DView({
           },
         };
       });
-  }, [computedNodes, doc.scale.unit, focusLocationId, highlightedEdgeIds, mapEdges, motion.reduced, selection]);
+  }, [changeHighlights, computedNodes, doc.scale.unit, focusLocationId, highlightedEdgeIds, mapEdges, motion.reduced, selection]);
 
   const handleNodesChange = useCallback((changes: NodeChange<WorldLocationFlowNode>[]) => {
-    setFlowNodes((prev) => applyNodeChanges(changes, prev));
-  }, []);
+    setDrag((prev) => ({
+      source: computedNodes,
+      nodes: applyNodeChanges(changes, prev.source === computedNodes ? prev.nodes : computedNodes),
+    }));
+  }, [computedNodes]);
 
   const handleNodeDoubleClick = useCallback((_event: unknown, node: WorldLocationFlowNode) => {
     const childInfo = childMapLookup.get(node.id);
@@ -405,8 +413,8 @@ export function Plane2DView({
       key={currentMap.id}
       className="relative flex min-h-0 flex-1 overflow-hidden bg-muted/25"
       style={fadeStyle}
-      onDragOver={interactions.handleDragOver}
-      onDrop={interactions.handleDrop}
+      onDragOver={perspectiveMode === "author" ? interactions.handleDragOver : undefined}
+      onDrop={perspectiveMode === "author" ? interactions.handleDrop : undefined}
       data-testid="plane-2d-view"
       data-map-id={currentMap.id}
       data-map-kind={currentMap.kind}
@@ -425,7 +433,7 @@ export function Plane2DView({
       `}</style>
 
       {/* 顶中悬浮绘图/编辑工具栏 */}
-      <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex flex-col items-center gap-1.5">
+      {perspectiveMode === "author" && !hideEditingChrome && <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex flex-col items-center gap-1.5">
         <MapDrawingToolbar
           activeTool={activeTool}
           onToolChange={onToolChange}
@@ -557,7 +565,7 @@ export function Plane2DView({
             </Button>
           </div>
         ) : null}
-      </div>
+      </div>}
 
       <ReactFlow
         nodes={flowNodes}

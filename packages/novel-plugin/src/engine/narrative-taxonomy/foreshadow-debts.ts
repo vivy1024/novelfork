@@ -43,7 +43,7 @@
      * 约定了回收章（fields.targetRange / targetChapter）的伏笔按自己的窗口判定：
      * 回收起点前 dueWindowChapters 章进入「临近」，过了回收区间终点判「超期」。
      * 数值来自节奏档案（foreshadowWatchWords / foreshadowOverdueWords / foreshadowDueWindowWords 按每章字数换算），
-     * 作者覆写存于 book.json 的 pacingOverrides（旧字段 foreshadowDebtThresholds 仍兼容）。
+     * 作者覆写存于 book.json 的 pacingOverrides（旧字段 foreshadowDebtThresholds 由节奏档案统一折算）。
      */
     export interface ForeshadowDebtThresholds {
       readonly watchChapters: number;
@@ -60,33 +60,17 @@
     }
 
     /**
-     * 旧字段 foreshadowDebtThresholds 整组校验（watch 必须小于 overdue）；不合法时整组忽略，不让坏配置关掉提醒。
-     * 同步路径与 loadForeshadowDebtThresholds（foreshadow-debts-load.ts）共用。
-     */
-    export function sanitizeLegacyForeshadowThresholds(bookConfig: object | null | undefined): Record<string, unknown> {
-      const raw = (bookConfig ?? {}) as Record<string, unknown>;
-      const legacy = raw.foreshadowDebtThresholds;
-      return legacy !== undefined && !checkForeshadowDebtThresholds(legacy).ok
-        ? { ...raw, foreshadowDebtThresholds: undefined }
-        : raw;
-    }
-
-    /**
-     * 直接从 book.json 对象换算伏笔债务阈值（同步、无 IO）：pacingOverrides > 旧字段 foreshadowDebtThresholds > 规则默认，
+     * 直接从 book.json 对象换算伏笔债务阈值（同步、无 IO）：pacingOverrides > 规则默认，
      * 并按本书每章字数换算章数。跳过写作法锚点层，只给前端 / 纯函数用；服务端按书判定请用
      * foreshadow-debts-load.ts 的 loadForeshadowDebtThresholds（含写作法层）。
      */
     export function foreshadowDebtThresholdsForBook(bookConfig: object | null | undefined): ForeshadowDebtThresholds {
-      return foreshadowDebtThresholdsFromProfile(resolvePacingProfile({ bookId: "", bookConfig: sanitizeLegacyForeshadowThresholds(bookConfig) }));
+      return foreshadowDebtThresholdsFromProfile(resolvePacingProfile({ bookId: "", bookConfig: (bookConfig ?? {}) as Record<string, unknown> }));
     }
 
     /** 规则默认（每章 3000 字）下的伏笔债务阈值：留意 4 章 / 逾期 10 章 / 到期提前 2 章。 */
     export const DEFAULT_FORESHADOW_DEBT_THRESHOLDS: ForeshadowDebtThresholds = foreshadowDebtThresholdsFromProfile(DEFAULT_PACING_PROFILE);
 
-    /** @deprecated 规则默认派生的兼容别名；按书取值用 `foreshadowDebtThresholdsFromProfile(profile).watchChapters`。 */
-    export const DEBT_WATCH_CHAPTERS = DEFAULT_FORESHADOW_DEBT_THRESHOLDS.watchChapters;
-    /** @deprecated 规则默认派生的兼容别名；按书取值用 `foreshadowDebtThresholdsFromProfile(profile).overdueChapters`。 */
-    export const DEBT_OVERDUE_CHAPTERS = DEFAULT_FORESHADOW_DEBT_THRESHOLDS.overdueChapters;
 
     /** 阈值允许的章数上限；再大就等于关掉提醒，不如直接不看。 */
     export const FORESHADOW_THRESHOLD_MAX_CHAPTERS = 1000;

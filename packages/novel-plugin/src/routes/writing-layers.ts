@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
-import { dismissLayerAuthorityNotice, ensureLayerAuthorityMigrated, type LayerAuthorityField } from "../engine/writing-layers/layer-authority.js";
+import { dismissLayerAuthorityNotice, type LayerAuthorityField } from "../engine/writing-layers/layer-authority.js";
 import {
   loadWritingLayerRevisions,
   resolveWritingLayers,
@@ -132,20 +132,14 @@ export function createWritingLayersRouter(
     return c.json({ ...layersBody(bookId, layers), revisions });
   });
 
-  /**
-   * 作者看过旧版迁移提示后收起它（只改迁移记账，不动作者内容）。
-   * 浏览路径只做只读预演，提示可能来自还没落库的迁移：这是显式写动作，先把该书迁移落库再记「已收起」。
-   */
+  /** 作者看过旧版迁移提示后收起它（只改迁移记账，不动作者内容）。 */
   app.post("/api/books/:bookId/writing-layers/notices/:field/dismiss", async (c) => {
     const bookId = c.req.param("bookId");
     const field = c.req.param("field");
     if (field !== "currentFocus" && field !== "bookRules") {
       return c.json({ error: { code: "WRITING_LAYER_NOTICE_UNKNOWN", message: `未知提示：${field}` } }, 400);
     }
-    const bookRoot = resolveBookRoot(bookId);
-    const storage = await resolveStorage();
-    if (storage) await ensureLayerAuthorityMigrated({ storage, bookId, bookRoot });
-    await dismissLayerAuthorityNotice(bookRoot, field as LayerAuthorityField);
+    await dismissLayerAuthorityNotice(resolveBookRoot(bookId), field as LayerAuthorityField);
     return c.json({ ok: true, field });
   });
 

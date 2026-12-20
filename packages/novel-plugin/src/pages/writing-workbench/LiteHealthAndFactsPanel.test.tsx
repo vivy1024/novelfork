@@ -101,7 +101,7 @@ describe("LiteHealthAndFactsPanel 连续性体检", () => {
       expect(compare.textContent).toContain("本章原句");
       fireEvent.click(within(compare).getByRole("button", { name: "第 2 章" }));
       fireEvent.click(within(compare).getByRole("button", { name: "第 3 章" }));
-      expect(onOpenChapter.mock.calls).toEqual([[2], [3]]);
+      expect(onOpenChapter.mock.calls).toEqual([[2, issue.priorQuote!.text], [3, issue.currentQuote!.text]]);
       fireEvent.click(screen.getByRole("button", { name: "只修这几句" }));
       const prompt = onRequestTargetedFix.mock.calls[0]?.[1];
       expect(onRequestTargetedFix).toHaveBeenCalledWith(issue, prompt);

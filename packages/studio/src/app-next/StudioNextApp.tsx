@@ -347,7 +347,7 @@ function HomeRouteLive({
                   className="flex w-28 flex-col items-center gap-2 rounded-md p-2 text-center transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   onClick={() => onNavigate({ kind: "book", bookId: book.id })}
                 >
-                  <BookCover title={book.title} className="transition-transform group-hover:-translate-y-0.5" />
+                  <BookCover bookId={book.id} title={book.title} className="transition-transform group-hover:-translate-y-0.5" />
                   <span className="line-clamp-2 text-xs text-foreground">{book.title}</span>
                 </button>
                 <button
@@ -571,15 +571,15 @@ function RouteMountPoint({
           <Suspense fallback={<LazyFallback />}>
             <GlobalDissectPageLazy
               books={books}
-              loading={loading}
+              client={runtimeClient}
               dissectDocPath={route.dissectDocPath}
+              onOpenSettings={() => onNavigate({ kind: "settings" })}
               onOpenBook={(bookId, mode) => onNavigate({
                 kind: "book",
                 bookId,
                 zone: "dissect",
                 ...(mode === "practice" ? { dissectMode: "practice" } : { dissectDocPath: route.dissectDocPath }),
               })}
-              onNavigateToBooks={() => onNavigate({ kind: "books" })}
             />
           </Suspense>
         </LazyErrorBoundary>

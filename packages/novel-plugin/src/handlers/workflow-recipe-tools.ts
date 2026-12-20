@@ -8,6 +8,8 @@
  * actions:
  * - list / get / versions / diff
  * - create / copy / edit / distill（recipe）
+ *   已发布方案的 edit 不直接落版本，而是生成「AI 提议草稿」，作者在工作流面板接受后才生效；
+ *   proposal 读取待审提议，discard_proposal 撤回。
  * - rollback / label / set_head / set_default（recipe）
  * - start（recipe）
  */
@@ -50,6 +52,19 @@ import {
   type WorkflowRecipeLedgerView,
 } from "../engine/workflows/workflow-ledger.js";
 import { WorkflowStoreError } from "../engine/workflows/workflow-store.js";
+import {
+  discardWorkflowProposal,
+  proposeWorkflowEdit,
+  readWorkflowProposal,
+  summarizeWorkflowProposal,
+  toWorkflowExplanation,
+  workflowCanvasSelections,
+  workflowCollabState,
+  workflowSelectionKey,
+} from "../engine/workflows/workflow-proposal.js";
+import { checkBaseRevision, invalidBaseRevisionFailure, missingBaseRevisionFailure, resolveBaseRevision } from "../engine/canvas-collab/revision.js";
+import { checkOperationBatch } from "../engine/canvas-collab/limits.js";
+import type { CanvasWriteFailure } from "../engine/canvas-collab/types.js";
 import type { NovelWorkflowStepKind } from "../engine/workflows/novel-workflows.js";
 import type { TrustedRuntimeBookBinding } from "./runtime-domain-tools.js";
 import { toWorkflowToolView } from "./workflow-run-tools.js";
@@ -70,6 +85,8 @@ const RECIPE_ACTIONS = [
   "set_head",
   "set_default",
   "start",
+  "proposal",
+  "discard_proposal",
 ] as const;
 
 const AGENT_ACTIONS = [
@@ -96,6 +113,18 @@ function explainedFailure(
 ): RuntimeToolResult {
   return fail(code, `${explanation.what}。${explanation.why}。${explanation.action}。`, { explanation, ...extra });
 }
+
+/** 画布协作失败（stale / user_edited / invalid）：错误码即失败原因，附当前 revision 与三段式说明。 */
+function canvasFailure(failure: CanvasWriteFailure): RuntimeToolResult {
+  return fail(failure.reason, failure.error, {
+    reason: failure.reason,
+    explanation: toWorkflowExplanation(failure.explanation),
+    ...(failure.revision !== undefined ? { revision: failure.revision } : {}),
+    ...(failure.updatedBy ? { updatedBy: failure.updatedBy } : {}),
+  });
+}
+
+const RECIPE_READ_HINT = "workflow_manage(action=\"get\", recipeId=…)";
 
 function parseOptionalInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) ? value : undefined;
@@ -467,11 +496,56 @@ export async function executeWorkflowRecipeTool(
     if (!recipeId) return fail("recipe-not-found", "必须提供 recipeId。");
     const found = await getWorkflowRecipeView(binding.root, recipeId, rev);
     if (!found) return fail("recipe-not-found", `找不到方案「${recipeId}」。先调用 workflow_manage(action="list") 查看可用方案。`);
+    const selection = rev === undefined ? workflowCanvasSelections.get(workflowSelectionKey(binding.bookId, found.view.id)) : undefined;
+    const liveSelection = selection ? { ids: selection.ids.filter((id) => found.body.nodes.some((node) => node.id === id) || found.body.edges.some((edge) => edge.id === id)), at: selection.at } : undefined;
+    const pending = await readWorkflowProposal(binding.root, found.view.id).catch(() => null);
+    const notes = [
+      liveSelection && liveSelection.ids.length > 0 ? `作者当前选中：${liveSelection.ids.join("、")}` : "",
+      pending ? `有一份待作者审阅的 AI 提议（${pending.proposalId.slice(0, 8)}），继续 edit 会在它之上叠加` : "",
+    ].filter(Boolean);
     return {
       ok: true,
-      summary: `方案「${found.body.name}」（${found.body.status === "published" ? "已发布" : "草稿"}，${found.rev === 0 ? "出厂版" : `v${found.rev}`}，修订 ${found.view.ledgerRevision}）。`,
-      data: { recipe: recipeForModel(found.body), rev: found.rev, ledger: found.view },
+      summary: `方案「${found.body.name}」（${found.body.status === "published" ? "已发布" : "草稿"}，${found.rev === 0 ? "出厂版" : `v${found.rev}`}，revision ${found.view.ledgerRevision}，修改时作为 base_revision 传回）。${notes.length > 0 ? `${notes.join("；")}。` : ""}`,
+      data: {
+        recipe: recipeForModel(found.body),
+        rev: found.rev,
+        revision: found.view.ledgerRevision,
+        ledger: found.view,
+        ...(liveSelection && liveSelection.ids.length > 0 ? { selection: liveSelection } : {}),
+        ...(pending ? { pendingProposal: summarizeWorkflowProposal(pending, found.view.ledgerRevision) } : {}),
+      },
     };
+  }
+
+  if (manageAction === "proposal" || manageAction === "discard_proposal") {
+    const recipeId = typeof input.recipeId === "string" ? input.recipeId.trim() : "";
+    const view = findView(recipeId);
+    if (!view) return fail("recipe-not-found", `找不到方案「${recipeId}」。`);
+    try {
+      if (manageAction === "discard_proposal") {
+        const discarded = await discardWorkflowProposal(binding.root, view.id);
+        return {
+          ok: true,
+          summary: discarded ? `已撤回方案「${view.current.name}」的待审提议，方案保持 revision ${view.ledgerRevision} 不变。` : `方案「${view.current.name}」没有待审提议。`,
+          data: { recipeId: view.id, discarded, revision: view.ledgerRevision },
+        };
+      }
+      const pending = await readWorkflowProposal(binding.root, view.id);
+      if (!pending) {
+        return { ok: true, summary: `方案「${view.current.name}」没有待审提议。`, data: { recipeId: view.id, proposal: null, revision: view.ledgerRevision } };
+      }
+      const summary = summarizeWorkflowProposal(pending, view.ledgerRevision);
+      return {
+        ok: true,
+        summary: summary.stale
+          ? `方案「${view.current.name}」的待审提议已过期（基于 revision ${pending.baseRevision}，现在是 ${view.ledgerRevision}），作者无法接受；请 discard_proposal 后按最新版本重新提交。`
+          : `方案「${view.current.name}」有一份待作者审阅的提议：新增 ${summary.counts.created}、修改 ${summary.counts.changed}、删除 ${summary.counts.removed}${summary.counts.meta > 0 ? `、方案字段 ${summary.counts.meta} 项` : ""}。作者在工作流面板接受后才生效。`,
+        data: { recipeId: view.id, proposal: summary, proposed: recipeForModel(pending.proposed), revision: view.ledgerRevision },
+      };
+    } catch (error) {
+      if (error instanceof WorkflowStoreError && error.explanation) return explainedFailure(error.code, error.explanation);
+      return fail("proposal-failed", error instanceof Error ? error.message : String(error));
+    }
   }
 
   if (manageAction === "versions") {
@@ -701,6 +775,11 @@ export async function executeWorkflowRecipeTool(
   }
 
   // action === "create" | "edit"
+  // 超出单批上限整批拒绝（不截断执行前 N 条）。
+  if (Array.isArray(input.ops) && input.ops.length > 0) {
+    const batchFailure = checkOperationBatch(input.ops);
+    if (batchFailure) return canvasFailure(batchFailure);
+  }
   const ops = readOps(input.ops);
   if (ops === null) {
     return fail("invalid-ops", "ops 必须是编辑指令数组（add_node / update_node / remove_node / connect / disconnect / set_meta）。");
@@ -713,9 +792,82 @@ export async function executeWorkflowRecipeTool(
     input.status === "published" || input.status === "draft" ? input.status : undefined;
 
   if (manageAction === "edit" && existingView) {
-    // 叙述者一等公民：可以直接修改任意方案（含出厂预设与已发布方案），自动走写时复制落新版本，历史可回退。
+    // 先读后写：必须携带读取时拿到的 base_revision（旧名 expectedRevision 兼容一个版本）。
+    const state = workflowCollabState(existingView);
+    const hint = { canvasLabel: `工作流「${existingView.current.name}」`, readHint: RECIPE_READ_HINT };
+    const resolved = resolveBaseRevision(input, ["expectedRevision"]);
+    let baseRevision: number;
+    if (resolved.kind === "base") {
+      baseRevision = resolved.value;
+    } else if (resolved.kind === "legacy") {
+      const legacy = typeof resolved.value === "string" && /^\d+$/u.test(resolved.value.trim()) ? Number(resolved.value.trim()) : parseOptionalInt(resolved.value);
+      if (legacy === undefined || legacy < 0) return canvasFailure(invalidBaseRevisionFailure(resolved.value, state, hint));
+      baseRevision = legacy;
+    } else if (resolved.kind === "invalid") {
+      return canvasFailure(invalidBaseRevisionFailure(resolved.raw, state, hint));
+    } else {
+      return canvasFailure(missingBaseRevisionFailure(state, hint));
+    }
+    const conflict = checkBaseRevision(state, baseRevision, hint);
+    if (conflict) return canvasFailure(conflict);
+
+    if (existingView.current.status === "published") {
+      // 已发布方案：生成 / 叠加「AI 提议草稿」，作者在工作流面板接受后才写入账本。
+      const proposalNote = typeof input.note === "string" && input.note.trim() ? input.note.trim() : `叙述者提议修改（${ops.length} 条指令）`;
+      try {
+        const proposed = await proposeWorkflowEdit(binding.root, {
+          view: existingView,
+          ops,
+          ...(requestedStatus ? { status: requestedStatus } : {}),
+          ...(narratorId ? { narratorId } : {}),
+          note: proposalNote,
+        });
+        if (!proposed.ok) {
+          return explainedFailure(proposed.code, proposed.explanation, {
+            ...(proposed.failedIndex !== undefined ? { failedIndex: proposed.failedIndex } : {}),
+            revision: existingView.ledgerRevision,
+          });
+        }
+        if (proposed.proposal === null) {
+          return {
+            ok: true,
+            summary: proposed.cleared
+              ? `叠加后的提议与方案「${existingView.current.name}」当前版本已无差异，已撤回待审提议；方案保持 revision ${existingView.ledgerRevision} 不变。`
+              : `这批指令没有改动方案「${existingView.current.name}」，未生成提议。`,
+            data: { recipeId: existingView.id, proposal: null, revision: existingView.ledgerRevision },
+          };
+        }
+        const summary = summarizeWorkflowProposal(proposed.proposal, existingView.ledgerRevision);
+        const counts = summary.counts;
+        return {
+          ok: true,
+          summary:
+            `已为已发布方案「${existingView.current.name}」${proposed.stacked ? "在待审提议上叠加修改" : "生成修改提议"}：` +
+            `新增 ${counts.created}、修改 ${counts.changed}、删除 ${counts.removed}${counts.meta > 0 ? `、方案字段 ${counts.meta} 项` : ""}。` +
+            `方案本身尚未改变（仍是 revision ${existingView.ledgerRevision}），作者在工作流面板接受后才生效；不要告诉作者已经生效。`,
+          data: {
+            recipeId: existingView.id,
+            title: `「${existingView.current.name}」的修改提议`,
+            proposal: summary,
+            proposed: recipeForModel(proposed.proposal.proposed),
+            revision: existingView.ledgerRevision,
+            artifact: {
+              kind: "workbench-deep-link",
+              id: `workflow-proposal:${existingView.id}`,
+              title: `「${existingView.current.name}」的修改提议`,
+              metadata: { label: "打开差异预览", target: { type: "workflow-proposal", recipeId: existingView.id } },
+            },
+          },
+        };
+      } catch (error) {
+        if (error instanceof WorkflowStoreError && error.explanation) return explainedFailure(error.code, error.explanation);
+        if (error instanceof WorkflowStoreError) return fail(error.code, error.message);
+        throw error;
+      }
+    }
+    // 草稿方案：直接保存，历史可回退。
     base = existingView.current;
-    expectedRevision = parseOptionalInt(input.expectedRevision) ?? existingView.ledgerRevision;
+    expectedRevision = baseRevision;
   } else {
     const sourceView = input.copyFrom === undefined ? undefined : findView(input.copyFrom);
     if (input.copyFrom !== undefined && !sourceView) {
@@ -780,11 +932,12 @@ export async function executeWorkflowRecipeTool(
       ok: true,
       summary:
         savedIssues.length === 0
-          ? `方案「${savedRecipe.name}」已保存为 v${saved.rev}（${savedRecipe.status === "published" ? "已发布，可直接运行" : "草稿"}，修订 ${saved.view.ledgerRevision}）。`
-          : `草稿「${savedRecipe.name}」已保存为 v${saved.rev}，还有 ${savedIssues.length} 处结构问题，发布前需要修好：${savedIssues[0]!.explanation.what}`,
+          ? `方案「${savedRecipe.name}」已保存为 v${saved.rev}（${savedRecipe.status === "published" ? "已发布，可直接运行" : "草稿"}，revision ${saved.view.ledgerRevision}）。`
+          : `草稿「${savedRecipe.name}」已保存为 v${saved.rev}（revision ${saved.view.ledgerRevision}），还有 ${savedIssues.length} 处结构问题，发布前需要修好：${savedIssues[0]!.explanation.what}`,
       data: {
         recipe: recipeForModel(savedRecipe),
         rev: saved.rev,
+        revision: saved.view.ledgerRevision,
         ledger: saved.view,
         ...(diff ? { diff } : {}),
       },

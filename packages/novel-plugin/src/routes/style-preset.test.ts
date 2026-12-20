@@ -7,6 +7,7 @@ import { createWritingModesRouter } from "./writing-modes.js";
 import { createWritingToolsRouter } from "./writing-tools.js";
 import { createStylePreset } from "../engine/writing-layers/style-preset.js";
 import { resolveWritingLayers } from "../engine/writing-layers/layer-store.js";
+import { migrateLegacyStyleProfile } from "../engine/writing-layers/style-preset-store.js";
 import type { RouterContext } from "./context.js";
 
 const roots: string[] = [];
@@ -22,7 +23,7 @@ const request = (body: unknown, method = "PUT") => ({ method, headers: { "conten
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
 
 describe("文风预设 HTTP 契约", () => {
-  it("保存与读取使用同一份预设，并贯通写作指南和统计兼容接口", async () => {
+  it("保存与读取使用同一份预设，并贯通写作指南", async () => {
     const { app, bookRoot } = await setup();
     expect(await (await app.request("/api/books/book-a/style/preset")).json()).toMatchObject({ preset: null, revision: null });
     const preset = createStylePreset({ avgSentenceLength: 20, sentenceLengthStdDev: 6, vocabularyDiversity: 0.8 });
@@ -32,9 +33,9 @@ describe("文风预设 HTTP 契约", () => {
     const body = await saved.json();
     expect(body.guideText).toContain("朴实、少解释");
     expect(body.revision).toEqual(expect.any(String));
-    const profile = await (await app.request("/api/books/book-a/style/profile")).json();
-    expect(profile.profile.avgSentenceLength).toBe(20);
-    expect(profile.guideText).toBe(body.guideText);
+    const reread = await (await app.request("/api/books/book-a/style/preset")).json();
+    expect(reread.preset.fingerprint.avgSentenceLength).toBe(20);
+    expect(reread.guideText).toBe(body.guideText);
     expect((await resolveWritingLayers({ bookRoot })).styleGuideText).toBe(body.guideText);
     expect(await (await app.request("/api/books/book-b/style/preset")).json()).toMatchObject({ preset: null });
   });
@@ -48,7 +49,7 @@ describe("文风预设 HTTP 契约", () => {
     expect((await app.request(path, request({ expectedRevision: null, preset }))).status).toBe(409);
   });
 
-  it("参考样文重提取不丢作者指南，预览不会写文件，漂移检测读新基线", async () => {
+  it("参考样文重提取不丢作者指南，预览不会写文件，提取结果写进预设指纹", async () => {
     const { app, bookRoot } = await setup();
     const preset = createStylePreset(); preset.generalRules = ["让对话留白"];
     await app.request("/api/books/book-a/style/preset", request({ expectedRevision: null, preset }));
@@ -63,40 +64,46 @@ describe("文风预设 HTTP 契约", () => {
     const saved = await (await app.request("/api/books/book-a/style/preset")).json();
     expect(saved.preset.generalRules).toEqual(["让对话留白"]);
     expect(saved.preset.fingerprint).toEqual(profile);
-    const drift = await app.request("/api/books/book-a/style/drift-check", request({ current: profile, base: "auto" }, "POST"));
-    expect((await drift.json()).base).toEqual(profile);
   });
 
-  it("旧版指纹只读；手动采纳后只写本书的新预设，保留旧统计与原文件", async () => {
+  it("旧版指纹不再直接读取；一次性迁移生成本书预设，旧文件保留，已有预设不覆盖", async () => {
     const { app, bookRoot } = await setup();
     const legacyPath = join(bookRoot, "story", "style_profile.json");
     const presetPath = join(bookRoot, "story", "style_preset.json");
     const legacy = JSON.stringify({ avgSentenceLength: 18, sentenceLengthStdDev: 4, vocabularyDiversity: 0.6 });
     await writeFile(legacyPath, legacy);
     const base = "/api/books/book-a/style";
-    const before = await (await app.request(`${base}/preset`)).json();
-    expect(before).toMatchObject({ source: "legacy", revision: expect.any(String), preset: { fingerprint: JSON.parse(legacy) } });
-    await expect(readFile(presetPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await (await app.request(`${base}/preset`)).json()).toMatchObject({ source: "none", preset: null });
+
+    expect(await migrateLegacyStyleProfile(bookRoot)).toBe("migrated");
+    const migrated = await (await app.request(`${base}/preset`)).json();
+    expect(migrated).toMatchObject({ source: "preset", preset: { fingerprint: JSON.parse(legacy) } });
+    expect(await readFile(legacyPath, "utf8")).toBe(legacy);
 
     const result = await app.request(`${base}/memories/confirm`, request({
-      expectedRevision: before.revision, rules: [{ text: "让动作接住对话", evidence: "她答了一声，随即推开门。" }],
+      expectedRevision: migrated.revision, rules: [{ text: "让动作接住对话", evidence: "她答了一声，随即推开门。" }],
       samples: [{ text: "她答了一声，随即推开门。", sceneType: "action" }],
     }, "POST"));
     expect(result.status).toBe(200);
-    const persisted = JSON.parse(await readFile(presetPath, "utf8"));
-    expect(persisted).toMatchObject({ fingerprint: JSON.parse(legacy), sources: [{
-      title: "手动写法记忆", rules: [{ text: "让动作接住对话", status: "confirmed" }],
-      samples: [{ text: "她答了一声，随即推开门。", sceneType: "action", status: "confirmed" }],
-    }] });
-    expect((await (await app.request(`${base}/preset`)).json()).source).toBe("preset");
+    const persisted = await readFile(presetPath, "utf8");
+    expect(JSON.parse(persisted)).toMatchObject({ fingerprint: JSON.parse(legacy), sources: [{ title: "手动写法记忆" }] });
+    // 已有预设时再跑迁移不动预设。
+    expect(await migrateLegacyStyleProfile(bookRoot)).toBe("skipped");
+    expect(await readFile(presetPath, "utf8")).toBe(persisted);
     expect((await (await app.request("/api/books/book-b/style/preset")).json()).source).toBe("none");
-    expect(await readFile(legacyPath, "utf8")).toBe(legacy);
+  });
+
+  it("坏的旧指纹迁移时如实报错，不生成预设", async () => {
+    const { bookRoot } = await setup();
+    await writeFile(join(bookRoot, "story", "style_profile.json"), "invalid");
+    await expect(migrateLegacyStyleProfile(bookRoot)).rejects.toMatchObject({ code: "STYLE_PRESET_CORRUPTED" });
+    await expect(readFile(join(bookRoot, "story", "style_preset.json"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("坏文件明确报错并保留内容，不显示为未配置", async () => {
     const { app, bookRoot } = await setup();
     const path = join(bookRoot, "story", "style_preset.json"); await writeFile(path, "invalid");
-    const response = await app.request("/api/books/book-a/style/profile");
+    const response = await app.request("/api/books/book-a/style/preset");
     expect(response.status).toBe(422);
     expect(await response.json()).toMatchObject({ code: "STYLE_PRESET_CORRUPTED" });
     expect(await readFile(path, "utf8")).toBe("invalid");

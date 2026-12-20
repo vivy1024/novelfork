@@ -60,12 +60,19 @@ import type { SceneSpec } from "./scene-spec-handler.js";
 import { renderChapterSceneGaps, type ChapterSceneGaps } from "./scene-gaps.js";
 import { listScenesByChapter } from "../engine/narrative-memory/scene-store.js";
 import { estimateTokens } from "../engine/jingwei/context/token-budget.js";
-import { fingerprintRecallPackage, recordWriteRecall } from "./recall-token.js";
+import {
+  computeSettlementBasis,
+  fingerprintBookConfig,
+  fingerprintRecallPackage,
+  recordWritingPreflight,
+  resolveWritingSessionId,
+} from "./writing-session-record.js";
 import { buildWriteChapterRecall, DEFAULT_WRITE_RECALL_MAX_TOKENS } from "./write-recall.js";
 import { loadDueForeshadows, renderDueForeshadowSection, type DueForeshadow } from "../engine/narrative-memory/foreshadow-due.js";
 import { listRejections } from "../engine/narrative-memory/author-rejections.js";
+import { WORLD_BELIEF_PREDICATE } from "../engine/narrative-memory/event-scope.js";
 import { loadKnowledgeBookGuidance, type KnowledgeBookGuidance } from "../engine/dissect-library/knowledge-recall.js";
-import { ensureLayerAuthorityMigrated } from "../engine/writing-layers/layer-authority.js";
+import { readInvalidSettlementChapters } from "../engine/narrative-memory/settlement-freshness.js";
 import { buildPreflightSpatialSummary, type PreflightSpatialSummary } from "../engine/world-map/spatial-memory-sync.js";
 import {
   describeWritingSkillAcknowledgementRequirement,
@@ -97,7 +104,9 @@ export interface WritePreflightBlocker {
     /** 硬约束通道召回超时/出错：硬设定没进上下文，绝不能让 AI 丢硬设定盲写。 */
     | "critical-recall-channel-failed"
     /** 写前召回本身执行失败（buildRecall=true 时）。 */
-    | "recall-failed";
+    | "recall-failed"
+    /** buildRecall=true 但没有叙述者会话身份：写章记录按「会话 + 书 + 章」保存，生产调用必须带会话。 */
+    | "session-required";
   readonly message: string;
   /** 人话三段式：发生了什么 / 为什么要看 / 建议怎么做。前端不得按 code 自造文案。 */
   readonly explanation?: DiagnosticExplanation;
@@ -401,18 +410,20 @@ export function listRecentMemoryChapterSummaries(
   bookId: string,
   chapterNumber: number,
   limit = 3,
+staleChapters: readonly number[] = [],
 ): Array<{ number: number; summary: string }> {
   try {
     const chapterRows = storage.sqlite.prepare(`
       SELECT DISTINCT chapter_number AS chapterNumber
       FROM narrative_event
       WHERE book_id = ?
-        AND status IN ('applied', 'pending')
+        AND status = 'applied' AND predicate <> ?
+        AND chapter_number NOT IN (SELECT value FROM json_each(?))
         AND chapter_number IS NOT NULL
         AND chapter_number < ?
       ORDER BY chapter_number DESC
       LIMIT ?
-    `).all(bookId, chapterNumber, limit) as Array<{ chapterNumber: number }>;
+    `).all(bookId, WORLD_BELIEF_PREDICATE, JSON.stringify(staleChapters), chapterNumber, limit) as Array<{ chapterNumber: number }>;
     const chapters = chapterRows
       .map((row) => Number(row.chapterNumber))
       .filter((n) => Number.isInteger(n) && n > 0);
@@ -424,10 +435,10 @@ export function listRecentMemoryChapterSummaries(
         evidence_text AS evidenceText, confidence
       FROM narrative_event
       WHERE book_id = ?
-        AND status IN ('applied', 'pending')
+        AND status = 'applied' AND predicate <> ?
         AND chapter_number IN (${placeholders})
       ORDER BY chapter_number DESC, created_at DESC, rowid DESC
-    `).all(bookId, ...chapters) as Array<{
+    `).all(bookId, WORLD_BELIEF_PREDICATE, ...chapters) as Array<{
       chapterNumber: number;
       eventType?: string;
       subject?: string;
@@ -782,7 +793,6 @@ async function buildPreflightRecall(input: {
   readonly storage: StorageDatabase;
   readonly bookId: string;
   readonly bookRoot?: string;
-  readonly sessionId?: string;
   readonly chapterNumber: number;
   readonly sceneSpec?: SceneSpec;
   readonly directive: string;
@@ -799,8 +809,13 @@ async function buildPreflightRecall(input: {
   readonly knowledgeText?: string;
   /** 本章空间摘要：传入 write-recall 计入同一预算，不重复拼接。 */
   readonly spatialContext?: PreflightSpatialSummary | null;
+  readonly staleSettlementChapters?: readonly number[];
 }): Promise<
-  | { readonly recall: WritePreflightRecall; readonly summary: WritePreflightRecallSummary }
+  | {
+      readonly recall: Omit<WritePreflightRecall, "expiresAt">;
+      readonly pack: NarrativeContextPackage;
+      readonly summary: WritePreflightRecallSummary;
+    }
   | { readonly blocker: WritePreflightBlocker }
 > {
   const bookRoot = input.bookRoot?.trim();
@@ -829,6 +844,7 @@ async function buildPreflightRecall(input: {
       sceneText: input.directive,
       chapterIntent: input.directive,
       ...(input.spatialContext !== undefined ? { spatialSummary: input.spatialContext } : {}),
+      staleSettlementChapters: input.staleSettlementChapters,
       memoryConfig,
       logPrefix: "[write.preflight]",
     });
@@ -894,16 +910,6 @@ async function buildPreflightRecall(input: {
     ...(rejectedText ? { rejectedWritingSuggestions: rejectedText } : {}),
     ...(knowledgeText ? { knowledgeBookGuidance: knowledgeText } : {}),
   });
-  const record = recordWriteRecall({
-    sessionId: input.sessionId,
-    bookId: input.bookId,
-    chapterNumber: input.chapterNumber,
-    packageFingerprint: fingerprint,
-    // 批次 2：召回包本体随记录保存并落盘（每书一份派生缓存）。chapter.commit 核验命中后直接复用这份 pack，
-    // 一章不再装配两次；进程重启后凭磁盘缓存恢复，不必让作者重跑 preflight。
-    bookRoot,
-    pack,
-  });
   // 写作注入保留件：会话压缩后模型仍能看到这次召回的原文（与 memory.read write 同一条通道）。
   const warnings = [...pack.diagnostics.warnings];
   try {
@@ -918,13 +924,13 @@ async function buildPreflightRecall(input: {
         ...(knowledgeText ? { knowledgeText } : {}),
         ...(rejectedText ? { rejectedText } : {}),
       }),
-      expiresAt: new Date(record.expiresAt).toISOString(),
       fingerprint,
       estimatedTokens: totalTokens,
       maxTokens,
       basis,
       warnings,
     },
+    pack,
     summary: summarizeRecallPackage({
       pack,
       asOfChapter: Math.max(0, input.chapterNumber - 1),
@@ -950,6 +956,7 @@ async function buildReadOnlyRecallPreview(input: {
   readonly gapsText?: string;
   readonly dueText?: string;
   readonly spatialContext?: PreflightSpatialSummary | null;
+  readonly staleSettlementChapters?: readonly number[];
 }): Promise<WritePreflightRecallSummary | undefined> {
   const bookRoot = input.bookRoot?.trim();
   if (!bookRoot) return undefined;
@@ -966,6 +973,7 @@ async function buildReadOnlyRecallPreview(input: {
       sceneText: input.directive,
       chapterIntent: input.directive,
       ...(input.spatialContext !== undefined ? { spatialSummary: input.spatialContext } : {}),
+      staleSettlementChapters: input.staleSettlementChapters,
       memoryConfig,
       persistRetrievalLog: false,
       logPrefix: "[write.preflight.preview]",
@@ -1031,10 +1039,7 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
   const storage = input.storage ?? getStorageDatabase();
   ensureNarrativeMemorySchema(storage);
   ensureJingweiLedgerSchema(storage);
-  // 当前聚焦 / 本书规则只认经纬：存量书第一次写前检查时把旧文件副本并进来（幂等，失败不阻断）。
-  if (input.bookRoot?.trim()) {
-    await ensureLayerAuthorityMigrated({ storage, bookId, bookRoot: input.bookRoot });
-  }
+  // 当前聚焦 / 本书规则只认经纬；旧文件已在启动 / 绑定时迁入。
 
   let cockpitState = input.cockpitState;
   if (!cockpitState) {
@@ -1179,13 +1184,22 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
     blockers.push(makeBlocker("missing-directive", "无用户本章指示，且设定与地图中无可用当前焦点/大纲，无法确定写章方向。"));
   }
 
-  const memorySummaries = listRecentMemoryChapterSummaries(storage, bookId, chapterNumber, 3);
-  const recentChapters = mergeRecentChapters(snapshot.recentChapterSummaries.items, memorySummaries, 3, chapterNumber);
+  // 先固定本次预检的证据范围，再生成前情、地图、预览和正式召回。
+  const staleSettlementChapters = input.bookRoot?.trim()
+    ? await readInvalidSettlementChapters(storage, bookId, input.bookRoot)
+    : [];
+  const invalid = new Set(staleSettlementChapters);
+  const prior = (chapter: number) => chapter < chapterNumber && !invalid.has(chapter);
+  const priorSummaries = snapshot.recentChapterSummaries.items.filter((item) => prior(item.number));
+  const priorHooks = snapshot.openHooks.items.filter((hook) => prior(hook.sourceChapter));
+  const memorySummaries = listRecentMemoryChapterSummaries(storage, bookId, chapterNumber, 3, staleSettlementChapters);
+  const recentChapters = mergeRecentChapters(priorSummaries, memorySummaries, 3, chapterNumber);
 
   const eventCount = countRows(
     storage,
-    `SELECT COUNT(*) AS c FROM narrative_event WHERE book_id = ? AND status IN ('applied','pending')`,
-    [bookId],
+    `SELECT COUNT(*) AS c FROM narrative_event WHERE book_id = ? AND status IN ('applied','pending')
+       AND predicate <> ? AND chapter_number < ? AND chapter_number NOT IN (SELECT value FROM json_each(?))`,
+    [bookId, WORLD_BELIEF_PREDICATE, chapterNumber, JSON.stringify(staleSettlementChapters)],
   );
   const factCount = countRows(
     storage,
@@ -1194,8 +1208,9 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
   );
   const timelineEventCount = countRows(
     storage,
-    `SELECT COUNT(*) AS c FROM narrative_event WHERE book_id = ? AND status = 'applied' AND chapter_number IS NOT NULL`,
-    [bookId],
+    `SELECT COUNT(*) AS c FROM narrative_event WHERE book_id = ? AND status = 'applied'
+       AND predicate <> ? AND chapter_number < ? AND chapter_number NOT IN (SELECT value FROM json_each(?))`,
+    [bookId, WORLD_BELIEF_PREDICATE, chapterNumber, JSON.stringify(staleSettlementChapters)],
   );
 
   let styleHealth: MemoryChannelHealth = "empty";
@@ -1283,12 +1298,12 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
     style: styleHealth,
     hooks: snapshot.openHooks.status === "missing"
       ? "missing" as const
-      : (snapshot.openHooks.items.length > 0 ? "ok" as const : "empty" as const),
+      : (priorHooks.length > 0 ? "ok" as const : "empty" as const),
     events: healthFromCount(eventCount),
   };
 
-  // 有正式章进度，但近章摘要/timeline 全空 → 记忆未活，禁止继续硬写。
-  if (formalChapterCount >= 1 && recentChapters.length === 0 && memoryHealth.timeline === "empty") {
+  // 首章没有前情；重写时不允许拿本章或后文的记忆充当前情，也不因此阻断首章。
+  if (chapterNumber > 1 && formalChapterCount >= 1 && recentChapters.length === 0 && memoryHealth.timeline === "empty") {
     blockers.push(makeBlocker("empty-recent-progress", `已有 ${formalChapterCount} 章进度，但近章摘要/时间线记忆为空。请先用 memory.settle 传 fromChapter+toChapter 做范围补结算，或 book.import（action=dissect，settle=true）回填；旧书正文用 book.import（action=import_chapters，默认 autoSettle）导入时会自动结算。`));
   }
 
@@ -1338,8 +1353,8 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
     );
   }
 
-  const openHooksForChapter = snapshot.openHooks.items.slice(0, 12);
-  const allOverdueHooks = snapshot.openHooks.items
+  const openHooksForChapter = priorHooks.slice(0, 12);
+  const allOverdueHooks = priorHooks
     .filter((hook) => hook.status === "expired-risk" || hook.status === "payoff-due");
   const overdueHooks = allOverdueHooks.slice(0, 12);
   if (allOverdueHooks.length > 0) {
@@ -1482,12 +1497,13 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
     }
   }
 
-  // 世界地图空间连续性（阶段 4）：截至本章的角色位置矛盾 → 非阻断软警告；
-  // 角色当前位置/区域/势力摘要随 spatialContext 返回给生成侧。地图读取失败绝不阻断 preflight。
+  // 写第 N 章：空间事实和叙事召回共用同一稿本的失效范围；第 N 章的计划不能冒充前情。
   let spatialContext: PreflightSpatialSummary | undefined;
   if (input.bookRoot?.trim()) {
     try {
-      const spatial = await buildPreflightSpatialSummary(input.bookRoot, { chapterNumber, storage, bookId });
+      const spatial = await buildPreflightSpatialSummary(input.bookRoot, {
+        chapterNumber, storage, bookId, staleChapters: staleSettlementChapters,
+      });
       if (spatial) {
         spatialContext = spatial;
         const kindLabels: Record<string, string> = {
@@ -1570,12 +1586,23 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
   }
   const knowledgeText = knowledgeBookGuidance?.formattedText ?? "";
 
+  // 写章记录：chapter.preflight 工具入口（buildRecall=true）按「会话 + 书 + 章」记下本次结果。
+  // 生产调用必须带宿主注入的会话身份，否则直接拦下——没有会话就无法把预检、蓝图与提交绑在同一次写作上。
+  const recordSessionId = input.buildRecall ? resolveWritingSessionId(input.sessionId) : null;
+  if (input.buildRecall && !recordSessionId) {
+    blockers.push(makeBlocker("session-required", "缺少叙述者会话身份，无法记下本章写章记录。", {
+      whatHappened: "这次写前预检没有带上叙述者会话身份（由宿主可信注入，模型无法提供）。",
+      whyItMatters: "写章记录按「会话 + 书 + 章」保存预检结果、召回包与蓝图；没有会话身份，后面的 chapter.blueprint 与 chapter.commit 都找不到这次预检。",
+      suggestedAction: "在已绑定书籍的叙述者会话里重新调用 chapter.preflight；仍失败时报告绑定问题。",
+    }, "persistent"));
+  }
+  let builtPack: NarrativeContextPackage | undefined;
+  let builtRecall: Omit<WritePreflightRecall, "expiresAt"> | undefined;
   if (input.buildRecall && blockers.length === 0 && resolvedDirective) {
     const built = await buildPreflightRecall({
       storage,
       bookId,
       bookRoot: input.bookRoot,
-      sessionId: input.sessionId,
       chapterNumber,
       sceneSpec: input.sceneSpec,
       directive: resolvedDirective,
@@ -1587,17 +1614,19 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
       ...(rejectedText ? { rejectedText } : {}),
       ...(knowledgeText ? { knowledgeText } : {}),
       spatialContext: spatialContext ?? null,
+      staleSettlementChapters,
     });
     if ("blocker" in built) {
       blockers.push(built.blocker);
     } else {
-      recall = built.recall;
+      builtRecall = built.recall;
+      builtPack = built.pack;
       recallSummary = built.summary;
       // 批次 2：通道失败与关键卡片裁剪不许只躺在 recall.warnings——预检告警里同样点名，
       // 否则作者看预检结果以为一切正常，写作上下文却已悄悄变薄。
       // hard 通道失败走不到这里（上面已作为 critical-recall-channel-failed 阻断），
       // 这里的通道告警都是非 hard 的重要/辅助通道。
-      for (const recallWarning of recall.warnings) {
+      for (const recallWarning of built.recall.warnings) {
         const isChannelFailure = recallWarning.startsWith("召回通道「");
         const isTrimWarning = recallWarning.startsWith("召回预算不足，") || recallWarning.startsWith("本章出场实体设定未能注入");
         if (!isChannelFailure && !isTrimWarning) continue;
@@ -1606,7 +1635,32 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
         });
       }
     }
-  } else if (input.includeRecallPreview && input.bookRoot?.trim()) {
+  }
+  if (recordSessionId) {
+    // 通过与被拦都记：被拦时没有召回包，chapter.blueprint / chapter.commit 读到阻断码快照直接拒绝。
+    const blockerCodes = [
+      ...blockers.map((item) => item.code),
+      ...(resolvedDirective ? [] : ["missing-directive"]),
+    ];
+    const record = recordWritingPreflight({
+      sessionId: recordSessionId,
+      bookId,
+      chapterNumber,
+      ...(input.bookRoot?.trim() ? { bookRoot: input.bookRoot } : {}),
+      blockerCodes: [...new Set(blockerCodes)],
+      resolvedDirective,
+      needsUserConfirm,
+      ...(builtRecall && builtPack && blockerCodes.length === 0
+        ? { recall: { fingerprint: builtRecall.fingerprint, pack: builtPack } }
+        : {}),
+      bookConfigFingerprint: await fingerprintBookConfig(input.bookRoot),
+      settlementBasis: computeSettlementBasis(storage, bookId, chapterNumber, staleSettlementChapters),
+    });
+    if (record && builtRecall && blockerCodes.length === 0) {
+      recall = { ...builtRecall, expiresAt: new Date(record.expiresAt).toISOString() };
+    }
+  }
+  if (!input.buildRecall && input.includeRecallPreview && input.bookRoot?.trim()) {
     recallSummary = await buildReadOnlyRecallPreview({
       storage,
       bookId,
@@ -1618,6 +1672,7 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
       activeWritingSkillList,
       loadedSkills: input.loadedSkills ?? [],
       spatialContext: spatialContext ?? null,
+      staleSettlementChapters,
       gapsText,
       dueText,
     });
@@ -1635,6 +1690,7 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
       acceptFocusDefault: input.acceptFocusDefault === true,
       ...(input.pinnedSampleIds ? { pinnedSampleIds: input.pinnedSampleIds } : {}),
       ...(input.sceneSpec ? { hasBlueprint: true } : {}),
+      ...(recordSessionId ? { sessionId: recordSessionId } : {}),
     });
   }
 
@@ -1673,9 +1729,9 @@ export async function handleWritePreflight(input: WritePreflightInput): Promise<
       status: snapshot.status,
       progress: snapshot.progress,
       currentFocus: snapshot.currentFocus,
-      recentChapterSummaries: snapshot.recentChapterSummaries,
-      openHooks: snapshot.openHooks,
-      recentChapterResults: snapshot.recentChapterResults,
+      recentChapterSummaries: { ...snapshot.recentChapterSummaries, items: priorSummaries },
+      openHooks: { ...snapshot.openHooks, items: priorHooks },
+      recentChapterResults: { ...snapshot.recentChapterResults, items: snapshot.recentChapterResults.items.filter((item) => prior(item.chapterNumber)) },
     },
   };
 }

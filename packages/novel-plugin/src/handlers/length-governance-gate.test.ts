@@ -4,10 +4,10 @@ import { buildLengthSpec, countChapterLength, chooseNormalizeMode, isOutsideHard
 /**
  * P0-1 长度治理门控契约测试。
  *
- * 锁定 pipeline-write-service.ts 中长度治理的触发条件：
+ * 锁定章节入库（chapter-commit-service.ts）长度治理的触发条件：
  *   isOutsideHardRange(count, spec) && chooseNormalizeMode(count, spec) !== "none"
  *
- * 这不是 executePipelineWrite 的全集成测试（agent 内部 new，依赖 storage/StateManager），
+ * 这不是 commitChapter 的全集成测试（agent 内部 new，依赖 storage/StateManager），
  * 而是验证管线所依赖的核心判定函数在四种长度情形下的行为契约。
  * 归一化执行与 warning 生成由 core 的 length-normalizer.test.ts 覆盖。
  */

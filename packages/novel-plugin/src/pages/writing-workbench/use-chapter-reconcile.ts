@@ -10,9 +10,13 @@ export interface ReconciledChapter {
   readonly wordCount: number;
 }
 
-interface ChapterChangeFeedRead {
+export interface ChapterCursor {
   readonly epoch: string;
   readonly revision: number;
+  readonly workspaceStamp?: string;
+}
+
+interface ChapterChangeFeedRead extends ChapterCursor {
   readonly changes?: readonly ReconciledChapter[];
   readonly truncated?: boolean;
 }
@@ -36,33 +40,38 @@ export function useChapterReconcile(
   bookId: string | undefined,
   onChanges: (changes: readonly ReconciledChapter[], notice: ChapterReconcileNotice) => void,
   intervalMs = CHAPTER_RECONCILE_INTERVAL_MS,
+  initialCursor?: ChapterCursor,
 ): void {
   const callbackRef = useRef(onChanges);
   callbackRef.current = onChanges;
 
+  const seed = useRef(initialCursor);
+  seed.current = initialCursor;
   useEffect(() => {
     if (!bookId || typeof document === "undefined") return;
     let stopped = false;
     let running = false;
-    let cursor: { epoch: string; revision: number } | null = null;
+    // 首屏请求开始时的水位，补齐读目录到挂载轮询之间的写入。
+    let cursor: ChapterCursor | undefined = seed.current;
 
     const tick = async () => {
       if (stopped || running || document.visibilityState !== "visible") return;
       running = true;
       try {
-        const query = cursor ? `?since=${cursor.revision}` : "";
+        const query = cursor ? `?since=${cursor.revision}${cursor.workspaceStamp ? "&workspace=1" : ""}` : "";
         const result = await fetchJson<ChapterChangeFeedRead>(
           `/api/books/${encodeURIComponent(bookId)}/chapters/reconcile${query}`,
           { method: "POST" },
         );
         if (stopped) return;
         const previous = cursor;
-        cursor = { epoch: result.epoch, revision: result.revision };
+        cursor = { epoch: result.epoch, revision: result.revision, workspaceStamp: result.workspaceStamp };
         // 首次只取基准：此前的变更已经反映在刚加载的内容里。
         if (!previous) return;
         const reset = previous.epoch !== result.epoch || result.truncated === true;
         const changes = reset ? [] : result.changes ?? [];
-        if (reset || changes.length > 0) callbackRef.current(changes, { reset });
+        // 删除、还原、非章节资源不一定走章节流水，由观察戳补齐。
+        if (reset || changes.length > 0 || previous.workspaceStamp !== result.workspaceStamp) callbackRef.current(changes, { reset });
       } catch {
         // 网络抖动或书籍暂不可用：下一轮再试，不打扰作者。
       } finally {

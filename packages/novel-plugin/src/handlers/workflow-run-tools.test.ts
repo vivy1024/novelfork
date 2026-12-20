@@ -194,7 +194,7 @@ describe("工作流工具（内置子代理侧）", () => {
     title: "第三章",
     wordTarget: 2000,
     protagonistGoal: "林舟要保住这批货",
-    scenes: [{ characters: ["林舟"], location: "旧码头", conflict: "交货被截", mood: "紧", outcome: "货丢了", hooks_used: [], hooks_planted: [] }],
+    scenes: [{ characters: ["林舟"], location: "旧码头", conflict: "交货被截", mood: "紧", outcome: "货丢了", hooks_used: [], hooks_planted: [], microBeats: ["接头人迟到", "截货人现身"], infoPayloads: ["截货人认得林舟的暗号"], valueTurn: { from: "有货", to: "失货" } }],
     constraints: [],
   };
 

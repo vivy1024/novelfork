@@ -6,6 +6,7 @@ import { createStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork
 import { afterEach, describe, expect, it } from "vitest";
 
 import { mergeNarrativeContextCards } from "./merge.js";
+import { upsertNarrativeFact } from "./facts.js";
 import {
   ensureNarrativeMemorySchema,
   queryNarrativeContextVectors,
@@ -277,6 +278,167 @@ describe("Semantic vector storage and channel", () => {
 
     expect(merged).toHaveLength(1);
     expect(merged[0]?.id).toBe("hard-rule");
-    expect(exactCosineSimilarity([1, 0], [0.5, 0.5])).toBeCloseTo(0.7071, 3);
+  });
+
+  it("filters out closed, cross-layer superseded, or stale-chapter fact vectors from semantic recall", async () => {
+    const storage = await createStorage();
+    try {
+      ensureNarrativeMemorySchema(storage);
+      const provider: NarrativeEmbeddingProvider = {
+        modelId: "fake-embedding-v1",
+        dim: 3,
+        embed: () => [1, 0, 0],
+      };
+      // 1. 第 1 章旧事实（写入向量时仍为 open，后在第 3 章被跨层新事实取代）
+      upsertNarrativeFact(storage, {
+        id: "fact-old-loc",
+        bookId: "book-1",
+        subject: "苏晚",
+        predicate: "当前位置",
+        object: "东栈桥",
+        category: "location",
+        layer: "canon",
+        confidence: 0.9,
+        sourceType: "manual",
+        sourceChapter: 1,
+        validFromChapter: 1,
+        createdAt: "2026-06-22T00:00:00.000Z",
+        updatedAt: "2026-06-22T00:00:00.000Z",
+      });
+      upsertNarrativeFact(storage, {
+        id: "fact-new-loc",
+        bookId: "book-1",
+        subject: "苏晚",
+        predicate: "所在",
+        object: "雾港灯塔",
+        category: "location",
+        layer: "dynamic",
+        confidence: 0.95,
+        sourceType: "event",
+        sourceChapter: 3,
+        validFromChapter: 3,
+        createdAt: "2026-06-22T01:00:00.000Z",
+        updatedAt: "2026-06-22T01:00:00.000Z",
+      });
+      // 2. 第 1 章建立、第 2 章已永久关闭的事实（即使第 3 章失效也不应恢复）
+      upsertNarrativeFact(storage, {
+        id: "fact-retired-ch2",
+        bookId: "book-1",
+        subject: "林岚",
+        predicate: "持有",
+        object: "旧欠条",
+        category: "character_state",
+        layer: "dynamic",
+        confidence: 0.9,
+        sourceType: "manual",
+        sourceChapter: 1,
+        validFromChapter: 1,
+        validUntilChapter: 2,
+        createdAt: "2026-06-22T00:20:00.000Z",
+        updatedAt: "2026-06-22T00:40:00.000Z",
+      });
+      // 3. 第 2 章建立、第 3 章末刚关闭的事实（validUntilChapter = 3），写第 4 章时已到期
+      upsertNarrativeFact(storage, {
+        id: "fact-retired-ch3",
+        bookId: "book-1",
+        subject: "老陈",
+        predicate: "保管",
+        object: "旧怀表残骸",
+        category: "character_state",
+        layer: "dynamic",
+        confidence: 0.9,
+        sourceType: "manual",
+        sourceChapter: 2,
+        validFromChapter: 2,
+        validUntilChapter: 3,
+        createdAt: "2026-06-22T00:30:00.000Z",
+        updatedAt: "2026-06-22T01:00:00.000Z",
+      });
+
+      upsertNarrativeContextVector(storage, vector({
+        cardId: "fact:fact-old-loc",
+        vector: [1, 0, 0],
+        sourceCard: card({
+          id: "fact:fact-old-loc",
+          sourceType: "fact",
+          sourceId: "fact-old-loc",
+          channel: "facts",
+          title: "苏晚 当前位置 东栈桥",
+          content: "苏晚 当前位置 东栈桥",
+          entities: ["苏晚", "东栈桥"],
+          validFromChapter: 1,
+        }),
+      }));
+      upsertNarrativeContextVector(storage, vector({
+        cardId: "fact:fact-retired-ch2",
+        vector: [1, 0, 0],
+        sourceCard: card({
+          id: "fact:fact-retired-ch2",
+          sourceType: "fact",
+          sourceId: "fact-retired-ch2",
+          channel: "facts",
+          title: "林岚 持有 旧欠条",
+          content: "林岚 持有 旧欠条",
+          entities: ["林岚"],
+          validFromChapter: 1,
+        }),
+      }));
+      upsertNarrativeContextVector(storage, vector({
+        cardId: "fact:fact-retired-ch3",
+        vector: [1, 0, 0],
+        sourceCard: card({
+          id: "fact:fact-retired-ch3",
+          sourceType: "fact",
+          sourceId: "fact-retired-ch3",
+          channel: "facts",
+          title: "老陈 保管 旧怀表残骸",
+          content: "老陈 保管 旧怀表残骸",
+          entities: ["老陈"],
+          validFromChapter: 2,
+        }),
+      }));
+      upsertNarrativeContextVector(storage, vector({
+        cardId: "fact:fact-new-loc",
+        vector: [0.98, 0.02, 0],
+        sourceCard: card({
+          id: "fact:fact-new-loc",
+          sourceType: "fact",
+          sourceId: "fact-new-loc",
+          channel: "facts",
+          title: "苏晚 所在 雾港灯塔",
+          content: "苏晚 所在 雾港灯塔",
+          entities: ["苏晚", "雾港灯塔"],
+          validFromChapter: 3,
+        }),
+      }));
+
+      const fresh = await createSemanticChannel().run({
+        storage,
+        bookId: "book-1",
+        currentChapter: 4,
+        queryText: "苏晚 林岚 老陈",
+        provider,
+        config: { enabled: true, topK: 5, minSimilarity: 0.7, maxCandidates: 2 },
+      });
+      expect(fresh.cards.map((item) => item.sourceId)).toEqual(["fact-new-loc"]);
+      expect(JSON.stringify(fresh.cards)).not.toMatch(/东栈桥|旧欠条|旧怀表残骸/u);
+
+      // 若第 3 章结算失效（staleChapters: [3]）：第 3 章机器事实被剔除，第 2 章已关闭的旧欠条仍不得泄漏，第 3 章才变更的状态回退到上次确认并标注待复核
+      const stale = await createSemanticChannel().run({
+        storage,
+        bookId: "book-1",
+        currentChapter: 4,
+        staleChapters: [3],
+        queryText: "苏晚",
+        provider,
+        config: { enabled: true, topK: 5, minSimilarity: 0.7, maxCandidates: 5 },
+      });
+      expect(stale.cards.map((item) => item.sourceId)).not.toContain("fact-new-loc");
+      expect(stale.cards.map((item) => item.sourceId)).not.toContain("fact-retired-ch2");
+      expect(stale.cards.map((item) => item.sourceId)).toContain("fact-old-loc");
+      expect(stale.cards.find((item) => item.sourceId === "fact-old-loc")?.title).toContain("上次确认");
+    } finally {
+      storage.close();
+    }
   });
 });

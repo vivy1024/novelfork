@@ -30,6 +30,13 @@ export interface ChapterAnnotation {
 export const CHAPTER_ANNOTATIONS_FILE_VERSION = 1;
 /** 旁批文件不存在时的修订号（乐观并发的基准）。 */
 export const CHAPTER_ANNOTATIONS_MISSING_REVISION = "missing";
+
+/** 换稿后的修订号为「稿件身份:旁批内容版本」；未换稿的旧书仍是裸哈希或 missing。 */
+export function annotationManuscriptId(revision: string): string | null {
+  const separator = revision.indexOf(":");
+  return separator < 0 ? null : revision.slice(0, separator);
+}
+
 /** 单章旁批条数上限：便签不是正文副本，超过这个数多半是数据出了问题。 */
 export const MAX_CHAPTER_ANNOTATIONS = 500;
 

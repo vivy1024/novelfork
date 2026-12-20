@@ -26,6 +26,7 @@ import { resolveWritingLayers } from "../engine/writing-layers/layer-store.js";
 import { loadSceneVoiceConstraints } from "../engine/writing-layers/character-voice-context.js";
 import { applyNarrativeEvents } from "../engine/narrative-memory/reducer.js";
 import { createNarrativeEvent, persistNarrativeEvents } from "../engine/narrative-memory/events.js";
+import { ORDINARY_MEMORY_SQL, RESERVED_PREDICATE_EXPLANATION, RESERVED_PREDICATE_MESSAGE, WORLD_BELIEF_PREDICATE } from "../engine/narrative-memory/event-scope.js";
 import { retireNarrativeFact } from "../engine/narrative-memory/fact-mutations.js";
 import { buildEntityDictionary } from "../engine/narrative-memory/entity-dictionary.js";
 import { parseCausedBy } from "../engine/narrative-memory/causal-resolve.js";
@@ -138,7 +139,11 @@ export interface MemoryEventsInput {
 
 type ToolResult =
   | { ok: true; summary: string; data: Record<string, unknown> }
-  | { ok: false; error: string; summary: string };
+  | { ok: false; error: string; summary: string; data?: Record<string, unknown> };
+
+function reservedPredicateFailure(): ToolResult {
+  return { ok: false, error: "invalid-input", summary: RESERVED_PREDICATE_MESSAGE, data: { explanation: RESERVED_PREDICATE_EXPLANATION } };
+}
 
 function mapPurpose(purpose: MemoryReadInput["purpose"]): NarrativeRetrievalPurpose {
   switch (purpose) {
@@ -470,7 +475,7 @@ export async function handleMemoryGraph(
              caused_by_json AS causedByJson,
              evidence_text AS evidenceText, confidence, source, status, risk_level AS riskLevel, created_at AS createdAt, applied_at AS appliedAt
       FROM narrative_event
-      WHERE book_id = ?
+      WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL}
       ORDER BY chapter_number DESC, created_at DESC
     `).all(bookId) as Record<string, unknown>[];
   } catch {
@@ -479,7 +484,7 @@ export async function handleMemoryGraph(
              subject_entry_id AS subjectEntryId, object_entry_id AS objectEntryId,
              evidence_text AS evidenceText, confidence, source, status, risk_level AS riskLevel, created_at AS createdAt, applied_at AS appliedAt
       FROM narrative_event
-      WHERE book_id = ?
+      WHERE book_id = ? AND ${ORDINARY_MEMORY_SQL}
       ORDER BY chapter_number DESC, created_at DESC
     `).all(bookId) as Record<string, unknown>[];
   }
@@ -809,6 +814,7 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
     // 单条与批量都以顶层 source 为准，避免批量里逐条写法不一时行为分叉。
     const isAgentSource = input.source === "agent";
     for (const [index, draft] of drafts.entries()) {
+      if (draft.predicate?.trim() === WORLD_BELIEF_PREDICATE) return reservedPredicateFailure();
       if (!draft.chapterNumber || !draft.eventType || !draft.subject || !draft.predicate || !draft.object || !draft.evidenceText) {
         return { ok: false, error: "invalid-input", summary: `create 第 ${index + 1} 条需要 chapterNumber、eventType、subject、predicate、object、evidenceText。` };
       }
@@ -959,6 +965,7 @@ export async function handleMemoryEvents(input: MemoryEventsInput, storageOverri
   if (action === "approve") {
     const event = getPendingEventByBook(storage, bookId, input.eventId);
     if (!event) return { ok: false, error: "event-not-found", summary: `Pending 事件 ${input.eventId} 不存在。` };
+    if (input.editPredicate?.trim() === WORLD_BELIEF_PREDICATE) return reservedPredicateFailure();
     // edit-approve：作者批准时可覆盖草案字段，再应用修正后的值。
     const approvedEvent: NarrativeEvent = {
       ...event,

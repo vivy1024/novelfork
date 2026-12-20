@@ -43,7 +43,7 @@ beforeEach(async () => {
   ensureNarrativeMemorySchema(activeStorage);
   activeStorage.sqlite.prepare(`INSERT INTO "book" (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)`)
     .run("book-test-1", "测试书", Date.now(), Date.now());
-  // 改稿走 handleChapterWrite：它要读 book.json 的字数目标，否则写入直接抛错。
+  // 改稿走 chapter.commit mode=revision（chapter-commit-service）：它要读 book.json 的字数目标。
   await writeFile(
     join(testDir, "book.json"),
     JSON.stringify({ id: "book-test-1", title: "测试书", chapterWordCount: 3000, language: "zh" }),
@@ -103,10 +103,10 @@ describe("chapter.commit mode=revision（整章改稿直接提交）", () => {
     expect(nothingToRead?.ok).toBe(false);
     expect(nothingToRead?.error).toBe("chapter-file-not-found");
 
-    // 不给 mode 时按新章入库，缺蓝图就被挡住（不会顺手覆盖既有正文）。
+    // 不给 mode 时按新章核对写章状态：已有正式稿直接挡住并指引改走 revision（不会顺手覆盖既有正文）。
     const missingSpec = await commit({ chapterNumber: 3, content: "新正文" });
     expect(missingSpec?.ok).toBe(false);
-    expect(missingSpec?.error).toBe("scene-spec-required");
+    expect(missingSpec?.error).toBe("commit-mode-mismatch");
 
     expect(await readFile(chapterFile(), "utf8")).toBe(before);
   });
@@ -123,7 +123,11 @@ describe("chapter.commit mode=revision（整章改稿直接提交）", () => {
     expect((result?.data as { saved?: boolean }).saved).toBe(true);
     expect(result?.data).toMatchObject({ mode: "revision", chapterNumber: 3, bookId: binding.bookId });
     // 收口后不再有候选字段：直接写正文。
-    expect(result?.data).not.toHaveProperty("artifact");
+    // 与新章同一个入库服务：结果卡指向正式章节（kind=chapter），不是候选稿。
+    const artifact = (result?.data as { artifact?: { kind?: string; metadata?: { mode?: string } } }).artifact;
+    expect(artifact?.kind).toBe("chapter");
+    expect(artifact?.metadata?.mode).toBe("revision");
+    expect(JSON.stringify(result?.data)).not.toContain("candidate");
     expect(result?.data).not.toHaveProperty("originalHash");
 
     const written = await readFile(chapterFile(), "utf8");

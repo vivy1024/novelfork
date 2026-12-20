@@ -26,6 +26,7 @@ import {
 	createNarrativeMemoryRouter,
 	createManuscriptImportRouter,
 	createDissectLibraryRouter,
+	createStudyAssistantRouter,
 	createChapterTimelineRouter,
 	createOverviewRouter,
 	createQualityTrendRouter,
@@ -46,6 +47,7 @@ import {
 	createPacingProfileRouter,
 	createWritingMethodRouter,
 	createNarrativeStructureRouter,
+	type HostTextGenerationRequest,
 	type RouterContext,
 } from "@vivy1024/novelfork-novel-plugin/routes";
 import {
@@ -62,6 +64,7 @@ import {
 } from "@vivy1024/narrafork-runtime-bridge";
 import { ADMIN_ONLY_WRITE_PATHS, requireAdminForWrites } from "./admin-write-guard";
 import { forwardErrorsToParent } from "./forward-errors";
+import { mountStudyScope, resolveStudyRoot } from "./study-scope";
 import { getControlledBooksRoot } from "../services/book-binding";
 import { novelForkProductBookService } from "../services/book-provision";
 import rootPackage from "../../../../package.json";
@@ -220,21 +223,31 @@ export function createProductTextGenerationResolver(
 			model: `${status.provider}:${status.model}`,
 			actorId: userId,
 			// T4.3.3：正文为空、输出额度被推理花完时明确诊断，避免泛化成「模型返回空内容」。
-			generateText: withReasoningExhaustionDiagnostic((request: {
-				readonly messages: readonly { readonly role: string; readonly content: string }[];
-				readonly temperature?: number;
-				readonly maxTokens?: number;
-			}) =>
-				services.generateText(
+			generateText: withReasoningExhaustionDiagnostic(async (request: HostTextGenerationRequest) => {
+				const { messages, temperature, maxTokens, signal } = request;
+				const generate = () => services.generateText(
 					{
-						messages: request.messages as never,
-						...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
-						...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
+						messages,
+						...(temperature !== undefined ? { temperature } : {}),
+						...(maxTokens !== undefined ? { maxTokens } : {}),
 						modelRole: "default",
 					},
-					{ userId },
-				),
-			),
+					{ userId, ...(signal ? { signal } : {}) },
+				);
+				if (!signal) return generate();
+				signal.throwIfAborted();
+				// Runtime 用同一信号中止模型并阻止下次重试；已开始的退避计时不必让调用方等完。
+				const aborted = Promise.withResolvers<never>();
+				const onAbort = () => aborted.reject(signal.reason);
+				signal.addEventListener("abort", onAbort, { once: true });
+				try {
+					const result = await Promise.race([aborted.promise, generate()]);
+					signal.throwIfAborted();
+					return result;
+				} finally {
+					signal.removeEventListener("abort", onAbort);
+				}
+			}),
 		};
 	};
 }
@@ -312,6 +325,12 @@ novelDomainRoutes.route("", asRuntimeRouter(createDissectLibraryRouter({
 	resolveBookRoot: resolveDomainBookRoot,
 	resolveTextGeneration: resolveProductTextGeneration,
 })));
+// 个人学习空间独立于书籍绑定；同一请求内三个路由只能使用当前登录账号的目录。
+mountStudyScope(novelDomainRoutes);
+const studyOptions = { resolveRoot: resolveStudyRoot, resolveTextGeneration: resolveProductTextGeneration };
+novelDomainRoutes.route("", asRuntimeRouter(createDissectLibraryRouter(studyOptions)));
+novelDomainRoutes.route("", asRuntimeRouter(createPracticeRouter(studyOptions)));
+novelDomainRoutes.route("", asRuntimeRouter(createStudyAssistantRouter(studyOptions)));
 // 全书走势章节时间线（只读）：每章一行，含摘要/事件计数/出场人物与结算新鲜度。
 novelDomainRoutes.route(
 	"",
@@ -324,7 +343,7 @@ novelDomainRoutes.route(
 // 关系图谱：按实体 id 查第 N 章关系、关系史、焦点人物网络、共同关系人与趋势；数据只读实体索引。
 novelDomainRoutes.route("", asRuntimeRouter(createEntityGraphRouter()));
 // 知情边界：按实体 id 查第 N 章「他知道什么 / 还不知道什么」与现状，数据只读知情账与状态流水。
-novelDomainRoutes.route("", asRuntimeRouter(createKnowledgeRouter()));
+novelDomainRoutes.route("", asRuntimeRouter(createKnowledgeRouter({ resolveBookRoot: resolveDomainBookRoot })));
 novelDomainRoutes.route(
 	"",
 	asRuntimeRouter(

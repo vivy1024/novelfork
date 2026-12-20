@@ -109,10 +109,12 @@ export async function loadResourceDetailState(
     if (chapterNumber === undefined) return errorState(node, { code: "missing-chapter-number" }, "章节资源缺少章节编号");
     const result = await resource.getChapter(bookId, chapterNumber);
     if (!result.ok) return errorState(node, result.error ?? result.raw ?? result.code, messageFromContractResult(result, "章节详情加载失败"));
-    const data = result.data as { readonly content?: unknown; readonly filename?: unknown; readonly chapterNumber?: unknown };
-    return ready(node, typeof data.content === "string" ? data.content : "", "detail", {
+    const data = result.data;
+    if (typeof data?.content !== "string") return errorState(node, result, "章节详情未返回正文，请重新读取。");
+    return ready(node, data.content, "detail", {
       detailSource: "detail",
       filename: data.filename,
+      chapterContentHash: data.chapterContentHash,
       chapterNumber: data.chapterNumber ?? chapterNumber,
       bookId,
     });

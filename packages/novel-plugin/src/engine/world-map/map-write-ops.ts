@@ -252,7 +252,12 @@ function defaultFrameForKind(kind: MapKind, scaleTier: MapScaleTier): MapFrame {
 export function applyMapWriteOps(
   inputMap: WorldMapDocument,
   ops: readonly MapWriteOp[],
-  ctx: { readonly toolUseId?: string; readonly reason: string },
+  ctx: {
+    readonly toolUseId?: string;
+    readonly reason: string;
+    /** 显式覆盖作者 pinned 的坐标/路线；缺省 false：pinned 元素 AI 不动。 */
+    readonly overridePinned?: boolean;
+  },
 ): ApplyMapWriteResult {
   let doc: WorldMapDocument = inputMap;
   const applied: string[] = [];
@@ -527,6 +532,15 @@ export function applyMapWriteOps(
           || (bidirectional && edge.bidirectional && edge.fromLocationId === toId && edge.toLocationId === fromId),
       );
 
+      if (existingEdge?.pinned && !ctx.overridePinned) {
+        rejected.push(rejection(`${fromLookup.exact.name}→${toLookup.exact.name}`, "author-locked-position", {
+          whatHappened: `路线「${fromLookup.exact.name} ↔ ${toLookup.exact.name}」已被作者固定，AI 写入没有改动它的里程、地形与耗时。`,
+          whyItMatters: "作者确认过的路线是行程描写的依据，自动改写会让已写章节的赶路时间对不上。",
+          suggestedAction: "保留现有路线；确需修改时先征得作者同意，再携带 overridePinned=true 重新提交。",
+        }));
+        continue;
+      }
+
       if (existingEdge) {
         const updatedEdge: WorldRouteEdge = {
           ...existingEdge,
@@ -711,6 +725,15 @@ export function applyMapWriteOps(
           whatHappened: `地图中找不到地点「${place.location}」。`,
           whyItMatters: "只能给已登记的地点落位。",
           suggestedAction: "先用 upsert_location 创建该地点。",
+        }));
+        continue;
+      }
+
+      if (location.pinned && location.placement && !ctx.overridePinned) {
+        rejected.push(rejection(location.name, "author-locked-position", {
+          whatHappened: `「${location.name}」的位置是作者在画布上亲手摆放的（已固定），AI 写入没有改动它的坐标。`,
+          whyItMatters: "作者手工摆放的位置往往对应正文里的方位描写，自动改坐标会冲掉作者的安排。",
+          suggestedAction: "保留现有位置；确需移动时先征得作者同意，再携带 overridePinned=true 重新提交。",
         }));
         continue;
       }

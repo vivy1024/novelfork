@@ -90,17 +90,21 @@ export interface ChapterDetail extends ChapterSummary {
 
 export interface ChapterContentResponse {
   readonly chapterNumber: number;
-  readonly filename: string;
+  readonly filename: string | null;
   readonly content: string;
+  readonly chapterContentHash: string;
 }
 
 export interface SaveChapterResponse {
   readonly ok: true;
   readonly chapterNumber: number;
+  readonly chapterContentHash: string;
 }
 
 export interface SaveChapterPayload {
   readonly content: string;
+  /** 打开或上次保存时返回的正文原样指纹，不能从本次编辑内容推导。 */
+  readonly expectedHash: string;
 }
 
 export interface CreateChapterPayload {

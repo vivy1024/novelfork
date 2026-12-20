@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
+import { WORLD_BELIEF_PREDICATE } from "./event-scope.js";
 import { upsertNarrativeFact } from "./facts.js";
 import { closeFactIfSupersededByLater, closeSupersededNarrativeFacts, narrativeFactSlotKey } from "./ledger.js";
 import { canonicalFactPredicate } from "./state-predicate.js";
@@ -121,6 +122,8 @@ function applyOne(
   if (event.bookId !== bookId) {
     throw new Error(`event bookId ${event.bookId} does not match reducer bookId ${bookId}`);
   }
+  // 认知由专用事件流解释，不能在首次应用或历史回放中进入事实槽位。
+  if (event.predicate === WORLD_BELIEF_PREDICATE) return { kind: "skipped", id: event.id };
   if (event.status === "rejected") {
     updateNarrativeEventStatus(storage, { id: event.id, status: "rejected" });
     return { kind: "rejected", id: event.id };

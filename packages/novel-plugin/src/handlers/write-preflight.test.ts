@@ -20,6 +20,7 @@ import {
 } from "../engine/narrative-memory/storage.js";
 import type { NarrativeEvent } from "../engine/narrative-memory/types.js";
 import type { CockpitState } from "./cockpit-service.js";
+import { allowAnonymousWritingSessionForTest, resetWritingSessionRecordsForTest } from "./writing-session-record.js";
 
 let activeStorage: StorageDatabase | undefined;
 
@@ -122,9 +123,14 @@ function cockpitState(input: {
 
 beforeEach(async () => {
   activeStorage = await createStorage();
+  // 本文件多数用例直接调 handler 不带会话：记录落在测试匿名会话上。生产路径缺会话会被拦（见下方专门用例）。
+  allowAnonymousWritingSessionForTest(true);
+  resetWritingSessionRecordsForTest();
 });
 
 afterEach(async () => {
+  allowAnonymousWritingSessionForTest(false);
+  resetWritingSessionRecordsForTest();
   fsControl.readFailures.clear();
   activeStorage?.close();
   activeStorage = undefined;
@@ -766,6 +772,16 @@ describe("write.preflight 近章前情只取本章之前（listRecentMemoryChapt
     expect(listRecentMemoryChapterSummaries(activeStorage!, "book-1", 1)).toEqual([]);
   });
 
+  it("失效、待定和专属认知都不能挤掉最近的有效前情", async () => {
+    const { listRecentMemoryChapterSummaries } = await import("./write-preflight.js");
+    const { WORLD_BELIEF_PREDICATE } = await import("../engine/narrative-memory/event-scope.js");
+    insertNarrativeEvent(activeStorage!, appliedEvent({ id: "ok", chapterNumber: 1, object: "南港" }));
+    insertNarrativeEvent(activeStorage!, appliedEvent({ id: "old", chapterNumber: 2, object: "北岸" }));
+    insertNarrativeEvent(activeStorage!, pendingHighRiskEvent("pending", 3));
+    insertNarrativeEvent(activeStorage!, appliedEvent({ id: "private", chapterNumber: 4, predicate: WORLD_BELIEF_PREDICATE, object: "石桥未断" }));
+    const result = listRecentMemoryChapterSummaries(activeStorage!, "book-1", 5, 1, [2]);
+    expect(result).toEqual([{ number: 1, summary: expect.stringContaining("南港") }]);
+  });
   it("handleWritePreflight 改写第 5 章时 recentChapters 不含第 200 章", async () => {
     for (const n of [3, 4, 200]) insertNarrativeEvent(activeStorage!, appliedEvent({ id: `e-${n}`, chapterNumber: n }));
     const { handleWritePreflight } = await import("./write-preflight.js");
@@ -882,7 +898,7 @@ describe("批次 2：召回落盘、通道失败阻断与告警透传", () => {
     return bookRoot;
   }
 
-  it("preflight 成功后召回记录落盘 .write-recall-cache.json 且携带召回包本体", async () => {
+  it("preflight 成功后写章记录落盘 .writing-session-record.json 且携带召回包本体", async () => {
     insertNarrativeEvent(activeStorage!, appliedEvent({ id: "e-b2", chapterNumber: 1 }));
     const bookRoot = await recallBookRoot();
     const { handleWritePreflight } = await import("./write-preflight.js");
@@ -899,17 +915,49 @@ describe("批次 2：召回落盘、通道失败阻断与告警透传", () => {
     expect(result.recall).toBeDefined();
     expect(result.blockers).toEqual([]);
 
-    // 磁盘缓存存在且条目携带 pack（pipeline.write 据此复用，不再二次装配）。
-    const cacheRaw = JSON.parse(await readFile(join(bookRoot, "story", ".write-recall-cache.json"), "utf8")) as {
+    // 磁盘缓存存在且条目携带召回包（chapter.commit 据此复用，不再二次装配）；旧文件名不再写。
+    const cacheRaw = JSON.parse(await readFile(join(bookRoot, "story", ".writing-session-record.json"), "utf8")) as {
       version: number;
-      entries: Record<string, { chapterNumber: number; pack?: { chapterNumber: number; purpose: string } }>;
+      entries: Record<string, {
+        chapterNumber: number;
+        sessionId: string;
+        blockerCodes: string[];
+        bookConfigFingerprint: string | null;
+        settlementBasis?: { fingerprint: string };
+        recall?: { fingerprint: string; pack?: { chapterNumber: number; purpose: string } };
+      }>;
     };
-    expect(cacheRaw.version).toBe(1);
+    expect(cacheRaw.version).toBe(2);
     const entries = Object.values(cacheRaw.entries);
     expect(entries).toHaveLength(1);
-    expect(entries[0]?.chapterNumber).toBe(2);
-    expect(entries[0]?.pack?.chapterNumber).toBe(2);
-    expect(entries[0]?.pack?.purpose).toBe("write_chapter");
+    expect(entries[0]).toMatchObject({ chapterNumber: 2, sessionId: "session-b2", blockerCodes: [] });
+    expect(entries[0]?.bookConfigFingerprint).toMatch(/^[0-9a-f]{64}$/u);
+    expect(entries[0]?.settlementBasis?.fingerprint).toMatch(/^[0-9a-f]{64}$/u);
+    expect(entries[0]?.recall?.fingerprint).toBe(result.recall?.fingerprint);
+    expect(entries[0]?.recall?.pack?.chapterNumber).toBe(2);
+    expect(entries[0]?.recall?.pack?.purpose).toBe("write_chapter");
+    await expect(readFile(join(bookRoot, "story", ".write-recall-cache.json"), "utf8")).rejects.toThrow();
+  });
+
+  it("生产路径（未打开匿名会话）buildRecall 缺会话身份 → session-required 阻断，不装配召回", async () => {
+    allowAnonymousWritingSessionForTest(false);
+    insertNarrativeEvent(activeStorage!, appliedEvent({ id: "e-nosession", chapterNumber: 1 }));
+    const bookRoot = await recallBookRoot();
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 2,
+      userDirectives: "继续写药园试探。",
+      storage: activeStorage,
+      bookRoot,
+      buildRecall: true,
+      cockpitState: cockpitState({ formalChapterCount: 1, focus: null }),
+    });
+    expect(result.ok).toBe(false);
+    expect(result.recall).toBeUndefined();
+    const blocker = result.blockers.find((item) => item.code === "session-required");
+    expect(blocker?.explanation?.whatHappened).toContain("会话身份");
+    await expect(readFile(join(bookRoot, "story", ".writing-session-record.json"), "utf8")).rejects.toThrow();
   });
 
   it("hard 通道出错时 critical-recall-channel-failed 硬阻断，三段式齐全", async () => {
@@ -1080,6 +1128,8 @@ describe("write.preflight 作者否决的写作建议（writing-suggestion 消�
       storage: activeStorage,
       bookRoot,
       buildRecall: true,
+      // 前面的用例 resetModules 过：动态导入拿到的是新模块实例，匿名会话开关不共享，这里显式带会话。
+      sessionId: "session-preflight",
       cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
     });
 
@@ -1107,6 +1157,8 @@ describe("write.preflight 作者否决的写作建议（writing-suggestion 消�
       storage: activeStorage,
       bookRoot,
       buildRecall: true,
+      // 前面的用例 resetModules 过：动态导入拿到的是新模块实例，匿名会话开关不共享，这里显式带会话。
+      sessionId: "session-preflight",
       cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
     });
     expect(result.rejectedWritingSuggestions).toBeUndefined();
@@ -1127,6 +1179,8 @@ describe("write.preflight 作者否决的写作建议（writing-suggestion 消�
       storage: activeStorage!,
       bookRoot,
       buildRecall: true,
+      // 前面的用例 resetModules 过：动态导入拿到的是新模块实例，匿名会话开关不共享，这里显式带会话。
+      sessionId: "session-preflight",
       cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
     };
     const withRejection = await handleWritePreflight(base);
@@ -1168,6 +1222,8 @@ describe("write.preflight 拆书库知识书召回（knowledgeBookGuidance）", 
       storage: activeStorage,
       bookRoot,
       buildRecall: true,
+      // 前面的用例 resetModules 过：动态导入拿到的是新模块实例，匿名会话开关不共享，这里显式带会话。
+      sessionId: "session-preflight",
       cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
     });
 
@@ -1198,6 +1254,8 @@ describe("write.preflight 拆书库知识书召回（knowledgeBookGuidance）", 
       storage: activeStorage,
       bookRoot,
       buildRecall: true,
+      // 前面的用例 resetModules 过：动态导入拿到的是新模块实例，匿名会话开关不共享，这里显式带会话。
+      sessionId: "session-preflight",
       cockpitState: cockpitState({ formalChapterCount: 0, focus: null }),
     });
     expect(result.ok).toBe(true);

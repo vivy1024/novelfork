@@ -14,8 +14,13 @@ import { createBookRepository } from "../engine/jingwei/repositories/book-repo.j
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "../engine/jingwei/repositories/section-repo.js";
 import { readMediaAssetContent } from "../engine/media-assets/index.js";
+import { upsertMediaAssetRecord, writeMediaAssetBinary } from "../engine/media-assets/store.js";
+import { rehearsalSceneImageUrl } from "../engine/world-map/rehearsal-contract.js";
 import { createEmptyWorldMap, type WorldMapDocument } from "../engine/world-map/index.js";
 import { createWorldMapRouter } from "./world-map.js";
+import { persistNarrativeEvents } from "../engine/narrative-memory/events.js";
+import { createWorldBeliefEvent } from "../engine/world-map/world-beliefs.js";
+import { writeChapterIndex } from "../engine/writing-resource/chapter-layout.js";
 import type { RouterContext } from "./context.js";
 
 let storage: StorageDatabase;
@@ -78,6 +83,144 @@ async function seedEntry(title: string, category: string) {
     status: "confirmed", createdAt: now, updatedAt: now,
   });
 }
+
+describe("按地图对象回看证据", () => {
+  const base = "/api/books/book-1/world-map";
+  it("同一座桥按获悉章回放；作者可见三方依据，角色拿不到原文、纠正链和他人视角", async () => {
+    const server = app();
+    const map = makeMap();
+    map.edges[0]!.label = "秘密渡口";
+    expect((await server.request(base, json({ map }, "PUT"))).status).toBe(200);
+    const fileName = "0003_风暴.md";
+    await writeChapterIndex(bookRoot, [{ fileName, number: 3, title: "风暴", wordCount: 4, updatedAt: new Date().toISOString() }]);
+    await writeFile(join(bookRoot, "chapters", fileName), "桥已坍塌。\n守卫尚未离开。");
+    storage.sqlite.prepare(`INSERT INTO narrative_entity (id, book_id, canonical_name, entity_type, aliases_json,
+      attrs_json, first_chapter, last_chapter, lifecycle, source, confidence, created_at, updated_at)
+      VALUES ('xu', 'book-1', '许穗', 'character', '[]', '{}', 1, 5, 'active', 'settlement', 1, 0, 0)`).run();
+    const claim = { routeId: "e-ab", passable: false };
+    const objective = { bookId: "book-1", observer: "objective", chapterNumber: 3, action: "learn", source: "narration", claim, evidenceText: "桥已坍塌。" } as const;
+    const character = { characterId: "xu" };
+    persistNarrativeEvents(storage, [
+      createWorldBeliefEvent(objective),
+      createWorldBeliefEvent({ ...objective, observer: "reader", evidenceText: "已不存在的引句" }),
+      createWorldBeliefEvent({ ...objective, bookId: "book-2", evidenceText: "他书证据" }),
+      createWorldBeliefEvent({ ...objective, claim: { locationId: "loc-a", state: "别处的事" } }),
+      createWorldBeliefEvent({ ...objective, id: "misled", observer: character, chapterNumber: 4, occurredChapter: 1,
+        claim: { ...claim, passable: true }, action: "misbelief", source: "letter", evidenceText: "信使撒谎了。" }),
+      createWorldBeliefEvent({ ...objective, id: "fixed", observer: character, chapterNumber: 5,
+        action: "correct", replacesEventId: "misled", evidenceText: "亲眼看见断桥。" }),
+    ]);
+    const read = (observer: string, ch: number) => server.request(`${base}/evidence?routeId=e-ab&asOfChapter=${ch}&observer=${observer}`);
+    const response = await read("author", 4);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const author = await response.json();
+    expect(author.current).toHaveLength(3);
+    expect(author.records).toHaveLength(3);
+    expect(author.records).toContainEqual(expect.objectContaining({ observer: "objective", quote: "桥已坍塌。", chapterAvailable: true }));
+    expect(author.records.find((item: { observer: string }) => item.observer === "reader")).not.toHaveProperty("quote");
+    expect(JSON.stringify(author)).not.toMatch(/他书证据|别处的事|亲眼看见断桥|已不存在的引句|fixed/);
+    const pov = "character&pov=xu";
+    expect((await read(pov, 3)).status).toBe(404);
+    const belief = await (await read(pov, 4)).json();
+    expect(belief.current).toMatchObject([{ action: "learn", claim: { passable: true } }]);
+    expect(JSON.stringify(belief)).not.toMatch(/秘密渡口|坍塌|撒谎|误信|misled|objective|reader|quote|eventId|evidenceText|occurredChapter|Links/);
+    const corrected = await (await read(pov, 5)).json();
+    expect(corrected.current).toMatchObject([{ action: "learn", claim: { passable: false } }]);
+    expect(corrected.records).toHaveLength(2);
+    expect(JSON.stringify(corrected)).not.toMatch(/correct|misbelief|replacesEventId|误信|纠正/);
+    const reader = await (await read("reader", 4)).json();
+    expect(reader.current).toMatchObject([{ observer: "reader", claim }]);
+    expect(JSON.stringify(reader)).not.toMatch(/xu|许穗|quote|eventId|evidenceText|objective/);
+  });
+
+  it("地点手标按章展示，明确绑定才返回卡片，备注不是引句，未知或隐藏地点同样拒绝", async () => {
+    const server = app();
+    const map = makeMap();
+    const place = await seedEntry("青云城", "locations");
+    const actor = await seedEntry("许穗", "characters");
+    map.locations[0]!.jingweiEntryId = place.id;
+    map.characterPins.push(
+      { id: "here", characterName: "许穗", chapterNumber: 1, locationId: "loc-a", jingweiEntryId: actor.id, note: "私记", source: "author" },
+      { id: "later", characterName: "后人", chapterNumber: 3, locationId: "loc-a", jingweiEntryId: "missing", source: "author" },
+    );
+    expect((await server.request(base, json({ map }, "PUT"))).status).toBe(200);
+    const read = (args: string) => server.request(`${base}/evidence?${args}`);
+    const result = await (await read("observer=author&locationId=loc-a&asOfChapter=1")).json();
+    expect(result).toMatchObject({ locationLinks: [{ locationId: "loc-a", entryId: place.id }], characterEntryIds: [actor.id],
+      records: [{ kind: "pin", chapterNumber: 1, chapterAvailable: false }] });
+    expect(JSON.stringify(result)).not.toMatch(/后人|私记|missing/);
+    const visible = await (await read("observer=character&pov=许穗&locationId=loc-a&asOfChapter=1")).json();
+    expect(visible).toMatchObject({ records: [], disclosure: { state: "revealed" } });
+    expect(visible).not.toHaveProperty("characterEntryIds");
+    const hidden = await read("observer=character&pov=许穗&locationId=loc-b&asOfChapter=1");
+    const missing = await read("observer=character&pov=许穗&locationId=unknown&asOfChapter=1");
+    expect(hidden.status).toBe(404);
+    expect(await hidden.json()).toEqual(await missing.json());
+    expect((await server.request("/api/books/book-2/world-map/evidence?locationId=loc-a&observer=author")).status).toBe(404);
+  });
+
+  it("只从明确关联回查伏笔；同名与未标日期的关联不能混入章末投影", async () => {
+    const server = app();
+    const place = await seedEntry("青云城", "locations");
+    const other = await seedEntry("青云城旧址", "locations");
+    const hook = await seedEntry("桥下的信", "foreshadowing");
+    const decoy = await seedEntry("青云城", "foreshadowing");
+    for (const [id, linked] of [[hook.id, place.id], [decoy.id, other.id]]) {
+      storage.sqlite.prepare("UPDATE story_jingwei_entry SET related_entry_ids_json = ? WHERE id = ?").run(JSON.stringify([linked]), id);
+    }
+    const map = makeMap();
+    map.locations[0]!.jingweiEntryId = place.id;
+    expect((await server.request(base, json({ map }, "PUT"))).status).toBe(200);
+    const path = `${base}/evidence?observer=author&locationId=loc-a`;
+    expect(await (await server.request(path)).json()).toMatchObject({ foreshadowEntryIds: [hook.id] });
+    expect(await (await server.request(`${path}&asOfChapter=1`)).json()).not.toHaveProperty("foreshadowEntryIds");
+  });
+
+  it("分页保留同一章末结论，路线生效窗之外不返回作者证据", async () => {
+    const server = app();
+    const map = makeMap();
+    map.edges[0]!.validFromChapter = 2;
+    map.edges[0]!.validUntilChapter = 52;
+    expect((await server.request(base, json({ map }, "PUT"))).status).toBe(200);
+    persistNarrativeEvents(storage, Array.from({ length: 51 }, (_, i) => createWorldBeliefEvent({
+      bookId: "book-1", observer: "objective", chapterNumber: i + 2, source: "narration", action: "learn",
+      claim: { routeId: "e-ab", passable: i === 50 }, evidenceText: "桥况有变。",
+    })));
+    const path = `${base}/evidence?observer=author&routeId=e-ab&asOfChapter=`;
+    expect((await server.request(`${path}1`)).status).toBe(404);
+    expect((await server.request(`${path}53`)).status).toBe(404);
+    const first = await (await server.request(`${path}52`)).json();
+    expect(first.records).toHaveLength(50);
+    expect(first.nextOffset).toBe(50);
+    const last = await (await server.request(`${path}52&offset=${first.nextOffset}`)).json();
+    expect(last).toMatchObject({ records: [{ chapterNumber: 2 }], current: [{ chapterNumber: 52, claim: { passable: true } }], nextOffset: null });
+    expect(last.current).toEqual(first.current);
+  });
+
+  it("视角、章号或目标冲突不可退回全书", async () => {
+    const server = app();
+    for (const args of ["", "observer=reader", "observer=author&pov=x", "observer=author&observer=reader",
+      "observer=author&asOfChapter=0", "observer=author&chapter=3", "observer=author&asOfChapter=1&asOfChapter=8",
+      "observer=author&routeId=e-ab", "observer=author&offset=-1", "observer=author&perspective=pov"]) {
+      expect((await server.request(`${base}/evidence?locationId=loc-a&${args}`)).status, args).toBe(400);
+    }
+  });
+});
+
+describe("街道包隔离", () => {
+  it("不接受路径、外部来源、越权视角或任意书籍；未检查版本不能下载", async () => {
+    const server = app();
+    const path = "/api/books/book-1/world-map/streets";
+    expect((await server.request(path.replace("book-1", "missing"))).status).toBe(404);
+    expect((await server.request(`${path}?observer=reader`)).status).toBe(400);
+    for (const body of [
+      { action: "check", url: "https://invalid.example/" }, { action: "storage", location: "../books" },
+      { action: "remove", id: "../abc" }, { action: "install", key: "20261212.pmtiles" },
+    ]) expect((await server.request(path, json(body))).status).toBe(400);
+    expect((await server.request(`${path}/planet/${"0".repeat(64)}`)).status).toBe(404);
+  });
+});
 
 describe("世界地图路由：读写与乐观锁", () => {
   it("GET 空书返回带默认比例尺的空地图，PUT 后可读回", async () => {
@@ -293,14 +436,19 @@ describe("世界地图路由：历史快照与恢复", () => {
 
     const v2 = makeMap();
     v2.locations[0] = { ...v2.locations[0]!, name: "改名后的城" };
-    await server.request("/api/books/book-1/world-map", json({ map: v2 }, "PUT"));
+    const saved = await server.request("/api/books/book-1/world-map", json({ map: v2 }, "PUT"));
+    const { revision } = await saved.json();
 
     const historyRes = await server.request("/api/books/book-1/world-map/history");
     const history = (await historyRes.json()).history;
     expect(history.length).toBe(1);
     expect(history[0].locationCount).toBe(2);
 
-    const restore = await server.request("/api/books/book-1/world-map/restore", json({ historyId: history[0].id }));
+    const url = "/api/books/book-1/world-map/restore";
+    const conflict = await server.request(url, json({ historyId: history[0].id, expectedRevision: "old" }));
+    expect(conflict.status).toBe(409);
+    expect((await (await server.request("/api/books/book-1/world-map")).json()).map.locations[0].name).toBe("改名后的城");
+    const restore = await server.request(url, json({ historyId: history[0].id, expectedRevision: revision }));
     expect(restore.status).toBe(200);
     const loaded = await (await server.request("/api/books/book-1/world-map")).json();
     expect(loaded.map.locations[0].name).toBe("青云城");
@@ -320,6 +468,86 @@ describe("世界地图路由：统一空间查询", () => {
     return server;
   }
 
+  it("试演取图按当前场景复核；无效、撤权和跨分支请求无正文，不给玩家媒体库标识", async () => {
+    const server = app();
+    const base = "/api/books/book-1/world-map";
+    const assetId = "ma_dusk_12345678";
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=", "base64");
+    const { byteSize, mimeType, fileName } = await writeMediaAssetBinary(bookRoot, assetId, png, "image");
+    await upsertMediaAssetRecord(bookRoot, {
+      assetId, bookId: "book-1", kind: "image", title: "作者私记", prompt: "伏兵", revision: 1,
+      status: "ready", model: "", protocol: "author-upload", providerId: "local", fingerprint: "12345678",
+      boundEntityRef: { scope: "location", entityId: "loc-a" }, createdAt: 1, updatedAt: 1, byteSize, mimeType, fileName,
+    });
+    await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: "book-1" }));
+    storage.sqlite.prepare(`INSERT INTO narrative_entity (id, book_id, canonical_name, entity_type, aliases_json,
+      attrs_json, first_chapter, last_chapter, lifecycle, source, confidence, created_at, updated_at)
+      VALUES ('xu', 'book-1', '许穗', 'character', '[]', '{}', 1, 1, 'active', 'settlement', 1, 1, 1)`).run();
+    const map = makeMap();
+    map.locations[0].rehearsalImages = [{ characterId: "xu", chapterNumber: 1, assetId, revision: 1 }];
+    map.characterPins.push({ id: "here", characterName: "许穗", chapterNumber: 1, locationId: "loc-a", source: "author" });
+    const saved = await server.request(base, json({ map }, "PUT"));
+    expect(saved.status).toBe(200);
+    const { revision } = await saved.json();
+    const response = await server.request(`${base}/rehearsal`, json({
+      action: "open", branch: "a", povCharacter: "许穗", locationId: "loc-a", asOfChapter: 1,
+    }));
+    const { scene } = await response.json();
+    expect(scene?.illustration).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(scene)).not.toMatch(/ma_dusk|作者私记|伏兵/);
+    const url = rehearsalSceneImageUrl("book-1", scene);
+    const image = await server.request(url);
+    expect(image.headers.get("cache-control")).toBe("no-store");
+    expect(image.headers.get("content-type")).toBe("image/png");
+    expect(Buffer.from(await image.arrayBuffer())).toEqual(png);
+    for (const path of [url.replace("branch=a", "branch=b"), `${url}&action=save`, `${url}&token=bad`]) {
+      const rejected = await server.request(path);
+      expect(rejected.status).toBe(404);
+      expect(await rejected.text()).toBe("");
+    }
+    delete map.locations[0].rehearsalImages;
+    expect((await server.request(base, json({ map, expectedRevision: revision }, "PUT"))).status).toBe(200);
+    expect((await server.request(url)).status).toBe(404);
+  });
+  it("角色响应按章重建，不泄露读者披露、作者备注、隐藏路线与全书计数", async () => {
+    const server = app();
+    const map = makeMap();
+    map.locations[0]!.summary = "暗室藏着玉玺";
+    map.locations[1]!.disclosure = { revealedFromChapter: 1 };
+    map.characterPins.push(
+      { id: "here", characterName: "许穗", chapterNumber: 1, locationId: "loc-a", source: "author", note: "私记" },
+      { id: "later", characterName: "沈掌柜", chapterNumber: 9, locationId: "loc-b", source: "author" },
+    );
+    const url = "/api/books/book-1/world-map";
+    expect((await server.request(url, json({ map }, "PUT"))).status).toBe(200);
+    const read = (args: string) => server.request(`${url}/projection?${args}`);
+    const pov = `pov=${encodeURIComponent("许穗")}`;
+    const result = await (await read(`asOfChapter=1&${pov}`)).json();
+    expect(result.projection).toMatchObject({ maxChapter: 1, disclosure: { pov: { character: "许穗" } },
+      map: { locations: [{ name: "青云城" }], edges: [] }, characterPositions: [{ characterName: "许穗" }] });
+    expect(JSON.stringify(result)).not.toMatch(/白帝城|沈掌柜|暗室|私记|loc-b|e-ab/);
+    const reader = await (await read("asOfChapter=1&observer=reader")).json();
+    expect(reader.projection.map.locations.map((loc: { name: string }) => loc.name)).toContain("白帝城");
+    expect(JSON.stringify(reader)).not.toMatch(/沈掌柜|暗室|私记/);
+    for (const args of [pov, "asOfChapter=1&pov=", "asOfChapter=1&pov=missing", "observer=typo"]) {
+      expect((await read(args)).status).toBe(400);
+    }
+    expect((await server.request(`${url}?${pov}`)).status).toBe(400);
+    expect((await server.request(`${url}/locations/loc-a/memory?${pov}`)).status).toBe(400);
+    const context = await server.request(`${url}/query`, json({ kind: "context", asOfChapter: 1, pov: "许穗", locationId: "loc-a" }));
+    expect(context.status).toBe(200);
+    expect(await context.text()).not.toMatch(/白帝城|暗室|loc-b|e-ab/);
+    expect(result.projection).not.toHaveProperty("continuity");
+    expect(reader.projection).not.toHaveProperty("continuityContext");
+    const alias = await (await read("asOfChapter=1&povCharacter=许穗")).json();
+    expect(alias).toEqual(result);
+    expect((await read("asOfChapter=1&observer=author&observer=reader")).status).toBe(400);
+    const query = { kind: "context", asOfChapter: 1, locationId: "loc-a" };
+    for (const options of [{ observer: null }, { pov: null }, { pov: "许穗", povCharacter: "别人" }]) {
+      expect((await server.request(`${url}/query`, json({ ...query, ...options }))).status).toBe(400);
+    }
+    expect((await server.request(`${url}/query?observer=reader`, json({ ...query, observer: "author" }))).status).toBe(400);
+  });
   it("kind=route 返回最短路径", async () => {
     const server = await seed();
     const response = await server.request("/api/books/book-1/world-map/query", json({
@@ -332,6 +560,20 @@ describe("世界地图路由：统一空间查询", () => {
     expect(body.result.path.map((p: { locationId: string }) => p.locationId)).toEqual(["loc-a", "loc-b"]);
   });
 
+  it("同一章末，地点可达圈与路线查询遵守相同的起止窗口", async () => {
+    const server = app();
+    const map = makeMap();
+    map.edges[0] = { ...map.edges[0]!, validFromChapter: 5, validUntilChapter: 7 };
+    const saved = await server.request("/api/books/book-1/world-map", json({ map }, "PUT"));
+    expect(saved.status).toBe(200);
+    for (const asOfChapter of [2, 5, 7, 8]) {
+      const query = async (body: object) => (await (await server.request("/api/books/book-1/world-map/query", json({ ...body, asOfChapter }))).json()).result;
+      const location = await query({ kind: "context", locationId: "loc-a" });
+      const route = await query({ kind: "route", fromLocationId: "loc-a", toLocationId: "loc-b" });
+      expect(route.reachable).toBe(asOfChapter >= 5 && asOfChapter <= 7);
+      expect(location.reachability.oneHop.length > 0).toBe(route.reachable);
+    }
+  });
   it("kind=context 返回区域势力上下文；未知地点 404", async () => {
     const server = await seed();
     const response = await server.request("/api/books/book-1/world-map/query", json({

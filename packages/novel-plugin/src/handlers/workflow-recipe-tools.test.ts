@@ -79,16 +79,25 @@ describe("工作流方案工具（叙述者侧）", () => {
     expect(fetched.data!.recipe.edges.filter((edge: { kind: string }) => edge.kind === "reject")).toHaveLength(1);
   });
 
-  it("P3 一等公民：叙述者可直接改内置方案自动出新版，也可回退到出厂版，也可 copyFrom 另建草稿", async () => {
+  it("P3 一等公民：叙述者改已发布的内置方案先生成提议，作者接受后出新版，也可回退到出厂版，也可 copyFrom 另建草稿", async () => {
     const edited = await manage({
       action: "edit",
       recipeId: "fanqie-xuanhuan-serial",
+      base_revision: 0,
       note: "调整方案名",
       ops: [{ op: "set_meta", patch: { name: "番茄玄幻·叙述者增强版" } }],
     });
     expect(edited.ok).toBe(true);
-    expect(edited.data!.rev).toBe(1);
-    expect(edited.data!.recipe).toMatchObject({ id: "fanqie-xuanhuan-serial", name: "番茄玄幻·叙述者增强版", status: "published" });
+    expect(edited.summary).toContain("接受后才生效");
+    expect(edited.data!.proposal).toMatchObject({ meta: ["name"], counts: { meta: 1 } });
+
+    const { acceptWorkflowProposal } = await import("../engine/workflows/workflow-proposal.js");
+    const accepted = await acceptWorkflowProposal(testDir, "fanqie-xuanhuan-serial", {
+      proposalId: edited.data!.proposal.proposalId,
+      expectedRevision: 0,
+    });
+    expect(accepted.rev).toBe(1);
+    expect(accepted.view.current).toMatchObject({ id: "fanqie-xuanhuan-serial", name: "番茄玄幻·叙述者增强版", status: "published" });
 
     // 回退到 rev 0（出厂版）→ 生成 rev 2
     const rolled = await manage({ action: "rollback", recipeId: "fanqie-xuanhuan-serial", targetRev: 0, note: "恢复出厂" });
@@ -165,11 +174,14 @@ describe("工作流方案工具（叙述者侧）", () => {
     expect(listed.data!.recipes).toHaveLength(NOVEL_BUILTIN_WORKFLOWS.length);
   });
 
-  it("按旧版本号修改草稿会被拒，提示重新读取", async () => {
+  it("按旧版本号修改草稿会被拒（stale），提示重新读取", async () => {
     await manage({ action: "edit", name: "快写流", recipeId: "quick", ops: buildOps });
-    await manage({ action: "edit", recipeId: "quick", expectedRevision: 1, ops: [{ op: "set_meta", patch: { description: "第二版" } }] });
-    const stale = await manage({ action: "edit", recipeId: "quick", expectedRevision: 1, ops: [{ op: "set_meta", patch: { description: "过期修改" } }] });
-    expect(stale).toMatchObject({ ok: false, error: "revision-conflict" });
+    // 旧字段名 expectedRevision 兼容一个版本
+    const second = await manage({ action: "edit", recipeId: "quick", expectedRevision: 1, ops: [{ op: "set_meta", patch: { description: "第二版" } }] });
+    expect(second.ok).toBe(true);
+    const stale = await manage({ action: "edit", recipeId: "quick", base_revision: 1, ops: [{ op: "set_meta", patch: { description: "过期修改" } }] });
+    expect(stale).toMatchObject({ ok: false, error: "stale" });
+    expect(stale.data).toMatchObject({ revision: 2, updatedBy: "agent" });
     expect(stale.summary).toContain("重新读取");
   });
 

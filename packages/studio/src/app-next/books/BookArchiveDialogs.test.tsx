@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { BookManagementPage } from "./BookManagementPage";
+import { createManuscriptImportClient } from "../runtime/manuscript-import-client";
 import type { RuntimeBookArchiveImportResult, RuntimeBookArchiveModule } from "../runtime/product-contract";
 
 afterEach(cleanup);
@@ -35,11 +36,12 @@ describe("书架上的项目档案入口", () => {
     const onExportBookArchive = vi.fn(async () => undefined);
     renderPage({ onExportBookArchive, onImportBookArchive: vi.fn() });
 
-    fireEvent.click(screen.getByRole("button", { name: "导出档案" }));
+    fireEvent.keyDown(screen.getByRole("button", { name: "更多操作：长夜" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "导出档案" }));
     const narrative = await screen.findByLabelText(/叙事记忆/);
     expect((narrative as HTMLInputElement).checked).toBe(true);
     fireEvent.click(narrative);
-    fireEvent.click(screen.getAllByRole("button", { name: "导出档案" }).at(-1)!);
+    fireEvent.click(screen.getByRole("button", { name: "导出档案" }));
 
     await waitFor(() => expect(onExportBookArchive).toHaveBeenCalledWith("book-1", ["chapters", "jingwei"]));
     expect(await screen.findByText(/《长夜》的项目档案已生成/)).not.toBeNull();
@@ -69,7 +71,8 @@ describe("书架上的项目档案入口", () => {
     const onNavigateToBook = vi.fn();
     renderPage({ onImportBookArchive, onExportBookArchive: vi.fn(), onNavigateToBook });
 
-    fireEvent.click(screen.getByRole("button", { name: "导入档案" }));
+    fireEvent.keyDown(screen.getByRole("button", { name: "导入" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "导入项目档案" }));
     expect(await screen.findByText(/只能导入为新书/)).not.toBeNull();
     const file = new File([new Uint8Array([80, 75, 5, 6])], "长夜.zip", { type: "application/zip" });
     fireEvent.change(screen.getByLabelText("档案文件"), { target: { files: [file] } });
@@ -85,7 +88,24 @@ describe("书架上的项目档案入口", () => {
     expect(onNavigateToBook).toHaveBeenCalledWith("长夜-12345678");
   });
 
-  it("没有注入档案回调时不显示入口", () => {
+  it("空书架可分别导入旧稿、已有作品与项目档案", async () => {
+    renderPage({
+      books: [],
+      manuscriptImportClient: createManuscriptImportClient(),
+      onCreateManuscriptBook: vi.fn(),
+      onImportBook: vi.fn(),
+      onImportBookArchive: vi.fn(),
+    });
+    expect(screen.getByRole("button", { name: "导入旧稿" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "导入已有作品" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "导入档案" }));
+    expect(await screen.findByLabelText("档案文件")).toBeTruthy();
+  });
+
+  it.each([
+    ["更多操作：长夜", "导出档案"],
+    ["导入", "导入项目档案"],
+  ])("没有注入档案回调时，%s 菜单中不显示 %s", async (trigger, item) => {
     render(
       <BookManagementPage
         books={[{ id: "book-1", title: "长夜" }]}
@@ -101,5 +121,8 @@ describe("书架上的项目档案入口", () => {
     );
     expect(screen.queryByRole("button", { name: "导出档案" })).toBeNull();
     expect(screen.queryByRole("button", { name: "导入档案" })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("button", { name: trigger }), { key: "Enter" });
+    await screen.findByRole("menu");
+    expect(screen.queryByRole("menuitem", { name: item })).toBeNull();
   });
 });

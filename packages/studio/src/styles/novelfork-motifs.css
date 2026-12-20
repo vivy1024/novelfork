@@ -56,12 +56,9 @@
   --nf-cover-slip-ink: var(--primary);
 
   /* 组件级形态与材质令牌（供 Button / Card / Badge / Sidebar / Tabs 读取） */
-  /* 卡片：白卡铺极淡的稿纸横线（比编辑区的方格更轻，免得密集卡片页面发花），10px 中性圆角，
-     只有 1px 轻影，不加光晕 */
+  /* 卡片：纯净素面卡片 + 左缘淡绿装订虚线；格线只留在创作稿面、书封与外观纸面预览，不污染表单与列表卡片 */
   --nf-card-radius: var(--radius-lg);
-  --nf-card-bg:
-    linear-gradient(to bottom, color-mix(in srgb, var(--nf-grid) 62%, transparent) 1px, transparent 1px) 0 0 / 100% 22px,
-    var(--card);
+  --nf-card-bg: var(--card);
   --nf-card-border: color-mix(in srgb, var(--border) 90%, transparent);
   --nf-card-shadow: 0 1px 2px color-mix(in srgb, var(--foreground) 6%, transparent);
 

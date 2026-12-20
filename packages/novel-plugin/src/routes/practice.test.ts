@@ -4,13 +4,15 @@
  * 以及参照书素材卡脱敏（原书专名不得漏进题目卡）。
  * 书目录用 mkdtemp，storage 走迁移后的 SQLite 文件库。
  */
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
+import { buildDissectLibrary } from "../engine/dissect-library/dissect-library.js";
+import type { BookDerivedSeed } from "../engine/practice/index.js";
 import { createBookRepository } from "../engine/jingwei/repositories/book-repo.js";
 import { upsertLedgerEntry } from "../handlers/jingwei-ledger-store.js";
 import { createPracticeRouter } from "./practice.js";
@@ -52,6 +54,173 @@ function validReview() {
     oneThingToChange: "把第一段天气删掉一半，让人物第三行内进场。",
   };
 }
+
+it("个人练笔不依赖书籍或经纬，且不挂载词库导出", async () => {
+  const personal = createPracticeRouter({ resolveRoot: () => join(root, "personal") });
+  const base = "/api/novelfork/study";
+  expect((await personal.request(`${base}/practice/prompts`)).status).toBe(200);
+  expect((await personal.request(`${base}/ime-dictionary`)).status).toBe(404);
+  expect((await personal.request(`/api/books/${BOOK}/ime-dictionary`)).status).toBe(404);
+  const open = await personal.request(`${base}/practice/sessions`, {
+    method: "POST", body: JSON.stringify({ draft: "夜色涌进小院。" }),
+  });
+  expect(open.status).toBe(201);
+  const { sessionId } = await open.json() as { sessionId: string };
+  expect((await app.request(`/api/books/${BOOK}/practice/sessions/${sessionId}`)).status).toBe(404);
+  const review = await personal.request(`${base}/practice/sessions/${sessionId}/review`, {
+    method: "POST", body: JSON.stringify({ review: validReview() }),
+  });
+  expect(review.status).toBe(201);
+  const detail = await personal.request(`${base}/practice/sessions/${sessionId}`);
+  expect(await detail.json()).toMatchObject({ session: { reviewRound: 1 } });
+});
+
+describe("个人拆书题源", () => {
+  const base = "/api/novelfork/study/practice";
+  const personal = createPracticeRouter({ resolveRoot: () => join(root, "personal") });
+  const prompts = (query = "") => personal.request(`${base}/prompts${query}`);
+  const open = (body: unknown) => personal.request(`${base}/sessions`, { method: "POST", body: JSON.stringify(body) });
+  const bookDir = (title: string, account = "personal") => join(root, account, "story", "dissect-library", "小说", title);
+  async function addBook(title: string, account = "personal") {
+    const dir = bookDir(title, account);
+    await mkdir(join(dir, "报告"), { recursive: true });
+    await writeFile(join(dir, "_meta.json"), JSON.stringify({ bookTitle: title, totalChapters: 1000 }));
+    await writeFile(join(dir, "报告", "技法库.md"), "| 52 | 高对白推进（67%） | 私密切片：这里写了伏笔 |\n");
+    return dir;
+  }
+
+  it("真实建库后只按结构和技法出题；所选题目进入会话及看稿协议，不带正文、标题和模型摘录", async () => {
+    const home = join(root, "personal");
+    await mkdir(home);
+    const secret = "不应出现的专名与原文";
+    await buildDissectLibrary(home, { bookTitle: "甲", text: `第一章 ${secret}\n${secret}。这里有什么秘密？` });
+    await writeFile(join(bookDir("甲"), "报告", "拆书报告.md"), `## 第1章 伏笔回收\n> ${secret}`);
+    await addBook("乙");
+    const response = await prompts("?referenceBookTitle=甲");
+    expect(response.status).toBe(200);
+    const body = await response.json() as { bookDerivedSeeds: BookDerivedSeed[]; seeds: unknown[]; count: number };
+    expect(body.count).toBe(body.seeds.length);
+    expect(body.bookDerivedSeeds.every((seed) => seed.referenceBookTitle === "甲")).toBe(true);
+    expect(body.bookDerivedSeeds.some((seed) => seed.source.startsWith("技法库"))).toBe(true);
+    expect(body.bookDerivedSeeds.some((seed) => seed.source.startsWith("章节结构"))).toBe(true);
+    expect(JSON.stringify(body)).not.toContain(secret);
+    const seed = body.bookDerivedSeeds.find((item) => item.technique === "伏笔回收")!;
+    expect(seed).toMatchObject({ ordinal: 1, source: "拆书报告 · 第1章 · 伏笔回收" });
+    const opened = await open({ referenceBookTitle: "甲", seedId: seed.id, prompt: "伪造题面", topic: "码头", draft: "他还是回了头。" });
+    expect(opened.status).toBe(201);
+    const result = await opened.json() as { sessionId: string; protocol: string; prompt: BookDerivedSeed };
+    expect(result.prompt).toMatchObject({ ...seed, prompt: expect.stringContaining(seed.prompt) });
+    expect(result.prompt.prompt).toContain("码头");
+    expect(result.protocol).toContain(seed.prompt);
+    expect(JSON.stringify(result)).not.toMatch(/伪造题面|不应出现的专名与原文/u);
+    const detail = await personal.request(`${base}/sessions/${result.sessionId}`);
+    expect(await detail.json()).toMatchObject({ session: { prompt: result.prompt } });
+  });
+
+  it("默认只在当前账号取样；指定千章书忽略超大索引、原文列和未命中资料，不得回退", async () => {
+    const dir = await addBook("甲");
+    await addBook("乙");
+    await addBook("外部", "sibling");
+    await writeFile(join(dir, "_chapters.json"), "!".repeat(1024 * 1024 + 1));
+    await writeFile(join(dir, "报告", "情绪与钩子.md"), "## 缺口、延迟与章末钩子线索\n| 未命中 | — | 本次规则未识别可靠钩子候选。 |");
+    const all = await (await prompts()).json() as { bookDerivedSeeds: BookDerivedSeed[] };
+    expect(all.bookDerivedSeeds.map((item) => item.referenceBookTitle).sort()).toEqual(["乙", "甲"]);
+    const body = await (await prompts("?slug=甲")).json() as { bookDerivedSeeds: BookDerivedSeed[] };
+    expect(body.bookDerivedSeeds).toEqual([expect.objectContaining({ referenceBookTitle: "甲", ordinal: 52, source: "技法库 · 第52章 · 对白占比 67%" })]);
+    expect(JSON.stringify(body)).not.toContain("私密切片");
+    expect(body.bookDerivedSeeds[0]!.constraints).toContain("57%–77%");
+    const seedId = body.bookDerivedSeeds[0]!.id;
+    expect((await open({ seedId, referenceBookTitle: "乙" })).status).toBe(409);
+    expect((await open({ seedId })).status).toBe(400);
+    expect((await prompts("?slug=外部")).status).toBe(404);
+    const other = await open({ referenceBookTitle: "外部" });
+    expect(other.status).toBe(404);
+    expect(await other.json()).toMatchObject({ referenceCardNote: expect.stringContaining("拆书库里没有") });
+    await writeFile(join(dir, "报告", "技法库.md"), "暂无拆解");
+    expect(await (await prompts("?slug=甲")).json()).toMatchObject({ bookDerivedSeeds: [] });
+    expect((await open({ seedId, referenceBookTitle: "甲" })).status).toBe(409);
+    expect(await (await personal.request(`${base}/sessions`)).json()).toMatchObject({ sessions: [] });
+  });
+
+  it("知识书用方法论清单的节号，不把同名小说当成知识书开题", async () => {
+    const dir = join(root, "personal", "story", "dissect-library", "知识书", "方法");
+    await mkdir(join(dir, "报告"), { recursive: true });
+    await writeFile(join(dir, "_meta.json"), JSON.stringify({ bookTitle: "方法", bookKind: "knowledge", totalChapters: 3 }));
+    await writeFile(join(dir, "报告", "方法论清单.md"), "| 1 | 巧用信息差 | 主题 | 操作技巧 | 私密问题 | 第2节·段5 |");
+    const response = await prompts("?referenceBookTitle=方法");
+    const { bookDerivedSeeds } = await response.json() as { bookDerivedSeeds: BookDerivedSeed[] };
+    expect(bookDerivedSeeds).toEqual([expect.objectContaining({ ordinal: 2, source: "方法论清单 · 第2节 · 信息差" })]);
+    expect(JSON.stringify(bookDerivedSeeds)).not.toContain("私密问题");
+    await addBook("方法");
+    expect((await prompts("?referenceBookTitle=方法")).status).toBe(409);
+    expect((await open({ referenceBookTitle: "方法", seedId: bookDerivedSeeds[0]!.id })).status).toBe(409);
+  });
+
+  it("同名两种题源分别取题和开题，拒绝交叉题号，重新挂载后摘要和详情保留书种", async () => {
+    const title = "山海%20";
+    await addBook(title);
+    const dir = join(root, "personal", "story", "dissect-library", "知识书", title);
+    await mkdir(join(dir, "报告"), { recursive: true });
+    await writeFile(join(dir, "_meta.json"), JSON.stringify({ bookTitle: title, bookKind: "knowledge", totalChapters: 2 }));
+    await writeFile(join(dir, "报告", "方法论清单.md"), "| 1 | 对白推进 | 主题 | 技巧 | 问题 | 第2节·段5 |");
+    const all = await (await prompts()).json() as { bookDerivedSeeds: BookDerivedSeed[] };
+    expect(all.bookDerivedSeeds.map((seed) => seed.referenceBookKind).sort()).toEqual(["knowledge", "novel"]);
+    const expected = [];
+    for (const kind of ["knowledge", "novel"] as const) {
+      const ref = { referenceBookTitle: title, referenceBookKind: kind };
+      const response = await prompts(`?${new URLSearchParams(ref)}`);
+      expect(response.status).toBe(200);
+      const { bookDerivedSeeds } = await response.json() as { bookDerivedSeeds: BookDerivedSeed[] };
+      expect(bookDerivedSeeds).toEqual([expect.objectContaining({
+        ...ref, source: expect.stringContaining(kind === "knowledge" ? "方法论清单 · 第2节" : "技法库 · 第52章"),
+      })]);
+      const seedId = bookDerivedSeeds[0]!.id;
+      expect((await open({ ...ref, referenceBookKind: kind === "novel" ? "knowledge" : "novel", seedId })).status).toBe(409);
+      const opened = await open({ ...ref, seedId, draft: "一封退回的信。", topic: "码头" });
+      expect(opened.status).toBe(201);
+      const data = await opened.json() as { sessionId: string; prompt: BookDerivedSeed };
+      expect(data.prompt).toMatchObject({ ...ref, id: seedId });
+      expected.push({ id: data.sessionId, ...ref });
+    }
+    const restored = createPracticeRouter({ resolveRoot: () => join(root, "personal") });
+    const history = await (await restored.request(`${base}/sessions`)).json() as { sessions: unknown[] };
+    expect(history.sessions).toHaveLength(2);
+    for (const { id, ...ref } of expected) {
+      expect(history.sessions).toContainEqual(expect.objectContaining({ id, ...ref }));
+      expect(await (await restored.request(`${base}/sessions/${id}`)).json()).toMatchObject({ session: { prompt: ref } });
+    }
+  });
+
+  it("拒绝非法、重复、无书名的书种和不存在的指定类型，旧请求仍可选择唯一题源", async () => {
+    await addBook("甲");
+    for (const query of ["referenceBookKind=novel", "slug=甲&referenceBookKind=", "slug=甲&referenceBookKind=other",
+      "slug=甲&referenceBookKind=novel&referenceBookKind=knowledge", "slug=甲&slug=乙&referenceBookKind=novel"]) {
+      expect((await prompts(`?${query}`)).status).toBe(400);
+    }
+    for (const referenceBookKind of [null, "", "text", ["novel"]]) {
+      expect((await open({ referenceBookTitle: "甲", referenceBookKind })).status).toBe(400);
+    }
+    expect((await open({ referenceBookKind: "novel" })).status).toBe(400);
+    expect((await prompts("?referenceBookTitle=甲&referenceBookKind=knowledge")).status).toBe(404);
+    expect((await open({ referenceBookTitle: "甲", referenceBookKind: "knowledge" })).status).toBe(404);
+    expect(await (await personal.request(`${base}/sessions`)).json()).toMatchObject({ sessions: [] });
+    expect(await (await open({ bookTitle: "甲" })).json()).toMatchObject({ prompt: { referenceBookKind: "novel" } });
+  });
+
+  it("拒绝路径、冲突书名、目录联接及硬链接，并兼容手写题编号和原技法过滤", async () => {
+    const dir = await addBook("甲");
+    await symlink(dir, bookDir("联接"), "junction");
+    expect((await prompts("?slug=联接")).status).toBe(400);
+    expect((await prompts("?slug=..%2F甲")).status).toBe(400);
+    expect((await open({ slug: "甲", referenceBookTitle: "乙" })).status).toBe(400);
+    await link(join(dir, "报告", "技法库.md"), join(root, "outside.md"));
+    const blocked = await open({ referenceBookTitle: "甲" });
+    expect(blocked.status).toBe(400);
+    expect(await blocked.text()).not.toContain(root);
+    expect(await (await open({ seedId: "seed-value-shift" })).json()).toMatchObject({ prompt: { id: "seed-value-shift" } });
+    expect(await (await open({ techniqueHint: "潜文本" })).json()).toMatchObject({ prompt: { technique: "潜文本对话" } });
+  });
+});
 
 describe("种子题库端点", () => {
   it("GET prompts 返回至少 12 道种子题", async () => {

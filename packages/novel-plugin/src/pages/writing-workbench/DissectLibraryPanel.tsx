@@ -1,24 +1,23 @@
 /**
- * 拆书阅览室：本地导入、分章预览、逐章笔记与报告编辑无需模型。
- * 精读、取证和横评交给现有叙述者；精读批注的 [章-段] 锚点仍可跳转。
+ * 拆书与隔离练笔正式工作面（DissectLibraryPanel · B4 设计基准正式化）：
+ * - 书架负责管理（B4PersonalBookshelf）：小说/知识书分类、检索、导入分章、跨书检索、多书横评、按 kind 精确双向删除；
+ * - 阅读区负责学习 + 练笔区负责实践（B4StudyDesk）：原文只读对照、真实拆书技法卡片（引用 + 解析 + 迁移规则）、
+ *   点击证据精准定位原文章段（B4EvidenceDrawer + 行内高亮）、同屏隔离练笔沙盒、本地规则即时反馈、
+ *   AI 双视角看稿、第二稿重写与两稿并排对比；
+ * - 阅读位置、未发草稿与练笔记录刷新后完整恢复。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  BookMarked,
-  BookOpenText,
-  FileUp,
-  Pencil,
+  ArrowLeft,
   ChevronLeft,
-  ChevronRight,
   FileSearch,
   FileText,
-  Library,
+  FileUp,
+  Pencil,
   Quote,
-  Scale,
-  Sparkles,
-  Trash2,
+  Search,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -31,8 +30,43 @@ import type {
   DissectMeta,
   DissectNode,
   DissectPreviewResult,
+  KnowledgeEssenceSummary,
+  KnowledgeSectionAnalysis,
 } from "../../engine/dissect-library/dissect-library";
-import { AnnotationView, scrollToDissectSegment } from "./dissect-reader/AnnotationView";
+import type { DissectSearchHit } from "../../engine/dissect-library/search";
+import {
+  markDissectReturnedToShelf,
+  readDissectBookmark,
+  readSavedBookOrdinal,
+  saveDissectBookmark,
+} from "./b4-study-model";
+import { B4EvidenceDrawer, type B4EvidenceTarget } from "./B4EvidenceDrawer";
+import {
+  B4PersonalBookshelf,
+  B4StudyDesk,
+  type B4ChapterPairData,
+} from "./B4StudyDesk";
+import {
+  classifyComparisonSample,
+  COMPARE_DIMENSION_META,
+  DissectCompareBoard,
+  dissectEntryKey,
+  dissectIdentityKey,
+  unitLabelForKind,
+  type CompareRunState,
+  type CompareSelectionSnapshot,
+  type DissectBookIdentity,
+  type DissectBookKind,
+  type StudyComparisonData,
+  type StudyComparisonOutcome,
+  type StudyComparisonSample,
+  type StudyFocusDimension,
+} from "./DissectCompareBoard";
+import {
+  DissectLibrarySearchView,
+  type DissectSearchKind,
+} from "./DissectSearchAndToc";
+import { scrollToDissectSegment } from "./dissect-reader/AnnotationView";
 import { DissectMarkdown, type AnchorJumpTarget } from "./dissect-reader/DissectMarkdown";
 import {
   annotationDocPath,
@@ -40,10 +74,11 @@ import {
   buildCompareCommand,
   buildReadNextChapterCommand,
   listReadingBooks,
+  parseAnnotationMarkdown,
   parseEvidenceMarkdown,
+  studyNotes,
   wrapQuoteForNarrator,
   type AnnotationSegment,
-  type ReadingBookInfo,
   type ReadingDocEntry,
 } from "./dissect-reader/reading-model";
 
@@ -58,78 +93,233 @@ interface BookWorkspaceResponse {
   meta: DissectMeta;
   hasStoredSource: boolean;
   chapters: readonly DissectChapterSummaryMetric[];
+  essence?: KnowledgeEssenceSummary;
 }
 
 interface ChapterPairResponse {
   slug: string;
-  bookKind?: string;
+  bookKind?: DissectBookKind;
   chapterNumber: number;
   title: string;
   sourceText: string;
   paragraphs?: readonly string[];
   analysisPath: string;
   analysisContent: string;
-  metrics: { words: number } | null;
+  knowledgeAnalysis?: KnowledgeSectionAnalysis | null;
+  metrics: {
+    words: number;
+    dialogueRatio?: number;
+    tension?: number;
+    rhythmScore?: number;
+    avgSentenceLength?: number;
+    hooks?: readonly string[];
+  } | null;
+}
+
+export {
+  classifyComparisonSample,
+  COMPARE_DIMENSION_META,
+  dissectEntryKey,
+  dissectIdentityKey,
+  unitLabelForKind,
+};
+export type {
+  CompareRunState,
+  CompareSelectionSnapshot,
+  DissectBookIdentity,
+  DissectBookKind,
+  StudyComparisonData,
+  StudyComparisonOutcome,
+  StudyComparisonSample,
+  StudyFocusDimension,
+};
+
+export interface DissectOpenTargetRequest {
+  readonly slug: string;
+  readonly kind: DissectBookKind;
+  readonly ordinal?: number;
+  readonly seq: number;
+}
+
+export type StudyAction =
+  | {
+      readonly action: "read";
+      readonly slug: string;
+      readonly bookKind?: "novel" | "knowledge";
+      readonly ordinal?: number;
+    }
+  | {
+      readonly action: "compare";
+      readonly slugs: readonly string[];
+      readonly bookKinds: readonly ("novel" | "knowledge")[];
+      readonly chapterOrdinal?: number;
+      readonly focusDimension?: StudyFocusDimension;
+    };
+
+export interface DissectReadingContext {
+  readonly slug: string | null;
+  readonly bookKind?: "novel" | "knowledge" | null;
+  readonly ordinal?: number;
+  readonly docTitle?: string;
+  readonly docPath?: string;
+  readonly mode: "browse" | "read" | "doc" | "compare" | "import" | "search";
+  readonly compareSelection?: CompareSelectionSnapshot | null;
 }
 
 export interface DissectLibraryPanelProps {
   bookId: string;
+  personal?: boolean;
+  /** 个人库隔离作用域 ID（用于与同屏练笔沙盒共享草稿与阅读书签隔离键）。 */
+  personalScopeId?: string;
+  compareView?: boolean;
+  onCompareViewChange?: (active: boolean) => void;
+  compareRunState?: CompareRunState;
+  onStudyAction?: (request: StudyAction) => void;
+  onCancelStudyAction?: () => void;
+  onSelectedBookChange?: (slug: string | null, kind?: DissectBookKind | null) => void;
+  onAvailableBooksChange?: (books: readonly DissectBookIdentity[]) => void;
+  onReadingContextChange?: (context: DissectReadingContext) => void;
+  onStartPracticeForBook?: (bookTitle: string, techniqueHint?: string, kind?: DissectBookKind) => void;
+  onOpenSettings?: () => void;
   sidebarHost?: HTMLElement | null;
   fetchJson?: (path: string, init?: RequestInit) => Promise<unknown>;
   onSendToNarrator?: (message: string) => Promise<void> | void;
-  /** 已有的作品内拆书文档路径；面板完成加载后打开。 */
   openDocPath?: string;
+  openDocSeq?: number;
+  openTargetRequest?: DissectOpenTargetRequest | null;
   onDirtyChange?: (title: string | null) => void;
+  defaultSidebarCollapsed?: boolean;
 }
 
 type ViewState =
-  | { kind: "welcome" }
+  | { kind: "shelf" }
   | { kind: "import" }
-  | { kind: "home"; slug: string }
-  | { kind: "read"; slug: string; ordinal: number; highlightParagraph?: number }
-  | { kind: "doc"; slug: string | null; path: string; title: string };
+  | { kind: "compare"; focusBook?: DissectBookIdentity | null; focusOrdinal?: number | null }
+  | { kind: "search" }
+  | {
+      kind: "study";
+      slug: string;
+      bookKind: DissectBookKind;
+      ordinal: number;
+      preferAnnotationTab?: boolean;
+      highlightParagraph?: number;
+      highlightQuery?: string;
+    }
+  | {
+      kind: "doc";
+      slug: string | null;
+      bookKind: DissectBookKind | null;
+      path: string;
+      title: string;
+      highlightQuery?: string;
+    };
 
-/** 深链滚动高亮用：面板实例内引用，避免与全局样式耦合。 */
+interface ReturnReadingPosition {
+  readonly view: Exclude<ViewState, { kind: "search" }>;
+  readonly selectedTarget: DissectBookIdentity | null;
+  readonly label: string;
+}
+
+type ShelfKindFilter = "all" | "novel" | "knowledge";
+
 function flashElement(el: HTMLElement | null): void {
   if (!el) return;
-  el.scrollIntoView({ block: "start", behavior: typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  if (typeof el.scrollIntoView === "function") {
+    el.scrollIntoView({
+      block: "start",
+      behavior:
+        typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+          ? "auto"
+          : "smooth",
+    });
+  }
   el.classList.remove("is-flashing");
   void el.offsetWidth;
   el.classList.add("is-flashing");
   window.setTimeout(() => el.classList.remove("is-flashing"), 1900);
 }
 
-function formatUpdatedAt(updatedAt: string | undefined): string {
-  if (!updatedAt) return "时间未知";
-  const date = new Date(updatedAt);
-  if (Number.isNaN(date.getTime())) return "时间未知";
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
 export function DissectLibraryPanel({
   bookId,
+  personal = false,
+  personalScopeId,
+  compareView,
+  onCompareViewChange,
+  compareRunState,
+  onStudyAction,
+  onCancelStudyAction,
+  onSelectedBookChange,
+  onAvailableBooksChange,
+  onReadingContextChange,
+  onStartPracticeForBook,
+  onOpenSettings,
   sidebarHost,
   fetchJson = defaultFetch,
   onSendToNarrator,
   onDirtyChange,
   openDocPath,
+  openDocSeq,
+  openTargetRequest,
 }: DissectLibraryPanelProps) {
-  const base = `/api/books/${encodeURIComponent(bookId)}/dissect-library`;
+  const base = personal
+    ? "/api/novelfork/study/dissect-library"
+    : `/api/books/${encodeURIComponent(bookId)}/dissect-library`;
+  const effectivePersonalScope = personal ? (personalScopeId || bookId) : undefined;
+  const scopeKey = `${personal ? "personal" : "book"}:${effectivePersonalScope ?? bookId}`;
+
+  const [shelfQuery, setShelfQuery] = useState("");
+  const [shelfKind, setShelfKind] = useState<ShelfKindFilter>("all");
+  const [chapterQuery, setChapterQuery] = useState("");
+
+  const [fullSearchQuery, setFullSearchQuery] = useState("");
+  const [fullSearchKind, setFullSearchKind] = useState<DissectSearchKind>("all");
+  const [returnPosition, setReturnPosition] = useState<ReturnReadingPosition | null>(null);
+  const [compareSelection, setCompareSelection] = useState<CompareSelectionSnapshot | null>(null);
+
   const [library, setLibrary] = useState<LibraryTree | null>(null);
-  const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
+  const [selectedTarget, setSelectedTarget] = useState<DissectBookIdentity | null>(null);
+  const selectedSlug = selectedTarget?.slug ?? null;
+  const selectedKind = selectedTarget?.kind ?? null;
+
+  const onSelectedBookChangeRef = useRef(onSelectedBookChange);
+  onSelectedBookChangeRef.current = onSelectedBookChange;
+  const onAvailableBooksChangeRef = useRef(onAvailableBooksChange);
+  onAvailableBooksChangeRef.current = onAvailableBooksChange;
+  const onReadingContextChangeRef = useRef(onReadingContextChange);
+  onReadingContextChangeRef.current = onReadingContextChange;
+
+  useEffect(() => {
+    onSelectedBookChangeRef.current?.(selectedSlug, selectedKind);
+  }, [selectedSlug, selectedKind]);
+
   const [workspace, setWorkspace] = useState<BookWorkspaceResponse | null>(null);
-  const [view, setView] = useState<ViewState>({ kind: "welcome" });
+  const [view, setView] = useState<ViewState>(() => (compareView ? { kind: "compare" } : { kind: "shelf" }));
 
   const [docContent, setDocContent] = useState<{ path: string; content: string; userModified: boolean } | null>(null);
-  const [chapterPair, setChapterPair] = useState<ChapterPairResponse | null>(null);
-  const [readContent, setReadContent] = useState<{ slug: string; ordinal: number; path?: string; markdown: string | null; userModified: boolean } | null>(null);
+  const [chapterPair, setChapterPair] = useState<B4ChapterPairData | null>(null);
+  const [annotationContent, setAnnotationContent] = useState<{
+    slug: string;
+    bookKind: DissectBookKind;
+    ordinal: number;
+    path?: string;
+    markdown: string | null;
+    userModified: boolean;
+  } | null>(null);
+  const [bookReportSlices, setBookReportSlices] = useState<{
+    identityKey: string;
+    techniqueMd: string | null;
+    hooksMd: string | null;
+  } | null>(null);
+  const [evidenceDrawerTarget, setEvidenceDrawerTarget] = useState<B4EvidenceTarget | null>(null);
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DissectBookIdentity | null>(null);
   const [edit, setEdit] = useState<{ path: string; title: string; original: string; draft: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<(() => void) | null>(null);
+  const [flashPending, setFlashPending] = useState(false);
   const dirtyTitle = edit && edit.draft !== edit.original ? edit.title : null;
 
   useEffect(() => {
@@ -137,16 +327,90 @@ export function DissectLibraryPanel({
     return () => onDirtyChange?.(null);
   }, [dirtyTitle, onDirtyChange]);
 
-  const leaveEditor = useCallback((next: () => void) => {
-    if (saving) return;
-    if (dirtyTitle) {
-      setPendingSwitch(() => next);
-      return;
+  const books = useMemo(() => listReadingBooks(library?.tree ?? null), [library]);
+
+  const duplicateSlugs = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const b of books) {
+      const norm = b.info.slug.normalize().toLowerCase();
+      counts.set(norm, (counts.get(norm) ?? 0) + 1);
     }
-    setEdit(null);
-    setNotice(null);
-    next();
-  }, [dirtyTitle, saving]);
+    const dups = new Set<string>();
+    for (const [norm, c] of counts) {
+      if (c > 1) dups.add(norm);
+    }
+    return dups;
+  }, [books]);
+
+  useEffect(() => {
+    onAvailableBooksChangeRef.current?.(books.map((b) => ({ slug: b.info.slug, kind: b.info.kind })));
+  }, [books]);
+
+  // 同步当前真实阅读上下文给右侧研究助手（书架/搜索/导入态严格为 null，绝不暗带旧书）
+  useEffect(() => {
+    const emit = onReadingContextChangeRef.current;
+    if (!emit) return;
+    if (view.kind === "study") {
+      emit({
+        slug: view.slug,
+        bookKind: view.bookKind,
+        ordinal: view.ordinal,
+        mode: "read",
+        compareSelection,
+      });
+    } else if (view.kind === "doc") {
+      emit({
+        slug: view.slug,
+        bookKind: view.bookKind,
+        docTitle: view.title,
+        docPath: view.path,
+        mode: "doc",
+        compareSelection,
+      });
+    } else if (view.kind === "compare") {
+      emit({
+        slug: null,
+        bookKind: null,
+        mode: "compare",
+        compareSelection,
+      });
+    } else if (view.kind === "search") {
+      emit({
+        slug: null,
+        bookKind: null,
+        mode: "search",
+        compareSelection: null,
+      });
+    } else if (view.kind === "import") {
+      emit({
+        slug: null,
+        bookKind: null,
+        mode: "import",
+        compareSelection: null,
+      });
+    } else {
+      emit({
+        slug: null,
+        bookKind: null,
+        mode: "browse",
+        compareSelection: null,
+      });
+    }
+  }, [view, compareSelection]);
+
+  const leaveEditor = useCallback(
+    (next: () => void) => {
+      if (saving) return;
+      if (dirtyTitle) {
+        setPendingSwitch(() => next);
+        return;
+      }
+      setEdit(null);
+      setNotice(null);
+      next();
+    },
+    [dirtyTitle, saving],
+  );
 
   const confirmSwitch = () => {
     setPendingSwitch(null);
@@ -154,14 +418,15 @@ export function DissectLibraryPanel({
     setNotice(null);
     pendingSwitch?.();
   };
-  // 深链打开后需要滚动高亮一次（文档/批注共用）：先挂起，等内容真正加载完再闪。
-  const [flashPending, setFlashPending] = useState(false);
 
   const request = useRef(0);
   const deepLink = useRef<string | null>(null);
   const alive = useRef(true);
-  const readerRef = useRef<HTMLDivElement>(null);
+  const studyContainerRef = useRef<HTMLDivElement>(null);
   const docArticleRef = useRef<HTMLDivElement>(null);
+  const reportSliceCacheRef = useRef<Map<string, { techniqueMd: string | null; hooksMd: string | null }>>(
+    new Map(),
+  );
 
   useEffect(() => {
     alive.current = true;
@@ -171,9 +436,32 @@ export function DissectLibraryPanel({
     };
   }, []);
 
-  const books = useMemo(() => listReadingBooks(library?.tree ?? null), [library]);
-  const activeBook = useMemo(() => (selectedSlug ? books.find((entry) => entry.node.title === selectedSlug) ?? null : null), [books, selectedSlug]);
-  const totalChapters = workspace?.meta.totalChapters ?? activeBook?.info.meta?.totalChapters ?? 0;
+  const filteredBooks = useMemo(() => {
+    const q = shelfQuery.trim().toLowerCase();
+    return books.filter(({ node, info }) => {
+      if (shelfKind !== "all" && info.kind !== shelfKind) return false;
+      if (!q) return true;
+      const hay = `${node.title} ${info.meta?.author ?? ""} ${info.meta?.category ?? ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [books, shelfKind, shelfQuery]);
+
+  const activeBook = useMemo(
+    () =>
+      selectedTarget
+        ? books.find((entry) => entry.node.title === selectedTarget.slug && entry.info.kind === selectedTarget.kind) ?? null
+        : null,
+    [books, selectedTarget],
+  );
+
+  const workspaceMatchesActive =
+    workspace !== null
+    && selectedTarget !== null
+    && workspace.slug === selectedTarget.slug
+    && (!workspace.bookKind || workspace.bookKind === selectedTarget.kind);
+  const safeWorkspace = workspaceMatchesActive ? workspace : null;
+  const activeMeta = safeWorkspace?.meta ?? activeBook?.info.meta ?? null;
+  const totalChapters = activeMeta?.totalChapters ?? 0;
 
   const refresh = useCallback(async () => {
     const result = (await fetchJson(`${base}/tree`)) as LibraryTree;
@@ -183,10 +471,18 @@ export function DissectLibraryPanel({
   }, [base, fetchJson]);
 
   const loadWorkspace = useCallback(
-    async (slug: string) => {
+    async (slug: string, expectedKind: DissectBookKind) => {
       try {
-        const result = (await fetchJson(`${base}/books/${encodeURIComponent(slug)}/workspace`)) as BookWorkspaceResponse;
-        if (alive.current) setWorkspace(result);
+        const qs = `?kind=${encodeURIComponent(expectedKind)}`;
+        const result = (await fetchJson(
+          `${base}/books/${encodeURIComponent(slug)}/workspace${qs}`,
+        )) as BookWorkspaceResponse;
+        if (!alive.current) return;
+        if (result?.bookKind && result.bookKind !== expectedKind) {
+          setWorkspace(null);
+          return;
+        }
+        setWorkspace(result);
       } catch {
         if (alive.current) setWorkspace(null);
       }
@@ -194,190 +490,554 @@ export function DissectLibraryPanel({
     [base, fetchJson],
   );
 
+  const loadBookReportSlices = useCallback(
+    async (
+      slug: string,
+      kind: DissectBookKind,
+      bookList: ReturnType<typeof listReadingBooks>,
+    ) => {
+      const idKey = dissectIdentityKey(kind, slug);
+      if (kind !== "novel") {
+        setBookReportSlices({ identityKey: idKey, techniqueMd: null, hooksMd: null });
+        return;
+      }
+      const cached = reportSliceCacheRef.current.get(idKey);
+      if (cached) {
+        setBookReportSlices({ identityKey: idKey, ...cached });
+        return;
+      }
+      const entry = bookList.find((b) => b.node.title === slug && b.info.kind === kind);
+      const reportGroup = entry?.info.docGroups.find((g) => g.group === "报告");
+      const techDoc = reportGroup?.docs.find((d) => d.title === "技法库");
+      const hooksDoc = reportGroup?.docs.find((d) => d.title === "情绪与钩子");
+      const readOptional = async (docPath: string | undefined) => {
+        if (!docPath) return null;
+        try {
+          const r = (await fetchJson(`${base}/doc?path=${encodeURIComponent(docPath)}`)) as {
+            content?: string;
+          };
+          return typeof r?.content === "string" ? r.content : null;
+        } catch {
+          return null;
+        }
+      };
+      const [techniqueMd, hooksMd] = await Promise.all([
+        readOptional(techDoc?.path),
+        readOptional(hooksDoc?.path),
+      ]);
+      if (!alive.current) return;
+      reportSliceCacheRef.current.set(idKey, { techniqueMd, hooksMd });
+      setBookReportSlices({ identityKey: idKey, techniqueMd, hooksMd });
+    },
+    [base, fetchJson],
+  );
+
+  // ─── 打开 B4 单书拆书与隔离练笔台（按 slug + kind + ordinal 精确加载） ────────
+  const openBookStudyDirect = useCallback(
+    async (
+      slug: string,
+      ordinal = 1,
+      options?: {
+        explicitKind?: DissectBookKind;
+        highlightParagraph?: number;
+        highlightQuery?: string;
+        preferAnnotationTab?: boolean;
+        bookListOverride?: ReturnType<typeof listReadingBooks>;
+      },
+    ) => {
+      const seq = ++request.current;
+      setError(null);
+      const list = options?.bookListOverride ?? books;
+      const entry = options?.explicitKind
+        ? list.find((b) => b.node.title === slug && b.info.kind === options.explicitKind)
+        : list.find((b) => b.node.title === slug && (!selectedKind || b.info.kind === selectedKind))
+          ?? list.find((b) => b.node.title === slug);
+      const resolvedKind: DissectBookKind =
+        options?.explicitKind ?? entry?.info.kind ?? selectedKind ?? "novel";
+      const safeOrd = Math.max(1, Math.trunc(ordinal || 1));
+
+      setSelectedTarget({ slug, kind: resolvedKind });
+      setChapterPair(null);
+      setAnnotationContent(null);
+      onCompareViewChange?.(false);
+      saveDissectBookmark(scopeKey, {
+        slug,
+        kind: resolvedKind,
+        ordinal: safeOrd,
+        activeInDesk: true,
+      });
+
+      setView({
+        kind: "study",
+        slug,
+        bookKind: resolvedKind,
+        ordinal: safeOrd,
+        ...(options?.preferAnnotationTab ? { preferAnnotationTab: true } : {}),
+        ...(options?.highlightParagraph ? { highlightParagraph: options.highlightParagraph } : {}),
+        ...(options?.highlightQuery ? { highlightQuery: options.highlightQuery } : {}),
+      });
+
+      if (!workspaceMatchesActive || workspace?.slug !== slug || workspace?.bookKind !== resolvedKind) {
+        void loadWorkspace(slug, resolvedKind);
+      }
+      void loadBookReportSlices(slug, resolvedKind, list);
+
+      const info = entry?.info ?? null;
+      const isAnnotated = info ? info.annotatedOrdinals.includes(safeOrd) : false;
+      const bookPath =
+        entry?.node.path ?? `story/dissect-library/${resolvedKind === "knowledge" ? "知识书" : "小说"}/${slug}`;
+      const annPath = annotationDocPath(bookPath, safeOrd);
+
+      const annPromise = isAnnotated
+        ? (fetchJson(`${base}/doc?path=${encodeURIComponent(annPath)}`) as Promise<{
+            content: string;
+            userModified?: boolean;
+          }>).catch(() => null)
+        : Promise.resolve(null);
+
+      const kindParam = `?kind=${encodeURIComponent(resolvedKind)}`;
+      const pairPromise = (
+        fetchJson(
+          `${base}/books/${encodeURIComponent(slug)}/chapters/${safeOrd}${kindParam}`,
+        ) as Promise<ChapterPairResponse>
+      ).catch((err: unknown) => ({ __err: err } as const));
+
+      const [annRes, pairRes] = await Promise.all([annPromise, pairPromise]);
+      if (!alive.current || request.current !== seq) return;
+
+      if (annRes && typeof annRes.content === "string") {
+        setAnnotationContent({
+          slug,
+          bookKind: resolvedKind,
+          ordinal: safeOrd,
+          path: annPath,
+          markdown: annRes.content,
+          userModified: annRes.userModified === true,
+        });
+      } else {
+        setAnnotationContent({
+          slug,
+          bookKind: resolvedKind,
+          ordinal: safeOrd,
+          markdown: null,
+          userModified: false,
+        });
+      }
+
+      if (pairRes && !("__err" in pairRes)) {
+        setChapterPair({
+          ...pairRes,
+          chapterNumber: Number.isFinite(pairRes.chapterNumber) ? pairRes.chapterNumber : safeOrd,
+        });
+      } else if (annRes && typeof annRes.content === "string") {
+        // 当仅存在批注文档时，从批注段原文合成只读段落快照，保证技法卡片与原文核验完整可用
+        const parsedAnn = parseAnnotationMarkdown(annRes.content);
+        const derivedParas = parsedAnn?.segments.map((s) => s.source) ?? [];
+        setChapterPair({
+          slug,
+          bookKind: resolvedKind,
+          chapterNumber: safeOrd,
+          title: parsedAnn?.title || `第${safeOrd}章`,
+          sourceText: derivedParas.join("\n\n"),
+          paragraphs: derivedParas,
+          analysisPath: annPath,
+          analysisContent: "",
+          metrics: { words: derivedParas.join("").length },
+        });
+      } else if (pairRes && "__err" in pairRes) {
+        const cause = pairRes.__err;
+        setError(cause instanceof Error ? cause.message : "读取本章失败");
+      }
+    },
+    [
+      base,
+      books,
+      fetchJson,
+      loadBookReportSlices,
+      loadWorkspace,
+      onCompareViewChange,
+      scopeKey,
+      selectedKind,
+      workspace,
+      workspaceMatchesActive,
+    ],
+  );
+
+  // 初始加载：若有活跃阅读书签则自动恢复到 B4 研习台对应章/节；否则进入干净的个人书架
   useEffect(() => {
     const seq = ++request.current;
+    reportSliceCacheRef.current.clear();
     setLibrary(null);
-    setSelectedSlug(null);
+    setSelectedTarget(null);
     setEdit(null);
     setPendingSwitch(null);
     setWorkspace(null);
     setChapterPair(null);
     setDocContent(null);
-    setReadContent(null);
-    setView({ kind: "welcome" });
+    setAnnotationContent(null);
+    setEvidenceDrawerTarget(null);
+    setView(compareView ? { kind: "compare" } : { kind: "shelf" });
     void refresh()
       .then((res) => {
         if (!res || !alive.current || request.current !== seq) return;
-        const first = listReadingBooks(res.tree)[0];
-        if (first) {
-          setSelectedSlug(first.node.title);
-          setView({ kind: "home", slug: first.node.title });
-          void loadWorkspace(first.node.title);
+        const all = listReadingBooks(res.tree);
+        if (compareView || openDocPath) return;
+        const bookmark = readDissectBookmark(scopeKey);
+        if (bookmark?.activeInDesk) {
+          const matched = all.find(
+            (b) => b.node.title === bookmark.slug && b.info.kind === bookmark.kind,
+          );
+          if (matched) {
+            void openBookStudyDirect(matched.node.title, bookmark.ordinal, {
+              explicitKind: matched.info.kind,
+              bookListOverride: all,
+            });
+          }
         }
       })
       .catch((e: unknown) => {
         if (alive.current) setError(e instanceof Error ? e.message : "读取拆书库失败");
       });
-  }, [refresh, loadWorkspace]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookId, personal, scopeKey]);
 
-  // 产物落盘后刷新索引；编辑期间保留草稿与其底稿，不重载正文。
+  // 响应外部顶栏切换「多书横评 / 拆书库」
+  useEffect(() => {
+    if (compareView === undefined) return;
+    if (compareView && view.kind !== "compare") {
+      setView({ kind: "compare" });
+    } else if (!compareView && view.kind === "compare") {
+      if (selectedTarget) {
+        const savedOrd = readSavedBookOrdinal(scopeKey, selectedTarget.kind, selectedTarget.slug) ?? 1;
+        void openBookStudyDirect(selectedTarget.slug, savedOrd, {
+          explicitKind: selectedTarget.kind,
+        });
+      } else {
+        setView({ kind: "shelf" });
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compareView]);
+
+  const openDocDirect = useCallback(
+    async (
+      path: string,
+      title: string,
+      explicitSlug?: string | null,
+      highlightQuery?: string,
+      explicitKind?: DissectBookKind | null,
+    ) => {
+      const seq = ++request.current;
+      setError(null);
+      const parts = path.split("/");
+      const pathKind: DissectBookKind | null =
+        parts[2] === "知识书" ? "knowledge" : parts[2] === "小说" ? "novel" : null;
+      const slug = explicitSlug !== undefined
+        ? explicitSlug
+        : pathKind && parts[3]
+          ? parts[3]
+          : null;
+      const resolvedKind: DissectBookKind | null =
+        slug === null ? null : (explicitKind ?? pathKind ?? selectedKind ?? "novel");
+      setDocContent(null);
+      onCompareViewChange?.(false);
+      setView({
+        kind: "doc",
+        slug,
+        bookKind: resolvedKind,
+        path,
+        title,
+        ...(highlightQuery ? { highlightQuery } : {}),
+      });
+      if (!slug || !resolvedKind) {
+        setSelectedTarget(null);
+        setWorkspace(null);
+      }
+      try {
+        const result = (await fetchJson(`${base}/doc?path=${encodeURIComponent(path)}`)) as {
+          content: string;
+          userModified?: boolean;
+        };
+        if (!alive.current || request.current !== seq) return;
+        setDocContent({ path, content: result.content, userModified: result.userModified === true });
+        if (slug && resolvedKind) {
+          setSelectedTarget({ slug, kind: resolvedKind });
+          if (!workspaceMatchesActive || workspace?.slug !== slug) void loadWorkspace(slug, resolvedKind);
+        }
+      } catch (e) {
+        if (alive.current && request.current === seq) {
+          setError(e instanceof Error ? e.message : "读取文档失败");
+        }
+      }
+    },
+    [base, fetchJson, loadWorkspace, onCompareViewChange, selectedKind, workspace, workspaceMatchesActive],
+  );
+
   useWritingProgressRefresh(
     bookId,
     () => {
+      reportSliceCacheRef.current.clear();
       void refresh().catch(() => {});
-      if (selectedSlug) void loadWorkspace(selectedSlug);
+      if (selectedTarget) void loadWorkspace(selectedTarget.slug, selectedTarget.kind);
       if (edit || pendingSwitch) return;
-      if (view.kind === "doc") void openDocDirect(view.path, view.title);
-      if (view.kind === "read") void openChapterReadDirect(view.slug, view.ordinal);
+      if (view.kind === "doc") void openDocDirect(view.path, view.title, view.slug, undefined, view.bookKind);
+      if (view.kind === "study") {
+        void openBookStudyDirect(view.slug, view.ordinal, {
+          explicitKind: view.bookKind,
+          preferAnnotationTab: view.preferAnnotationTab,
+        });
+      }
     },
     { scopes: ["dissect", "mechanism"], debounceMs: 150 },
   );
 
-  // ─── 打开各类阅读对象 ──────────────────────────────────────────────────────
-
-  const openChapterReadDirect = useCallback(
-    async (slug: string, ordinal: number, highlightParagraph?: number) => {
-      const seq = ++request.current;
-      setError(null);
-      setChapterPair(null);
-      setReadContent(null);
-      setSelectedSlug(slug);
-      setView({
-        kind: "read",
-        slug,
-        ordinal,
-        ...(highlightParagraph ? { highlightParagraph } : {}),
+  const openBookStudy = useCallback(
+    (
+      slug: string,
+      ordinal = 1,
+      explicitKind?: DissectBookKind,
+      highlightParagraph?: number,
+      highlightQuery?: string,
+      preferAnnotationTab?: boolean,
+    ) => {
+      leaveEditor(() => {
+        void openBookStudyDirect(slug, ordinal, {
+          explicitKind,
+          highlightParagraph,
+          highlightQuery,
+          preferAnnotationTab,
+        });
       });
-      if (!workspace || workspace.slug !== slug) void loadWorkspace(slug);
-      const info = books.find((entry) => entry.node.title === slug)?.info ?? null;
-      const annotated = info ? info.annotatedOrdinals.includes(ordinal) : true;
-      try {
-        if (annotated) {
-          const bookPath = books.find((entry) => entry.node.title === slug)?.node.path ?? `story/dissect-library/小说/${slug}`;
-          const path = annotationDocPath(bookPath, ordinal);
-        const result = (await fetchJson(`${base}/doc?path=${encodeURIComponent(path)}`)) as {
-            content: string;
-            userModified?: boolean;
-          };
-          if (!alive.current || request.current !== seq) return;
-          setReadContent({ slug, ordinal, path, markdown: result.content, userModified: result.userModified === true });
-          return;
-        }
-        throw new Error("no-annotation");
-      } catch {
-        // 本章还没有精读批注：降级为原文 + 建库时的本地拆解对照阅读。
-        try {
-          const pair = (await fetchJson(`${base}/books/${encodeURIComponent(slug)}/chapters/${ordinal}`)) as ChapterPairResponse;
-          if (!alive.current || request.current !== seq) return;
-          setChapterPair(pair);
-          setReadContent({ slug, ordinal, markdown: null, userModified: false });
-        } catch (e) {
-          if (alive.current && request.current === seq) setError(e instanceof Error ? e.message : "读取本章失败");
-        }
-      }
     },
-    [base, books, fetchJson, loadWorkspace, workspace],
+    [leaveEditor, openBookStudyDirect],
   );
 
-  const openDocDirect = useCallback(
-    async (path: string, title: string) => {
-      const seq = ++request.current;
-      setError(null);
-      const parts = path.split("/");
-      const slug = (parts[2] === "小说" || parts[2] === "知识书") && parts[3] ? parts[3] : null;
-      setDocContent(null);
-      setChapterPair(null);
-      setReadContent(null);
-      setView({ kind: "doc", slug, path, title });
-      try {
-        const result = (await fetchJson(`${base}/doc?path=${encodeURIComponent(path)}`)) as { content: string; userModified?: boolean };
-        if (!alive.current || request.current !== seq) return;
-        setDocContent({ path, content: result.content, userModified: result.userModified === true });
-        if (slug) {
-          setSelectedSlug(slug);
-          if (!workspace || workspace.slug !== slug) void loadWorkspace(slug);
-        }
-      } catch (e) {
-        if (alive.current && request.current === seq) setError(e instanceof Error ? e.message : "读取文档失败");
-      }
-    },
-    [base, fetchJson, loadWorkspace, workspace],
-  );
-
-  const openChapterRead = useCallback((slug: string, ordinal: number, paragraph?: number) => {
-    leaveEditor(() => { void openChapterReadDirect(slug, ordinal, paragraph); });
-  }, [leaveEditor, openChapterReadDirect]);
-
-  const openDoc = useCallback((path: string, title: string) => {
-    leaveEditor(() => { void openDocDirect(path, title); });
-  }, [leaveEditor, openDocDirect]);
-
-  // 旧结果卡事件与地址栏使用同一条打开路径和未保存保护。
-  const openLinkedDoc = useCallback((path: string) => {
+  const returnToShelf = useCallback(() => {
     leaveEditor(() => {
-      const parts = path.split("/");
-      const slug = (parts[2] === "小说" || parts[2] === "知识书") && parts[3] ? parts[3] : null;
-      const title = (parts.at(-1) ?? path).replace(/\.md$/u, "");
-      const isAnnotation = parts.at(-3) === "精读" && parts.at(-2) === "批注";
-      const ordinal = isAnnotation ? annotationOrdinalOf(title) : null;
-      setFlashPending(true);
-      if (slug && ordinal) void openChapterReadDirect(slug, ordinal);
-      else void openDocDirect(path, title);
+      request.current++;
+      setError(null);
+      markDissectReturnedToShelf(scopeKey);
+      onCompareViewChange?.(false);
+      setView({ kind: "shelf" });
     });
-  }, [leaveEditor, openChapterReadDirect, openDocDirect]);
+  }, [leaveEditor, onCompareViewChange, scopeKey]);
+
+  const openDoc = useCallback(
+    (
+      path: string,
+      title: string,
+      explicitSlug?: string | null,
+      highlightQuery?: string,
+      explicitKind?: DissectBookKind | null,
+    ) => {
+      leaveEditor(() => {
+        void openDocDirect(path, title, explicitSlug, highlightQuery, explicitKind);
+      });
+    },
+    [leaveEditor, openDocDirect],
+  );
+
+  const openLinkedDoc = useCallback(
+    (path: string) => {
+      leaveEditor(() => {
+        const parts = path.split("/");
+        const pathKind: DissectBookKind | null =
+          parts[2] === "知识书" ? "knowledge" : parts[2] === "小说" ? "novel" : null;
+        const slug = pathKind && parts[3] ? parts[3] : null;
+        const title = (parts.at(-1) ?? path).replace(/\.md$/u, "");
+        const isAnnotation = parts.at(-3) === "精读" && parts.at(-2) === "批注";
+        const ordinal = isAnnotation ? annotationOrdinalOf(title) : null;
+        setFlashPending(true);
+        if (slug && ordinal) {
+          void openBookStudyDirect(slug, ordinal, {
+            explicitKind: pathKind ?? undefined,
+            preferAnnotationTab: true,
+          });
+        } else {
+          void openDocDirect(path, title, slug, undefined, pathKind);
+        }
+      });
+    },
+    [leaveEditor, openBookStudyDirect, openDocDirect],
+  );
+
+  const targetReqHandled = useRef<number>(0);
 
   useEffect(() => {
-    if (!openDocPath) { deepLink.current = null; return; }
-    const key = `${bookId}:${openDocPath}`;
+    if (!openTargetRequest || !library) return;
+    if (targetReqHandled.current === openTargetRequest.seq) return;
+    targetReqHandled.current = openTargetRequest.seq;
+    const { slug, kind, ordinal } = openTargetRequest;
+    const exists = books.some((b) => b.info.slug === slug && b.info.kind === kind);
+    if (!exists) {
+      setError(
+        `《${slug}》（${kind === "knowledge" ? "知识书" : "小说"}）已不在当前拆书库中，无法打开原书；历史分析结论仍可正常阅读。`,
+      );
+      return;
+    }
+    leaveEditor(() => {
+      const targetOrd =
+        typeof ordinal === "number" && ordinal >= 1
+          ? ordinal
+          : (readSavedBookOrdinal(scopeKey, kind, slug) ?? 1);
+      void openBookStudyDirect(slug, targetOrd, { explicitKind: kind });
+    });
+  }, [openTargetRequest, library, books, leaveEditor, openBookStudyDirect, scopeKey]);
+
+  useEffect(() => {
+    if (!openDocPath) {
+      deepLink.current = null;
+      return;
+    }
+    const key = `${bookId}:${openDocPath}:${openDocSeq ?? 0}`;
     if (!library || deepLink.current === key) return;
     deepLink.current = key;
     openLinkedDoc(openDocPath);
-  }, [bookId, library, openDocPath, openLinkedDoc]);
+  }, [bookId, library, openDocPath, openDocSeq, openLinkedDoc]);
 
   useEffect(() => {
+    if (personal) return;
     const handler = (event: Event) => {
       const path = (event as CustomEvent<{ path?: string }>).detail?.path;
       if (path && alive.current) openLinkedDoc(path);
     };
     window.addEventListener("novelfork:open-dissect-doc", handler);
     return () => window.removeEventListener("novelfork:open-dissect-doc", handler);
-  }, [openLinkedDoc]);
+  }, [openLinkedDoc, personal]);
 
-  // 深链打开后滚动高亮：等内容真正落地再闪——文档闪正文容器，批注闪第一段。
   useEffect(() => {
     if (!flashPending) return;
     const ready =
-      (view.kind === "doc" && docContent?.path === view.path) ||
-      (view.kind === "read" && readContent?.slug === view.slug && readContent.ordinal === view.ordinal);
+      (view.kind === "doc" && docContent?.path === view.path)
+      || (view.kind === "study"
+        && ((chapterPair && chapterPair.slug === view.slug && chapterPair.chapterNumber === view.ordinal)
+          || (annotationContent && annotationContent.slug === view.slug && annotationContent.ordinal === view.ordinal)));
     if (!ready) return;
     const frame = requestAnimationFrame(() => {
       setFlashPending(false);
-      if (view.kind === "read") {
-        scrollToDissectSegment(readerRef.current, 1);
+      if (view.kind === "study") {
+        scrollToDissectSegment(studyContainerRef.current, 1);
       } else {
         flashElement(docArticleRef.current);
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [flashPending, view, docContent, readContent]);
+  }, [flashPending, view, docContent, chapterPair, annotationContent]);
 
-  const selectBookDirect = (slug: string) => {
-    request.current++;
-    setError(null);
-    setSelectedSlug(slug);
-    setDocContent(null);
-    setChapterPair(null);
-    setReadContent(null);
-    setView({ kind: "home", slug });
-    void loadWorkspace(slug);
+  const openImport = () => {
+    leaveEditor(() => {
+      request.current++;
+      setError(null);
+      onCompareViewChange?.(false);
+      setView({ kind: "import" });
+    });
   };
 
-  const selectBook = (slug: string) => leaveEditor(() => selectBookDirect(slug));
-  const openImport = () => leaveEditor(() => {
-    request.current++;
-    setError(null);
-    setView({ kind: "import" });
-  });
+  const openCompare = (focusBook?: DissectBookIdentity | null, focusOrdinal?: number | null) => {
+    leaveEditor(() => {
+      request.current++;
+      setError(null);
+      onCompareViewChange?.(true);
+      setView({
+        kind: "compare",
+        focusBook: focusBook ?? selectedTarget,
+        focusOrdinal: focusOrdinal ?? null,
+      });
+    });
+  };
+
+  const describeCurrentPosition = (): ReturnReadingPosition | null => {
+    if (view.kind === "search") return returnPosition;
+    if (view.kind === "study") {
+      const unit = unitLabelForKind(view.bookKind);
+      return {
+        view,
+        selectedTarget,
+        label: `《${view.slug}》第 ${view.ordinal} ${unit}`,
+      };
+    }
+    if (view.kind === "doc") {
+      return {
+        view,
+        selectedTarget,
+        label: view.slug ? `《${view.slug}》· ${view.title}` : view.title,
+      };
+    }
+    if (view.kind === "compare") {
+      return { view, selectedTarget, label: "多书横评" };
+    }
+    if (view.kind === "shelf") {
+      return { view, selectedTarget, label: "个人参考书架" };
+    }
+    return null;
+  };
+
+  const openFullSearch = (seedQuery?: string) => {
+    const saved = describeCurrentPosition();
+    leaveEditor(() => {
+      if (saved && view.kind !== "search") {
+        setReturnPosition(saved);
+      }
+      if (typeof seedQuery === "string") {
+        setFullSearchQuery(seedQuery);
+      }
+      onCompareViewChange?.(false);
+      setView({ kind: "search" });
+    });
+  };
+
+  const restoreReadingPosition = () => {
+    if (!returnPosition) {
+      if (selectedTarget) {
+        const ord = readSavedBookOrdinal(scopeKey, selectedTarget.kind, selectedTarget.slug) ?? 1;
+        openBookStudy(selectedTarget.slug, ord, selectedTarget.kind);
+      } else {
+        setView({ kind: "shelf" });
+      }
+      return;
+    }
+    const target = returnPosition;
+    setReturnPosition(null);
+    leaveEditor(() => {
+      if (target.view.kind === "study") {
+        void openBookStudyDirect(target.view.slug, target.view.ordinal, {
+          explicitKind: target.view.bookKind,
+          highlightParagraph: target.view.highlightParagraph,
+          preferAnnotationTab: target.view.preferAnnotationTab,
+        });
+      } else if (target.view.kind === "doc") {
+        void openDocDirect(
+          target.view.path,
+          target.view.title,
+          target.view.slug,
+          undefined,
+          target.view.bookKind,
+        );
+      } else if (target.view.kind === "compare") {
+        onCompareViewChange?.(true);
+        setView(target.view);
+      } else {
+        setView(target.view);
+      }
+    });
+  };
+
+  const handleSelectSearchHit = (hit: DissectSearchHit, activeKeyword: string) => {
+    if ((hit.type === "source" || hit.type === "annotation") && hit.slug && hit.chapterNumber) {
+      openBookStudy(
+        hit.slug,
+        hit.chapterNumber,
+        hit.bookKind ?? undefined,
+        hit.paragraph ?? undefined,
+        activeKeyword,
+        hit.type === "annotation",
+      );
+      return;
+    }
+    if (hit.path) {
+      openDoc(hit.path, hit.title, hit.slug, activeKeyword, hit.bookKind ?? null);
+    }
+  };
 
   const startEditing = (path: string, title: string, content: string) => {
     setPendingSwitch(null);
@@ -399,59 +1059,113 @@ export function DissectLibraryPanel({
         body: JSON.stringify({ path, content: draft }),
       });
       if (!alive.current || request.current !== seq) return;
-      setDocContent((doc) => doc?.path === path ? { ...doc, content: draft } : doc);
-      setChapterPair((pair) => pair?.analysisPath === path ? { ...pair, analysisContent: draft } : pair);
-      setReadContent((read) => read?.path === path ? { ...read, markdown: draft } : read);
+      reportSliceCacheRef.current.clear();
+      setDocContent((doc) => (doc?.path === path ? { ...doc, content: draft } : doc));
+      setChapterPair((pair) => (pair?.analysisPath === path ? { ...pair, analysisContent: draft } : pair));
+      setAnnotationContent((ann) => (ann?.path === path ? { ...ann, markdown: draft } : ann));
       setEdit(null);
       setPendingSwitch(null);
       setNotice("拆书笔记已保存");
       void refresh().catch(() => {});
     } catch (e) {
-      if (alive.current && request.current === seq) setError(e instanceof Error ? e.message : "保存失败，修改仍保留");
+      if (alive.current && request.current === seq) {
+        setError(e instanceof Error ? e.message : "保存失败，修改仍保留");
+      }
     } finally {
       if (alive.current) setSaving(false);
     }
   };
 
-  // ─── 交给叙述者 ───────────────────────────────────────────────────────────
-
   const quoteToNarrator = useCallback(
     (label: string, body: string) => {
       if (!onSendToNarrator) return;
-      void Promise.resolve(onSendToNarrator(wrapQuoteForNarrator(label, body))).catch((e: unknown) =>
-        setError(e instanceof Error ? e.message : "发送失败"),
+      const message = wrapQuoteForNarrator(label, body);
+      void Promise.resolve(onSendToNarrator(message)).catch((e: unknown) =>
+        setError(e instanceof Error ? e.message : "引用失败"),
       );
     },
     [onSendToNarrator],
   );
 
-  const sendCommand = useCallback(
-    (command: string) => {
-      if (!onSendToNarrator) return;
-      void Promise.resolve(onSendToNarrator(command)).catch((e: unknown) => setError(e instanceof Error ? e.message : "发送失败"));
-    },
-    [onSendToNarrator],
-  );
+  const canAnalyze = personal ? !!onStudyAction : !!onSendToNarrator;
 
-  // 下一章待精读：已精读最大章序 +1（没有批注则从第 1 章开始），不超过全书章数。
+  const analyze = (req: StudyAction) => {
+    if (personal) return onStudyAction?.(req);
+    if (!onSendToNarrator) return;
+    const command =
+      req.action === "read"
+        ? buildReadNextChapterCommand(req.slug, req.ordinal ?? 1)
+        : buildCompareCommand(req.slugs.length > 0 ? req.slugs : books.map((entry) => entry.node.title));
+    void Promise.resolve(onSendToNarrator(command)).catch((e: unknown) =>
+      setError(e instanceof Error ? e.message : "发送失败"),
+    );
+  };
+
   const nextUnreadOrdinal = useMemo(() => {
     const annotated = activeBook?.info.annotatedOrdinals ?? [];
     const base1 = annotated.length > 0 ? Math.max(...annotated) + 1 : 1;
     return totalChapters > 0 ? Math.min(base1, totalChapters) : base1;
   }, [activeBook, totalChapters]);
 
-  const bookFullyRead = totalChapters > 0 && (activeBook?.info.annotatedOrdinals.length ?? 0) >= totalChapters;
+  const completedList = useMemo(
+    () => (activeBook ? (personal ? activeBook.info.studiedOrdinals : activeBook.info.annotatedOrdinals) : []),
+    [activeBook, personal],
+  );
+  const completedSet = useMemo(() => new Set(completedList), [completedList]);
+  const bookFullyRead = totalChapters > 0 && completedList.length >= totalChapters;
+  const comparisons = useMemo(() => (personal ? studyNotes(library?.tree ?? null) : []), [personal, library]);
+
+  const treeDerivedChapters = useMemo(() => {
+    if (!activeBook) return [];
+    const groupName = activeBook.info.kind === "knowledge" ? "学习分析" : "逐章拆解";
+    const group = activeBook.info.docGroups.find((g) => g.group === groupName);
+    if (!group) return [];
+    const rows: DissectChapterSummaryMetric[] = [];
+    for (const doc of group.docs) {
+      const m = /^第(\d+)[章节]/u.exec(doc.title.trim());
+      const num = m ? Number(m[1]) : NaN;
+      if (!Number.isSafeInteger(num) || num < 1) continue;
+      rows.push({
+        number: num,
+        title: doc.title,
+        words: doc.wordCount,
+        dialogueRatio: 0,
+        tension: 0,
+        conflictDensity: 0,
+        hookCount: 0,
+        rhythmScore: 0,
+        avgSentenceLength: 0,
+        head: "",
+        tail: "",
+        hooks: [],
+        refined: false,
+      });
+    }
+    return rows.sort((a, b) => a.number - b.number);
+  }, [activeBook]);
+
+  const filteredWorkspaceChapters = useMemo(() => {
+    const list = safeWorkspace?.chapters?.length ? safeWorkspace.chapters : treeDerivedChapters;
+    const q = chapterQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((ch) => `${ch.number} ${ch.title}`.toLowerCase().includes(q));
+  }, [safeWorkspace?.chapters, treeDerivedChapters, chapterQuery]);
 
   const handleAnchorJump = useCallback(
     (target: AnchorJumpTarget) => {
-      if (view.kind !== "read") return;
-      if (target.ordinal === view.ordinal) {
-        scrollToDissectSegment(readerRef.current, target.paragraph);
+      if (view.kind === "study") {
+        if (target.ordinal === view.ordinal) {
+          scrollToDissectSegment(studyContainerRef.current, target.paragraph);
+          return;
+        }
+        openBookStudy(view.slug, target.ordinal, view.bookKind, target.paragraph);
         return;
       }
-      void openChapterRead(view.slug, target.ordinal, target.paragraph);
+      if (view.kind === "doc" && view.slug) {
+        openBookStudy(view.slug, target.ordinal, view.bookKind ?? undefined, target.paragraph);
+      }
     },
-    [view, openChapterRead],
+    [view, openBookStudy],
   );
 
   const quoteSegment = useCallback(
@@ -465,28 +1179,24 @@ export function DissectLibraryPanel({
     [activeBook, quoteToNarrator],
   );
 
-  // 降级原文视图里深链定位的初始段落：渲染完成后滚到位。
-  useEffect(() => {
-    if (view.kind !== "read" || !view.highlightParagraph || !chapterPair) return;
-    if (chapterPair.chapterNumber !== view.ordinal) return;
-    const frame = requestAnimationFrame(() => {
-      scrollToDissectSegment(readerRef.current, view.highlightParagraph!);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [view, chapterPair]);
-
-  // ─── 删除拆书（页内就地确认，不用 window.confirm） ─────────────────────────
-
-  const removeDirect = async (slug: string) => {
+  // 后端现已支持 DELETE /books/:targetSlug?kind=novel|knowledge 精确双向删除，移除旧版同名拦截
+  const removeDirect = async (target: DissectBookIdentity) => {
     setBusy(true);
     try {
-      await fetchJson(`${base}/books/${encodeURIComponent(slug)}`, { method: "DELETE" });
+      await fetchJson(
+        `${base}/books/${encodeURIComponent(target.slug)}?kind=${encodeURIComponent(target.kind)}`,
+        { method: "DELETE" },
+      );
       if (!alive.current) return;
-      setChapterPair(null);
-      setReadContent(null);
-      setWorkspace(null);
-      setSelectedSlug(null);
-      setView({ kind: "welcome" });
+      reportSliceCacheRef.current.delete(dissectIdentityKey(target.kind, target.slug));
+      if (selectedTarget?.slug === target.slug && selectedTarget?.kind === target.kind) {
+        setChapterPair(null);
+        setAnnotationContent(null);
+        setWorkspace(null);
+        setSelectedTarget(null);
+      }
+      markDissectReturnedToShelf(scopeKey);
+      setView({ kind: "shelf" });
       await refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : "删除失败");
@@ -496,170 +1206,32 @@ export function DissectLibraryPanel({
   };
 
   const confirmRemove = () => {
-    const slug = deleteTarget;
+    const target = deleteTarget;
     setDeleteTarget(null);
-    if (slug) leaveEditor(() => { void removeDirect(slug); });
+    if (target) leaveEditor(() => void removeDirect(target));
   };
 
-  // ─── 左栏：书架 + 当前书阅读索引 ──────────────────────────────────────────
+  const editable =
+    view.kind === "doc" && docContent && view.title !== "证据档案"
+      ? { path: docContent.path, title: view.title, content: docContent.content }
+      : view.kind === "study" && annotationContent?.path && annotationContent.markdown !== null
+        ? {
+            path: annotationContent.path,
+            title: `第 ${view.ordinal} 章批注`,
+            content: annotationContent.markdown,
+          }
+        : view.kind === "study" && chapterPair?.analysisPath
+          ? {
+              path: chapterPair.analysisPath,
+              title: `第 ${view.ordinal} 章笔记`,
+              content: chapterPair.analysisContent,
+            }
+          : null;
 
-  const bookNavEntry = (doc: ReadingDocEntry, activePath: string | undefined) => (
-    <button
-      key={doc.path}
-      type="button"
-      aria-current={activePath === doc.path ? "page" : undefined}
-      title={`${doc.title} · 约 ${doc.wordCount} 字`}
-      onClick={() => void openDoc(doc.path, doc.title)}
-      className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted aria-[current=page]:bg-primary/10 aria-[current=page]:text-primary"
-    >
-      <FileText className="size-3 shrink-0" />
-      <span className="truncate">{doc.title}</span>
-    </button>
-  );
-
-  const sidebar = (
-    <aside className="flex h-full min-h-0 flex-col bg-card" aria-label="拆书库目录">
-      <header className="flex items-center justify-between border-b border-border px-3 py-2.5">
-        <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-          <Library className="size-4 text-primary" strokeWidth={1.65} />
-          <span>拆书阅览室</span>
-        </span>
-      </header>
-
-      <div className="min-h-0 flex-1 space-y-3 overflow-auto p-2">
-        {!library ? (
-          <p className="p-3 text-xs text-muted-foreground">正在翻阅书架…</p>
-        ) : books.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-border p-3">
-            <p className="text-xs leading-relaxed text-muted-foreground">
-书架还是空的。导入一本参考书，即可分章、对照原文和记录笔记。
-            </p>
-          </div>
-        ) : (
-          <>
-            <div className="space-y-1">
-              <p className="px-1.5 text-2xs font-medium text-muted-foreground">书架（{books.length}）</p>
-              {books.map(({ node, info }) => {
-                const active = selectedSlug === node.title;
-                return (
-                  <button
-                    key={node.path}
-                    type="button"
-                    data-testid={`dissect-book-${node.title}`}
-                    onClick={() => selectBook(node.title)}
-                    aria-current={active ? "page" : undefined}
-                    className={`w-full rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                      active
-                        ? "border-primary/40 bg-primary/8 text-foreground"
-                        : "border-transparent text-muted-foreground hover:border-border hover:bg-muted/50"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span className="truncate text-xs font-medium text-foreground">《{node.title}》</span>
-                      {info.meta?.category && (
-                        <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-2xs">
-                          {info.meta.category}
-                        </Badge>
-                      )}
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-2xs text-muted-foreground tabular-nums">
-                      <span>{info.meta?.author?.trim() || info.meta?.sourceFile?.trim() || "来源未记录"}</span>
-                      <span>
-                        {info.annotatedOrdinals.length > 0 ? (
-                          <span className="text-success">已精读 {info.annotatedOrdinals.length}</span>
-                        ) : (
-                          <span>待精读</span>
-                        )}
-                        {" / "}
-                        {info.meta?.totalChapters ?? 0} {info.kind === "knowledge" ? "节" : "章"}
-                      </span>
-                    </div>
-                    {info.meta?.updatedAt && (
-                      <div className="mt-0.5 text-2xs text-muted-foreground/80 tabular-nums">更新于 {formatUpdatedAt(info.meta.updatedAt)}</div>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            {activeBook && (
-              <div className="space-y-1 border-t border-border/60 pt-2">
-                <p className="px-1.5 text-2xs font-medium text-muted-foreground">《{activeBook.info.slug}》阅读索引</p>
-
-                {activeBook.info.annotatedOrdinals.length > 0 && (
-                  <div className="pt-1">
-                    <p className="px-1.5 pb-1 text-2xs text-muted-foreground">精读批注（{activeBook.info.annotatedOrdinals.length}）</p>
-                    <div className="space-y-0.5">
-                      {activeBook.info.annotatedOrdinals.map((ordinal) => (
-                        <button
-                          key={ordinal}
-                          type="button"
-                          aria-current={view.kind === "read" && view.ordinal === ordinal ? "page" : undefined}
-                          onClick={() => void openChapterRead(activeBook.info.slug, ordinal)}
-                          className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted aria-[current=page]:bg-primary/10 aria-[current=page]:text-primary"
-                        >
-                          <BookOpenText className="size-3 shrink-0" />
-                          <span className="truncate tabular-nums">
-                            第 {ordinal} {activeBook.info.kind === "knowledge" ? "节" : "章"}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {activeBook.info.evidencePath && (
-                  <button
-                    type="button"
-                    aria-current={view.kind === "doc" && view.path === activeBook.info.evidencePath ? "page" : undefined}
-                    onClick={() => void openDoc(activeBook.info.evidencePath!, "证据档案")}
-                    className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted aria-[current=page]:bg-primary/10 aria-[current=page]:text-primary"
-                  >
-                    <FileSearch className="size-3 shrink-0" />
-                    <span>证据档案</span>
-                  </button>
-                )}
-
-                {activeBook.info.docGroups.map((group) => (
-                  <div key={group.group} className="pt-1">
-                    <p className="px-1.5 pb-1 text-2xs text-muted-foreground">{group.group}</p>
-                    <div className="space-y-0.5">{group.docs.map((doc) => bookNavEntry(doc, view.kind === "doc" ? view.path : undefined))}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-
-      <div className="border-t border-border px-3 py-2 text-2xs leading-relaxed text-muted-foreground">
-        导入、编辑笔记不需要模型；精读、取证与横评由叙述者完成。
-      </div>
-    </aside>
-  );
-
-  // ─── 主区域碎片 ────────────────────────────────────────────────────────────
-
-  const headerTitle =
-    view.kind === "home"
-      ? `《${view.slug}》书房`
-      : view.kind === "read"
-        ? `《${view.slug}》· 第 ${view.ordinal} ${activeBook?.info.kind === "knowledge" ? "节" : "章"}`
-        : view.kind === "doc"
-          ? `${view.slug ? `《${view.slug}》· ` : ""}${view.title}`
-          : view.kind === "import" ? "导入参考书" : "拆书阅览室";
-
-  const editable = view.kind === "doc" && docContent && view.title !== "证据档案"
-    ? { path: docContent.path, title: view.title, content: docContent.content }
-    : view.kind === "read" && chapterPair?.analysisPath
-      ? { path: chapterPair.analysisPath, title: `第 ${view.ordinal} 章笔记`, content: chapterPair.analysisContent }
-      : view.kind === "read" && readContent?.path && readContent.markdown !== null
-        ? { path: readContent.path, title: `第 ${view.ordinal} 章批注`, content: readContent.markdown }
-        : null;
   const editForm = edit ? (
     <Textarea
       aria-label="拆书笔记 Markdown"
-      className="min-h-56 flex-1 resize-none rounded-none border-0 bg-background px-5 py-4 font-mono"
+      className="min-h-64 flex-1 resize-y rounded-none border-0 bg-background px-5 py-4 font-mono text-xs leading-relaxed focus-visible:ring-0"
       value={edit.draft}
       readOnly={saving}
       onChange={(event) => {
@@ -670,412 +1242,591 @@ export function DissectLibraryPanel({
   ) : null;
 
   const activeDocUserModified = view.kind === "doc" && docContent?.userModified === true;
-  const activeReadUserModified = view.kind === "read" && readContent?.userModified === true;
+  const activeStudyUserModified = view.kind === "study" && annotationContent?.userModified === true;
 
-  const chapterNav = view.kind === "read" ? (
-    <div className="flex flex-wrap items-center gap-1.5">
-      <Button
-        size="sm"
-        variant="ghost"
-        className="h-8 px-2 text-xs"
-        onClick={() => selectBook(view.slug)}
-      >
-        <ChevronLeft className="mr-0.5 size-3.5" />
-        返回书房
-      </Button>
-      <Button
-        size="sm"
-        variant="outline"
-        className="h-8 whitespace-nowrap px-2.5 text-xs"
-        disabled={view.ordinal <= 1}
-        onClick={() => void openChapterRead(view.slug, view.ordinal - 1)}
-      >
-        <ChevronLeft className="size-3.5" />
-        上一章
-      </Button>
-      <Button
-        size="sm"
-        variant="outline"
-        className="h-8 whitespace-nowrap px-2.5 text-xs"
-        disabled={totalChapters > 0 ? view.ordinal >= totalChapters : false}
-        onClick={() => void openChapterRead(view.slug, view.ordinal + 1)}
-      >
-        下一章
-        <ChevronRight className="size-3.5" />
-      </Button>
-      {onSendToNarrator && (
-        <Button
-          size="sm"
-          variant="outline"
-          className="h-8 text-xs"
-          onClick={() => sendCommand(buildReadNextChapterCommand(view.slug, view.ordinal))}
+  // 仅当外部宿主显式传入 sidebarHost 时才挂载门户目录；正式主舞台保持纯净 B4 书房布局
+  const portalSidebar = sidebarHost ? (
+    <aside className="flex h-full flex-col bg-card p-2.5 text-xs" aria-label="拆书书架速览">
+      {books.map(({ node, info }) => (
+        <button
+          key={node.path}
+          type="button"
+          onClick={() => openBookStudy(node.title, 1, info.kind)}
+          className="flex min-h-8 items-center justify-between rounded px-2 py-1 text-left hover:bg-muted"
         >
-          <Sparkles className="mr-1 size-3.5" />
-          让 AI 精读本章
-        </Button>
-      )}
-    </div>
+          <span className="truncate font-medium text-foreground">《{node.title}》</span>
+          <Badge variant="outline" className="text-2xs">
+            {info.kind === "knowledge" ? "知识书" : "小说"}
+          </Badge>
+        </button>
+      ))}
+    </aside>
   ) : null;
 
-  const docNav = view.kind === "doc" && view.slug ? (
-    <Button size="sm" variant="ghost" className="h-8 px-2 text-xs" onClick={() => selectBook(view.slug!)}>
-      <ChevronLeft className="mr-0.5 size-3.5" />
-      返回书房
-    </Button>
-  ) : null;
-
-  // ─── 渲染 ─────────────────────────────────────────────────────────────────
+  const activeIdentityKey =
+    view.kind === "study" ? dissectIdentityKey(view.bookKind, view.slug) : "";
 
   return (
-    <section className="flex h-full min-h-0 bg-background" aria-label="拆书阅览室工作面">
-      {sidebarHost ? createPortal(sidebar, sidebarHost) : <div className="w-64 shrink-0 border-r border-border">{sidebar}</div>}
+    <section
+      className="relative flex h-full w-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
+      aria-label="拆书阅览室工作面"
+      data-testid="dissect-library-panel"
+    >
+      {sidebarHost && portalSidebar ? createPortal(portalSidebar, sidebarHost) : null}
 
-      <main className="flex min-w-0 flex-1 flex-col">
-        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-5 py-3">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="min-w-0">
-              <p className="text-2xs tracking-widest text-muted-foreground">读书有痕 · 拆书有法 · 写作有据</p>
-              <h2 className="mt-0.5 truncate text-base font-semibold text-foreground">{headerTitle}</h2>
-            </div>
-            {(activeBook?.info.userModified || activeDocUserModified || activeReadUserModified) && (
+      {/* 文档/导入/编辑/搜索态顶栏（B4 书架与 B4 研习台各自拥有完整书房页头，不叠加双重工具条） */}
+      {(view.kind === "doc"
+        || view.kind === "import"
+        || Boolean(edit)
+        || activeDocUserModified
+        || activeStudyUserModified) ? (
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-4 py-2.5 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2">
+            {view.kind === "doc" ? (
+              <>
+                {returnPosition ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="dissect-return-reading-btn"
+                    className="h-8 gap-1 px-2.5 text-xs text-primary"
+                    onClick={restoreReadingPosition}
+                  >
+                    <ArrowLeft className="size-3.5" />
+                    <span>返回 {returnPosition.label}</span>
+                  </Button>
+                ) : null}
+                {personal && fullSearchQuery.trim() ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="dissect-back-to-search-btn"
+                    className="h-8 px-2 text-xs"
+                    onClick={() => setView({ kind: "search" })}
+                  >
+                    检索结果
+                  </Button>
+                ) : null}
+                {view.slug && view.bookKind ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 px-2 text-xs"
+                    onClick={() => {
+                      const ord = readSavedBookOrdinal(scopeKey, view.bookKind!, view.slug!) ?? 1;
+                      openBookStudy(view.slug!, ord, view.bookKind!);
+                    }}
+                  >
+                    <ChevronLeft className="mr-0.5 size-3.5" />
+                    <span>返回《{view.slug}》研习台</span>
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 px-2 text-xs"
+                    onClick={returnToShelf}
+                  >
+                    <ChevronLeft className="mr-0.5 size-3.5" />
+                    <span>书架</span>
+                  </Button>
+                )}
+                <h2 className="nf-display truncate text-base font-semibold text-foreground">
+                  {view.slug ? `《${view.slug}》· ` : ""}
+                  {view.title}
+                </h2>
+              </>
+            ) : view.kind === "import" ? (
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-8 px-2 text-xs"
+                  onClick={returnToShelf}
+                >
+                  <ChevronLeft className="mr-0.5 size-3.5" />
+                  <span>返回书架</span>
+                </Button>
+                <h2 className="nf-display truncate text-base font-semibold text-foreground">
+                  导入参考书
+                </h2>
+              </>
+            ) : edit ? (
+              <span className="text-xs font-semibold text-foreground">
+                正在编辑：{edit.title}
+              </span>
+            ) : null}
+
+            {(activeBook?.info.userModified || activeDocUserModified || activeStudyUserModified) ? (
               <Badge
                 variant="outline"
                 className="h-5 shrink-0 border-warning/40 px-1.5 text-2xs text-warning"
-                title="这份笔记在编辑器里被手改过，AI 重跑精读不会覆盖它"
               >
                 你改过这份笔记，AI 重跑不会覆盖
               </Badge>
-            )}
+            ) : null}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {chapterNav}
-            {docNav}
-            {view.kind !== "import" && (
-              <Button type="button" size="sm" variant="outline" onClick={openImport} disabled={busy || saving}>
-                <FileUp data-icon="inline-start" /> 导入参考书
+          <div className="flex flex-wrap items-center gap-1.5">
+            {personal && books.length > 0 && view.kind === "doc" ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="header-fulltext-search-btn"
+                className="h-8 gap-1 text-xs"
+                onClick={() => openFullSearch()}
+              >
+                <Search className="size-3.5" />
+                <span>跨书检索</span>
               </Button>
-            )}
+            ) : null}
+
             {edit ? (
               <>
-                <Button type="button" size="sm" variant="ghost" onClick={() => leaveEditor(() => {})} disabled={saving}>退出编辑</Button>
-                <Button type="button" size="sm" onClick={() => void saveEdit()} disabled={!dirtyTitle || saving}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-8 text-xs"
+                  onClick={() => leaveEditor(() => {})}
+                  disabled={saving}
+                >
+                  退出编辑
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={() => void saveEdit()}
+                  disabled={!dirtyTitle || saving}
+                >
                   {saving ? "保存中…" : "保存笔记"}
                 </Button>
               </>
-            ) : editable ? (
-              <Button type="button" size="sm" onClick={() => startEditing(editable.path, editable.title, editable.content)}>
-                <Pencil data-icon="inline-start" /> 编辑笔记
+            ) : view.kind === "doc" && editable ? (
+              <Button
+                type="button"
+                size="sm"
+                className="h-8 gap-1 text-xs"
+                onClick={() => startEditing(editable.path, editable.title, editable.content)}
+              >
+                <Pencil className="size-3.5" />
+                <span>编辑笔记</span>
               </Button>
             ) : null}
-            {selectedSlug && onSendToNarrator && view.kind !== "welcome" && view.kind !== "import" && (
-              <>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-8 text-xs"
-                  disabled={bookFullyRead}
-                  title={bookFullyRead ? "这本书已经全部精读完成" : undefined}
-                  onClick={() => sendCommand(buildReadNextChapterCommand(selectedSlug, nextUnreadOrdinal))}
-                >
-                  <Sparkles className="mr-1.5 size-3.5" />
-                  让 AI 精读下一章
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-8 text-xs"
-                  disabled={books.length < 2}
-                  title={books.length < 2 ? "书架上至少有两本书才能横评" : undefined}
-                  onClick={() => sendCommand(buildCompareCommand(books.map((entry) => entry.node.title)))}
-                >
-                  <Scale className="mr-1.5 size-3.5" />
-                  让 AI 横评
-                </Button>
-                {view.kind === "doc" && docContent && (
-                  <Button size="sm" variant="ghost" className="h-8 text-xs" onClick={() => quoteToNarrator(view.title, docContent.content)}>
-                    <Quote className="mr-1.5 size-3.5" />
-                    引用给叙述者
-                  </Button>
-                )}
-                {view.kind === "home" && workspace && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-8 text-xs"
-                    onClick={() =>
-                      quoteToNarrator(
-                        view.slug,
-                        `《${view.slug}》（${workspace.meta.category}），共 ${workspace.meta.totalChapters} 章，约 ${(workspace.meta.totalWords ?? 0).toLocaleString("zh-CN")} 字，已精读 ${activeBook?.info.annotatedOrdinals.length ?? 0} 章。`,
-                      )
-                    }
-                  >
-                    <Quote className="mr-1.5 size-3.5" />
-                    引用本书概况
-                  </Button>
-                )}
-              </>
-            )}
-            {selectedSlug && view.kind !== "import" && (
+
+            {onSendToNarrator && view.kind === "doc" && docContent ? (
               <Button
+                type="button"
+                size="sm"
                 variant="ghost"
-                size="icon"
-                className="size-8"
-                aria-label={`删除《${selectedSlug}》`}
-                disabled={busy}
-                onClick={() => setDeleteTarget(selectedSlug)}
+                className="h-8 gap-1 text-xs"
+                onClick={() => quoteToNarrator(view.title, docContent.content)}
               >
-                <Trash2 className="size-4" />
+                <Quote className="size-3.5" />
+                <span>{onStudyAction ? "引用给研究助手" : "引用给叙述者"}</span>
               </Button>
-            )}
+            ) : null}
           </div>
         </header>
+      ) : null}
 
-        {notice && <p role="status" className="px-5 py-2 text-xs text-muted-foreground">{notice}</p>}
-        {pendingSwitch && (
-          <div className="flex flex-wrap items-center gap-2 bg-muted px-5 py-2 text-xs">
-            <p role="alert" className="flex-1">「{dirtyTitle}」有未保存修改。</p>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setPendingSwitch(null)}>留在此页</Button>
-            <Button type="button" size="sm" variant="outline" onClick={confirmSwitch} disabled={saving}>放弃修改</Button>
-          </div>
-        )}
-        {error && (
-          <p role="alert" className="border-b border-destructive/20 bg-destructive/5 px-5 py-2 text-xs text-destructive">
-            {error}
+      {/* 全局温和提示 / 未保存拦截 / 错误 / 页内删除确认条 */}
+      {notice ? (
+        <p
+          role="status"
+          className="shrink-0 border-b border-border/60 bg-primary/5 px-5 py-2 text-xs text-primary"
+        >
+          {notice}
+        </p>
+      ) : null}
+      {pendingSwitch ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-warning/30 bg-warning/10 px-5 py-2 text-xs">
+          <p role="alert" className="flex-1 font-medium text-foreground">
+            「{dirtyTitle}」有未保存修改。
           </p>
-        )}
-        {deleteTarget ? (
-          <div
-            role="alert"
-            data-testid="dissect-delete-confirm"
-            className="flex flex-wrap items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-5 py-2.5 text-xs"
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-8 text-xs"
+            onClick={() => setPendingSwitch(null)}
           >
-            <span className="min-w-0 flex-1 text-destructive">确认删除《{deleteTarget}》的全部拆书文档与原文快照？此操作不可撤销。</span>
-            <Button size="xs" variant="destructive" disabled={busy} onClick={confirmRemove}>
-              确认删除
-            </Button>
-            <Button size="xs" variant="outline" disabled={busy} onClick={() => setDeleteTarget(null)}>
-              取消
-            </Button>
-          </div>
-        ) : null}
+            留在此页
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 text-xs"
+            onClick={confirmSwitch}
+            disabled={saving}
+          >
+            放弃修改
+          </Button>
+        </div>
+      ) : null}
+      {error ? (
+        <p
+          role="alert"
+          className="shrink-0 border-b border-destructive/20 bg-destructive/5 px-5 py-2 text-xs text-destructive"
+        >
+          {error}
+        </p>
+      ) : null}
+      {deleteTarget ? (
+        <div
+          role="alert"
+          data-testid="dissect-delete-confirm"
+          className="flex shrink-0 flex-wrap items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-5 py-2.5 text-xs"
+        >
+          <span className="min-w-0 flex-1 text-destructive">
+            确认删除《{deleteTarget.slug}》（{deleteTarget.kind === "knowledge" ? "知识书" : "小说"}）的全部拆书文档与原文快照？此操作不可撤销。
+          </span>
+          <Button
+            size="xs"
+            variant="destructive"
+            className="h-8 px-2.5 text-xs"
+            disabled={busy}
+            onClick={confirmRemove}
+          >
+            确认删除
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            className="h-8 px-2.5 text-xs"
+            disabled={busy}
+            onClick={() => setDeleteTarget(null)}
+          >
+            取消
+          </Button>
+        </div>
+      ) : null}
 
-        {view.kind === "import" && (
-          <DissectImportForm
-            base={base}
+      {/* 1. 个人参考书架（负责管理） */}
+      {view.kind === "shelf" ? (
+        <B4PersonalBookshelf
+          scopeKey={scopeKey}
+          personal={personal}
+          loading={!library && !error}
+          books={books}
+          filteredBooks={filteredBooks}
+          duplicateSlugs={duplicateSlugs}
+          comparisons={comparisons}
+          shelfQuery={shelfQuery}
+          shelfKind={shelfKind}
+          canAnalyze={canAnalyze}
+          busy={busy}
+          onShelfQueryChange={setShelfQuery}
+          onShelfKindChange={setShelfKind}
+          onEnterBookStudy={(slug, kind, ord) => openBookStudy(slug, ord ?? 1, kind)}
+          onOpenDoc={(path, title, slug, kind) => openDoc(path, title, slug, undefined, kind)}
+          onOpenImport={openImport}
+          onOpenSearch={personal ? () => openFullSearch() : undefined}
+          onOpenCompare={() => openCompare()}
+          onAnalyzeCompareLegacy={
+            !personal && canAnalyze
+              ? () =>
+                  analyze({
+                    action: "compare",
+                    slugs: books.slice(0, 3).map((b) => b.info.slug),
+                    bookKinds: books.slice(0, 3).map((b) => b.info.kind),
+                  })
+              : undefined
+          }
+          onRequestDelete={(target) => setDeleteTarget(target)}
+        />
+      ) : null}
+
+      {/* 2. B4 拆书与隔离练笔台（阅读区负责学习 + 练笔区负责实践，同屏闭环） */}
+      {view.kind === "study" ? (
+        <div ref={studyContainerRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {personal && books.length > 0 ? (
+            <div className="sr-only">
+              <button
+                type="button"
+                data-testid="header-fulltext-search-btn"
+                onClick={() => openFullSearch()}
+              >
+                跨书检索
+              </button>
+            </div>
+          ) : null}
+          <B4StudyDesk
+            bookId={bookId}
+            personalScopeId={effectivePersonalScope}
+            personal={personal}
+            slug={view.slug}
+            bookKind={view.bookKind}
+            isDuplicateSlug={duplicateSlugs.has(view.slug.normalize().toLowerCase())}
+            activeBook={activeBook}
+            activeMeta={activeMeta}
+            essence={safeWorkspace?.essence ?? null}
+            ordinal={view.ordinal}
+            totalChapters={totalChapters}
+            workspaceChapters={filteredWorkspaceChapters}
+            chapterQuery={chapterQuery}
+            onChapterQueryChange={setChapterQuery}
+            completedOrdinals={completedSet}
+            chapterPair={
+              chapterPair && chapterPair.slug === view.slug && chapterPair.chapterNumber === view.ordinal
+                ? chapterPair
+                : null
+            }
+            annotationMarkdown={
+              annotationContent
+              && annotationContent.slug === view.slug
+              && annotationContent.ordinal === view.ordinal
+                ? annotationContent.markdown
+                : null
+            }
+            techniqueReportMarkdown={
+              bookReportSlices?.identityKey === activeIdentityKey
+                ? bookReportSlices.techniqueMd
+                : null
+            }
+            hooksReportMarkdown={
+              bookReportSlices?.identityKey === activeIdentityKey
+                ? bookReportSlices.hooksMd
+                : null
+            }
+            preferAnnotationTab={view.preferAnnotationTab}
+            highlightParagraph={view.highlightParagraph}
+            highlightQuery={view.highlightQuery}
+            returnLabel={returnPosition?.label ?? null}
+            showBackToSearch={Boolean(personal && fullSearchQuery.trim())}
+            canAnalyze={canAnalyze}
+            bookFullyRead={bookFullyRead}
+            nextUnreadOrdinal={nextUnreadOrdinal}
+            hasMultipleBooks={books.length >= 2}
+            editForm={editForm}
+            onStartEditNote={
+              editable ? () => startEditing(editable.path, editable.title, editable.content) : undefined
+            }
             fetchJson={fetchJson}
-            referenceFiles={library?.referenceFiles ?? []}
-            onCancel={() => selectedSlug ? selectBook(selectedSlug) : setView({ kind: "welcome" })}
-            onSaved={(slug) => {
-              if (!alive.current) return;
-              selectBookDirect(slug);
-              setNotice(`已保存《${slug}》，可以开始逐章记录笔记。`);
-              void refresh().catch(() => {});
-            }}
+            onBackToShelf={returnToShelf}
+            onReturnReading={restoreReadingPosition}
+            onBackToSearch={personal ? () => setView({ kind: "search" }) : undefined}
+            onOpenChapter={(nextOrd, highlightPara, preferAnn) =>
+              openBookStudy(view.slug, nextOrd, view.bookKind, highlightPara, undefined, preferAnn)
+            }
+            onOpenEvidenceDrawer={(target) => setEvidenceDrawerTarget(target)}
+            onOpenDoc={(path, title) => openDoc(path, title, view.slug, undefined, view.bookKind)}
+            onOpenCompare={() => openCompare({ slug: view.slug, kind: view.bookKind }, null)}
+            onAnalyzeCompareLegacy={
+              !personal && canAnalyze
+                ? () =>
+                    analyze({
+                      action: "compare",
+                      slugs: books.slice(0, 3).map((b) => b.info.slug),
+                      bookKinds: books.slice(0, 3).map((b) => b.info.kind),
+                    })
+                : undefined
+            }
+            onAnalyzeChapter={(targetOrd) =>
+              analyze({
+                action: "read",
+                slug: view.slug,
+                bookKind: view.bookKind,
+                ...(typeof targetOrd === "number" ? { ordinal: targetOrd } : {}),
+              })
+            }
+            onAnchorJump={handleAnchorJump}
+            onQuoteSegment={onSendToNarrator ? quoteSegment : undefined}
+            onQuoteText={onSendToNarrator ? quoteToNarrator : undefined}
+            onSendToNarrator={onSendToNarrator}
+            onOpenFullPractice={
+              onStartPracticeForBook
+                ? () => onStartPracticeForBook(view.slug, undefined, view.bookKind)
+                : undefined
+            }
+            onRequestDeleteBook={() => setDeleteTarget({ slug: view.slug, kind: view.bookKind })}
           />
-        )}
+        </div>
+      ) : null}
 
-        {/* 1. 空态欢迎台 */}
-        {view.kind === "welcome" && (
-          <div className="flex flex-1 flex-col items-center justify-center gap-5 overflow-auto p-8">
-            <div className="max-w-lg text-center">
-              <div className="mx-auto mb-3 flex size-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
-                <BookMarked className="size-6" strokeWidth={1.5} />
-              </div>
-              <h3 className="font-serif text-xl font-semibold text-foreground">这里是拆书阅览室</h3>
-              <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-                导入参考书，预览分章，保存后可对照原文写逐章笔记。也可以请叙述者精读、查证。
-              </p>
-            </div>
-            {onSendToNarrator && (
-              <div className="flex flex-wrap justify-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-8 text-xs"
-                  disabled={books.length === 0}
-                  title={books.length === 0 ? "书架上还没有书" : undefined}
-                  onClick={() => sendCommand(buildReadNextChapterCommand(books[0]?.node.title ?? "", nextUnreadOrdinal))}
-                >
-                  <Sparkles className="mr-1.5 size-3.5" />
-                  让 AI 精读下一章
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-8 text-xs"
-                  disabled={books.length < 2}
-                  title={books.length < 2 ? "书架上至少有两本书才能横评" : undefined}
-                  onClick={() => sendCommand(buildCompareCommand(books.map((entry) => entry.node.title)))}
-                >
-                  <Scale className="mr-1.5 size-3.5" />
-                  让 AI 横评
-                </Button>
-              </div>
-            )}
-          </div>
-        )}
+      {/* 3. 导入参考书 */}
+      {view.kind === "import" ? (
+        <DissectImportForm
+          base={base}
+          personal={personal}
+          fetchJson={fetchJson}
+          referenceFiles={library?.referenceFiles ?? []}
+          onCancel={returnToShelf}
+          onSaved={(slug, savedKind) => {
+            if (!alive.current) return;
+            void refresh()
+              .then((res) => {
+                if (!alive.current) return;
+                const list = res ? listReadingBooks(res.tree) : books;
+                void openBookStudyDirect(slug, 1, {
+                  explicitKind: savedKind,
+                  bookListOverride: list,
+                });
+                setNotice(
+                  `已入库《${slug}》（${savedKind === "knowledge" ? "知识书" : "小说"}），已为你翻开第 1 ${savedKind === "knowledge" ? "节" : "章"}拆书与练笔案头。`,
+                );
+              })
+              .catch(() => {
+                if (alive.current) {
+                  void openBookStudyDirect(slug, 1, { explicitKind: savedKind });
+                }
+              });
+          }}
+        />
+      ) : null}
 
-        {/* 2. 书房首页：这本书的数字档案与导读 */}
-        {view.kind === "home" && (
-          <div className="flex-1 overflow-y-auto p-5">
-            <div className="mx-auto max-w-3xl space-y-4">
-              <div className="rounded-xl border border-border bg-card p-5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-serif text-lg font-semibold text-foreground">《{view.slug}》</span>
-                  {workspace?.meta.category && <Badge variant="secondary">{workspace.meta.category}</Badge>}
-                </div>
-                <p className="mt-2 text-xs leading-relaxed text-muted-foreground tabular-nums">
-                  {workspace?.meta.author?.trim() ? `作者：${workspace.meta.author} · ` : ""}
-                  共 {workspace?.meta.totalChapters ?? totalChapters} {activeBook?.info.kind === "knowledge" ? "节" : "章"} ·{" "}
-                  {(workspace?.meta.totalWords ?? 0).toLocaleString("zh-CN")} 字 · 已精读 {activeBook?.info.annotatedOrdinals.length ?? 0}{" "}
-                  {activeBook?.info.kind === "knowledge" ? "节" : "章"}
-                  {workspace?.meta.updatedAt ? ` · 更新于 ${formatUpdatedAt(workspace.meta.updatedAt)}` : ""}
-                </p>
-                <div className="mt-4 grid grid-cols-3 gap-3">
-                  <div className="rounded-lg bg-muted/35 px-3 py-2.5">
-                    <p className="text-2xs text-muted-foreground">精读批注</p>
-                    <p className="mt-0.5 text-lg font-semibold text-foreground tabular-nums">
-                      {activeBook?.info.annotatedOrdinals.length ?? 0}
-                      <span className="ml-1 text-xs font-normal text-muted-foreground">{activeBook?.info.kind === "knowledge" ? "节" : "章"}</span>
-                    </p>
-                  </div>
-                  <div className="rounded-lg bg-muted/35 px-3 py-2.5">
-                    <p className="text-2xs text-muted-foreground">架构报告</p>
-                    <p className="mt-0.5 text-lg font-semibold text-foreground tabular-nums">
-                      {activeBook?.info.docGroups.reduce((sum, group) => sum + group.docs.length, 0) ?? 0}
-                      <span className="ml-1 text-xs font-normal text-muted-foreground">篇</span>
-                    </p>
-                  </div>
-                  <div className="rounded-lg bg-muted/35 px-3 py-2.5">
-                    <p className="text-2xs text-muted-foreground">证据档案</p>
-                    <p className="mt-0.5 text-lg font-semibold text-foreground tabular-nums">
-                      {activeBook?.info.evidencePath ? "有" : "无"}
-                    </p>
-                  </div>
-                </div>
-                {totalChapters > 0 && (
-                  <Button type="button" size="sm" variant="outline" className="mt-4" onClick={() => openChapterRead(view.slug, 1)}>
-                    <BookOpenText data-icon="inline-start" /> 打开逐章笔记
-                  </Button>
-                )}
-                <div className="mt-4 text-xs leading-relaxed text-muted-foreground">
-                  {(activeBook?.info.annotatedOrdinals.length ?? 0) === 0 ? (
-                    <p>
-                      这本书还没有精读批注。可先打开一章，对照原文写笔记。
-                      {onSendToNarrator && " 也可点右上「让 AI 精读下一章」，请叙述者批注。"}
-                    </p>
-                  ) : (
-                    <p>从左侧「精读批注」挑一章开始读；批注里的 [章-段] 小标签可以直接跳到对应章段。</p>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+      {/* 4. 跨书全文检索 */}
+      {view.kind === "search" ? (
+        <DissectLibrarySearchView
+          base={base}
+          query={fullSearchQuery}
+          kind={fullSearchKind}
+          returnLabel={returnPosition?.label ?? null}
+          fetchJson={fetchJson}
+          onQueryChange={setFullSearchQuery}
+          onKindChange={setFullSearchKind}
+          onSelectHit={handleSelectSearchHit}
+          onReturnReading={restoreReadingPosition}
+        />
+      ) : null}
 
-        {/* 3. 精读批注 / 原文对照阅读 */}
-        {view.kind === "read" && (
-          <div ref={readerRef} className="flex min-h-0 flex-1 flex-col">
-            {readContent && readContent.slug === view.slug && readContent.ordinal === view.ordinal && readContent.markdown !== null ? (
-              editForm ?? (
-                <AnnotationView
-                  key={`${view.slug}-${view.ordinal}`}
-                  markdown={readContent.markdown}
-                  highlightParagraph={view.highlightParagraph}
-                  onAnchorJump={handleAnchorJump}
-                  onQuoteSegment={onSendToNarrator ? quoteSegment : undefined}
-                />
-              )
-            ) : readContent && readContent.slug === view.slug && readContent.ordinal === view.ordinal && chapterPair ? (
-              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-border md:grid-cols-2 md:divide-x md:divide-y-0">
-                <section className="flex min-h-0 flex-col bg-background" aria-label="参考书原文">
-                  <div className="border-b border-border/60 bg-muted/25 px-4 py-1.5 text-2xs font-medium text-muted-foreground tabular-nums">
-                    原文（{chapterPair.metrics?.words ?? 0} 字）· 本章还没有精读批注
-                  </div>
-                  <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-                    {chapterPair.sourceText ? (
-                      <div className="space-y-4 font-serif text-sm leading-loose text-foreground/95">
-                        {(chapterPair.paragraphs?.length ? chapterPair.paragraphs : chapterPair.sourceText.split(/\n+/)).map((para, idx) => {
-                          const paraNo = idx + 1;
-                          const highlighted = view.highlightParagraph === paraNo;
-                          return (
-                            <p
-                              key={idx}
-                              data-dissect-paragraph={paraNo}
-                              className={`dissect-segment-anchor rounded px-2 py-0.5 ${chapterPair.bookKind === "knowledge" ? "" : "indent-7"} ${
-                                highlighted ? "bg-primary/12 ring-1 ring-primary/40" : ""
-                              }`}
-                            >
-                              <span className="mr-2 inline-block font-sans text-2xs text-muted-foreground/70 tabular-nums">{paraNo}</span>
-                              {para}
-                            </p>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">没能读取本章原文（建库时未保存原文快照）。</p>
-                    )}
-                  </div>
-                </section>
-                <section className="flex min-h-0 flex-col bg-card" aria-label="本章本地拆解">
-                  <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/25 px-4 py-1.5">
-                    <span className="text-2xs font-medium text-muted-foreground">建库时的本地拆解（非精读）</span>
-                    {onSendToNarrator && chapterPair.analysisContent && (
-                      <button
-                        type="button"
-                        aria-label="引用本章拆解给叙述者"
-                        title="引用本章拆解给叙述者"
-                        onClick={() =>
-                          quoteToNarrator(`${view.slug} 第${view.ordinal}章`, `${chapterPair.analysisContent}\n\n原文节选：\n${chapterPair.sourceText.slice(0, 2000)}`)
-                        }
-                        className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-muted hover:text-primary"
-                      >
-                        <Quote className="size-3.5" strokeWidth={1.75} />
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex min-h-0 flex-1 flex-col">
-                    {editForm ?? <DissectMarkdown key={chapterPair.analysisPath} content={chapterPair.analysisContent || "_本章暂无本地拆解内容。_"} onAnchorJump={handleAnchorJump} />}
-                  </div>
-                </section>
-              </div>
+      {/* 5. 多书横评工作台 */}
+      {view.kind === "compare" ? (
+        <DissectCompareBoard
+          base={base}
+          scopeKey={scopeKey}
+          personal={personal}
+          books={books}
+          compareNotes={comparisons}
+          fetchJson={fetchJson}
+          initialFocusBook={view.focusBook}
+          initialChapterOrdinal={view.focusOrdinal}
+          compareRunState={compareRunState}
+          onSelectionChange={setCompareSelection}
+          onRunAiCompare={
+            canAnalyze
+              ? (sel) =>
+                  analyze({
+                    action: "compare",
+                    slugs: sel.slugs,
+                    bookKinds: sel.bookKinds,
+                    focusDimension: sel.focusDimension,
+                    ...(sel.lens === "chapter" && sel.chapterOrdinal
+                      ? { chapterOrdinal: sel.chapterOrdinal }
+                      : {}),
+                  })
+              : undefined
+          }
+          onCancelAiCompare={onCancelStudyAction}
+          onOpenDoc={(path, title, slug, kind) => openDoc(path, title, slug, undefined, kind)}
+          onOpenBookHome={(slug, kind) => {
+            const ord = readSavedBookOrdinal(scopeKey, kind, slug) ?? 1;
+            openBookStudy(slug, ord, kind);
+          }}
+          onOpenBookChapter={(slug, ord, kind) => openBookStudy(slug, ord, kind)}
+          onPracticeBook={onStartPracticeForBook}
+          onOpenSettings={onOpenSettings}
+          onQuoteText={onSendToNarrator ? quoteToNarrator : undefined}
+          onOpenImport={openImport}
+        />
+      ) : null}
+
+      {/* 6. 深度报告 / 证据档案 / 研究笔记阅读与编辑 */}
+      {view.kind === "doc" && docContent ? (
+        <div ref={docArticleRef} className="dissect-segment-anchor flex min-h-0 flex-1 flex-col overflow-hidden">
+          {editForm ?? (
+            view.title === "证据档案" ? (
+              <EvidenceArchiveView
+                markdown={docContent.content}
+                onAnchorJump={handleAnchorJump}
+                onOpenChapter={(ordinal, paragraph) =>
+                  view.slug && openBookStudy(view.slug, ordinal, view.bookKind ?? undefined, paragraph)
+                }
+              />
             ) : (
-              <div className="flex flex-1 items-center justify-center">
-                <p className="text-xs text-muted-foreground">正在翻开本章…</p>
-              </div>
-            )}
-          </div>
-        )}
+              <DissectMarkdown
+                key={docContent.path}
+                content={docContent.content}
+                onAnchorJump={handleAnchorJump}
+              />
+            )
+          )}
+        </div>
+      ) : null}
 
-        {/* 4. 架构报告 / 证据档案阅读 */}
-        {view.kind === "doc" && docContent && (
-          <div ref={docArticleRef} className="dissect-segment-anchor flex min-h-0 flex-1 flex-col">
-            {editForm ?? (view.title === "证据档案" ? (
-              <EvidenceArchiveView markdown={docContent.content} onAnchorJump={handleAnchorJump} onOpenChapter={(ordinal, paragraph) => view.slug && void openChapterRead(view.slug, ordinal, paragraph)} />
-            ) : (
-              <DissectMarkdown key={docContent.path} content={docContent.content} onAnchorJump={handleAnchorJump} />
-            ))}
-          </div>
-        )}
-      </main>
+      {/* B4 全局只读原文证据定位抽屉 */}
+      <B4EvidenceDrawer
+        base={base}
+        evidence={evidenceDrawerTarget}
+        totalChapters={totalChapters}
+        currentSnapshot={
+          chapterPair
+          && evidenceDrawerTarget
+          && chapterPair.slug === evidenceDrawerTarget.slug
+          && chapterPair.chapterNumber === evidenceDrawerTarget.chapterNumber
+            ? {
+                chapterNumber: chapterPair.chapterNumber,
+                title: chapterPair.title,
+                paragraphs:
+                  chapterPair.paragraphs && chapterPair.paragraphs.length > 0
+                    ? chapterPair.paragraphs
+                    : chapterPair.sourceText
+                        .split(/\n+/)
+                        .map((p) => p.trim())
+                        .filter(Boolean),
+              }
+            : null
+        }
+        fetchJson={fetchJson}
+        onClose={() => setEvidenceDrawerTarget(null)}
+        onLocateInReader={(ord, para) => {
+          if (evidenceDrawerTarget) {
+            openBookStudy(
+              evidenceDrawerTarget.slug,
+              ord,
+              evidenceDrawerTarget.bookKind,
+              para,
+            );
+          }
+        }}
+        onQuoteParagraph={onSendToNarrator ? quoteToNarrator : undefined}
+      />
     </section>
   );
 }
 
-function DissectImportForm({ base, fetchJson, referenceFiles, onCancel, onSaved }: {
+function DissectImportForm({
+  base,
+  personal,
+  fetchJson,
+  referenceFiles,
+  onCancel,
+  onSaved,
+}: {
   base: string;
+  personal: boolean;
   fetchJson: NonNullable<DissectLibraryPanelProps["fetchJson"]>;
   referenceFiles: LibraryTree["referenceFiles"];
   onCancel: () => void;
-  onSaved: (slug: string) => void;
+  onSaved: (slug: string, savedKind: DissectBookKind) => void;
 }) {
   const [sourceKind, setSourceKind] = useState<"file" | "workspace" | "paste">("file");
   const [file, setFile] = useState<File | undefined>();
   const [filePath, setFilePath] = useState("");
   const [text, setText] = useState("");
   const [title, setTitle] = useState("");
+  const [author, setAuthor] = useState("");
+  const [category, setCategory] = useState("");
   const [bookKind, setBookKind] = useState<"novel" | "knowledge">("novel");
+  const [userPickedKind, setUserPickedKind] = useState(false);
   const [splitPattern, setSplitPattern] = useState("");
   const [preview, setPreview] = useState<DissectPreviewResult | null>(null);
   const [working, setWorking] = useState<"preview" | "build" | null>(null);
@@ -1083,7 +1834,9 @@ function DissectImportForm({ base, fetchJson, referenceFiles, onCancel, onSaved 
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; };
+    return () => {
+      alive.current = false;
+    };
   }, []);
 
   const canPreview = sourceKind === "file" ? !!file : sourceKind === "workspace" ? !!filePath : !!text.trim();
@@ -1095,9 +1848,18 @@ function DissectImportForm({ base, fetchJson, referenceFiles, onCancel, onSaved 
     if (action === "preview") setPreview(null);
     try {
       const pattern = splitPattern.trim();
-      const settings = action === "build" ? {
-        bookTitle: title.trim(), bookKind, chapterSelection: { preset: "all" }, dissectMode: "per-chapter", useModel: false,
-      } : {};
+      const settings =
+        action === "build"
+          ? {
+              bookTitle: title.trim(),
+              bookKind,
+              ...(author.trim() ? { author: author.trim() } : {}),
+              ...(category.trim() ? { category: category.trim() } : {}),
+              chapterSelection: { preset: "all" },
+              dissectMode: "per-chapter",
+              useModel: false,
+            }
+          : {};
       let init: RequestInit;
       if (sourceKind === "file" && file) {
         const form = new FormData();
@@ -1124,101 +1886,252 @@ function DissectImportForm({ base, fetchJson, referenceFiles, onCancel, onSaved 
       if (action === "preview") {
         const next = result as DissectPreviewResult;
         setPreview(next);
-        if (next.detectedTitle) setTitle((current) => current.trim() ? current : next.detectedTitle!);
-        if (next.bookKind) setBookKind(next.bookKind);
+        if (next.detectedTitle) setTitle((current) => (current.trim() ? current : next.detectedTitle!));
+        if (next.bookKind && !userPickedKind) setBookKind(next.bookKind);
       } else {
-        onSaved((result as { slug: string }).slug);
+        const res = result as { slug: string; bookKind?: DissectBookKind };
+        onSaved(res.slug, res.bookKind ?? bookKind);
       }
     } catch (e) {
-      if (alive.current) setError(e instanceof Error ? e.message : action === "preview" ? "分章预览失败" : "保存参考书失败");
+      if (alive.current) {
+        setError(
+          e instanceof Error ? e.message : action === "preview" ? "分章预览失败" : "保存参考书失败",
+        );
+      }
     } finally {
       if (alive.current) setWorking(null);
     }
   };
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto p-5">
-      <form className="mx-auto flex max-w-2xl flex-col gap-4" onSubmit={(event) => { event.preventDefault(); void run(preview ? "build" : "preview"); }}>
-        <p className="text-sm text-muted-foreground">先确认章节划分，再保存至本作品的拆书库。这个过程不需要模型。</p>
-        <fieldset className="flex flex-col gap-3" disabled={!!working}>
-          <legend className="pb-2 text-sm font-medium">参考书信息</legend>
-          <label className="flex flex-col gap-1 text-sm">书名
-            <Input value={title} maxLength={120} onChange={(event) => setTitle(event.target.value)} />
-          </label>
-          <div className="flex flex-wrap gap-3">
-            <label className="flex flex-col gap-1 text-sm">类型
-              <select className="min-h-8 rounded-md border bg-background px-2" value={bookKind} onChange={(event) => setBookKind(event.target.value === "knowledge" ? "knowledge" : "novel")}>
-                <option value="novel">小说</option>
-                <option value="knowledge">知识书</option>
-              </select>
-            </label>
-            <label className="flex flex-col gap-1 text-sm">原文来源
-              <select className="min-h-8 rounded-md border bg-background px-2" value={sourceKind} onChange={(event) => {
-                const next = event.target.value;
-                if (next === "file" || next === "workspace" || next === "paste") setSourceKind(next);
-                setPreview(null);
-              }}>
-                <option value="file">本地文件</option>
-                {referenceFiles.length > 0 && <option value="workspace">作品参考资料</option>}
-                <option value="paste">粘贴原文</option>
-              </select>
-            </label>
+    <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">
+      <div className="mx-auto grid max-w-5xl grid-cols-1 gap-6 lg:grid-cols-12">
+        <form
+          className="flex flex-col gap-4 rounded-lg border border-border bg-card p-5 lg:col-span-7"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void run(preview ? "build" : "preview");
+          }}
+        >
+          <div>
+            <h3 className="nf-display text-lg font-semibold text-foreground">导入参考书入库</h3>
+            <p className="mt-1 text-xs text-muted-foreground">
+              先确认章节划分，再保存至{personal ? "个人拆书库" : "本作品的拆书库"}。建库与本地拆解不需要模型。
+            </p>
           </div>
-          {sourceKind === "file" ? (
-            <label className="flex flex-col gap-1 text-sm">原文文件（TXT、Markdown、EPUB、DOCX）
-              <Input type="file" accept=".txt,.text,.md,.markdown,.epub,.docx" onChange={(event) => {
-                const picked = event.target.files?.[0];
-                setFile(picked);
-                setPreview(null);
-                if (picked) setTitle((current) => current.trim() ? current : picked.name.replace(/\.[^.]+$/u, "").slice(0, 120));
-              }} />
-              {file && <span className="text-xs text-muted-foreground">已选：{file.name}</span>}
+          <fieldset className="flex flex-col gap-3.5" disabled={!!working}>
+            <legend className="mb-0.5 text-xs font-semibold text-foreground">参考书信息</legend>
+            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+              书名
+              <Input
+                value={title}
+                maxLength={120}
+                placeholder="如：诡秘之主 / 故事策略"
+                onChange={(event) => setTitle(event.target.value)}
+              />
             </label>
-          ) : sourceKind === "workspace" ? (
-            <label className="flex flex-col gap-1 text-sm">参考资料
-              <select value={filePath} className="min-h-8 rounded-md border bg-background px-2" onChange={(event) => { setFilePath(event.target.value); setPreview(null); }}>
-                <option value="">请选择参考资料</option>
-                {referenceFiles.map((item) => <option key={item.path} value={item.path}>{item.title}</option>)}
-              </select>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                作者（可选）
+                <Input
+                  value={author}
+                  maxLength={120}
+                  placeholder="原作者名"
+                  onChange={(event) => setAuthor(event.target.value)}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                题材分类（可选）
+                <Input
+                  value={category}
+                  maxLength={60}
+                  placeholder="如：悬疑仙侠 / 叙事理论"
+                  onChange={(event) => setCategory(event.target.value)}
+                />
+              </label>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                类型
+                <select
+                  className="h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                  value={bookKind}
+                  onChange={(event) => {
+                    setUserPickedKind(true);
+                    setBookKind(event.target.value === "knowledge" ? "knowledge" : "novel");
+                  }}
+                >
+                  <option value="novel">小说</option>
+                  <option value="knowledge">知识书</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                原文来源
+                <select
+                  className="h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                  value={sourceKind}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    if (next === "file" || next === "workspace" || next === "paste") setSourceKind(next);
+                    setPreview(null);
+                  }}
+                >
+                  <option value="file">本地文件</option>
+                  {referenceFiles.length > 0 ? <option value="workspace">作品参考资料</option> : null}
+                  <option value="paste">粘贴原文</option>
+                </select>
+              </label>
+            </div>
+            {sourceKind === "file" ? (
+              <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                原文文件（TXT、Markdown、EPUB、DOCX）
+                <Input
+                  type="file"
+                  accept=".txt,.text,.md,.markdown,.epub,.docx"
+                  onChange={(event) => {
+                    const picked = event.target.files?.[0];
+                    setFile(picked);
+                    setPreview(null);
+                    if (picked) {
+                      setTitle((current) =>
+                        current.trim() ? current : picked.name.replace(/\.[^.]+$/u, "").slice(0, 120),
+                      );
+                    }
+                  }}
+                />
+                {file ? <span className="text-2xs text-muted-foreground">已选：{file.name}</span> : null}
+              </label>
+            ) : sourceKind === "workspace" ? (
+              <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                参考资料
+                <select
+                  value={filePath}
+                  className="h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                  onChange={(event) => {
+                    setFilePath(event.target.value);
+                    setPreview(null);
+                  }}
+                >
+                  <option value="">请选择参考资料</option>
+                  {referenceFiles.map((item) => (
+                    <option key={item.path} value={item.path}>
+                      {item.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+                原文
+                <Textarea
+                  rows={8}
+                  placeholder="粘贴包含章节标题（如「第一章 …」）的参考正文…"
+                  value={text}
+                  onChange={(event) => {
+                    setText(event.target.value);
+                    setPreview(null);
+                  }}
+                />
+              </label>
+            )}
+            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+              自定义分章规则（可选）
+              <Input
+                value={splitPattern}
+                maxLength={2000}
+                placeholder="留空时自动识别中文章节标题"
+                onChange={(event) => {
+                  setSplitPattern(event.target.value);
+                  setPreview(null);
+                }}
+              />
             </label>
-          ) : (
-            <label className="flex flex-col gap-1 text-sm">原文
-              <Textarea rows={8} value={text} onChange={(event) => { setText(event.target.value); setPreview(null); }} />
-            </label>
-          )}
-          <label className="flex flex-col gap-1 text-sm">自定义分章规则（可选）
-            <Input value={splitPattern} maxLength={2000} placeholder="留空时自动识别章节标题" onChange={(event) => { setSplitPattern(event.target.value); setPreview(null); }} />
-          </label>
-        </fieldset>
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        {preview && (
-          <section className="flex flex-col gap-2 rounded-md bg-card p-3" aria-label="分章预览结果">
-            <h3 className="text-sm font-medium tabular-nums">共 {preview.totalChapters} 章 · {preview.totalWords.toLocaleString("zh-CN")} 字</h3>
-            {preview.warnings.map((warning, index) => <p key={index} className="text-sm text-muted-foreground">{warning}</p>)}
-            <ol className="max-h-64 overflow-y-auto">
-              {preview.chapters.map((chapter) => (
-                <li key={chapter.number} className="flex justify-between gap-2 py-1 text-sm">
-                  <span>{chapter.title}</span><span className="shrink-0 tabular-nums text-muted-foreground">{chapter.words} 字</span>
-                </li>
+          </fieldset>
+          {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : null}
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border/60 pt-3">
+            <Button type="button" variant="ghost" size="sm" onClick={onCancel} disabled={!!working}>
+              取消导入
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={preview ? "outline" : "default"}
+              onClick={() => void run("preview")}
+              disabled={!canPreview || !!working}
+            >
+              {working === "preview" ? "正在分章…" : "预览分章"}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              variant={preview ? "default" : "outline"}
+              disabled={!preview?.totalChapters || !title.trim() || !!working}
+            >
+              {working === "build" ? "正在保存…" : "保存到拆书库"}
+            </Button>
+          </div>
+        </form>
+
+        <div className="flex flex-col gap-4 lg:col-span-5">
+          {preview ? (
+            <section
+              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-5"
+              aria-label="分章预览结果"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-foreground tabular-nums">
+                  共 {preview.totalChapters} 章 · {preview.totalWords.toLocaleString("zh-CN")} 字
+                </h3>
+                <Badge variant="secondary" className="text-2xs">
+                  分章就绪
+                </Badge>
+              </div>
+              {preview.warnings.map((warning, index) => (
+                <p key={index} className="rounded-md bg-warning/10 px-2.5 py-1.5 text-2xs text-warning">
+                  {warning}
+                </p>
               ))}
-            </ol>
-          </section>
-        )}
-        <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="ghost" onClick={onCancel} disabled={!!working}>取消导入</Button>
-          <Button type="button" variant={preview ? "outline" : "default"} onClick={() => void run("preview")} disabled={!canPreview || !!working}>
-            {working === "preview" ? "正在分章…" : "预览分章"}
-          </Button>
-          <Button type="submit" variant={preview ? "default" : "outline"} disabled={!preview?.totalChapters || !title.trim() || !!working}>
-            {working === "build" ? "正在保存…" : "保存到拆书库"}
-          </Button>
+              <ol className="max-h-96 divide-y divide-border/50 overflow-y-auto rounded-lg border border-border/60 bg-background/50 px-3">
+                {preview.chapters.slice(0, 80).map((chapter) => (
+                  <li key={chapter.number} className="flex justify-between gap-2 py-2 text-xs">
+                    <span className="truncate text-foreground">{chapter.title}</span>
+                    <span className="shrink-0 text-muted-foreground tabular-nums">{chapter.words} 字</span>
+                  </li>
+                ))}
+                {preview.chapters.length > 80 ? (
+                  <>
+                    <li className="py-2 text-center text-2xs text-muted-foreground">
+                      … 中间省略 {preview.chapters.length - 81} 章（入库时完整保存全书 {preview.totalChapters} 章） …
+                    </li>
+                    {(() => {
+                      const last = preview.chapters[preview.chapters.length - 1]!;
+                      return (
+                        <li key={last.number} className="flex justify-between gap-2 py-2 text-xs">
+                          <span className="truncate text-foreground">{last.title}</span>
+                          <span className="shrink-0 text-muted-foreground tabular-nums">{last.words} 字</span>
+                        </li>
+                      );
+                    })()}
+                  </>
+                ) : null}
+              </ol>
+            </section>
+          ) : (
+            <div className="rounded-lg border border-dashed border-border bg-card/50 p-5 text-xs leading-relaxed text-muted-foreground">
+              <p className="font-semibold text-foreground">分章预览将显示在这里</p>
+              <ul className="mt-2.5 list-disc space-y-1.5 pl-4">
+                <li>支持选择 TXT、Markdown、EPUB、DOCX 文件，自动提取目录并统计各章字数；</li>
+                <li>入库后点开即进入「原文对照 · 技法卡片 · 隔离练笔」同屏研习台；</li>
+                <li>保存在个人拆书库中的参考书可在任意作品工作台中随时调阅与引用。</li>
+              </ul>
+            </div>
+          )}
         </div>
-      </form>
+      </div>
     </div>
   );
 }
 
-/** 证据档案专用视图：搜索命中与回读登记两段台账，锚点可点跳回对应章段。 */
 function EvidenceArchiveView({
   markdown,
   onAnchorJump,
@@ -1251,7 +2164,10 @@ function EvidenceArchiveView({
           ) : (
             <ul className="space-y-2">
               {parsed.hits.map((hit) => (
-                <li key={`${hit.ordinal}-${hit.segment}-${hit.query}`} className="rounded-lg border border-border/70 bg-background/60 px-3 py-2.5">
+                <li
+                  key={`${hit.ordinal}-${hit.segment}-${hit.query}`}
+                  className="rounded-lg border border-border/70 bg-background/60 px-3 py-2.5"
+                >
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -1263,7 +2179,9 @@ function EvidenceArchiveView({
                     </button>
                     <span className="text-2xs font-medium text-foreground/80">「{hit.query}」</span>
                   </div>
-                  <p className="mt-1.5 font-serif text-xs leading-relaxed text-muted-foreground">…{hit.snippet}…</p>
+                  <p className="mt-1.5 font-serif text-xs leading-relaxed text-muted-foreground">
+                    …{hit.snippet}…
+                  </p>
                 </li>
               ))}
             </ul>
@@ -1279,7 +2197,10 @@ function EvidenceArchiveView({
           ) : (
             <ul className="space-y-2">
               {parsed.rereads.map((reread) => (
-                <li key={`${reread.ordinal}-${reread.first}-${reread.last}`} className="flex items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-3 py-2.5">
+                <li
+                  key={`${reread.ordinal}-${reread.first}-${reread.last}`}
+                  className="flex items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-3 py-2.5"
+                >
                   <button
                     type="button"
                     onClick={() => onOpenChapter(reread.ordinal, reread.first)}

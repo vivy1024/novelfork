@@ -27,7 +27,7 @@ import { eq } from "@vivy1024/narrafork-runtime-bridge/runtime-db";
 import { getNovelForkProductDatabase } from "./db/database";
 import { getControlledBooksRoot } from "./services/book-binding";
 import { reconcileBookSnapshotExcludes } from "./services/book-snapshot-exclude";
-import { reconcileLayerAuthorityMigration } from "./services/layer-authority-startup";
+import { reconcileLegacyBookData } from "./services/legacy-book-data-migration";
 import { startToolPayloadRetention, stopToolPayloadRetention } from "./services/tool-payload-retention";
 import {
 	closeNovelRuntimeStorage,
@@ -332,10 +332,10 @@ export const novelForkProductIntegration: RuntimeProductIntegration = {
 			bookRuntimeBindings,
 			getControlledBooksRoot(),
 		).catch((error) => logger.warn("Book snapshot exclude reconciliation failed", { error: String(error) }));
-		// 旧版 story/current_focus.md、story/book_rules.md 的经纬迁移整批跑一次（幂等）；
-		// 此后 GET /writing-layers 等浏览路径不再承担迁移写（只读迁移记账展示提示）。
-		await reconcileLayerAuthorityMigration(bookRuntimeBindings, getControlledBooksRoot(), storage).catch((error) =>
-			logger.warn("Writing-layer authority migration reconciliation failed", { error: String(error) }),
+		// 书目录旧数据一次性迁移（旧伏笔阈值折进 pacingOverrides、旧文风指纹升级为预设、
+		// 旧 current_focus.md / book_rules.md 迁进经纬），之后读写路径只认新数据（幂等）。
+		await reconcileLegacyBookData(bookRuntimeBindings, getControlledBooksRoot(), storage).catch((error) =>
+			logger.warn("Legacy book data reconciliation failed", { error: String(error) }),
 		);
 		// Runtime 的 180 天工具调用载荷清理只有手动入口：由产品每天检查一次（只置空旧载荷，不删行、不碰章节）。
 		startToolPayloadRetention({ storage });

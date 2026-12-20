@@ -11,6 +11,7 @@ import { foreshadowDebtThresholdsFromProfile } from "../narrative-taxonomy/fores
 import type { PacingProfile } from "../pacing-profile/types.js";
 import { loadForeshadowStates } from "../narrative-taxonomy/foreshadow-states.js";
 import { parseCausedBy } from "./causal-resolve.js";
+import { ORDINARY_MEMORY_SQL } from "./event-scope.js";
 import { ensureNarrativeMemorySchema } from "./storage.js";
 
 export const STRUCTURE_SCORE_MODEL = "storyscope-subset-v1";
@@ -118,7 +119,7 @@ export function loadStructureScoreInputs(storage: StorageDatabase, bookId: strin
   const eventRows = storage.sqlite.prepare<EventScanRow>(`
     SELECT id, chapter_number AS chapterNumber, event_type AS eventType, caused_by_json AS causedByJson
     FROM narrative_event
-    WHERE book_id = ? AND chapter_number = ?
+    WHERE book_id = ? AND chapter_number = ? AND ${ORDINARY_MEMORY_SQL}
     ORDER BY created_at ASC, id ASC
   `).all(bookId, chapterNumber);
   // 伏笔阶段由经纬伏笔条目 + 关联的已应用 hook 事件派生，不另存

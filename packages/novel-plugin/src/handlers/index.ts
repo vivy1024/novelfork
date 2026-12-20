@@ -5,12 +5,6 @@ export {
   type TrustedChapterReadOptions,
 } from "./chapter-read.js";
 export {
-  handleChapterWrite,
-  type ChapterWriteInput,
-  type ChapterWriteResult,
-  type TrustedChapterWriteOptions,
-} from "./chapter-write.js";
-export {
   handleJingweiReadBrief,
   handleJingweiReadCategory,
   handleJingweiSearch,
@@ -137,11 +131,7 @@ export type {
   ResourceCheckpointTarget,
 } from "./resource-checkpoint-service.js";
 
-export { executeNovelInit } from "./novel-init-handler.js";
-export type { NovelInitInput, NovelInitResult } from "./novel-init-handler.js";
 
-export { executeNovelAudit } from "./novel-audit-handler.js";
-export type { AuditEngineResult, AuditFinding, NovelAuditInput, NovelAuditResult } from "./novel-audit-handler.js";
 
 export {
   NOVEL_RUNTIME_TOOL_CATALOG,
@@ -171,21 +161,19 @@ export type {
   NovelSessionToolDefinition,
 } from "./tool-registry.js";
 
-export { executeWritingModeTool } from "./writing-mode-tool.js";
-export type { WritingMode, WritingModeInput, WritingModeResult } from "./writing-mode-tool.js";
 
 export { settleConfirmedChapter } from "./chapter-settlement-service.js";
 export type { ChapterSettlementOptions } from "./chapter-settlement-service.js";
 
-export { executePipelineWrite } from "./pipeline-write-service.js";
+export { commitChapter } from "./chapter-commit-service.js";
 export type {
-  PipelineCanvasArtifact,
-  PipelineWriteInput,
-  PipelineWriteOutput,
-  PipelineWriteError,
-  PipelineWriteResult,
-  PipelineWriteOptions,
-} from "./pipeline-write-service.js";
+  ChapterCanvasArtifact,
+  ChapterCommitInput,
+  ChapterCommitOutput,
+  ChapterCommitError,
+  ChapterCommitResult,
+  ChapterCommitOptions,
+} from "./chapter-commit-service.js";
 
 export {
   handleWritePreflight,

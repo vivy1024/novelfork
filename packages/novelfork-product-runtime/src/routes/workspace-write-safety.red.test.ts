@@ -124,6 +124,7 @@ describe("book.json 并发写入不丢字段", () => {
 		const chapterBody = await chapter.text();
 		expect({ status: chapter.status, body: chapterBody }).toMatchObject({ status: 201 });
 
+		let expectedHash = JSON.parse(chapterBody).chapter.metadata.chapterContentHash;
 		for (let round = 0; round < 4; round += 1) {
 			const wordCount = 3100 + round;
 			// 记忆配置只剩功能开关：每轮翻转波动召回开关，验证并发写入不丢字段。
@@ -132,7 +133,7 @@ describe("book.json 并发写入不丢字段", () => {
 				app.request(`/api/books/${bookId}/chapters/1`, {
 					method: "PUT",
 					headers: { "content-type": "application/json" },
-					body: JSON.stringify({ content: `# 第一章\n\n第 ${round} 轮正文。\n` }),
+					body: JSON.stringify({ content: `# 第一章\n\n第 ${round} 轮正文。\n`, expectedHash }),
 				}),
 				app.request(`/api/books/${bookId}`, {
 					method: "PUT",
@@ -154,6 +155,7 @@ describe("book.json 并发写入不丢字段", () => {
 				{ status: 200, body: "" },
 			]);
 
+			expectedHash = (await results[0].json() as { chapterContentHash: string }).chapterContentHash;
 			const saved = JSON.parse(await readFile(join(bookRoot, "book.json"), "utf8")) as {
 				chapterWordCount?: number;
 				narrativeMemory?: { retrieval?: { waveEnabled?: boolean } };

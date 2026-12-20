@@ -6,6 +6,7 @@ import {
   buildReviewRequestMessage,
   practiceDraftStorageKey,
   PracticeWorkshopPanel,
+  type PracticeSessionDetail,
   practiceStageLabel,
 } from "./PracticeWorkshopPanel";
 
@@ -123,6 +124,124 @@ function makeFetch(overrides?: Partial<Record<"sessions" | "detail" | "open", un
     throw new Error(`unexpected path ${path}`);
   }) as unknown as (path: string, init?: RequestInit) => Promise<unknown>;
 }
+
+describe("个人练笔", () => {
+  const sessionsPath = "/api/novelfork/study/practice/sessions";
+  const { id, createdAt, updatedAt, prompt, review } = detailFixture().session;
+  const sessionPath = `${sessionsPath}/${id}`;
+  const blank = { id, createdAt, updatedAt, prompt };
+  const select = async () => {
+    fireEvent.click(await screen.findByTestId(`practice-session-${id}`));
+    return screen.findByRole<HTMLTextAreaElement>("textbox", { name: "练笔稿" });
+  };
+
+  it("个人、同名书籍与不同身份互不串稿，删除只清当前身份的两稿", async () => {
+    const fetchJson = vi.fn(makeFetch({ detail: { session: blank } }));
+    const panel = (scope: string) => <PracticeWorkshopPanel bookId={scope} personalScopeId={scope} fetchJson={fetchJson} />;
+    const bookKey = practiceDraftStorageKey("a", id);
+    const aKey = practiceDraftStorageKey("a", id, "a");
+    const bKey = practiceDraftStorageKey("b", id, "b");
+    store.set(bookKey, "书中的稿子");
+    const { rerender } = render(panel("a"));
+    expect(screen.queryByTestId("ime-format-select")).toBeNull();
+    expect(screen.queryByTestId("ime-export-button")).toBeNull();
+    const first = await select();
+    expect(first.value).toBe("");
+    fireEvent.change(first, { target: { value: "甲的初稿" } });
+    store.set(`${aKey}:draft2`, "甲的第二稿");
+    rerender(panel("b"));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    const second = await select();
+    expect(second.value).toBe("");
+    fireEvent.change(second, { target: { value: "乙的初稿" } });
+    rerender(panel("a"));
+    expect((await select()).value).toBe("甲的初稿");
+    fireEvent.click(screen.getByTestId(`practice-delete-${id}`));
+    await waitFor(() => expect(store.has(aKey)).toBe(false));
+    expect(store.has(`${aKey}:draft2`)).toBe(false);
+    expect(store.get(bKey)).toBe("乙的初稿");
+    expect(store.get(bookKey)).toBe("书中的稿子");
+    expect(fetchJson).toHaveBeenCalledWith(sessionPath, { method: "DELETE" });
+    expect(fetchJson.mock.calls.every(([path]) => path.startsWith(sessionsPath))).toBe(true);
+  });
+
+  it("开题、单独交初稿、用已交稿请求看稿、交第二稿并对照，均不调用本书叙述者", async () => {
+    const session: PracticeSessionDetail = { ...blank };
+    const fetchJson = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === sessionsPath) return init?.method === "POST" ? { sessionId: id } : { sessions: summaryFixture() };
+      if (path === sessionPath) return { session: { ...session } };
+      if (path === `${sessionPath}/drafts`) session.draft1 = "第一稿";
+      if (path === `${sessionPath}/feedback`) {
+        if (session.review) {
+          session.draft2 = "第二稿";
+          session.drafts = { draft1: "第一稿", draft2: "第二稿", oneThingToChange: review.oneThingToChange };
+          session.reviewRound = 2;
+        } else session.reviewRound = 1;
+        session.review = review;
+      }
+      return {};
+    });
+    const onSendToNarrator = vi.fn();
+    render(<PracticeWorkshopPanel bookId="a" personalScopeId="a" fetchJson={fetchJson} onSendToNarrator={onSendToNarrator} />);
+    fireEvent.click(screen.getByTestId("practice-open-prompt"));
+    const editor = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "练笔稿" });
+    fireEvent.change(editor, { target: { value: "第一稿" } });
+    fireEvent.click(screen.getByTestId("practice-submit-draft"));
+    await waitFor(() => expect(editor.disabled).toBe(true));
+    expect(fetchJson).not.toHaveBeenCalledWith(`${sessionPath}/feedback`, expect.anything());
+    fireEvent.click(screen.getByTestId("practice-send-review"));
+    await screen.findByText("初稿看稿意见");
+    expect(editor.disabled).toBe(false);
+    expect(screen.getByTestId<HTMLButtonElement>("practice-submit-draft").disabled).toBe(true);
+    expect(screen.getByTestId<HTMLButtonElement>("practice-send-review").disabled).toBe(true);
+    fireEvent.change(editor, { target: { value: "第二稿" } });
+    expect(store.get(`${practiceDraftStorageKey("a", id, "a")}:draft2`)).toBe("第二稿");
+    fireEvent.click(screen.getByTestId("practice-send-review"));
+    await screen.findByText("第二稿看稿意见");
+    expect(screen.queryByTestId("practice-send-review")).toBeNull();
+    fireEvent.click(screen.getByTestId("practice-compare-toggle"));
+    expect(screen.getByTestId("practice-compare").textContent).toContain("第一稿");
+    expect(screen.getByTestId("practice-compare").textContent).toContain("第二稿");
+    expect(onSendToNarrator).not.toHaveBeenCalled();
+    const posts = fetchJson.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(posts.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+      [sessionsPath, {}],
+      [`${sessionPath}/drafts`, { draft: "第一稿" }],
+      [`${sessionPath}/feedback`, { draft: "第一稿" }],
+      [`${sessionPath}/feedback`, { draft: "第二稿" }],
+    ]);
+  });
+
+  it("交稿失败保留可编辑草稿，看稿中途失败可直接重试已保存的原稿", async () => {
+    const session: PracticeSessionDetail = { ...blank };
+    const fetchJson = vi.fn(async (path: string) => {
+      if (path === sessionsPath) return { sessions: summaryFixture() };
+      if (path === sessionPath) return { session: { ...session } };
+      if (path.endsWith("/drafts")) throw new Error("提交失败");
+      if (!session.draft1) {
+        session.draft1 = "未丢失的稿子";
+        throw new Error("暂时无法看稿，请重试");
+      }
+      session.review = review;
+      return {};
+    });
+    render(<PracticeWorkshopPanel bookId="a" personalScopeId="a" fetchJson={fetchJson} />);
+    const editor = await select();
+    fireEvent.change(editor, { target: { value: "未丢失的稿子" } });
+    fireEvent.click(screen.getByTestId("practice-submit-draft"));
+    await screen.findByText("提交失败");
+    expect(editor.value).toBe("未丢失的稿子");
+    expect(editor.disabled).toBe(false);
+    fireEvent.click(screen.getByTestId("practice-send-review"));
+    await screen.findByText("暂时无法看稿，请重试");
+    expect(editor.disabled).toBe(true);
+    expect(store.get(practiceDraftStorageKey("a", id, "a"))).toBe("未丢失的稿子");
+    fireEvent.click(screen.getByTestId("practice-send-review"));
+    await screen.findByText("第二稿草稿");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(fetchJson.mock.calls.filter(([url]) => url === `${sessionPath}/feedback`)).toHaveLength(2);
+  });
+});
 
 describe("练笔工坊面板", () => {
   it("历史列表渲染并选中后展示题目卡与两视角看稿", async () => {
@@ -279,5 +398,325 @@ describe("练笔工坊面板", () => {
     expect(screen.getByTestId("ime-export-button")).toBeTruthy();
     fireEvent.change(screen.getByTestId("ime-format-select"), { target: { value: "rime" } });
     expect((screen.getByTestId("ime-format-select") as HTMLSelectElement).value).toBe("rime");
+  });
+
+  it("支持展开定向选题面板并按技法或自定义题眼生成新练笔", async () => {
+    const customFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/practice/prompts")) {
+        return {
+          seeds: [
+            { id: "s1", technique: "潜台词", prompt: "两人喝茶，谁也不提桌底下的刀。" },
+            { id: "s2", technique: "感官锚点", prompt: "用三种触觉写出角色刚撒了谎。" },
+          ],
+          count: 2,
+        };
+      }
+      return makeFetch()(url, init);
+    });
+    render(<PracticeWorkshopPanel bookId="book-a" fetchJson={customFetch as never} />);
+    await waitFor(() => expect(screen.getByTestId("practice-custom-open-toggle")).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId("practice-custom-open-toggle"));
+    expect(await screen.findByTestId("practice-custom-box")).toBeTruthy();
+    expect(await screen.findByRole("option", { name: "潜台词" })).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("专项技法选择"), { target: { value: "潜台词" } });
+    fireEvent.change(screen.getByLabelText("练笔自定义情境"), { target: { value: "雨夜客栈对峙" } });
+    fireEvent.click(screen.getByRole("button", { name: "按此条件开题" }));
+
+    await waitFor(() => {
+      const postCall = customFetch.mock.calls.find(([u, i]) => u.endsWith("/practice/sessions") && i?.method === "POST");
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall?.[1]?.body))).toEqual({
+        techniqueHint: "潜台词",
+        topic: "雨夜客栈对峙",
+      });
+    });
+  });
+
+  it("个人练笔支持选择拆书库参考书、展示真实 bookDerivedSeeds 并以 seedId 开题；无题源时诚实说明并提供返回拆书入口", async () => {
+    const onBackToDissect = vi.fn();
+    const customFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/dissect-library/tree")) {
+        return {
+          tree: {
+            children: [
+              {
+                title: "小说",
+                children: [
+                  { title: "雾港夜航录", kind: "directory", meta: { category: "悬疑" } },
+                  { title: "空短篇", kind: "directory", meta: { category: "随笔" } },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (url.includes("/practice/prompts?")) {
+        const parsed = new URL(url, "http://x");
+        const ref = parsed.searchParams.get("referenceBookTitle") ?? "";
+        const refKind = parsed.searchParams.get("referenceBookKind") ?? undefined;
+        return {
+          seeds: [{ id: "gen-1", technique: "通用潜台词", prompt: "通用题" }],
+          count: 1,
+          bookDerivedSeeds:
+            ref === "雾港夜航录"
+              ? [
+                  {
+                    id: "book-derived-hook-01",
+                    referenceBookTitle: "雾港夜航录",
+                    referenceBookKind: (refKind as "novel" | "knowledge" | undefined) ?? "novel",
+                    technique: "章末留扣",
+                    prompt: "练习「章节结构 · 第2章 · 章末钩子候选 2 处」：用最后一个动作暴露新麻烦。",
+                    constraints: "300–500 字；结尾不出现问句。",
+                    source: "章节结构 · 第2章 · 章末钩子候选 2 处",
+                    ordinal: 2,
+                  },
+                ]
+              : [],
+        };
+      }
+      if (url.endsWith("/practice/sessions") && init?.method === "POST") {
+        return { sessionId: "p-20260101t100000-aaa111" };
+      }
+      return makeFetch()(url, init);
+    });
+
+    render(
+      <PracticeWorkshopPanel
+        bookId="scope-1"
+        personalScopeId="scope-1"
+        initialReferenceBookTitle="雾港夜航录"
+        initialReferenceBookKind="novel"
+        onOpenReferenceBookInDissect={onBackToDissect}
+        fetchJson={customFetch as never}
+      />,
+    );
+
+    expect(await screen.findByTestId("practice-derived-seed-book-derived-hook-01")).toBeTruthy();
+    expect(screen.getByText(/来源：章节结构 · 第2章 · 章末钩子候选 2 处/)).toBeTruthy();
+    expect(
+      customFetch.mock.calls.some(([u]) =>
+        u.includes("/practice/prompts?referenceBookTitle=%E9%9B%BE%E6%B8%AF%E5%A4%9C%E8%88%AA%E5%BD%95&referenceBookKind=novel"),
+      ),
+    ).toBe(true);
+
+    // 切换到无派生题的《空短篇》（novel:空短篇）：绝不静默回退到通用题，而是给出说明与带书种的返回拆书入口
+    fireEvent.change(screen.getByTestId("practice-stage-ref-book-select"), { target: { value: "novel:空短篇" } });
+    expect(await screen.findByTestId("practice-book-seeds-empty")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("practice-back-to-dissect-btn"));
+    expect(onBackToDissect).toHaveBeenCalledWith("空短篇", "novel");
+
+    // 切回《雾港夜航录》并点选该题，校验 POST /practice/sessions 同时提交 referenceBookTitle + referenceBookKind + seedId
+    fireEvent.change(screen.getByTestId("practice-stage-ref-book-select"), { target: { value: "novel:雾港夜航录" } });
+    fireEvent.click(await screen.findByTestId("practice-start-seed-book-derived-hook-01"));
+
+    await waitFor(() => {
+      const postCall = customFetch.mock.calls.find(([u, i]) => u.endsWith("/practice/sessions") && i?.method === "POST");
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall?.[1]?.body))).toEqual({
+        referenceBookTitle: "雾港夜航录",
+        referenceBookKind: "novel",
+        seedId: "book-derived-hook-01",
+      });
+    });
+  });
+
+  it("同名小说与知识书按书名+书种独立取题、筛选、刷新恢复、删除后选与回跳；无书种歧义保留 409 且旧无书种记录绝不猜测归属", async () => {
+    const onBackToDissect = vi.fn();
+    let sessionsList = [
+      {
+        id: "p-20261214t090000-know01",
+        createdAt: "2026-12-14T09:00:00.000Z",
+        updatedAt: "2026-12-14T09:00:00.000Z",
+        technique: "信息差",
+        prompt: "知识书《山海》派生练习",
+        hasDraft1: true,
+        hasReview: false,
+        hasDraft2: false,
+        referenceBookTitle: "山海",
+        referenceBookKind: "knowledge" as const,
+      },
+      {
+        id: "p-20261214t080000-nov001",
+        createdAt: "2026-12-14T08:00:00.000Z",
+        updatedAt: "2026-12-14T08:00:00.000Z",
+        technique: "对白推进",
+        prompt: "小说《山海》派生练习",
+        hasDraft1: true,
+        hasReview: false,
+        hasDraft2: false,
+        referenceBookTitle: "山海",
+        referenceBookKind: "novel" as const,
+      },
+      {
+        id: "p-20261201t080000-legacy",
+        createdAt: "2026-12-01T08:00:00.000Z",
+        updatedAt: "2026-12-01T08:00:00.000Z",
+        technique: "章末留扣",
+        prompt: "旧版未记录书种的《山海》练习",
+        hasDraft1: true,
+        hasReview: false,
+        hasDraft2: false,
+        referenceBookTitle: "山海",
+      },
+    ];
+
+    const detailMap: Record<string, PracticeSessionDetail> = {
+      "p-20261214t090000-know01": {
+        id: "p-20261214t090000-know01",
+        createdAt: "2026-12-14T09:00:00.000Z",
+        updatedAt: "2026-12-14T09:00:00.000Z",
+        prompt: {
+          id: "book-know-gap",
+          technique: "信息差",
+          prompt: "知识书《山海》信息差训练",
+          constraints: "300–500 字",
+          referenceBookTitle: "山海",
+          referenceBookKind: "knowledge",
+        },
+        draft1: "知识书练笔初稿",
+      },
+      "p-20261214t080000-nov001": {
+        id: "p-20261214t080000-nov001",
+        createdAt: "2026-12-14T08:00:00.000Z",
+        updatedAt: "2026-12-14T08:00:00.000Z",
+        prompt: {
+          id: "book-nov-dlg",
+          technique: "对白推进",
+          prompt: "小说《山海》对白训练",
+          constraints: "300–500 字",
+          referenceBookTitle: "山海",
+          referenceBookKind: "novel",
+        },
+        draft1: "小说练笔初稿",
+      },
+      "p-20261201t080000-legacy": {
+        id: "p-20261201t080000-legacy",
+        createdAt: "2026-12-01T08:00:00.000Z",
+        updatedAt: "2026-12-01T08:00:00.000Z",
+        prompt: {
+          id: "book-old-hook",
+          technique: "章末留扣",
+          prompt: "旧版未存书种训练",
+          constraints: "300–500 字",
+          referenceBookTitle: "山海",
+        },
+        draft1: "旧版初稿",
+      },
+    };
+
+    const customFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/dissect-library/tree")) {
+        return {
+          tree: {
+            children: [
+              { title: "小说", children: [{ title: "山海", kind: "directory", meta: { category: "奇幻" } }] },
+              { title: "知识书", children: [{ title: "山海", kind: "directory", meta: { category: "叙事理论" } }] },
+            ],
+          },
+        };
+      }
+      if (url.includes("/practice/prompts?")) {
+        const parsed = new URL(url, "http://x");
+        const title = parsed.searchParams.get("referenceBookTitle");
+        const kind = parsed.searchParams.get("referenceBookKind");
+        if (title === "山海" && !kind) {
+          throw new Error("个人库中有同名小说和知识书，无法确定题源。请指定书种后重新选题。");
+        }
+        return {
+          seeds: [],
+          count: 0,
+          bookDerivedSeeds: [
+            {
+              id: kind === "knowledge" ? "book-know-seed" : "book-nov-seed",
+              referenceBookTitle: "山海",
+              referenceBookKind: kind,
+              technique: kind === "knowledge" ? "信息差" : "对白推进",
+              prompt: kind === "knowledge" ? "知识书派生题面" : "小说派生题面",
+              constraints: "300–500 字",
+              source: kind === "knowledge" ? "方法论清单 · 第1节" : "技法库 · 第1章",
+            },
+          ],
+        };
+      }
+      if (url.endsWith("/practice/sessions") && init?.method === "POST") {
+        return { sessionId: "p-20261214t090000-know01" };
+      }
+      if (url.includes("/practice/sessions/") && init?.method === "DELETE") {
+        const delId = decodeURIComponent(url.split("/practice/sessions/")[1]!);
+        sessionsList = sessionsList.filter((s) => s.id !== delId);
+        return { deleted: true };
+      }
+      if (url.includes("/practice/sessions/")) {
+        const sid = decodeURIComponent(url.split("/practice/sessions/")[1]!);
+        return { session: detailMap[sid] };
+      }
+      if (url.endsWith("/practice/sessions")) {
+        return { sessions: sessionsList };
+      }
+      return {};
+    });
+
+    // 1. 未传 initialReferenceBookKind 时绝不猜测书种，保留后端 409 歧义保护
+    const mount1 = render(
+      <PracticeWorkshopPanel
+        bookId="scope-dup"
+        personalScopeId="scope-dup"
+        initialReferenceBookTitle="山海"
+        onOpenReferenceBookInDissect={onBackToDissect}
+        fetchJson={customFetch as never}
+      />,
+    );
+    const errBox = await screen.findByTestId("practice-book-seeds-error");
+    expect(errBox.textContent).toContain("个人库中有同名小说和知识书，无法确定题源");
+
+    // 2. 显式选择「知识书《山海》」，精确发送 referenceBookTitle + referenceBookKind=knowledge 并开题
+    fireEvent.change(screen.getByTestId("practice-stage-ref-book-select"), { target: { value: "knowledge:山海" } });
+    expect(await screen.findByTestId("practice-derived-seed-book-know-seed")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("practice-start-seed-book-know-seed"));
+
+    await waitFor(() => {
+      const postCall = customFetch.mock.calls.find(([u, i]) => u.endsWith("/practice/sessions") && i?.method === "POST");
+      expect(JSON.parse(String(postCall?.[1]?.body))).toEqual({
+        referenceBookTitle: "山海",
+        referenceBookKind: "knowledge",
+        seedId: "book-know-seed",
+      });
+    });
+
+    // 3. 回跳参考书携带精确书种 ("山海", "knowledge")
+    fireEvent.click(await screen.findByTestId("practice-prompt-return-book-btn"));
+    expect(onBackToDissect).toHaveBeenLastCalledWith("山海", "knowledge");
+
+    // 4. 历史筛选按「书名+书种」严格区分：筛选 knowledge:山海 时绝不混入 novel:山海 或旧无书种记录
+    const filterSelect = screen.getByTestId("practice-history-filter");
+    fireEvent.change(filterSelect, { target: { value: "knowledge:山海" } });
+    expect(screen.queryByTestId("practice-session-p-20261214t090000-know01")).toBeTruthy();
+    expect(screen.queryByTestId("practice-session-p-20261214t080000-nov001")).toBeNull();
+    expect(screen.queryByTestId("practice-session-p-20261201t080000-legacy")).toBeNull();
+
+    // 5. 模拟刷新（卸载重挂载且不带 initialReferenceBookTitle），自动恢复知识书《山海》会话与筛选状态
+    mount1.unmount();
+    render(
+      <PracticeWorkshopPanel
+        bookId="scope-dup"
+        personalScopeId="scope-dup"
+        onOpenReferenceBookInDissect={onBackToDissect}
+        fetchJson={customFetch as never}
+      />,
+    );
+    expect(await screen.findByText("知识书《山海》信息差训练")).toBeTruthy();
+
+    // 6. 删除知识书《山海》会话后，在 knowledge:山海 筛选下不会串选到小说《山海》或无书种旧记录
+    fireEvent.click(screen.getByTestId("practice-delete-p-20261214t090000-know01"));
+    await waitFor(() => expect(screen.queryByText("知识书《山海》信息差训练")).toBeNull());
+    expect(screen.queryByText("小说《山海》对白训练")).toBeNull();
+
+    // 7. 切到「旧记录（未标书种）」打开旧会话：明确提示未保存书种，不渲染猜测性的回跳按钮
+    fireEvent.change(screen.getByTestId("practice-history-filter"), { target: { value: "legacy-untyped" } });
+    fireEvent.click(await screen.findByTestId("practice-session-p-20261201t080000-legacy"));
+    expect(await screen.findByTestId("practice-legacy-untyped-note")).toBeTruthy();
+    expect(screen.queryByTestId("practice-prompt-return-book-btn")).toBeNull();
   });
 });

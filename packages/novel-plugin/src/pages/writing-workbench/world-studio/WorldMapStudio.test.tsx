@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 
 const mockFetchJson = vi.fn();
@@ -15,9 +15,9 @@ vi.mock("@/hooks/use-api", () => ({
   useAuthorizedMediaUrl: (src: string | null | undefined) => src ?? null,
   ApiRequestError: class ApiRequestError extends Error {
     status?: number;
-    constructor(message: string, status?: number) {
+    constructor(message: string, options?: { status?: number }) {
       super(message);
-      this.status = status;
+      this.status = options?.status;
     }
   },
 }));
@@ -41,12 +41,14 @@ vi.mock("@xyflow/react", () => ({
     nodes = [],
     edges = [],
     onNodeClick,
+    onEdgeClick,
     onNodeDoubleClick,
     children,
   }: {
     nodes?: Array<{ id: string; type: string; data: Record<string, unknown> }>;
     edges?: Array<{ id: string; source: string; target: string; data?: Record<string, unknown> }>;
     onNodeClick?: (event: unknown, node: { id: string; type: string }) => void;
+    onEdgeClick?: (event: unknown, edge: { id: string }) => void;
     onNodeDoubleClick?: (event: unknown, node: { id: string; type: string }) => void;
     children?: ReactNode;
   }) => (
@@ -59,6 +61,7 @@ vi.mock("@xyflow/react", () => ({
           data-node-type={node.type}
           data-has-child-map={String(Boolean(node.data.childMapId))}
           data-dimmed={String(Boolean(node.data.dimmed))}
+          data-residents={String(node.data.residents ?? "")}
           onClick={() => onNodeClick?.({}, node)}
           onDoubleClick={() => onNodeDoubleClick?.({}, node)}
         >
@@ -69,6 +72,7 @@ vi.mock("@xyflow/react", () => ({
         <div
           key={edge.id}
           data-testid={`rf-edge-${edge.id}`}
+          onClick={() => onEdgeClick?.({}, edge)}
           data-highlighted={String(Boolean(edge.data?.highlighted))}
           data-dimmed={String(Boolean(edge.data?.dimmed))}
         />
@@ -85,6 +89,7 @@ vi.mock("@xyflow/react", () => ({
   getStraightPath: () => ["M0,0 L10,10", 5, 5],
 }));
 
+import { ApiRequestError } from "@/hooks/use-api";
 import { WorldMapStudio } from "./WorldMapStudio";
 import { buildMapTree } from "./WorldMapTree";
 import { buildViewportTransitionOptions, resolveMapMotion } from "./map-motion";
@@ -268,9 +273,18 @@ function setupMockApi(atlasOverride?: WorldAtlasDocument, savedSnapshot?: WorldA
 
   mockFetchJson.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
     const method = init?.method ?? "GET";
-    if (method === "GET" && url.includes("/world-map?")) {
+    if (method === "GET" && (url.includes("/world-map?") || url.includes("/world-map/projection"))) {
+      const params = new URL(url, "https://example.test").searchParams;
+      const pov = params.get("pov");
+      const chapter = Number(params.get("asOfChapter")) || undefined;
+      const restricted = pov || params.get("observer") === "reader";
+      const byLocation = {
+        "loc-fanchuan": { state: "revealed", source: "derived", revealedChapter: 1, retired: false },
+        "loc-xijing": { state: "hidden", source: "override", revealedChapter: 10, retired: false },
+      };
       return {
         ok: true,
+        latestWrittenChapter: 5,
         map: baseDoc,
         revision: "rev-v2-001",
         syncCandidates: {
@@ -278,7 +292,8 @@ function setupMockApi(atlasOverride?: WorldAtlasDocument, savedSnapshot?: WorldA
           factions: [],
         },
         projection: {
-          map: baseDoc,
+          map: restricted ? { ...baseDoc, locations: baseDoc.locations.slice(0, 1), edges: [], factions: [] } : baseDoc,
+          asOfChapter: chapter,
           maxChapter: 5,
           characterPositions: [
             {
@@ -296,12 +311,7 @@ function setupMockApi(atlasOverride?: WorldAtlasDocument, savedSnapshot?: WorldA
           timelineTicks: [],
           continuity: { issues: [], checkedCharacters: ["薛行之"], checkedPairs: 0 },
           continuityContext: { chapterStoryDays: {}, simultaneousChapterPairs: [], characterFactions: {} },
-          disclosure: {
-            reader: {
-              "loc-fanchuan": { state: "revealed", source: "derived", revealedChapter: 1, retired: false },
-              "loc-xijing": { state: "hidden", source: "override", revealedChapter: 10, retired: false },
-            },
-          },
+          disclosure: pov ? { reader: {}, pov: { character: pov, byLocation } } : { reader: byLocation },
           byMapId: {},
           activeVoyages: [],
           sourcesUsed: { jingwei: true, narrativeState: false, narrativeRelations: false, storyTime: false },
@@ -328,30 +338,19 @@ function setupMockApi(atlasOverride?: WorldAtlasDocument, savedSnapshot?: WorldA
     if (method === "POST" && url.endsWith("/world-map/restore-archived")) {
       return { ok: true, map: baseDoc, revision: "rev-restored-archived" };
     }
-    if (method === "GET" && url.includes("/world-map/locations/") && url.includes("/memory")) {
+    if (method === "GET" && url.includes("/world-map/evidence?")) {
+      const params = new URL(url, "https://example.test").searchParams;
+      const locationId = params.get("locationId");
+      const observer = params.get("observer");
+      const asOfChapter = Number(params.get("asOfChapter")) || null;
       return {
-        ok: true,
-        memory: {
-          locationId: "loc-fanchuan",
-          locationName: "樊川区",
-          lastSeenChapter: 2,
-          latestStateSummary: "第2章：樊川区出现异常灵光",
-          openChanges: [],
-          chapters: [
-            {
-              chapterNumber: 2,
-              items: [
-                {
-                  id: "ev-fc-2",
-                  kind: "event",
-                  summary: "樊川区出现异常灵光",
-                  status: "applied",
-                  evidenceText: "樊川四高操场上忽然亮起异常灵光。",
-                },
-              ],
-            },
-          ],
-        },
+        ok: true, observer, asOfChapter,
+        target: locationId ? { locationId } : { routeId: params.get("routeId") },
+        current: [], nextOffset: null,
+        records: observer === "author" && locationId === "loc-fanchuan" && (asOfChapter === null || asOfChapter >= 2)
+          ? [{ id: "ev-fc-2", kind: "event", chapterNumber: 2, summary: "樊川区出现异常灵光",
+              chapterAvailable: true, quote: "樊川四高操场上忽然亮起异常灵光。" }]
+          : [],
       };
     }
     if (method === "POST" && url.endsWith("/world-map/wrap-root")) {
@@ -419,8 +418,23 @@ function setupMockApi(atlasOverride?: WorldAtlasDocument, savedSnapshot?: WorldA
   });
 }
 
+const localStore = new Map<string, string>();
+if (typeof window !== "undefined" && typeof window.localStorage?.getItem !== "function") {
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => localStore.get(k) ?? null,
+      setItem: (k: string, v: string) => { localStore.set(k, String(v)); },
+      removeItem: (k: string) => { localStore.delete(k); },
+      clear: () => { localStore.clear(); },
+    },
+  });
+}
+
 afterEach(() => {
   cleanup();
+  localStore.clear();
+  try { window.localStorage?.clear?.(); } catch { /* ignore */ }
 });
 
 describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
@@ -455,12 +469,13 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     expect(saved.locations).toEqual(current.locations);
     expect(screen.queryByTestId("rf-node-loc-xijing")).toBeTruthy();
 
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
     fireEvent.click(screen.getByRole("tab", { name: "设置", exact: true }));
     expect(screen.getByText(/恢复完整地图快照会一并恢复/)).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "恢复此版" }));
     fireEvent.click(screen.getByRole("button", { name: "确认恢复" }));
     await waitFor(() => expect(screen.queryByTestId("rf-node-loc-xijing")).toBeNull());
-    expect(mockFetchJson).toHaveBeenCalledWith(expect.stringMatching(/\/world-map\/restore$/), expect.objectContaining({ method: "POST", body: JSON.stringify({ historyId: "snapshot-before-move" }) }));
+    expect(mockFetchJson).toHaveBeenCalledWith(expect.stringMatching(/\/world-map\/restore$/), expect.objectContaining({ method: "POST", body: JSON.stringify({ historyId: "snapshot-before-move", expectedRevision: "rev-v2-002" }) }));
   });
 
   it("渲染目录树、面包屑与 2D 画布，支持子图双击钻入、叠层标签切换与面包屑返回", async () => {
@@ -468,6 +483,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     render(<WorldMapStudio bookId="book-1" />);
 
     await waitFor(() => expect(screen.getByTestId("world-atlas-shell")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
     expect(screen.getByTestId("world-map-tree")).toBeTruthy();
     expect(screen.getByTestId("map-tree-item-map-guanzhong")).toBeTruthy();
     expect(screen.getByTestId("map-tree-item-map-fanchuan")).toBeTruthy();
@@ -562,6 +578,8 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
   it("建图向导按尺度动态过滤图种，全部五类图种（含地形图/星球/星图）均已解锁可选", async () => {
     setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
+    await waitFor(() => expect(screen.getByTestId("world-atlas-shell")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
     await waitFor(() => expect(screen.getByTestId("map-tree-create-btn")).toBeTruthy());
 
     fireEvent.click(screen.getByTestId("map-tree-create-btn"));
@@ -600,6 +618,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
     await waitFor(() => expect(screen.getByTestId("world-atlas-shell")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
 
     // 切换到「舞台」Tab 并新增一条舞台卡
     fireEvent.click(screen.getByTestId("inspector-tab-stage"));
@@ -623,15 +642,293 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     expect(screen.getByTestId("delete-map-inline-confirm")).toBeTruthy();
   });
 
+  it("按已写进度打开，空投影不回退到未来手标；道路只在有效章出现，保存不裁剪原稿", async () => {
+    const base = buildSampleAtlas();
+    const draft = {
+      ...base,
+      edges: [{ ...base.edges[0]!, validFromChapter: 3, validUntilChapter: 4 }],
+      characterPins: [{ ...base.characterPins[0]!, chapterNumber: 9 }],
+    };
+    setupMockApi(draft);
+    const respond = mockFetchJson.getMockImplementation()!;
+    mockFetchJson.mockImplementation(async (url, init) => {
+      const res = await respond(url, init);
+      if (!res.projection) return res;
+      const future = { ...res.projection.characterPositions[0], chapterNumber: 9 };
+      res.projection.maxChapter = 9;
+      res.projection.characterPositions = res.projection.asOfChapter ? [] : [future];
+      res.projection.characterTracks = { 薛行之: [future] };
+      return res;
+    });
+    render(<WorldMapStudio bookId="book-1" />);
+    await screen.findByTestId("scrubber-status");
+    const chapter = screen.getByLabelText("投影章节号") as HTMLInputElement;
+    expect(chapter.value).toBe("5");
+    expect(screen.queryByTestId("rf-edge-edge-gz-1")).toBeNull();
+    fireEvent.click(screen.getByTestId("scrubber-latest-btn"));
+    expect(await screen.findByTestId("plane-2d-track-薛行之")).toBeTruthy();
+    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("薛行之");
+    for (const n of [1, 3, 4, 5]) {
+      fireEvent.change(chapter, { target: { value: String(n) } });
+      await screen.findByTestId("scrubber-status");
+      expect(Boolean(screen.queryByTestId("rf-edge-edge-gz-1"))).toBe(n === 3 || n === 4);
+      expect(screen.queryByTestId("plane-2d-character-tracks")).toBeNull();
+      expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("");
+    }
+    await act(async () => fireEvent.click(screen.getByTestId("world-map-save-btn")));
+    const put = mockFetchJson.mock.calls.find(([url, init]) => String(url).endsWith("/world-map") && init?.method === "PUT");
+    expect(JSON.parse(put?.[1].body).map).toEqual(draft);
+  });
+
+  it("保存回包晚于下一次编辑时保留草稿，并按已选章节重新投影", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    mockFetchJson.mockImplementation(async (url, init) => {
+      if (init?.method === "PUT" && String(url).endsWith("/world-map")) await pending;
+      return respond(url, init);
+    });
+    render(<WorldMapStudio bookId="book-1" />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
+    fireEvent.click(screen.getByTestId("world-map-save-btn"));
+    fireEvent.change(screen.getByLabelText("新地点名称"), { target: { value: "新渡口" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    await act(async () => { release(); });
+    expect(screen.getByTestId("world-map-save-btn").textContent).toContain("*");
+    expect(mockFetchJson.mock.calls.some(([url]) => url.includes("/projection?asOfChapter=5"))).toBe(true);
+    await act(async () => fireEvent.click(screen.getByTestId("world-map-save-btn")));
+    const put = mockFetchJson.mock.calls.filter(([url, init]) => String(url).endsWith("/world-map") && init?.method === "PUT").at(-1);
+    expect(JSON.parse(put?.[1].body)).toMatchObject({ expectedRevision: "rev-v2-002",
+      map: { locations: expect.arrayContaining([expect.objectContaining({ name: "新渡口" })]) } });
+  });
+  it("未写新书不显示全书手标，未选章的角色和空角色名都不会发出作者查询", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    mockFetchJson.mockImplementation(async (url) => ({ ...await respond(url), latestWrittenChapter: 0 }));
+    render(<WorldMapStudio bookId="book-new" />);
+    await screen.findByText("请选择截止章");
+    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("");
+    fireEvent.click(screen.getByTestId("perspective-pov-btn"));
+    fireEvent.change(screen.getByLabelText("投影章节号"), { target: { value: "1" } });
+    expect(screen.getByText("请输入角色名")).toBeTruthy();
+    expect(mockFetchJson.mock.calls.some(([url]) => url.includes("/projection"))).toBe(false);
+  });
+
+  it("作者展开后才读取素材，核对画面后仅保存指定角色、章末和版本，不把媒体记录写入地图", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    const asset = {
+      assetId: "ma_harbor_12345678", bookId: "book-1", kind: "image", status: "ready", revision: 3,
+      title: "渡口", fileName: "ma_harbor_12345678.png", mimeType: "image/png", prompt: "作者私记",
+      boundEntityRef: { scope: "location", entityId: "loc-fanchuan" },
+    };
+    mockFetchJson.mockImplementation(async (url, init) => {
+      if (url.includes("/media-assets?")) return { assets: [asset, { ...asset, title: "底图", boundEntityRef: { scope: "world-map-layer" } }] };
+      const result = await respond(url, init);
+      if (result.projection) result.projection.characterPositions[0].entityId = "xue";
+      return result;
+    });
+    render(<WorldMapStudio bookId="book-1" />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    const summary = await screen.findByText(/第 5 章末试演配图/);
+    expect(mockFetchJson.mock.calls.some(([url]) => url.includes("/media-assets?"))).toBe(false);
+    fireEvent.click(summary);
+    fireEvent.change(await screen.findByLabelText("配图可见角色"), { target: { value: "xue" } });
+    const select = screen.getByLabelText("试演场景图");
+    expect(select.textContent).not.toContain("底图");
+    fireEvent.change(select, { target: { value: asset.assetId } });
+    const allow = screen.getByRole("button", { name: "允许此角色查看" }) as HTMLButtonElement;
+    expect(allow.disabled).toBe(true);
+    fireEvent.load(screen.getByAltText("核对试演配图"));
+    expect(allow.disabled).toBe(false);
+    fireEvent.click(allow);
+    await act(async () => fireEvent.click(screen.getByTestId("world-map-save-btn")));
+    const put = mockFetchJson.mock.calls.find(([url, init]) => String(url).endsWith("/world-map") && init?.method === "PUT");
+    const saved: WorldAtlasDocument = JSON.parse(put?.[1].body).map;
+    expect(saved.locations.find((p) => p.id === "loc-fanchuan")?.rehearsalImages).toEqual([
+      { chapterNumber: 5, characterId: "xue", assetId: asset.assetId, revision: 3 },
+    ]);
+    expect(JSON.stringify(saved)).not.toContain("作者私记");
+  });
+  it("最后确认不是当前在位，失效章手标标为待复核，地点记忆显示重结算提示", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    mockFetchJson.mockImplementation(async (url) => {
+      const res = await respond(url);
+      if (!res.projection) return res;
+      const last = { ...res.projection.characterPositions[0], staleSinceChapter: 3 };
+      res.projection.characterPositions = [last, { ...last, characterName: "沈砚", chapterNumber: 3 }];
+      res.projection.staleChapters = [3];
+      res.projection.characterTracks = { 薛行之: [last] };
+      return res;
+    });
+    render(<WorldMapStudio bookId="book-1" />);
+    expect((await screen.findByTestId("scrubber-status")).textContent).toContain("0 名角色在位");
+    expect(screen.getByText("薛行之：上次确认在第1章樊川区，第3章待重结算")).toBeTruthy();
+    expect(screen.getByText("沈砚：第3章樊川区手标待复核，第3章待重结算")).toBeTruthy();
+    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("");
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    await screen.findByText("樊川区出现异常灵光");
+    expect(screen.getByTestId("inspector-world-evidence").textContent).toContain("第3章待重结算");
+  });
+
+  it("切章时立即隐藏旧位置与原句，投影失败及迟到响应不回填，切书后清空选择", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    mockFetchJson.mockImplementation(async (url) => {
+      const res = await respond(url);
+      if (url.includes("asOfChapter=4")) await pending;
+      if (url.includes("asOfChapter=3")) throw new Error("请求失败");
+      return res;
+    });
+    const { rerender } = render(<WorldMapStudio bookId="book-1" onOpenChapter={vi.fn()} />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    await screen.findByTestId("world-evidence-open-chapter");
+    const chapter = screen.getByLabelText("投影章节号");
+    fireEvent.change(chapter, { target: { value: "4" } });
+    expect(screen.queryByTestId("inspector-world-evidence")).toBeNull();
+    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("");
+    fireEvent.change(chapter, { target: { value: "3" } });
+    await screen.findByText(/暂时无法加载本章地图/);
+    await act(async () => { release(); });
+    expect(screen.queryByTestId("scrubber-status")).toBeNull();
+    expect(screen.queryByTestId("world-evidence-open-chapter")).toBeNull();
+    rerender(<WorldMapStudio bookId="book-2" />);
+    await screen.findByTestId("scrubber-status");
+    expect(screen.queryByTestId("inspector-world-evidence")).toBeNull();
+  });
+
+  it("恢复历史快照携带当前版本，冲突时不覆盖工作区", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    mockFetchJson.mockImplementation(async (url, init) => {
+      if (url.endsWith("/history")) return { ok: true, history: [{ id: "old-map", savedAt: "2025-04-01T00:00:00Z" }] };
+      if (url.endsWith("/restore")) throw new ApiRequestError("地图已更新", { status: 409 });
+      return respond(url, init);
+    });
+    render(<WorldMapStudio bookId="book-1" />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
+    fireEvent.click(screen.getByTestId("inspector-tab-settings"));
+    fireEvent.click(await screen.findByText("恢复此版"));
+    fireEvent.click(screen.getByText("确认恢复"));
+    await screen.findByText(/地图已有新版本，本次未还原/);
+    expect(screen.getByTestId("rf-node-loc-fanchuan")).toBeTruthy();
+    const restore = mockFetchJson.mock.calls.find(([url]) => url.endsWith("/restore"));
+    expect(JSON.parse(restore?.[1].body)).toEqual({ historyId: "old-map", expectedRevision: "rev-v2-001" });
+    fireEvent.click(screen.getByTestId("perspective-reader-btn"));
+    await screen.findByTestId("scrubber-status");
+    expect(screen.queryByText("重新加载最新地图")).toBeNull();
+    expect(screen.queryByTestId("rf-node-loc-xijing")).toBeNull();
+  });
+
+  it("地点记忆切换立即清空；被取代的成功、失败与跨书响应都不能覆盖当前面板", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    mockFetchJson.mockImplementation(async (url) => {
+      const res = await respond(url);
+      if (url.includes("book-2") && res.target) return { ...res, records: [] };
+      if (res.target?.locationId === "loc-xijing") {
+        await pending;
+        return { ...res, records: [{ kind: "fact", chapterNumber: 1, summary: "西京迟到的记录" }] };
+      }
+      if (res.target && res.asOfChapter === 4) throw new Error("请求失败");
+      return res;
+    });
+    const { rerender } = render(<WorldMapStudio bookId="book-1" />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    await screen.findByText(/樊川四高操场上忽然亮起/);
+    fireEvent.click(screen.getByTestId("rf-node-loc-xijing"));
+    expect(screen.queryByText(/樊川四高操场上忽然亮起/)).toBeNull();
+    expect(screen.getByTestId("inspector-world-evidence").getAttribute("aria-busy")).toBe("true");
+    fireEvent.change(screen.getByLabelText("投影章节号"), { target: { value: "4" } });
+    await screen.findByTestId("inspector-world-evidence");
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    await screen.findByText(/地图证据读取失败/);
+    rerender(<WorldMapStudio bookId="book-2" />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    await screen.findByText(/暂无可见证据/);
+    await act(async () => { release(); });
+    expect(screen.queryByText(/樊川四高操场上忽然亮起/)).toBeNull();
+    expect(screen.queryByText("西京迟到的记录")).toBeNull();
+    expect(screen.getByText(/暂无可见证据/)).toBeTruthy();
+  });
+
+  it("切角色期间不复用作者地图，失败与迟到响应不泄露原句；读者与角色按各自说法寻路", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    mockFetchJson.mockImplementation(async (url, init) => {
+      const res = await respond(url, init);
+      const params = new URL(url, "https://example.test").searchParams;
+      const pov = params.get("pov");
+      if (pov === "尚未返回") await pending;
+      if (pov === "不存在") throw new Error("不可见");
+      if (res.projection && (pov || params.get("observer"))) {
+        const p = res.projection;
+        p.map.locations = res.map.locations.slice(0, 2);
+        p.map.edges = res.map.edges;
+        (p.disclosure.pov?.byLocation ?? p.disclosure.reader)["loc-xijing"].state = "revealed";
+        p.beliefs = { current: [{ claim: { routeId: "edge-gz-1", passable: !!pov }, summary: pov ? "第2章来信：石桥可通行" : "第3章旁白：石桥已断" }] };
+        if (!pov) p.characterPositions = [];
+      }
+      return res;
+    });
+    render(<WorldMapStudio bookId="book-1" />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
+    fireEvent.click(screen.getByTestId("perspective-pov-btn"));
+    await screen.findByText("第2章来信：石桥可通行");
+    const measure = async (observer: { pov: string } | { observer: string }) => {
+      fireEvent.click(screen.getByTestId("inspector-tab-route"));
+      fireEvent.change(screen.getByLabelText("起点"), { target: { value: "loc-fanchuan" } });
+      fireEvent.change(screen.getByLabelText("终点"), { target: { value: "loc-xijing" } });
+      fireEvent.click(screen.getByText("测算路线"));
+      await screen.findByTestId("route-query-result");
+      const query = mockFetchJson.mock.calls.filter(([url]) => url.endsWith("/query")).at(-1);
+      expect(JSON.parse(query?.[1].body)).toEqual({ kind: "route", fromLocationId: "loc-fanchuan", toLocationId: "loc-xijing", asOfChapter: 5, ...observer });
+    };
+    await measure({ pov: "薛行之" });
+    const pov = screen.getByTestId("pov-character-input");
+    fireEvent.change(pov, { target: { value: "尚未返回" } });
+    expect(screen.queryByTestId("route-query-result")).toBeNull();
+    expect(screen.queryByTestId("rf-node-loc-fanchuan")).toBeNull();
+    fireEvent.change(pov, { target: { value: "不存在" } });
+    await screen.findByText(/无法加载角色视角/);
+    fireEvent.click(screen.getByTestId("perspective-reader-btn"));
+    await screen.findByText("第3章旁白：石桥已断");
+    await act(async () => { release(); });
+    expect(screen.queryByText("第2章来信：石桥可通行")).toBeNull();
+    expect(screen.queryByTestId("scrubber-latest-btn")).toBeNull();
+    expect(screen.queryByText("按当前进度")).toBeNull();
+    expect(screen.getByTestId("scrubber-status").textContent).not.toContain(" / ");
+    await measure({ observer: "reader" });
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    expect(mockFetchJson.mock.calls.some(([url]) => url.includes("/memory"))).toBe(false);
+  });
+
   it("主角视角切换启用战争迷雾并隐藏未披露地点", async () => {
     setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
     await waitFor(() => expect(screen.getByTestId("rf-node-loc-xijing")).toBeTruthy());
 
     fireEvent.click(screen.getByTestId("perspective-pov-btn"));
+    expect(await screen.findByTestId("rf-node-loc-fanchuan")).toBeTruthy();
     expect(screen.getByTestId("world-map-fog-layer")).toBeTruthy();
     expect(screen.queryByTestId("rf-node-loc-xijing")).toBeNull();
-    expect(screen.getByTestId("rf-node-loc-fanchuan")).toBeTruthy();
+    expect(screen.queryByTestId("world-map-save-btn")).toBeNull();
+    expect(screen.queryByTestId("inspector-tab-settings")).toBeNull();
   });
 
   it("支持键盘 Enter 钻入、Backspace 返回、快捷键切工具（输入框聚焦时忽略）及顶层补上层 wrap-root", async () => {
@@ -653,6 +950,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-guanzhong");
 
     // 输入框获得焦点时，按 M 不应切换工具
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
     const input = screen.getByLabelText("新地点名称");
     fireEvent.keyDown(input, { key: "m" });
     expect(screen.getByTestId("map-tool-select").getAttribute("aria-pressed")).toBe("true");
@@ -713,6 +1011,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
       expect(screen.getByTestId("plane-2d-view").getAttribute("data-reduced-motion")).toBe("true");
       expect(mockFitView).toHaveBeenCalledWith(expect.objectContaining({ duration: 0 }));
 
+      fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
       // 切到 terrain-2d 节点：挂载真实 TerrainView + 托盘可见
       fireEvent.click(screen.getByTestId("map-tree-item-map-terrain"));
       await waitFor(() => expect(screen.getByTestId("terrain-view")).toBeTruthy());
@@ -854,10 +1153,10 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
 
     // 2. 在画布点选「樊川区」节点，右侧检查器展示按章记忆与原句回看，点原句触发带 quote 的章节跳转
     fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
-    const memoryBox = await screen.findByTestId("inspector-location-memory");
+    const memoryBox = await screen.findByTestId("inspector-world-evidence");
     await waitFor(() => expect(memoryBox.textContent).toContain("樊川四高操场上忽然亮起异常灵光"));
 
-    fireEvent.click(screen.getByTestId("location-jump-quote-ev-fc-2"));
+    fireEvent.click(screen.getByTestId("world-evidence-open-chapter"));
     expect(onOpenChapter).toHaveBeenCalledWith(2, "樊川四高操场上忽然亮起异常灵光。");
   });
 });
@@ -945,5 +1244,309 @@ describe("map-motion 与比例尺纯函数测试", () => {
     expect(bar.segments).toBe(5);
     expect([5, 10, 20]).toContain(bar.totalKm);
     expect(bar.totalPx).toBeGreaterThanOrEqual(50);
+  });
+});
+
+describe("P1 · 一张地图，两个工作方式（沉浸浏览 / 证据对照）", () => {
+  it("默认沉浸浏览：无演示样书噪音，目录与时间轴收为轻量控件，点选地点才浮出详情，Esc/关闭归还焦点", async () => {
+    setupMockApi();
+    render(<WorldMapStudio bookId="book-p1-immersive" />);
+    const shell = await screen.findByTestId("world-atlas-shell");
+    expect(shell.getAttribute("data-layout-mode")).toBe("immersive");
+    expect(screen.getByTestId("atlas-layout-immersive").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("atlas-layout-evidence").getAttribute("aria-pressed")).toBe("false");
+
+    // 严禁混入实验原型甲乙/样书/面积调试/场景预设文案
+    expect(shell.textContent).not.toMatch(/版式甲|版式乙|演示样书|画布占比|沪上 2077/);
+
+    // 默认不展开目录侧栏、不浮出检查器，时间轴收为单行胶囊
+    expect(screen.queryByTestId("world-map-tree")).toBeNull();
+    expect(screen.queryByTestId("atlas-immersive-floating-card")).toBeNull();
+    expect(screen.getByTestId("immersive-scrubber-bar")).toBeTruthy();
+    expect(screen.getByTestId("immersive-scrubber-toggle").getAttribute("aria-expanded")).toBe("false");
+
+    // 点选地点节点才浮出详情卡，Esc 关闭后归还焦点到触发节点，且保留重新查看入口
+    const locBtn = screen.getByTestId("rf-node-loc-fanchuan");
+    locBtn.focus();
+    fireEvent.click(locBtn);
+    expect(await screen.findByTestId("atlas-immersive-floating-card")).toBeTruthy();
+    fireEvent.keyDown(shell, { key: "Escape" });
+    expect(screen.queryByTestId("atlas-immersive-floating-card")).toBeNull();
+    expect(document.activeElement).toBe(locBtn);
+    expect(screen.getByTestId("immersive-reopen-detail")).toBeTruthy();
+  });
+
+  it("沉浸浏览 ⇄ 证据对照热切不重建画布、不丢层级/选择/章节/未保存草稿，切回证据对照默认重开，偏好按书隔离", async () => {
+    setupMockApi();
+    const { unmount } = render(<WorldMapStudio bookId="book-p1-switch" />);
+    await screen.findByTestId("scrubber-status");
+
+    const initialMainStage = screen.getByTestId("world-atlas-main-stage");
+
+    // 钻入子图、落位新地点产生 dirty 草稿、切换章号并选中地点
+    fireEvent.click(screen.getByTestId("tray-place-center-loc-tray-1"));
+    expect(screen.getByTestId("world-map-save-btn").textContent).toContain("*");
+    fireEvent.doubleClick(screen.getByTestId("rf-node-loc-fanchuan"));
+    expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-fanchuan");
+    fireEvent.change(screen.getByLabelText("投影章节号"), { target: { value: "3" } });
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("rf-node-loc-hub"));
+    expect(screen.getByTestId("atlas-immersive-floating-card")).toBeTruthy();
+
+    // 在同一图层上连续切换布局：画布 DOM 实例完全不变（零卸载重建）
+    const submapCanvasBeforeSwitch = screen.getByTestId("mock-reactflow");
+
+    // 切到证据对照：画布节点不重建，层级、选中地点、章号、未保存草稿全部保留
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
+    expect(screen.getByTestId("world-atlas-shell").getAttribute("data-layout-mode")).toBe("evidence");
+    expect(screen.getByTestId("world-atlas-main-stage")).toBe(initialMainStage);
+    expect(screen.getByTestId("mock-reactflow")).toBe(submapCanvasBeforeSwitch);
+    expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-fanchuan");
+    expect((screen.getByLabelText("地点名称") as HTMLInputElement).value).toBe("麻坪货运中转站");
+    expect((screen.getByLabelText("投影章节号") as HTMLInputElement).value).toBe("3");
+    expect(screen.getByTestId("world-map-save-btn").textContent).toContain("*");
+
+    // 在证据对照中手动收起检查器 -> 切回沉浸 -> 再切回证据对照：默认重新展开检查器
+    fireEvent.click(screen.getByTestId("inspector-collapse-btn"));
+    expect(screen.queryByTestId("world-atlas-inspector")).toBeNull();
+    fireEvent.click(screen.getByTestId("atlas-layout-immersive"));
+    expect(screen.getByTestId("world-atlas-main-stage")).toBe(initialMainStage);
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
+    expect(screen.getByTestId("world-atlas-inspector")).toBeTruthy();
+
+    // 卸载后重新挂载同书恢复证据对照，另一本书仍默认沉浸浏览
+    unmount();
+    const { rerender } = render(<WorldMapStudio bookId="book-p1-switch" />);
+    expect((await screen.findByTestId("world-atlas-shell")).getAttribute("data-layout-mode")).toBe("evidence");
+    rerender(<WorldMapStudio bookId="book-p1-other" />);
+    expect((await screen.findByTestId("world-atlas-shell")).getAttribute("data-layout-mode")).toBe("immersive");
+  });
+
+  it("窄容器宽度（即使全屏视口很宽）在证据对照模式下自动降级为抽屉并保留「第 N 章 · 证据」入口", async () => {
+    setupMockApi();
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === "world-atlas-shell") {
+        return { width: 520, height: 720, top: 0, left: 0, right: 520, bottom: 720, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      return { width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      render(<WorldMapStudio bookId="book-p1-narrow" />);
+      const shell = await screen.findByTestId("world-atlas-shell");
+      await screen.findByTestId("scrubber-status");
+      fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
+
+      expect(shell.getAttribute("data-evidence-drawer")).toBe("true");
+      const trigger = screen.getByTestId("atlas-evidence-drawer-trigger");
+      expect(trigger.textContent).toContain("第 5 章 · 证据");
+      expect(screen.queryByTestId("atlas-evidence-drawer")).toBeNull();
+
+      trigger.focus();
+      fireEvent.click(trigger);
+      expect(await screen.findByTestId("atlas-evidence-drawer")).toBeTruthy();
+      fireEvent.keyDown(shell, { key: "Escape" });
+      expect(screen.queryByTestId("atlas-evidence-drawer")).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: origInnerWidth });
+    }
+  });
+
+  it("路线按地图边 ID 取证，翻页只追加历史；章号可用但原句失效时只跳章，缺章不能跳转", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    const queries: Record<string, string>[] = [];
+    mockFetchJson.mockImplementation(async (url, init) => {
+      const res = await respond(url, init);
+      if (!res.target) return res;
+      const params = Object.fromEntries(new URL(url, "https://example.test").searchParams);
+      queries.push(params);
+      const belief = { kind: "belief", observer: "reader", claim: { routeId: "edge-gz-1", passable: true }, chapterNumber: 4 };
+      return params.offset ? { ...res, current: [{ ...belief, summary: "旧结论不能复活" }], records: [
+        { ...belief, chapterNumber: 2, summary: "早期读者认知", chapterAvailable: false, quote: "缺章原文" },
+        { ...belief, chapterNumber: 1, summary: "来源未核对", quote: "未核验原文" },
+      ] } : { ...res, current: [{ ...belief, summary: "读者目前所知" }], nextOffset: 50,
+        locationLinks: [{ locationId: "loc-xijing", entryId: "entry-xijing" }],
+        records: [{ ...belief, chapterAvailable: true, summary: "专线已经恢复" }] };
+    });
+    const onOpenChapter = vi.fn();
+    const onOpenEntry = vi.fn();
+    render(<WorldMapStudio bookId="book-route" onOpenChapter={onOpenChapter} onOpenEntry={onOpenEntry} />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("rf-edge-edge-gz-1"));
+    fireEvent.click(await screen.findByTestId("world-evidence-more"));
+    await screen.findByText("早期读者认知");
+    const first = { routeId: "edge-gz-1", observer: "author", asOfChapter: "5" };
+    expect(queries).toEqual([first, { ...first, offset: "50" }]);
+    expect(screen.getByText("读者目前所知")).toBeTruthy();
+    expect(screen.queryByText("旧结论不能复活")).toBeNull();
+    expect(screen.getByText("专线已经恢复")).toBeTruthy();
+    expect(screen.queryByText(/缺章原文|未核验原文/)).toBeNull();
+    expect(screen.queryByTestId("world-evidence-more")).toBeNull();
+    fireEvent.click(screen.getByTestId("world-evidence-open-chapter"));
+    expect(onOpenChapter).toHaveBeenCalledWith(4);
+    fireEvent.click(screen.getByText("地点 · 西京市"));
+    expect(onOpenEntry).toHaveBeenCalledWith("entry-xijing", "西京市");
+  });
+
+  it("续页被拒清除原文和跳转，重试从首屏重新核对权限", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    const offsets: (string | null)[] = [];
+    mockFetchJson.mockImplementation(async (url, init) => {
+      const res = await respond(url, init);
+      if (!res.target) return res;
+      const offset = new URL(url, "https://example.test").searchParams.get("offset");
+      offsets.push(offset);
+      if (offset) throw new ApiRequestError("当前无法查看此对象的证据。", { status: 403 });
+      return { ...res, nextOffset: 50 };
+    });
+    render(<WorldMapStudio bookId="book-access" onOpenChapter={vi.fn()} />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("world-evidence-more"));
+    await screen.findByText(/当前无法查看此对象的证据/);
+    expect(screen.queryByTestId("world-evidence-open-chapter")).toBeNull();
+    expect(screen.queryByText(/樊川四高操场上/)).toBeNull();
+    fireEvent.click(screen.getByText("重试"));
+    await screen.findByTestId("world-evidence-open-chapter");
+    expect(offsets).toEqual([null, "50", null]);
+  });
+
+  it("作者只打开接口绑定的地点与曾到访人物，全书时才给出关联伏笔", async () => {
+    const atlas = buildSampleAtlas();
+    atlas.characterPins[0] = { ...atlas.characterPins[0]!, jingweiEntryId: "character-entry" };
+    setupMockApi(atlas);
+    const respond = mockFetchJson.getMockImplementation()!;
+    mockFetchJson.mockImplementation(async (url, init) => {
+      const res = await respond(url, init);
+      if (!res.target) return res;
+      return { ...res, locationLinks: [{ locationId: "loc-fanchuan", entryId: "ent-fanchuan" }],
+        characterEntryIds: ["character-entry"], foreshadowEntryIds: ["foreshadow-entry"] };
+    });
+    const onOpenEntry = vi.fn();
+    const onOpenForeshadow = vi.fn();
+    render(<WorldMapStudio bookId="book-links" onOpenEntry={onOpenEntry} onOpenForeshadow={onOpenForeshadow} />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByText("地点 · 樊川区"));
+    fireEvent.click(screen.getByText("曾到访 · 薛行之"));
+    expect(onOpenEntry.mock.calls).toEqual([["ent-fanchuan", "樊川区"], ["character-entry", "薛行之"]]);
+    expect(screen.queryByText(/关联伏笔/)).toBeNull();
+    fireEvent.click(screen.getByTestId("scrubber-latest-btn"));
+    fireEvent.click(await screen.findByText("关联伏笔 1"));
+    expect(onOpenForeshadow).toHaveBeenCalledWith("foreshadow-entry");
+    const request = mockFetchJson.mock.calls.filter(([url]) => url.includes("/world-map/evidence?")).at(-1)!;
+    expect(Object.fromEntries(new URL(request[0], "https://example.test").searchParams))
+      .toEqual({ observer: "author", locationId: "loc-fanchuan" });
+  });
+
+  it("作者切角色、换人及切读者时清空原句与跳转，优先按实体 ID 取证，不回填迟到页或串视角回包", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    const queries: Record<string, string>[] = [];
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    mockFetchJson.mockImplementation(async (url, init) => {
+      const res = await respond(url, init);
+      const params = Object.fromEntries(new URL(url, "https://example.test").searchParams);
+      const observer = { characterId: "ent:xue&1" };
+      const claim = { locationId: "loc-fanchuan", state: "开放" };
+      if (res.projection && params.pov === "薛行之") {
+        res.projection.beliefs = { current: [{ observer, claim, summary: "投影不能补详情" }] };
+      }
+      if (!res.target) return res;
+      queries.push(params);
+      if (params.offset) {
+        await pending;
+        return { ...res, records: [{ kind: "event", summary: "迟到的作者记录", chapterNumber: 1 }] };
+      }
+      if (params.observer === "author") return { ...res, nextOffset: 50, characterEntryIds: ["author-only"] };
+      if (params.observer === "reader") return { ...res, observer: "author", records: [{ kind: "event", summary: "串视角记录", chapterNumber: 2 }] };
+      if (params.pov !== "ent:xue&1") return res;
+      return { ...res, disclosure: { state: "rumored" }, characterEntryIds: ["author-only"], records: [
+        { kind: "belief", observer, claim, summary: "角色听闻", chapterNumber: 3, chapterAvailable: true, quote: "不可见原句" },
+        { kind: "event", summary: "作者记忆", chapterNumber: 1 },
+        { kind: "belief", observer: "objective", claim, summary: "客观真相", chapterNumber: 1 },
+        { kind: "belief", observer: { characterId: "other" }, claim, summary: "其他角色的说法", chapterNumber: 3 },
+      ] };
+    });
+    render(<WorldMapStudio bookId="book-observers" onOpenEntry={vi.fn()} onOpenChapter={vi.fn()} />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    await screen.findByTestId("world-evidence-open-chapter");
+    fireEvent.click(screen.getByTestId("world-evidence-more"));
+    fireEvent.click(screen.getByTestId("perspective-pov-btn"));
+    expect(screen.queryByTestId("world-evidence-open-chapter")).toBeNull();
+    expect(screen.queryByText(/樊川四高操场上/)).toBeNull();
+    await screen.findByText("角色听闻");
+    await act(async () => { release(); });
+    expect(screen.getByText("仅有传闻")).toBeTruthy();
+    expect(screen.queryByText(/投影不能补详情|不可见原句|客观真相|作者记忆|迟到的作者记录|其他角色的说法/)).toBeNull();
+    expect(screen.queryByTestId("world-evidence-links")).toBeNull();
+    expect(screen.queryByTestId("world-evidence-open-chapter")).toBeNull();
+    fireEvent.change(screen.getByTestId("pov-character-input"), { target: { value: "旧书角色" } });
+    expect(screen.queryByText("角色听闻")).toBeNull();
+    await screen.findByText("当前认知未知");
+    fireEvent.click(screen.getByTestId("perspective-reader-btn"));
+    await screen.findByText(/地图证据读取失败/);
+    expect(screen.queryByText("串视角记录")).toBeNull();
+    const target = { locationId: "loc-fanchuan", asOfChapter: "5" };
+    expect(queries).toEqual([
+      { ...target, observer: "author" }, { ...target, observer: "author", offset: "50" },
+      { ...target, observer: "character", pov: "ent:xue&1" }, { ...target, observer: "character", pov: "旧书角色" },
+      { ...target, observer: "reader" },
+    ]);
+  });
+
+  it("作者视角按授权数据分组对照「客观事实 / 读者已知 / 角色认知」并可回看原句；缺少比较数据时不推算误信", async () => {
+    setupMockApi();
+    const respond = mockFetchJson.getMockImplementation()!;
+    mockFetchJson.mockImplementation(async (url, init) => {
+      const res = await respond(url, init);
+      const objective = { eventId: "b-obj", observer: "objective", chapterNumber: 3,
+        claim: { locationId: "loc-fanchuan", state: "灵脉封锁" }, summary: "第3章叙述：「灵脉封锁」" };
+      if (res.projection) {
+        res.projection.beliefs = { current: [{ ...objective, evidenceText: "未核验的投影原句" }], history: [] };
+      }
+      if (res.target) {
+        const reader = { eventId: "b-reader", observer: "reader", chapterNumber: 4,
+          claim: { locationId: "loc-fanchuan", state: "外松内紧" }, summary: "第4章叙述：「外松内紧」" };
+        const character = { eventId: "b-char", observer: { characterId: "ent:book:xue" }, observerName: "薛行之",
+          chapterNumber: 5, claim: { locationId: "loc-fanchuan", state: "仍可自由出入" }, action: "misbelief",
+          summary: "第5章听闻：误信「仍可自由出入」" };
+        res.current = res.asOfChapter === 4 ? [objective] : [objective, reader, character];
+        res.records = res.asOfChapter === 4 ? [] : [{ ...character, kind: "belief", chapterAvailable: true,
+          quote: "薛行之听茶博士说樊川已经解禁。" }];
+      }
+      return res;
+    });
+
+    const onOpenChapter = vi.fn();
+    render(<WorldMapStudio bookId="book-p1-evidence" onOpenChapter={onOpenChapter} />);
+    await screen.findByTestId("scrubber-status");
+    fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
+    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+
+    await screen.findByTestId("inspector-perspective-comparison");
+    expect(screen.getByTestId("inspector-world-evidence").textContent).toContain("樊川区 · 分视角证据");
+    expect(screen.queryByText(/未核验的投影原句/)).toBeNull();
+    expect(screen.getByTestId("world-evidence-records").textContent).toContain("当前有效");
+    expect(screen.getByTestId("perspective-group-objective").textContent).toContain("客观事实");
+    expect(screen.getByTestId("perspective-group-reader").textContent).toContain("读者已知");
+    expect(screen.getByTestId("perspective-group-character").textContent).toContain("薛行之");
+    expect(screen.getByTestId("perspective-group-character").textContent).toContain("误信");
+    expect(screen.queryByTestId("perspective-partial-hint")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "回看第5章原句" }));
+    expect(onOpenChapter).toHaveBeenCalledWith(5, "薛行之听茶博士说樊川已经解禁。");
+
+    // 切到仅有单一客观记录的第 4 章：只展示可用证据并提示不做前端推算
+    fireEvent.change(screen.getByLabelText("投影章节号"), { target: { value: "4" } });
+    await screen.findByTestId("perspective-partial-hint");
+    expect(screen.queryByTestId("perspective-group-character")).toBeNull();
   });
 });

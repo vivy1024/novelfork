@@ -6,6 +6,7 @@ import { DEFAULT_WRITING_METHOD_ID } from "../writing-methods/types.js";
 import { DEFAULT_CHAPTER_WORD_COUNT, ratioToChapter, wordsToChapters } from "./convert.js";
 import { PACING_PRESETS, readStoredPacingPresetId, type PacingPresetSelection } from "./presets.js";
 import { PACING_RULE_IDS, PACING_RULES, isPacingRuleId } from "./rules.js";
+import { foldLegacyForeshadowThresholdsIntoPacing } from "./legacy-foreshadow-migration.js";
 import type {
   PacingMethodOverride,
   PacingProfile,
@@ -26,21 +27,17 @@ function inRange(id: PacingRuleId, value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= rule.min && value <= rule.max;
 }
 
-/** 解析作者覆写：只收已登记 id 且在范围内的数字；旧字段 foreshadowDebtThresholds 映射为字数覆写。 */
-function readAuthorOverrides(bookConfig: Record<string, unknown>, chapterWordCount: number): Partial<Record<PacingRuleId, number>> {
+/**
+ * 旧字段 foreshadowDebtThresholds 只在这里出现：启动迁移会把它持久折进 pacingOverrides，
+ * 启动后才导入的书在解析与写回前先按同一规则在内存里折算，其余代码只认 pacingOverrides。
+ */
+export function normalizeLegacyPacingConfig<T extends Record<string, unknown>>(config: T): T {
+  return (foldLegacyForeshadowThresholdsIntoPacing(config) as T | null) ?? config;
+}
+
+/** 解析作者覆写：只收已登记 id 且在范围内的数字。 */
+function readAuthorOverrides(bookConfig: Record<string, unknown>): Partial<Record<PacingRuleId, number>> {
   const result: Partial<Record<PacingRuleId, number>> = {};
-  const legacy = bookConfig.foreshadowDebtThresholds;
-  if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) {
-    const { watchChapters, overdueChapters } = legacy as Record<string, unknown>;
-    if (typeof watchChapters === "number" && Number.isInteger(watchChapters) && watchChapters >= 1) {
-      const words = watchChapters * chapterWordCount;
-      if (inRange("foreshadowWatchWords", words)) result.foreshadowWatchWords = words;
-    }
-    if (typeof overdueChapters === "number" && Number.isInteger(overdueChapters) && overdueChapters >= 1) {
-      const words = overdueChapters * chapterWordCount;
-      if (inRange("foreshadowOverdueWords", words)) result.foreshadowOverdueWords = words;
-    }
-  }
   const overrides = bookConfig.pacingOverrides;
   if (overrides && typeof overrides === "object" && !Array.isArray(overrides)) {
     for (const [key, value] of Object.entries(overrides as Record<string, unknown>)) {
@@ -51,10 +48,11 @@ function readAuthorOverrides(bookConfig: Record<string, unknown>, chapterWordCou
   return result;
 }
 
-const CUSTOM_OVERRIDE_FIELDS = ["pacingOverrides", "foreshadowDebtThresholds"] as const;
+const CUSTOM_OVERRIDE_FIELDS = ["pacingOverrides"] as const;
 
 /** 只搬运原始配置；包括旧档位（供自定义未覆盖的规则回落），不在切档时校验或转换数值。 */
-export function capturePacingCustom(config: Record<string, unknown>): Record<string, unknown> | undefined {
+export function capturePacingCustom(raw: Record<string, unknown>): Record<string, unknown> | undefined {
+  const config = normalizeLegacyPacingConfig(raw);
   if (!CUSTOM_OVERRIDE_FIELDS.some((key) => Object.hasOwn(config, key))) return undefined;
   return Object.fromEntries([...CUSTOM_OVERRIDE_FIELDS, "pacingPreset"]
     .filter((key) => Object.hasOwn(config, key))
@@ -62,7 +60,8 @@ export function capturePacingCustom(config: Record<string, unknown>): Record<str
 }
 
 /** 只用于判断可恢复性及还原；停用字段不进入规则解析。 */
-export function readInactivePacingCustom(config: Record<string, unknown>): Record<string, unknown> | undefined {
+export function readInactivePacingCustom(raw: Record<string, unknown>): Record<string, unknown> | undefined {
+  const config = normalizeLegacyPacingConfig(raw);
   const inactive = config.inactivePacingCustom;
   return inactive && typeof inactive === "object" && !Array.isArray(inactive)
     ? capturePacingCustom(inactive as Record<string, unknown>)
@@ -70,17 +69,17 @@ export function readInactivePacingCustom(config: Record<string, unknown>): Recor
 }
 
 /** 还原至原字段并拿掉停用副本。旧覆写 API 显式修改自定义时，也先从这里取回原配置。 */
-export function restoreInactivePacingCustom(config: Record<string, unknown>): Record<string, unknown> | undefined {
+export function restoreInactivePacingCustom(raw: Record<string, unknown>): Record<string, unknown> | undefined {
+  const config = normalizeLegacyPacingConfig(raw);
   const inactive = readInactivePacingCustom(config);
   if (!inactive) return undefined;
-  const { pacingOverrides, foreshadowDebtThresholds, pacingPreset, inactivePacingCustom, ...rest } = config;
+  const { pacingOverrides, pacingPreset, inactivePacingCustom, ...rest } = config;
   return { ...rest, ...inactive };
 }
 
-/** book.json 里是否留有生效的手调数值（pacingOverrides 或旧伏笔阈值）；有就是「自定义」档。 */
+/** book.json 里是否留有生效的手调数值（pacingOverrides）；有就是「自定义」档。 */
 export function hasAuthorPacingOverrides(bookConfig: Record<string, unknown> | null | undefined): boolean {
-  const config = bookConfig ?? {};
-  return Object.keys(readAuthorOverrides(config, positiveInt(config.chapterWordCount, DEFAULT_CHAPTER_WORD_COUNT))).length > 0;
+  return Object.keys(readAuthorOverrides(normalizeLegacyPacingConfig(bookConfig ?? {}))).length > 0;
 }
 
 /**
@@ -92,13 +91,13 @@ export function resolvePacingPresetSelection(bookConfig: Record<string, unknown>
 }
 
 export function resolvePacingProfile(input: ResolvePacingProfileInput): PacingProfile {
-  const bookConfig = input.bookConfig ?? {};
+  const bookConfig = normalizeLegacyPacingConfig(input.bookConfig ?? {});
   const chapterWordCount = positiveInt(bookConfig.chapterWordCount, DEFAULT_CHAPTER_WORD_COUNT);
   const targetChapters = positiveInt(bookConfig.targetChapters, DEFAULT_TARGET_CHAPTERS);
   const writingMethodId = typeof bookConfig.writingMethodId === "string" && bookConfig.writingMethodId.trim()
     ? bookConfig.writingMethodId.trim()
     : DEFAULT_WRITING_METHOD_ID;
-  const author = readAuthorOverrides(bookConfig, chapterWordCount);
+  const author = readAuthorOverrides(bookConfig);
   const preset = PACING_PRESETS[readStoredPacingPresetId(bookConfig)];
   const method: PacingMethodOverride | undefined = input.method;
 

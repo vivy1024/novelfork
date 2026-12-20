@@ -107,7 +107,8 @@ describe("原创示例作品", () => {
     const [first, second] = await Promise.all([seed(actor), seed(actor)]);
     expect(first.bookId).toBe(second.bookId);
     expect([first.created, second.created]).toEqual([true, false]);
-    await novelForkProductBookService.saveWorkspaceResource(first.bookId, "chapter:1", "# 作者修订\n\n　　这是作者留下的新正文。\n", actor);
+    const { resource } = await books.createWorkspaceChapter(first.bookId, { chapterNumber: 1 }, actor);
+    await novelForkProductBookService.saveWorkspaceResource(first.bookId, "chapter:1", "# 作者修订\n\n　　这是作者留下的新正文。\n", actor, { expectedHash: String(resource.metadata.chapterContentHash) });
     await novelForkProductBookService.updateBasicSettings(first.bookId, { title: "我的雾港" }, actor);
     const again = await seed(actor);
     expect(again).toMatchObject({ created: false, title: "我的雾港" });

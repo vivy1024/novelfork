@@ -6,10 +6,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import {
-  BookOpen,
   Bookmark,
   Check,
-  ExternalLink,
   FolderOpen,
   Inbox,
   MapPin,
@@ -23,9 +21,13 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { fetchJson } from "@/hooks/use-api";
+import { fetchJson, useAuthorizedMediaUrl } from "@/hooks/use-api";
+import type { MediaAssetRecord } from "../../../engine/media-assets/types";
+import { canIllustrateLocation, rehearsalImageUrl } from "../../../engine/world-map/rehearsal-contract";
 import { MapSettingsInspectorTab } from "./MapSettingsInspectorTab";
 import { StageInspectorTab } from "./StageInspectorTab";
+import { WorldEvidenceSection } from "./WorldEvidenceSection";
+import { ATLAS_INSPECTOR_WIDTH } from "./atlas-layout";
 import type { AtlasSelection } from "./views/Plane2DView";
 import {
   formatDistanceValue,
@@ -39,6 +41,7 @@ import {
   type WorldLocationKind,
   type WorldLocationNode,
   type WorldMapHistoryEntry,
+  type WorldProjectionResult,
   type WorldRouteTerrain,
 } from "./world-map-client-types";
 
@@ -47,6 +50,12 @@ export type InspectorTabKey = "location" | "route" | "stage" | "settings";
 export interface WorldAtlasInspectorProps {
   readonly bookId?: string;
   readonly asOfChapter?: number | null;
+  readonly projection: WorldProjectionResult | null;
+  readonly projectionStatus?: "loading" | "ready" | "error";
+  readonly readOnly: boolean;
+  readonly observer?: "author" | "reader" | "character";
+  readonly onOpenForeshadow?: (entryId: string) => void;
+  readonly floating?: boolean;
   readonly onOpenChapter?: (chapterNumber: number, quote?: string) => void;
   readonly doc: WorldAtlasDocument;
   readonly currentMap: MapNode;
@@ -77,11 +86,92 @@ export interface WorldAtlasInspectorProps {
   readonly onLoadHistory: () => Promise<void>;
   readonly onRestoreHistory: (historyId: string) => Promise<void>;
   readonly onCollapse?: () => void;
+  /** 可拖拽检查器宽度（px），默认 ATLAS_INSPECTOR_WIDTH。 */
+  readonly width?: number;
+  readonly id?: string;
 }
 
+function RehearsalImagePicker({ bookId, chapter, location, projection, update }: {
+  bookId: string; chapter: number; location: WorldLocationNode; projection: WorldProjectionResult;
+  update: (images: WorldLocationNode["rehearsalImages"]) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [assets, setAssets] = useState<readonly MediaAssetRecord[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [actor, setActor] = useState("");
+  const [assetId, setAssetId] = useState("");
+  const [previewed, setPreviewed] = useState("");
+  const actors = new Map<string, string>();
+  for (const p of projection.characterPositions) {
+    if (p.entityId && !p.staleSinceChapter) actors.set(p.entityId, p.characterName);
+  }
+  for (const { observer, observerName } of projection.beliefs?.current ?? []) {
+    if (typeof observer === "object") actors.set(observer.characterId, observerName ?? observer.characterId);
+  }
+  const grants = location.rehearsalImages ?? [];
+  const here = grants.filter((item) => item.chapterNumber === chapter);
+  const selected = assets?.find((a) => a.assetId === assetId);
+  const src = useAuthorizedMediaUrl(expanded && selected ? rehearsalImageUrl(bookId, selected) : null);
+  useEffect(() => {
+    if (!expanded) return;
+    const controller = new AbortController();
+    setFailed(false);
+    setAssets(null);
+    setAssetId("");
+    setPreviewed("");
+    void fetchJson<{ assets: MediaAssetRecord[] }>(`/api/books/${encodeURIComponent(bookId)}/media-assets?kind=image&status=ready`, { signal: controller.signal })
+      .then(({ assets }) => {
+        if (!controller.signal.aborted) setAssets(assets.filter((a) => canIllustrateLocation(a, bookId, location.id)));
+      }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [expanded, bookId, location.id]);
+  const without = (id: string) => grants.filter((g) => g.chapterNumber !== chapter || g.characterId !== id);
+  return (
+    <details onToggle={(event) => setExpanded(event.currentTarget.open)} className="text-xs tabular-nums">
+      <summary className="cursor-pointer py-2">第 {chapter} 章末试演配图{here.length ? ` · ${here.length}` : ""}</summary>
+      <div className="flex flex-col gap-2">
+        {here.map((grant, index) => (
+          <div key={index} className="flex items-center justify-between gap-1">
+            <span className="truncate">{actors.get(grant.characterId) ?? grant.characterId} · {assets?.find((a) => a.assetId === grant.assetId && a.revision === grant.revision)?.title ?? "已绑定素材"}</span>
+            <Button type="button" variant="ghost" size="sm" onClick={() => {
+              const next = without(grant.characterId);
+              update(next.length ? next : undefined);
+            }}>移除配图</Button>
+          </div>
+        ))}
+        {failed ? <p role="alert">无法读取素材库。请收起后重试，文字试演不受影响。</p>
+          : !assets ? <p role="status">正在读取本书素材…</p>
+          : !assets.length ? <p>暂无场景图。请先在媒体库中准备场景图或此地点的插图。</p>
+          : !actors.size ? <p>本章没有可识别的角色，请先记录角色行踪或认知。</p>
+          : <>
+            <select aria-label="配图可见角色" className="h-8 w-full rounded-md border border-input bg-background px-2" value={actor} onChange={(e) => setActor(e.currentTarget.value)}>
+              <option value="">选择可见角色</option>
+              {[...actors].map(([id, name]) => <option key={id} value={id}>{name} · {id}</option>)}
+            </select>
+            <select aria-label="试演场景图" className="h-8 w-full rounded-md border border-input bg-background px-2" value={assetId} onChange={(e) => { setAssetId(e.currentTarget.value); setPreviewed(""); }}>
+              <option value="">选择媒体库图片</option>
+              {assets.map((a) => <option key={a.assetId} value={a.assetId}>{a.title}</option>)}
+            </select>
+            {selected && src && <img key={src} src={src} alt="核对试演配图" className="max-h-36 w-full object-contain" onLoad={() => setPreviewed(src)} />}
+            <p className="text-muted-foreground">请核对画面没有剧透。保存地图后，仅本章末已知此地的所选角色可见。</p>
+            <Button type="button" variant="outline" disabled={!actors.has(actor) || !src || previewed !== src || !selected || without(actor).length >= 200}
+              onClick={() => { if (selected) update([...without(actor), { chapterNumber: chapter, characterId: actor, assetId, revision: selected.revision }]); }}>
+              {here.some((g) => g.characterId === actor) ? "替换此角色配图" : "允许此角色查看"}
+            </Button>
+          </>}
+      </div>
+    </details>
+  );
+}
 export function WorldAtlasInspector({
   bookId,
   asOfChapter,
+  projection,
+  projectionStatus,
+  readOnly,
+  observer,
+  onOpenForeshadow,
+  floating = false,
   onOpenChapter,
   doc,
   currentMap,
@@ -112,6 +202,8 @@ export function WorldAtlasInspector({
   onLoadHistory,
   onRestoreHistory,
   onCollapse,
+  width = ATLAS_INSPECTOR_WIDTH,
+  id,
 }: WorldAtlasInspectorProps) {
   const [newLocName, setNewLocName] = useState("");
   const [newLocKind, setNewLocKind] = useState<WorldLocationKind>("city");
@@ -119,6 +211,8 @@ export function WorldAtlasInspector({
   const [confirmDeleteEdgeId, setConfirmDeleteEdgeId] = useState<string | null>(null);
   const [routeFromId, setRouteFromId] = useState("");
   const [routeToId, setRouteToId] = useState("");
+  const names = useMemo(() => new Map(doc.locations.map((loc) => [loc.id, loc.name])), [doc.locations]);
+  const roads = useMemo(() => new Map(doc.edges.map((edge) => [edge.id, edge])), [doc.edges]);
 
   const mapLocations = useMemo(
     () => doc.locations.filter((loc) => loc.placement?.mapId === currentMap.id),
@@ -130,6 +224,21 @@ export function WorldAtlasInspector({
   const selectedEdge = selection?.kind === "edge"
     ? doc.edges.find((edge) => edge.id === selection.id)
     : undefined;
+
+  // 未选择对象时保留本章受限投影概览。选中后只看该对象的证据接口，不从作者投影补证据。
+  const claims = readOnly && !selection ? projection?.beliefs?.current ?? [] : [];
+  const evidenceTitle = selectedLocation?.name ?? (selectedEdge
+    ? selectedEdge.label || [names.get(selectedEdge.fromLocationId), names.get(selectedEdge.toLocationId)].filter(Boolean).join(" → ")
+    : undefined);
+  const povRef = observer === "character" ? projection?.disclosure.pov?.character : undefined;
+  // 角色投影只含本人认知。旧书没有实体索引时沿用服务端已核对的视角引用。
+  const povObserver = povRef && projection?.beliefs?.current.find((item) => typeof item.observer === "object")?.observer;
+  const povId = typeof povObserver === "object" ? povObserver.characterId
+    : povRef && projection?.characterPositions.find((point) => point.characterName === povRef)?.entityId;
+  const pov = povId || povRef;
+  const validChapter = asOfChapter != null && Number.isSafeInteger(asOfChapter) && asOfChapter > 0;
+  const validScope = observer === "author" ? !readOnly && (asOfChapter === null || validChapter)
+    : readOnly && validChapter && (observer === "reader" || !!pov);
 
   const childMapForSelectedLocation = useMemo(() => {
     if (!selectedLocation) return undefined;
@@ -190,26 +299,31 @@ export function WorldAtlasInspector({
 
   return (
     <aside
-      className="flex h-full w-[264px] shrink-0 flex-col border-l border-border bg-card/75"
-      aria-label="地图检查器"
+      id={id}
+      style={{ width: `${width}px` }}
+      className={`flex h-full shrink-0 flex-col bg-card ${floating ? "max-w-full" : "border-l border-border bg-card/75"}`}
+      aria-label={floating ? "选中对象详情与证据" : "地图检查器"}
       data-testid="world-atlas-inspector"
+      data-floating={floating ? "true" : "false"}
+      data-width={width}
     >
       <div className="flex items-center justify-between border-b border-border px-2 pt-1">
-        <div role="tablist" className="flex flex-1 items-center">
-          {tabButton("location", "地点", <MapPin className="size-3" />)}
-          {tabButton("route", "路线", <Route className="size-3" />)}
-          {tabButton("stage", "舞台", <Bookmark className="size-3" />)}
-          {tabButton("settings", "设置", <Settings2 className="size-3" />)}
+        <div role="tablist" className="flex min-w-0 flex-1 items-center">
+          {tabButton("location", "地点", <MapPin className="size-3 shrink-0" />)}
+          {tabButton("route", "路线", <Route className="size-3 shrink-0" />)}
+          {!readOnly && tabButton("stage", "舞台", <Bookmark className="size-3 shrink-0" />)}
+          {!readOnly && tabButton("settings", "设置", <Settings2 className="size-3 shrink-0" />)}
         </div>
         {onCollapse ? (
           <Button
             type="button"
             variant="ghost"
-            size="icon-xs"
+            size="icon"
             onClick={onCollapse}
-            aria-label="收起检查器"
-            title="收起检查器"
-            className="ml-1"
+            aria-label={floating ? "关闭详情浮层" : "收起检查器"}
+            title={floating ? "关闭详情浮层 (Esc)" : "收起检查器"}
+            data-testid={floating ? "immersive-detail-close-btn" : "inspector-collapse-btn"}
+            className="ml-1 shrink-0 motion-reduce:transition-none"
           >
             <PanelRightClose className="size-3.5" />
           </Button>
@@ -217,7 +331,72 @@ export function WorldAtlasInspector({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3 text-xs">
-        {activeTab === "location" ? (
+        {readOnly && (!projection || projectionStatus === "loading" || projectionStatus === "error") ? (
+          <div
+            role={projectionStatus === "error" ? "alert" : "status"}
+            aria-busy={projectionStatus === "loading"}
+            data-testid="inspector-restricted-guard"
+            className="rounded-lg border border-border bg-muted/25 p-3 text-xs text-muted-foreground"
+          >
+            {projectionStatus === "error"
+              ? "当前视角投影不可用或无权读取，未显示全书资料。"
+              : "正在核对本章视角可见范围…"}
+          </div>
+        ) : null}
+        {bookId && observer && validScope && projection && projectionStatus === "ready" && asOfChapter !== undefined
+          && selection && evidenceTitle && (activeTab === "location" || activeTab === "route") && (
+          <WorldEvidenceSection
+            key={JSON.stringify([bookId, selection.kind, selection.id, asOfChapter, observer, povRef, pov])}
+            bookId={bookId}
+            selection={selection}
+            title={evidenceTitle}
+            observer={observer}
+            povId={povId}
+            asOfChapter={asOfChapter}
+            projection={projection}
+            onOpenChapter={onOpenChapter}
+            onOpenEntry={onOpenEntry}
+            onOpenForeshadow={onOpenForeshadow}
+          />
+        )}
+        {readOnly && projection && projectionStatus !== "loading" && projectionStatus !== "error" && activeTab === "location" && (
+          <div className="mb-3 flex flex-col gap-2" data-testid="inspector-location-pane">
+            <p className="font-medium">已知地点</p>
+            {doc.locations.length === 0 && <p className="text-muted-foreground">当前视角暂无可显示的地点。</p>}
+            {doc.locations.map((loc) => (
+              <Button key={loc.id} type="button" variant={loc.id === selectedLocation?.id ? "secondary" : "ghost"}
+                className="justify-start" onClick={() => onSelectionChange({ kind: "location", id: loc.id })}>
+                <span className="truncate">{loc.name}</span>
+              </Button>
+            ))}
+            {selectedLocation ? (
+              <div className="mt-1 space-y-1 rounded-md border border-border bg-background/75 p-2.5" data-testid="inspector-restricted-location-detail">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">{selectedLocation.name}</span>
+                  <span className="text-2xs text-muted-foreground">{LOCATION_KIND_META[selectedLocation.kind]?.label ?? selectedLocation.kind}</span>
+                </div>
+                {selectedLocation.summary ? <p className="text-2xs text-muted-foreground">{selectedLocation.summary}</p> : null}
+              </div>
+            ) : null}
+          </div>
+        )}
+        {readOnly && projection && projectionStatus !== "loading" && projectionStatus !== "error" && claims.length > 0 && (
+          <section className="mb-3 flex flex-col gap-2 tabular-nums" aria-label="本视角的说法" data-testid="inspector-restricted-claims">
+            <p className="font-medium">本视角的说法</p>
+            {claims.map(({ summary, claim, eventId }, index) => {
+              const edge = "routeId" in claim ? roads.get(claim.routeId) : undefined;
+              const target = "locationId" in claim ? names.get(claim.locationId) : edge
+                ? [names.get(edge.fromLocationId), names.get(edge.toLocationId)].filter(Boolean).join(" → ") : undefined;
+              return (
+                <div key={eventId ?? index} className="flex flex-col items-start gap-1 rounded-md border border-border/70 bg-background/70 p-2">
+                  {target && <span className="text-2xs text-muted-foreground">{target}</span>}
+                  <p>{summary}</p>
+                </div>
+              );
+            })}
+          </section>
+        )}
+        {activeTab === "location" && !readOnly ? (
           <div className="space-y-3" data-testid="inspector-location-pane">
             <div className="space-y-1.5 rounded-lg border border-border bg-muted/25 p-2.5">
               <div className="text-2xs font-medium text-foreground">在本图新建地点</div>
@@ -280,18 +459,6 @@ export function WorldAtlasInspector({
                       >
                         <Check className="size-3" />
                         确认地点
-                      </Button>
-                    ) : null}
-                    {selectedLocation.jingweiEntryId && onOpenEntry ? (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        className="h-7 gap-1 text-2xs"
-                        onClick={() => onOpenEntry(selectedLocation.jingweiEntryId!, selectedLocation.name)}
-                      >
-                        <ExternalLink className="size-3" />
-                        打开设定详情
                       </Button>
                     ) : null}
                   </div>
@@ -358,6 +525,11 @@ export function WorldAtlasInspector({
                   />
                 </label>
 
+                {bookId && projection && asOfChapter ? (
+                  <RehearsalImagePicker key={JSON.stringify(["rehearsal", bookId, selectedLocation.id, asOfChapter])} bookId={bookId}
+                    chapter={asOfChapter} location={selectedLocation} projection={projection}
+                    update={(rehearsalImages) => updateLocation(selectedLocation.id, { rehearsalImages })} />
+                ) : null}
                 <div className="flex flex-wrap items-center gap-1.5 border-t border-border pt-2">
                   {childMapForSelectedLocation ? (
                     <Button
@@ -420,15 +592,6 @@ export function WorldAtlasInspector({
                     </Button>
                   )}
                 </div>
-
-                {bookId ? (
-                  <LocationMemoryTimelineSection
-                    bookId={bookId}
-                    locationId={selectedLocation.id}
-                    asOfChapter={asOfChapter}
-                    onOpenChapter={onOpenChapter}
-                  />
-                ) : null}
               </div>
             ) : (
               <div className="space-y-1.5">
@@ -462,7 +625,7 @@ export function WorldAtlasInspector({
 
         {activeTab === "route" ? (
           <div className="space-y-3" data-testid="inspector-route-pane">
-            {selectedEdge ? (
+            {selectedEdge && !readOnly ? (
               <div className="space-y-2.5 rounded-lg border border-border bg-card p-3" data-testid="inspector-edge-detail">
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-foreground">路线属性</span>
@@ -555,6 +718,59 @@ export function WorldAtlasInspector({
                   双向通行
                 </label>
               </div>
+            ) : selectedEdge && readOnly && projection && projectionStatus === "ready" ? (
+              <div className="space-y-1 rounded-lg border border-border bg-card p-3" data-testid="inspector-restricted-edge-detail">
+                <div className="font-medium text-foreground">
+                  {selectedEdge.label || [names.get(selectedEdge.fromLocationId), names.get(selectedEdge.toLocationId)].filter(Boolean).join(" → ")}
+                </div>
+                <div className="text-2xs text-muted-foreground tabular-nums">
+                  {TERRAIN_META[selectedEdge.terrain]?.label ?? selectedEdge.terrain} · {formatDistanceValue(selectedEdge.distance, selectedEdge.distanceUnit ?? doc.scale.unit)}
+                </div>
+              </div>
+            ) : null}
+
+            {/* 可见路线列表：点击任意路线即刻查看该路线按章证据与来源跳转 */}
+            {(!readOnly || (projection && projectionStatus === "ready")) ? (
+              <div className="space-y-1.5" data-testid="inspector-route-list">
+                <div className="text-2xs font-medium text-muted-foreground">
+                  可见路线（<span className="tabular-nums">{doc.edges.length}</span>）· 点击查看路线证据
+                </div>
+                {doc.edges.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-border p-2.5 text-2xs text-muted-foreground">
+                    当前范围没有已登记路线。
+                  </p>
+                ) : (
+                  <ul className="space-y-1">
+                    {doc.edges.map((edge) => {
+                      const activeEdge = selectedEdge?.id === edge.id;
+                      const label =
+                        edge.label
+                        || [names.get(edge.fromLocationId), names.get(edge.toLocationId)].filter(Boolean).join(" → ")
+                        || edge.id;
+                      return (
+                        <li key={edge.id}>
+                          <button
+                            type="button"
+                            data-testid={`inspector-select-route-${edge.id}`}
+                            aria-pressed={activeEdge}
+                            onClick={() => onSelectionChange({ kind: "edge", id: edge.id })}
+                            className={`flex min-h-8 w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                              activeEdge
+                                ? "border-primary/60 bg-primary/10 font-medium text-primary"
+                                : "border-border bg-card text-foreground hover:border-primary/40"
+                            }`}
+                          >
+                            <span className="truncate">{label}</span>
+                            <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">
+                              {TERRAIN_META[edge.terrain]?.label ?? edge.terrain}
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
             ) : null}
 
             <div className="space-y-2 rounded-lg border border-border bg-muted/25 p-2.5">
@@ -574,7 +790,8 @@ export function WorldAtlasInspector({
                 variant="outline"
                 size="sm"
                 className="h-8 w-full text-xs"
-                disabled={!routeFromId || !routeToId || routeFromId === routeToId || routeQueryLoading}
+                disabled={!projection || !routeFromId || !routeToId || routeFromId === routeToId || routeQueryLoading
+                  || !doc.locations.some((loc) => loc.id === routeFromId) || !doc.locations.some((loc) => loc.id === routeToId)}
                 onClick={() => void onRunRouteQuery(routeFromId, routeToId)}
               >
                 {routeQueryLoading ? "测算中…" : "测算路线"}
@@ -631,121 +848,5 @@ export function WorldAtlasInspector({
         ) : null}
       </div>
     </aside>
-  );
-}
-
-interface ClientLocationMemoryResponse {
-  readonly ok?: boolean;
-  readonly memory?: {
-    readonly locationId: string;
-    readonly locationName: string;
-    readonly lastSeenChapter: number | null;
-    readonly latestStateSummary: string | null;
-    readonly openChanges: readonly string[];
-    readonly chapters: ReadonlyArray<{
-      readonly chapterNumber: number;
-      readonly items: ReadonlyArray<{
-        readonly id: string;
-        readonly kind: "event" | "fact" | "pin";
-        readonly summary: string;
-        readonly status: string;
-        readonly evidenceText?: string;
-      }>;
-    }>;
-  } | null;
-}
-
-function LocationMemoryTimelineSection({
-  bookId,
-  locationId,
-  asOfChapter,
-  onOpenChapter,
-}: {
-  bookId: string;
-  locationId: string;
-  asOfChapter?: number | null;
-  onOpenChapter?: (chapterNumber: number, quote?: string) => void;
-}) {
-  const [memory, setMemory] = useState<ClientLocationMemoryResponse["memory"]>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const qs = typeof asOfChapter === "number" && asOfChapter > 0 ? `?asOfChapter=${asOfChapter}` : "";
-    void fetchJson<ClientLocationMemoryResponse>(
-      `/api/books/${encodeURIComponent(bookId)}/world-map/locations/${encodeURIComponent(locationId)}/memory${qs}`,
-    )
-      .then((res) => {
-        if (!cancelled) setMemory(res?.memory ?? null);
-      })
-      .catch(() => {
-        if (!cancelled) setMemory(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [bookId, locationId, asOfChapter]);
-
-  return (
-    <div className="space-y-2 border-t border-border pt-2.5" data-testid="inspector-location-memory">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-2xs font-semibold text-foreground">按章记忆与原句回看</span>
-        {memory?.lastSeenChapter ? (
-          <span className="text-2xs tabular-nums text-muted-foreground">最近出场：第 {memory.lastSeenChapter} 章</span>
-        ) : null}
-      </div>
-
-      {!memory || memory.chapters.length === 0 ? (
-        <p className="text-2xs text-muted-foreground">暂无该地点的章后事实或出场记录。</p>
-      ) : (
-        <div className="max-h-48 space-y-2 overflow-y-auto pr-0.5">
-          {memory.chapters.map((ch) => {
-            const firstQuote = ch.items.find((item) => item.evidenceText)?.evidenceText;
-            return (
-              <div key={ch.chapterNumber} className="rounded-md border border-border/70 bg-background/70 p-2 space-y-1">
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="text-2xs font-semibold tabular-nums text-primary">第 {ch.chapterNumber} 章</span>
-                  {onOpenChapter ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenChapter(ch.chapterNumber, firstQuote)}
-                      data-testid={`location-jump-chapter-${ch.chapterNumber}`}
-                      className="inline-flex items-center gap-0.5 text-2xs text-primary hover:underline"
-                    >
-                      <BookOpen className="size-3" />
-                      <span>跳回本章</span>
-                    </button>
-                  ) : null}
-                </div>
-                {ch.items.map((item) => (
-                  <div key={item.id} className="space-y-0.5 text-2xs">
-                    <div className="text-foreground">
-                      {item.summary}
-                      {item.status === "pending" ? <span className="ml-1 text-warning">（待确认）</span> : null}
-                    </div>
-                    {item.evidenceText ? (
-                      onOpenChapter ? (
-                        <button
-                          type="button"
-                          onClick={() => onOpenChapter(ch.chapterNumber, item.evidenceText)}
-                          data-testid={`location-jump-quote-${item.id}`}
-                          className="block w-full border-l-2 border-primary/40 pl-1.5 text-left text-muted-foreground hover:border-primary hover:text-foreground"
-                          title="点击跳回该章并定位到此原句"
-                        >
-                          「{item.evidenceText}」
-                        </button>
-                      ) : (
-                        <blockquote className="border-l-2 border-primary/40 pl-1.5 text-muted-foreground">
-                          「{item.evidenceText}」
-                        </blockquote>
-                      )
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
   );
 }

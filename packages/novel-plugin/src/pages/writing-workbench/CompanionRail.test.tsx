@@ -96,9 +96,25 @@ describe("CompanionRail", () => {
     pointer(handle, "pointermove", 1400);
     pointer(handle, "pointerup", 1400);
     expect(rail().style.width).toBe("320px");
+
+    fireEvent.keyDown(handle, { key: "ArrowLeft", shiftKey: true });
+    expect(rail().style.width).toBe("368px");
+
+    // 双击与回车均可复位默认宽度 380px 并写回该书偏好
+    fireEvent.keyDown(handle, { key: "End" });
+    expect(rail().style.width).toBe("710px");
+    fireEvent.doubleClick(handle);
+    expect(rail().style.width).toBe("380px");
+    expect(window.localStorage.getItem(key("rail-test-1"))).toBe("380");
+
+    fireEvent.keyDown(handle, { key: "Home" });
+    expect(rail().style.width).toBe("320px");
+    fireEvent.keyDown(handle, { key: "Enter" });
+    expect(rail().style.width).toBe("380px");
+    expect(window.localStorage.getItem(key("rail-test-1"))).toBe("380");
   });
 
-  it("容器限宽不覆盖书籍记忆，切书也不混用宽度", () => {
+  it("容器限宽不覆盖书籍记忆，切书也不混用宽度，且保护 320px Agent 输入框下限", () => {
     window.localStorage.setItem(key("rail-test-1"), "730");
     window.localStorage.setItem(key("rail-test-2"), "440");
     const { rerender } = render(<Host />);
@@ -108,6 +124,15 @@ describe("CompanionRail", () => {
     act(() => measure?.());
     expect(rail().style.width).toBe("360px");
     expect(window.localStorage.getItem(key("rail-test-1"))).toBe("730");
+
+    // 紧凑屏（900px）同时开目录（260px）与陪写时，保护陪写栏不低于 320px，且不改写 730 记忆
+    layoutWidth = 900;
+    directoryWidth = 260;
+    act(() => measure?.());
+    expect(rail().style.width).toBe("320px");
+    expect(window.localStorage.getItem(key("rail-test-1"))).toBe("730");
+
+    layoutWidth = 1000;
     directoryWidth = 0;
     act(() => measure?.());
     expect(rail().style.width).toBe("580px");

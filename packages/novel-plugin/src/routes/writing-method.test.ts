@@ -33,6 +33,20 @@ afterEach(async () => {
 });
 
 describe("写作法路由", () => {
+  it("旧结果卡不能撤掉作者的选择；同一版本竞争只允许一次成功", async () => {
+    await writeBook({ writingMethodId: "mckee-three-act" });
+    const app = router();
+    const put = (expectedMethodId: string, methodId: string) => app.request("/api/books/book-1/writing-method", {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expectedMethodId, methodId }),
+    });
+    expect((await put("snowflake", "webnovel-qidian")).status).toBe(409);
+    expect((await readBook()).writingMethodId).toBe("mckee-three-act");
+    const results = await Promise.all([put("mckee-three-act", "snowflake"), put("mckee-three-act", "webnovel-qidian")]);
+    expect(results.map((res) => res.status).sort()).toEqual([200, 409]);
+    expect((await readBook()).writingMethodId).toBe(results[0].ok ? "snowflake" : "webnovel-qidian");
+  });
+
   it("GET /api/writing-methods 返回七份内置写作法", async () => {
     const res = await router().request("/api/writing-methods");
     expect(res.status).toBe(200);

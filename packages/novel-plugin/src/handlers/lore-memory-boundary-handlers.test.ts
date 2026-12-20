@@ -224,6 +224,21 @@ describe("lore-memory-boundary handlers", () => {
     expect(facts.find((item) => item.sourceId === "e-1")).toMatchObject({ subject: "韩立", predicate: "状态", object: "更谨慎", layer: "dynamic", sourceId: "e-1" });
   });
 
+  it("常规事件不能在创建、批量创建或改稿批准时写入认知保留谓词", async () => {
+    const { handleMemoryEvents } = await import("./lore-memory-boundary-handlers.js");
+    const reserved = { chapterNumber: 3, eventType: "world_fact_introduced", subject: "许穗", predicate: " world-belief:v1 ", object: "舟可渡", evidenceText: "来信" } as const;
+    const ordinary = { ...reserved, predicate: "听说" };
+    const created = await handleMemoryEvents({ bookId: "book-1", action: "create", source: "agent", ...reserved });
+    expect(created).toMatchObject({ ok: false, error: "invalid-input" });
+    const batch = await handleMemoryEvents({ bookId: "book-1", action: "create", events: [ordinary, reserved] });
+    expect(batch).toMatchObject({ ok: false, error: "invalid-input" });
+    expect(activeStorage!.sqlite.prepare("SELECT id FROM narrative_event").all()).toEqual([]);
+    insertNarrativeEvent(activeStorage!, event({ id: "ordinary", ...ordinary, status: "pending" }));
+    const edited = await handleMemoryEvents({ bookId: "book-1", action: "approve", eventId: "ordinary", editPredicate: reserved.predicate, reason: "批准" });
+    expect(edited).toMatchObject({ ok: false, error: "invalid-input" });
+    expect(listPendingNarrativeEvents(activeStorage!, { bookId: "book-1" })).toMatchObject([{ id: "ordinary", predicate: "听说" }]);
+  });
+
   it("creates a batch of pending memory events in one call", async () => {
     const { handleMemoryEvents } = await import("./lore-memory-boundary-handlers.js");
     const result = await handleMemoryEvents({
@@ -315,6 +330,16 @@ describe("lore-memory-boundary handlers", () => {
     // 固定预算 24000 下这批小卡全部装得下、总量远超 500：证明 maxTokens:500 的残留配置没有生效。
     expect(diagnostics.totalEstimatedTokens).toBeGreaterThan(500);
     expect(diagnostics.totalEstimatedTokens).toBeLessThanOrEqual(24000);
+  });
+
+  it("memory.graph 生成事件链和共现图前排除认知专用事件", async () => {
+    const { handleMemoryGraph } = await import("./lore-memory-boundary-handlers.js");
+    insertNarrativeEvent(activeStorage!, event({ id: "belief", eventType: "world_fact_introduced", subject: "observer:reader", predicate: "world-belief:v1", object: "误信密文", status: "applied" }));
+    insertNarrativeEvent(activeStorage!, event({ id: "ordinary", eventType: "world_fact_introduced", subject: "南港", predicate: "航道", object: "停航", status: "applied" }));
+    const result = await handleMemoryGraph({ bookId: "book-1", view: "event_chain" });
+    expect(result.ok).toBe(true);
+    expect(JSON.stringify(result)).toContain("停航");
+    expect(JSON.stringify(result)).not.toMatch(/误信密文|world-belief:v1|observer:reader/u);
   });
 
   it("filters memory.graph events by view, focus entity, and chapter range", async () => {
@@ -570,6 +595,7 @@ describe("lore-memory-boundary handlers", () => {
       bookId: "book-1",
       chapterNumber: 9,
       userDirectives: "写韩立继续调查小瓶秘密",
+      skipContextGate: true,
       memoryContext: {
         sections: { facts: "韩立已经知道小瓶能催熟药草。" },
         diagnostics: { warnings: ["facts channel token budget tight"] },
@@ -584,6 +610,7 @@ describe("lore-memory-boundary handlers", () => {
       bookId: "book-1",
       chapterNumber: 9,
       userDirectives: "写韩立继续调查小瓶秘密",
+      skipContextGate: true,
       sceneSpec: {
         chapter: 9,
         title: "小瓶秘密",

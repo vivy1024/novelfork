@@ -19,15 +19,16 @@ import {
   detectSpatialContinuityIssues,
   queryRegionAndFactionContext,
   type SpatialContinuityIssue,
-  type SpatialContinuityReport,
 } from "./spatial-query.js";
 import { loadWorldMap, saveWorldMap, WorldMapError } from "./store.js";
 import {
   buildLocationMemoryProjection,
   type LocationMemoryProjection,
 } from "./location-memory-projection.js";
-import { resolveWorldProjection, type ProjectedActiveVoyage } from "./world-projection.js";
-import type { CharacterLocationPin, StageCard, WorldLocationNode, WorldMapDocument } from "./types.js";
+import { createLocationIdentityIndex } from "./location-identity.js";
+import { readWorldSnapshot } from "./world-snapshot.js";
+import { futureEarthNotice } from "./geo-registration.js";
+import { stageAppliesAt, type StageCard, type WorldLocationNode, type WorldMapDocument } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // 公共类型
@@ -71,6 +72,8 @@ export interface PreflightCharacterLocation {
   readonly locationId: string;
   readonly locationName: string;
   readonly sinceChapter: number;
+  /** 最后一次可定位的记录之后有待核章节，不可据此断定仍在原地。 */
+  readonly staleSinceChapter?: number;
   readonly regionName?: string;
   readonly controllingFactionName?: string;
   /** 1 跳相邻地标名（按步行耗时排序，最多 4 个）。 */
@@ -78,7 +81,7 @@ export interface PreflightCharacterLocation {
   readonly pinSource: "author" | "derived" | "narrative-memory";
   /** v2：空间层级面包屑（地点包含树，如「关中 › 樊川区 › 樊川四高」）。 */
   readonly breadcrumb?: string;
-  /** v2：本章命中且覆盖该地点落点图的 confirmed 舞台卡（§6.1）。 */
+  /** v2：本章命中且覆盖该地点落点图的 生效舞台卡（§6.1）。 */
   readonly stage?: {
     readonly id: string;
     readonly name: string;
@@ -99,7 +102,11 @@ export interface PreflightCharacterLocation {
 }
 
 export interface PreflightSpatialSummary {
+readonly earthReference?: string;
   readonly issues: readonly SpatialContinuityIssue[];
+  /** 目标章的生效舞台要求，与章末事实分列；首章也可用。 */
+  readonly stagePlans?: ReadonlyArray<Pick<StageCard, "id" | "name" | "powerRange" | "mapIds">>;
+  readonly staleChapters?: readonly number[];
   readonly characterLocations: readonly PreflightCharacterLocation[];
   /** 与世界地图检查器共享同一投影的地点近期状态与未闭合变化。 */
   readonly locationMemories?: readonly LocationMemoryProjection[];
@@ -126,8 +133,7 @@ function stableHash(text: string): string {
 
 /**
  * 在地图中解析事件 object 指向的地点节点。
- * 优先级：精确 id > 精确名称 > 唯一包含匹配（事件文本含地点名，或地点名含事件文本）。
- * 多个包含匹配视为不确定，返回 null——宁可漏记也不把角色钉到错误地点。
+ * 稳定 ID 优先，否则要求唯一精确名称。城外的客栈不能自动等同于城内。
  */
 export function resolveLocationForObject(
   map: WorldMapDocument,
@@ -135,11 +141,8 @@ export function resolveLocationForObject(
 ): WorldLocationNode | null {
   const object = rawObject?.trim() ?? "";
   if (!object) return null;
-  const exact = map.locations.find((loc) => loc.id === object || loc.name === object);
-  if (exact) return exact;
-  const contained = map.locations.filter((loc) => object.includes(loc.name) || loc.name.includes(object));
-  const unique = [...new Map(contained.map((loc) => [loc.id, loc])).values()];
-  return unique.length === 1 ? unique[0]! : null;
+  const locationId = createLocationIdentityIndex(map.locations).resolve(object);
+  return map.locations.find((loc) => loc.id === locationId) ?? null;
 }
 
 /**
@@ -249,8 +252,8 @@ export async function syncCharacterPinsFromEvents(
   // 收口双写模式：不往 world-map.json 新写 derived 锚点，直接基于三源投影（narrative_state_change + author pins）体检连续性
   if (input.skipDerivedPinWrite) {
     const issues = input.storage && input.bookId
-      ? (await resolveWorldProjection({ map, storage: input.storage, bookId: input.bookId })).continuity.issues
-      : detectSpatialContinuityIssues(map).issues;
+      ? (await readWorldSnapshot({ map, bookRoot, storage: input.storage, bookId: input.bookId, asOfChapter: input.chapterNumber })).continuity.issues
+      : detectSpatialContinuityIssues(map, { asOfChapter: input.chapterNumber }).issues;
     return {
       ...empty,
       issues,
@@ -390,10 +393,7 @@ function matchStageForLocation(
   const location = map.locations.find((loc) => loc.id === locationId);
   const mapId = location?.placement?.mapId;
   if (!mapId) return null;
-  const candidates = map.stages.filter((stage) =>
-    stage.chapterRange.from <= chapterNumber
-    && (stage.chapterRange.to === undefined || stage.chapterRange.to >= chapterNumber)
-    && stage.mapIds.includes(mapId));
+  const candidates = map.stages.filter((stage) => stageAppliesAt(stage, chapterNumber) && stage.mapIds.includes(mapId));
   if (candidates.length === 0) return null;
   // 确定性：花芯舞台优先，其次按 id 排序的第一个。
   return [...candidates].sort((a, b) => {
@@ -402,96 +402,55 @@ function matchStageForLocation(
   })[0]!;
 }
 
-/**
- * 写前校验用的空间摘要：截至本章的空间矛盾 + 各角色当前已记录位置 + 紧凑简报。
- * 无地图 / 空地图返回 null（调用方不注入噪声）。
- *
- * 传入 storage + bookId 时走三源合流投影（world-projection.ts）：写前自动吃上
- * 故事日历推算的剧情时间差、narrative_state_change 实时角色位置流与角色势力归属；
- * 未传时保持纯磁盘地图回退，行为与旧版完全一致。
- */
+/** 截至上一章末的已发生事实。目标章的舞台规则按目标章计算，不把待改稿当成前情。 */
 export async function buildPreflightSpatialSummary(
   bookRoot: string,
   input: {
     readonly chapterNumber: number;
     readonly activeCharacterNames?: readonly string[];
+    readonly staleChapters?: readonly number[];
     /** 可选：注入后启用三源合流投影（故事时间轴 / 叙事位置流 / 角色势力归属）。 */
     readonly storage?: StorageDatabase;
     readonly bookId?: string;
   },
 ): Promise<PreflightSpatialSummary | null> {
   const loaded = await loadWorldMap(bookRoot);
-  if (loaded.revision === null || loaded.map.locations.length === 0) return null;
+  if (loaded.revision === null) return null;
   const chapterNumber = input.chapterNumber;
-
-  let map = loaded.map;
-  let continuityReport: SpatialContinuityReport;
-  let projectionVoyages: readonly ProjectedActiveVoyage[] = [];
-  if (input.storage && input.bookId) {
-    try {
-      const projection = await resolveWorldProjection({
-        storage: input.storage,
-        bookId: input.bookId,
-        map: loaded.map,
-        asOfChapter: chapterNumber,
-      });
-      map = projection.map;
-      continuityReport = projection.continuity;
-      projectionVoyages = projection.activeVoyages;
-    } catch {
-      continuityReport = detectSpatialContinuityIssues(map);
-    }
-  } else {
-    continuityReport = detectSpatialContinuityIssues(map);
-  }
-  // 无投影时直接从磁盘地图现算进行中的航程（不依赖叙事记忆三源）。
-  if (projectionVoyages.length === 0) {
-    projectionVoyages = map.voyages
-      .filter((voyage) =>
-        voyage.departChapter <= chapterNumber
-        && (voyage.arriveChapter === undefined || voyage.arriveChapter >= chapterNumber))
-      .map((voyage) => ({
-        voyageId: voyage.id,
-        ...(voyage.name ? { name: voyage.name } : {}),
-        ...(voyage.vesselLocationId ? { vesselLocationId: voyage.vesselLocationId } : {}),
-        passengers: voyage.passengers,
-        fromLocationId: voyage.fromLocationId,
-        toLocationId: voyage.toLocationId,
-        departChapter: voyage.departChapter,
-        ...(voyage.arriveChapter !== undefined ? { arriveChapter: voyage.arriveChapter } : {}),
-        ...(voyage.durationHours !== undefined ? { durationHours: voyage.durationHours } : {}),
-      }));
-  }
-  const report = continuityReport;
-  const issues = report.issues.filter((issue) =>
-    issue.fromChapter <= chapterNumber && issue.toChapter <= chapterNumber);
-
-  // 每个角色取 chapterNumber 以内最新的一枚锚点。
-  const latestPinByCharacter = new Map<string, CharacterLocationPin>();
-  for (const pin of map.characterPins) {
-    if (pin.chapterNumber > chapterNumber) continue;
-    const existing = latestPinByCharacter.get(pin.characterName);
-    if (!existing || pin.chapterNumber > existing.chapterNumber
-      || (pin.chapterNumber === existing.chapterNumber && pin.id.localeCompare(existing.id) > 0)) {
-      latestPinByCharacter.set(pin.characterName, pin);
-    }
-  }
-
+  const asOfChapter = Math.max(0, chapterNumber - 1);
+  const stagePlans = loaded.map.stages.filter((stage) => stageAppliesAt(stage, chapterNumber))
+    .map(({ id, name, powerRange, mapIds }) => ({ id, name, powerRange, mapIds }));
+  const earthReference = loaded.map.futureEarthYear ? futureEarthNotice(loaded.map.futureEarthYear) : undefined;
+  if (asOfChapter === 0 && !stagePlans.length && !earthReference) return null;
+  const projection = await readWorldSnapshot({
+    map: loaded.map, bookRoot, bookId: input.bookId ?? "", storage: input.bookId ? input.storage : undefined,
+    asOfChapter, staleChapters: input.staleChapters,
+  });
+  const { map, activeVoyages: projectionVoyages, staleChapters = [] } = projection;
+  const issues = projection.continuity.issues;
   const activeFilter = input.activeCharacterNames && input.activeCharacterNames.length > 0
     ? new Set(input.activeCharacterNames.map((name) => name.trim()))
     : null;
 
   const characterLocations: PreflightCharacterLocation[] = [];
-  for (const [characterName, pin] of [...latestPinByCharacter.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+  for (const pin of projection.characterPositions) {
+    const { characterName, staleSinceChapter } = pin;
     if (activeFilter && !activeFilter.has(characterName)) continue;
-    const context = queryRegionAndFactionContext(map, pin.locationId);
+    if (staleSinceChapter !== undefined) {
+      characterLocations.push({
+        characterName, locationId: pin.locationId, locationName: pin.locationName, sinceChapter: pin.chapterNumber,
+        pinSource: pin.source === "derived-pin" ? "derived" : pin.source, staleSinceChapter, adjacentLandmarks: [],
+      });
+      continue;
+    }
+    const context = queryRegionAndFactionContext(map, pin.locationId, { asOfChapter });
     const locationName = map.locations.find((loc) => loc.id === pin.locationId)?.name ?? pin.locationId;
     const adjacentLandmarks = (context?.adjacentLocations ?? [])
       .filter((adj) => !adj.blocked && adj.hours !== null)
       .sort((a, b) => (a.hours ?? Number.MAX_SAFE_INTEGER) - (b.hours ?? Number.MAX_SAFE_INTEGER) || a.name.localeCompare(b.name))
       .slice(0, 4)
       .map((adj) => adj.name);
-    // v2：面包屑（地点包含树）；舞台卡（confirmed + 本章 + 覆盖落点图）；航程中（位置等于飞船）。
+    // v2：面包屑（地点包含树）；舞台卡（已生效 + 本章 + 覆盖落点图）；航程中（位置等于飞船）。
     const breadcrumbParts = buildLocationBreadcrumb(map, pin.locationId);
     const breadcrumb = breadcrumbParts.length > 0 ? breadcrumbParts.join(" › ") : undefined;
     const stage = matchStageForLocation(map, pin.locationId, chapterNumber);
@@ -507,7 +466,7 @@ export async function buildPreflightSpatialSummary(
       ...(context?.region ? { regionName: context.region.name } : {}),
       ...(context?.controllingFaction ? { controllingFactionName: context.controllingFaction.name } : {}),
       adjacentLandmarks,
-      pinSource: pin.source,
+      pinSource: pin.source === "derived-pin" ? "derived" : pin.source,
       ...(breadcrumb ? { breadcrumb } : {}),
       ...(stage ? {
         stage: {
@@ -532,28 +491,42 @@ export async function buildPreflightSpatialSummary(
     });
   }
 
-  const locationMemories = input.storage && input.bookId
+  const locationMemories = asOfChapter > 0 && input.storage && input.bookId
     ? buildLocationMemoryProjection({
       storage: input.storage,
       bookId: input.bookId,
-      map,
-      asOfChapter: chapterNumber,
+      map: { ...loaded.map, characterPins: map.characterPins },
+      asOfChapter,
+      staleChapters,
     })
     : [];
 
-  if (issues.length === 0 && characterLocations.length === 0 && locationMemories.length === 0) return null;
+  if (issues.length === 0 && characterLocations.length === 0 && locationMemories.length === 0 && !staleChapters.length && !stagePlans.length && !earthReference) return null;
 
-  const lines: string[] = [];
+  const lines: string[] = earthReference ? [earthReference] : [];
+  if (staleChapters.length) {
+    lines.push(`【位置待复核】第${staleChapters.slice(0, 5).join("、")}章${staleChapters.length > 5 ? "等" : ""}已改稿或缺少正文，旧结算不作准。`);
+  }
+  if (stagePlans.length) {
+    lines.push(`【第${chapterNumber}章舞台规则，不是前情】`);
+    for (const stage of stagePlans.slice(0, 4)) {
+      lines.push(`- ${stage.name}${stage.powerRange ? `：战力 ${stage.powerRange.low}–${stage.powerRange.high}` : ""}`);
+    }
+  }
   if (issues.length > 0) {
-    lines.push(`【空间连续性预警】截至本章共 ${issues.length} 处：`);
+    lines.push(`【空间连续性预警】截至第${asOfChapter}章共 ${issues.length} 处：`);
     for (const issue of issues.slice(0, 5)) {
       lines.push(`- [${ISSUE_KIND_LABELS[issue.kind]}]「${issue.characterName}」第${issue.fromChapter}章在「${issue.fromLocationName}」，第${issue.toChapter}章出现在「${issue.toLocationName}」。`);
     }
     if (issues.length > 5) lines.push(`- ……另有 ${issues.length - 5} 处，详见世界地图体检。`);
   }
   if (characterLocations.length > 0) {
-    lines.push("【角色当前位置】");
+    lines.push(characterLocations.some((entry) => entry.staleSinceChapter !== undefined) ? "【角色位置记录】" : "【角色当前位置】");
     for (const entry of characterLocations.slice(0, 10)) {
+      if (entry.staleSinceChapter !== undefined) {
+        lines.push(`- 「${entry.characterName}」上次记录在「${entry.locationName}」（第${entry.sinceChapter}章），第${entry.staleSinceChapter}章起待复核。`);
+        continue;
+      }
       // §6.1：角色在航程中，位置输出改成「在启明号上，地球→火星，第 12/45 天」。
       if (entry.voyage) {
         const vessel = entry.voyage.vesselName ? `在${entry.voyage.vesselName}上` : "在航程中";
@@ -594,6 +567,9 @@ export async function buildPreflightSpatialSummary(
   return {
     issues,
     characterLocations,
+    ...(earthReference ? { earthReference } : {}),
+    ...(stagePlans.length ? { stagePlans } : {}),
+    ...(staleChapters.length ? { staleChapters } : {}),
     ...(locationMemories.length > 0 ? { locationMemories } : {}),
     briefingText: truncate(lines.join("\n"), 800),
   };

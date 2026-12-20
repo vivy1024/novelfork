@@ -9,6 +9,8 @@ export { narrativeFactSlotKey } from "./slot-key.js";
 export type CurrentLedgerQuery = Readonly<{
   bookId: string;
   asOfChapter?: number;
+  /** 结算已失效的来源章；折叠槽位之前排除。 */
+  staleChapters?: readonly number[];
   limit?: number;
   categories?: readonly string[];
   /** 经纬条目 id：只返回挂在这些条目上的 open fact。 */
@@ -41,6 +43,7 @@ export function queryCurrentNarrativeLedger(
     entities: input.entities ? [...input.entities] : undefined,
     predicates: input.predicates ? [...input.predicates] : undefined,
     asOfChapter: input.asOfChapter,
+    staleChapters: input.staleChapters,
   })
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
     .slice(0, limit);

@@ -1021,6 +1021,7 @@ export function WorkflowTimelinePanel({
               key={selectedRecipe.id}
               recipe={selectedRecipe}
               apiBase={base}
+              bookId={bookId}
               onSaved={handleSaved}
               onDeleted={handleDeleted}
               onCreate={handleCreate}

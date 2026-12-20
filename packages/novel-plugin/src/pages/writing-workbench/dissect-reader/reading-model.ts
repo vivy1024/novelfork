@@ -31,6 +31,8 @@ export interface ReadingBookInfo {
   readonly meta: DissectMeta | null;
   /** 精读批注已完成的章序（升序）。 */
   readonly annotatedOrdinals: readonly number[];
+  /** 研究助手的章级笔记不是原文逐段批注；不要据此拼接批注路径。 */
+  readonly studiedOrdinals: readonly number[];
   /** 《证据档案.md》的库内路径；没有则为 null。 */
   readonly evidencePath: string | null;
   /** 架构报告类文档，按目录分组。 */
@@ -52,7 +54,7 @@ export function annotationDocPath(bookPath: string, ordinal: number): string {
   return `${bookPath}/精读/批注/第${String(Math.trunc(ordinal)).padStart(4, "0")}章.md`;
 }
 
-const KNOWN_GROUPS = ["结构卡", "报告", "卷摘要", "逐章拆解", "学习分析"] as const;
+const KNOWN_GROUPS = ["研究笔记", "结构卡", "报告", "卷摘要", "逐章拆解", "学习分析"] as const;
 
 function collectDocs(dir: DissectNode): ReadingDocEntry[] {
   return (dir.children ?? [])
@@ -61,6 +63,15 @@ function collectDocs(dir: DissectNode): ReadingDocEntry[] {
     .sort((a, b) => a.title.localeCompare(b.title, "zh-CN", { numeric: true }));
 }
 
+export function studyNotes(node: DissectNode | null): ReadingDocEntry[] {
+  const notes = node?.children?.find(child => child.kind === "directory" && child.title === "研究笔记");
+  return (notes?.children ?? []).filter(child => child.kind === "document")
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .map(({ path, title, wordCount, updatedAt }) => ({
+      path, wordCount,
+      title: title.replace(/^(精读第\d+[章节]|横评)-[\da-f-]{36}$/u, `$1 · ${updatedAt.slice(0, 10)}`),
+    }));
+}
 /** 从库树提取一本书的阅读索引；树里没有「精读」目录时批注清单为空（不臆造）。 */
 export function readingBookInfo(bookNode: DissectNode): ReadingBookInfo {
   const meta = bookNode.meta ?? null;
@@ -75,6 +86,12 @@ export function readingBookInfo(bookNode: DissectNode): ReadingBookInfo {
     .sort((a, b) => a - b);
   const evidenceNode = readingDir?.children?.find((child) => child.kind === "document" && child.title === "证据档案");
 
+  const notes = studyNotes(bookNode);
+  const studiedOrdinals = new Set<number>();
+  for (const note of notes) {
+    const match = /^精读第(\d+)[章节]-[\da-f-]+\.md$/u.exec(note.path.split("/").at(-1) ?? "");
+    if (match) studiedOrdinals.add(Number(match[1]));
+  }
   const docGroups: ReadingDocGroup[] = [];
   const otherDocs: ReadingDocEntry[] = [];
   for (const child of bookNode.children ?? []) {
@@ -83,7 +100,7 @@ export function readingBookInfo(bookNode: DissectNode): ReadingBookInfo {
       continue;
     }
     if (child.kind !== "directory" || child.title === "精读") continue;
-    const docs = collectDocs(child);
+    const docs = child.title === "研究笔记" ? notes : collectDocs(child);
     if (docs.length > 0) docGroups.push({ group: child.title, docs });
   }
   docGroups.sort((a, b) => {
@@ -98,6 +115,7 @@ export function readingBookInfo(bookNode: DissectNode): ReadingBookInfo {
     kind: (meta?.bookKind ?? (bookPath.includes("/知识书/") ? "knowledge" : "novel")) === "knowledge" ? "knowledge" : "novel",
     meta,
     annotatedOrdinals,
+    studiedOrdinals: [...studiedOrdinals].sort((a, b) => a - b),
     evidencePath: evidenceNode?.path ?? null,
     docGroups,
     userModified: (meta as unknown as Record<string, unknown> | null)?.userModified === true,

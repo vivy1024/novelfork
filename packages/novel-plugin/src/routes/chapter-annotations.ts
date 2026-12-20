@@ -20,6 +20,7 @@ const ERROR_CODES: ReadonlySet<ChapterAnnotationsErrorCode> = new Set([
   "CHAPTER_ANNOTATIONS_PATH_OUTSIDE_BOOK",
   "CHAPTER_ANNOTATIONS_REVISION_CONFLICT",
   "CHAPTER_ANNOTATIONS_CHAPTER_MISSING",
+  "CHAPTER_ANNOTATIONS_MANUSCRIPT_CHANGED",
   "CHAPTER_ANNOTATIONS_UNREADABLE",
 ]);
 
@@ -49,7 +50,7 @@ function invalidBody(reason: string): ChapterAnnotationsError {
 /**
  * 章节旁批：按书按章读写 `<书根>/story/annotations/chapter-NNNN.json`。
  *
- * - GET 零写入：文件不存在返回空列表与 revision "missing"。
+ * - GET 零写入：文件不存在返回空列表，revision 同时区分章位是否已换稿。
  * - PUT 整章覆盖：body `{ annotations, revision }`，revision 必须是读取时拿到的值，不一致返回 409。
  */
 export function createChapterAnnotationsRouter(options: CreateChapterAnnotationsRouterOptions): Hono {

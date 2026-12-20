@@ -50,6 +50,11 @@ export interface ChapterWritingState {
   readonly settlementError: ChapterSettlementErrorInfo | null;
   readonly auditStale: boolean;
   readonly readyPrompt: string;
+  /**
+   * 蓝图来自哪里：this-session = 本会话写章记录；some-session = 无会话视图（Studio）看到某个会话
+   * 已有待提交蓝图，只作显示，不据此放行提交。没有蓝图时缺省。
+   */
+  readonly blueprintSource?: "this-session" | "some-session";
 }
 
 export interface ChapterWritingStateSummaryItem {

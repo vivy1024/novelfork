@@ -5,7 +5,8 @@ import { resolveLengthCountingMode } from "@vivy1024/novelfork-core";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { deleteMemoryInRange } from "../../handlers/chapter-discard-range.js";
 import { readBookConfigFile } from "../book-config/book-config-lock.js";
-import { chapterAnnotationsRelativePath } from "../chapter-annotations/store.js";
+import { chapterAnnotationsRelativePath, chapterManuscriptIdPath } from "../chapter-annotations/store.js";
+import { createWritingResourceRepository, retireLegacyChapterRows } from "../writing-resource/repository.js";
 import { getJingweiCategoryAliases, sqlInPlaceholders } from "../jingwei/category-compat.js";
 import { chapterSummaryKey } from "../jingwei/entry-identity.js";
 import { rebuildNarrativeEntityIndex } from "../narrative-entity/entity-index.js";
@@ -200,11 +201,23 @@ function retireChapterSummaries({ storage, bookId }: ChapterTrashScope, chapterN
   markArcSummariesStaleForChapter(storage, bookId, chapterNumber);
 }
 
+/** 换稿只在回收与恢复时换代，普通改字、重命名、清空旁批均不影响。与文件一起逆序回滚。 */
+async function rotateManuscript(root: string, chapterNumber: number, change: ChangeFile): Promise<void> {
+  const path = pathInBook(root, chapterManuscriptIdPath(chapterNumber));
+  await change(path, await readOptional(path), randomUUID());
+}
+
 /** 文件操作最后一步运行，SQL 失败则整批回滚，并交还外层文件事务恢复作者稿。 */
-function clearChapterDomain(scope: ChapterTrashScope, chapterNumber: number): void {
+function commitChapterDomain(
+  scope: ChapterTrashScope, chapterNumber: number, options: { preserveSettlement?: boolean; sourceNumber?: number } = {},
+): void {
   const { storage, bookId } = scope;
   try {
     storage.sqlite.transaction(() => {
+      // 旧版本的回收记录仍可能留有正式行；另存或清除最后一份副本时也要退役，否则会再物化。
+      retireLegacyChapterRows(storage, bookId, chapterNumber);
+      if (options.sourceNumber && options.sourceNumber !== chapterNumber) retireLegacyChapterRows(storage, bookId, options.sourceNumber);
+      if (options.preserveSettlement) return;
       deleteMemoryInRange(storage, bookId, chapterNumber, chapterNumber);
       retireChapterSummaries(scope, chapterNumber);
       const index = rebuildNarrativeEntityIndex(storage, bookId);
@@ -213,7 +226,7 @@ function clearChapterDomain(scope: ChapterTrashScope, chapterNumber: number): vo
   } catch (error) {
     throw new ChapterTrashError(503, "CHAPTER_TRASH_DOMAIN_CLEANUP_FAILED", "章域数据未能清理，正文和回收站操作已撤回。", { cause: error });
   }
-  invalidateChapterSettlementAttempts(storage, bookId, chapterNumber);
+  if (!options.preserveSettlement) invalidateChapterSettlementAttempts(storage, bookId, chapterNumber);
 }
 
 /** 只有仍在书中的唯一索引正文通过磁盘指纹与原结算校验，才能保留同章号的原结算。 */
@@ -297,8 +310,10 @@ async function stageChapterToTrash(
     if (chapterRecord) await change(active.path, active.raw, json(active.entries.filter((row) => !samePath(normalizedChapterRecordPath(row), relativePath))));
     if (!sharesAnnotations) await change(annotationPath, annotationsSnapshot, null);
     await change(sourcePath, body, null);
-    if (scope && !(sharesAnnotations && await retainsTrustedSettlement(scope, bookRoot, chapterNumber, active.entries))) {
-      clearChapterDomain(scope, chapterNumber);
+    await rotateManuscript(bookRoot, chapterNumber, change);
+    if (scope) {
+      const preserveSettlement = sharesAnnotations && await retainsTrustedSettlement(scope, bookRoot, chapterNumber, active.entries);
+      commitChapterDomain(scope, chapterNumber, { preserveSettlement });
     }
     return publicEntry(entry);
   });
@@ -329,6 +344,11 @@ export async function restoreTrashedChapter(
       fail(409, "CHAPTER_MISMATCH", "回收站记录的章号与原文件不一致，已保留原稿供检查。");
     }
     const chapterNumber = options.newChapterNumber ?? entry.chapterNumber;
+    if (scope && options.newChapterNumber !== undefined
+      && !trash.entries.some((row) => row.chapterNumber === chapterNumber)
+      && createWritingResourceRepository(scope.storage).findAcceptedChapter(scope.bookId, chapterNumber)) {
+      fail(409, "RESTORE_CONFLICT", "另存章号已有旧版正式稿，请选择未占用的新章号。");
+    }
     const relativePath = chapterNumber === entry.chapterNumber
       ? original : `${original.slice(0, original.lastIndexOf("/") + 1)}${chapterFileName(chapterNumber, entry.title)}`;
     const target = pathInBook(bookRoot, relativePath);
@@ -373,8 +393,11 @@ export async function restoreTrashedChapter(
       };
       let annotations = entry.annotationsSnapshot;
       if (annotations !== null && chapterNumber !== entry.chapterNumber) {
-        // 只有快照可解析时才重写内含章号；坏文件原样保留以便找回旁批。
-        try { annotations = json({ ...JSON.parse(annotations), chapterNumber }); } catch { /* 原样保存 */ }
+        // 旧版裸数组没有内含章号，原样保留；不能把数组展开成不可读的数字键对象。
+        try {
+          const snapshot = JSON.parse(annotations);
+          if (snapshot && Array.isArray(snapshot.annotations)) annotations = json({ ...snapshot, chapterNumber });
+        } catch { /* 坏文件原样保留以便找回旁批。 */ }
       }
       await change(target, null, body);
       await change(annotationPath, null, annotations);
@@ -384,14 +407,15 @@ export async function restoreTrashedChapter(
       await change(latestTrash.path, latestTrash.raw, json(latestTrash.entries.filter((item) => item.trashId !== trashId)));
       await change(copyPath, body, null);
       // 无论是旧回收站条目、原位恢复还是章位再用，都不接纳该章位的旧结算。
-      if (scope) clearChapterDomain(scope, chapterNumber);
+      if (!displaced) await rotateManuscript(bookRoot, chapterNumber, change);
+      if (scope) commitChapterDomain(scope, chapterNumber, { sourceNumber: entry.chapterNumber });
       return { ...publicEntry(entry), chapterNumber, relativePath, title: restored.title, wordCount: restored.wordCount,
         ...(displaced ? { displacedRelativePath: displaced.relativePath } : {}) };
     });
   });
 }
 
-export async function purgeTrashedChapter(bookRoot: string, trashId: string): Promise<TrashedChapter> {
+export async function purgeTrashedChapter(bookRoot: string, trashId: string, scope?: ChapterTrashScope): Promise<TrashedChapter> {
   return withChapterIndexLock(bookRoot, async () => {
     const trash = await readIndex(bookRoot, TRASH_INDEX, isTrashRecord);
     const entry = getTrashRecord(trash.entries, trashId);
@@ -401,6 +425,7 @@ export async function purgeTrashedChapter(bookRoot: string, trashId: string): Pr
       // 先移除正文：即使进程突然退出，残留索引也能让用户再次完成清除。
       await change(copyPath, body, null);
       await change(trash.path, trash.raw, json(trash.entries.filter((item) => item.trashId !== trashId)));
+      if (scope) commitChapterDomain(scope, entry.chapterNumber, { preserveSettlement: true });
     });
     return publicEntry(entry);
   });

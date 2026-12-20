@@ -6,6 +6,8 @@ import { createStorageDatabase, runStorageMigrations, type StorageDatabase } fro
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createNarrativeMemoryRouter } from "./narrative-memory.js";
+import { handleMemorySettleRange } from "../handlers/memory-settle-range.js";
+import { resolveChapterWritingState } from "../handlers/chapter-writing-state.js";
 import { chapterContentFingerprint, ensureSettlementLedgerSchema } from "../engine/narrative-memory/settlement-idempotency.js";
 import { chapterRelativePath, writeChapterIndex } from "../engine/writing-resource/chapter-layout.js";
 import type { HostTextGenerationAvailability } from "./context.js";
@@ -87,6 +89,32 @@ describe("结算新鲜度", () => {
 });
 
 describe("网页端重新结算", () => {
+  it("网页端模型检查迟到，不能覆盖范围补算成功的状态", async () => {
+    await writeChapterIndex(bookRoot, [await writeChapter(1, "雨夜", chapterOne)]);
+    let checking!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => { checking = resolve; });
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const request = app(async () => {
+      checking();
+      await blocked;
+      return { available: false, code: "MODEL_NOT_CONFIGURED", message: "未设置模型。", suggestedAction: "检查设置。" };
+    }).request("/api/books/book-1/narrative-memory/chapters/1/resettle", { method: "POST" });
+    await started;
+    const input = { bookId: "book-1", bookRoot, storage, chapterNumber: 1 };
+    try {
+      const result = await handleMemorySettleRange({
+        ...input, fromChapter: 1, toChapter: 1,
+        llmExtractor: async () => [{ eventType: "location_changed", subject: "她", predicate: "抵达", object: "站台", evidenceText: chapterOne, confidence: 0.9, source: "settle" }],
+      });
+      expect(result.chaptersSettled).toBe(1);
+    } finally {
+      release();
+    }
+    expect((await request).status).toBe(422);
+    expect(await resolveChapterWritingState(input)).toMatchObject({ settlementStatus: "settled", settlementError: null });
+  });
+
   it("没有可用模型时返回 422 与解释，不用规则兜底冒充结算", async () => {
     const response = await app(async () => ({
       available: false, code: "MODEL_NOT_CONFIGURED", message: "Runtime 还没有设置默认模型。", suggestedAction: "到设置里选择默认模型。",

@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { ATLAS_TREE_WIDTH } from "./atlas-layout";
 import {
   MAP_KIND_LABELS,
   SCALE_TIER_LABELS,
@@ -146,6 +147,11 @@ export interface WorldMapTreeProps {
   readonly projection?: WorldProjectionResult | null;
   /** 视角模式；仅 "pov"（主角视角）下启用按投影隐藏，作者视角行为不变。 */
   readonly perspectiveMode?: string;
+  /** 可拖拽目录树宽度（px），默认 ATLAS_TREE_WIDTH。 */
+  readonly width?: number;
+  /** 折叠时只隐藏不卸载，以保留展开/焦点状态。 */
+  readonly collapsed?: boolean;
+  readonly id?: string;
 }
 
 /**
@@ -183,6 +189,9 @@ export function WorldMapTree({
   onCollapse,
   projection,
   perspectiveMode,
+  width = ATLAS_TREE_WIDTH,
+  collapsed = false,
+  id,
 }: WorldMapTreeProps) {
   const isPovMode = perspectiveMode === "pov";
   const hiddenMapIds = useMemo(
@@ -329,24 +338,30 @@ export function WorldMapTree({
 
   return (
     <aside
-      className="flex h-full w-[196px] shrink-0 flex-col border-r border-border bg-card/70"
+      id={id}
+      hidden={collapsed}
+      style={collapsed ? { display: "none" } : { width: `${width}px` }}
+      className="flex h-full shrink-0 flex-col border-r border-border bg-card/70"
       aria-label="地图目录树"
       data-testid="world-map-tree"
+      data-collapsed={collapsed ? "true" : "false"}
+      data-width={width}
     >
-      <div className="flex items-center justify-between border-b border-border px-2.5 py-2">
-        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-          <Layers className="size-3.5 text-primary" />
-          <span>地图目录</span>
-          <span className="text-2xs text-muted-foreground tabular-nums">({visibleMapCount})</span>
+      <div className="flex items-center justify-between border-b border-border px-2.5 py-1.5">
+        <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
+          <Layers className="size-3.5 shrink-0 text-primary" />
+          <span className="truncate">地图目录</span>
+          <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">({visibleMapCount})</span>
         </div>
         {onCollapse ? (
           <Button
             type="button"
             variant="ghost"
-            size="icon-xs"
+            size="icon"
             onClick={onCollapse}
             aria-label="收起地图目录"
             title="收起地图目录"
+            className="motion-reduce:transition-none"
           >
             <PanelLeftClose className="size-3.5" />
           </Button>
@@ -432,7 +447,7 @@ export function WorldMapTree({
         })}
       </div>
 
-      <div className="space-y-1.5 border-t border-border p-2">
+      {!isPovMode && <div className="space-y-1.5 border-t border-border p-2">
         <Button
           type="button"
           variant="outline"
@@ -456,7 +471,7 @@ export function WorldMapTree({
           <SquareArrowUp className="size-3.5" />
           在顶层上方补一层
         </Button>
-      </div>
+      </div>}
     </aside>
   );
 }

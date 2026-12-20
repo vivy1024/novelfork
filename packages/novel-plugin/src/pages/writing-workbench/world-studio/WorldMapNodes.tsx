@@ -24,6 +24,7 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import {
+  Pin,
   Anchor,
   Building2,
   Castle,
@@ -79,6 +80,10 @@ export interface LocationNodeData extends Record<string, unknown> {
   readonly needsReview?: boolean;
   /** 是否处于减少动效模式。 */
   readonly reducedMotion?: boolean;
+  /** 作者固定的位置（AI 写入不改坐标）。 */
+  readonly pinned?: boolean;
+  /** 合并更新/本章变化高亮：canvas-kit 的 nf-canvas-hl 类名（加在徽章上，跟随节点外形）。 */
+  readonly highlightClass?: string;
 }
 
 export type WorldLocationFlowNode = Node<LocationNodeData, "location">;
@@ -182,8 +187,19 @@ export const WorldLocationNodeView = memo(function WorldLocationNodeView(props: 
               : ""
         }`}
         style={data.needsReview ? undefined : { background: accent }}
-        title={`${data.name}（${data.kindLabel}${data.factionName ? ` · ${data.factionName}` : ""}${hasChildMap ? " · 双击或按 Enter 钻入子图" : ""}）`}
+        title={`${data.name}（${data.kindLabel}${data.factionName ? ` · ${data.factionName}` : ""}${data.pinned ? " · 位置已固定" : ""}${hasChildMap ? " · 双击或按 Enter 钻入子图" : ""}）`}
+        data-highlight={data.highlightClass ? "true" : undefined}
       >
+        {data.highlightClass ? <span className={`pointer-events-none absolute -inset-1 rounded-full ${data.highlightClass}`} aria-hidden /> : null}
+        {data.pinned ? (
+          <span
+            className="absolute -left-1.5 -top-1.5 flex size-3.5 items-center justify-center rounded-full border border-background bg-foreground text-background"
+            data-testid="world-location-pinned-badge"
+            aria-label="位置已固定"
+          >
+            <Pin className="size-2" />
+          </span>
+        ) : null}
         <Icon className={`${isMajor ? "size-4" : "size-3"}`} />
         {isMajor ? (
           <span
@@ -310,9 +326,9 @@ export const WorldRouteEdgeView = memo(function WorldRouteEdgeView(props: EdgePr
       ? "var(--primary)"
       : ROUTE_TERRAIN_STROKE[terrain] ?? "var(--muted-foreground)";
 
-  const caption = [data?.label, data?.distanceLabel].filter(Boolean).join(" · ");
+  const caption = [data?.label, blocked ? "不通" : data?.distanceLabel].filter(Boolean).join(" · ");
   // §5：仅在选中或高亮时流动，其余时间静止；减少动效时永不流动
-  const animatedFlow = (highlighted || isSelected) && !dimmed && !data?.reducedMotion;
+  const animatedFlow = !blocked && (highlighted || isSelected) && !dimmed && !data?.reducedMotion;
   const edgeLength = Math.hypot(targetX - sourceX, targetY - sourceY);
   const showLabel = Boolean(caption) && !dimmed && (highlighted || isSelected || edgeLength >= 140);
 

@@ -219,10 +219,11 @@ describe("本书规则迁移：旧 book_rules.md → 经纬写作规则", () => 
 });
 
 describe("写前检查与设置页同源", () => {
-  it("存量书只有旧 current_focus.md：preflight 读到的当前聚焦与设置页显示的一致，都来自罗盘", async () => {
+  it("存量书只有旧 current_focus.md：一次性迁移后 preflight 读到的当前聚焦与设置页显示的一致，都来自罗盘", async () => {
     const { storage, bookRoot, bookId } = await setup();
     await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: bookId, title: "测试书", genre: "xianxia", platform: "qidian", status: "writing", language: "zh" }), "utf8");
     await writeFile(join(bookRoot, "story", "current_focus.md"), "# 当前聚焦\n\n药园试探小瓶秘密。\n", "utf8");
+    await runLayerAuthorityMigration({ storage, bookId, bookRoot });
 
     const { handleWritePreflight } = await import("../../handlers/write-preflight.js");
     const preflight = await handleWritePreflight({ bookId, storage, bookRoot, chapterNumber: 1 });

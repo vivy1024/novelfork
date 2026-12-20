@@ -1,3 +1,22 @@
+export {
+  classifyComparisonSample,
+  COMPARE_DIMENSION_META,
+  dissectEntryKey,
+  dissectIdentityKey,
+  DissectLibraryPanel,
+  unitLabelForKind,
+  type CompareRunState,
+  type CompareSelectionSnapshot,
+  type DissectBookIdentity,
+  type DissectBookKind,
+  type DissectOpenTargetRequest,
+  type DissectReadingContext,
+  type StudyAction,
+  type StudyComparisonData,
+  type StudyComparisonOutcome,
+  type StudyComparisonSample,
+  type StudyFocusDimension,
+} from "./DissectLibraryPanel";
 export * from "./ChapterActionsBar";
 export * from "./ResourceHistoryPanel";
 export * from "./JingweiEntryEditor";

@@ -1,7 +1,7 @@
 /**
  * 学习中心教程与实现的一致性。
  *
- * 教程会直接教作者和叙述者用某个工具、点某个检查项。工具改名或下线、检查项换了名字后，
+ * 教程会直接教作者和叙述者用某个工具、点某个入口。工具改名或下线、入口迁移后，
  * 文档若不同步，照着做就会撞上「工具不存在」或找不到按钮，而这类错误在纯文档评审里很难发现。
  */
 import { readdirSync, readFileSync } from "node:fs";
@@ -9,7 +9,6 @@ import { resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { buildWriteViewModel } from "../pages/writing-workbench/write-view-state.js";
 import { toWireToolName } from "../engine/workflows/run-brief.js";
 import { NOVEL_SESSION_TOOL_DEFINITIONS } from "./tool-registry.js";
 
@@ -59,14 +58,6 @@ function referencedTools(text: string): string[] {
   return [...found];
 }
 
-/** write.preflight 可能返回的全部阻断码与提醒码（见 handlers/write-preflight.ts 的类型）。 */
-const PREFLIGHT_BLOCKER_CODES = ["missing-directive", "empty-recent-progress", "high-risk-pending", "book-not-found"];
-const PREFLIGHT_WARNING_CODES = [
-  "style-disabled", "hooks-overdue", "volume-focus-missing", "short-directive", "focus-default-only",
-  "high-risk-pending", "empty-chapter-summary", "platform-target-mismatch", "audit-stale",
-  "volume-range-drift", "skills-not-acknowledged",
-];
-
 describe("学习中心教程与实现一致性", () => {
   it("两条线都有教程", () => {
     expect(ALL_DOCS.filter((doc) => doc.startsWith("book/")).length).toBeGreaterThan(0);
@@ -90,26 +81,25 @@ describe("学习中心教程与实现一致性", () => {
     ).toEqual([]);
   });
 
-  it("写作侧栏里带「一键修」的检查项，都在「写下一章」教程里讲到", () => {
-    const model = buildWriteViewModel({
-      ok: false,
-      blockers: PREFLIGHT_BLOCKER_CODES.map((code) => ({ code, message: code })),
-      warningItems: PREFLIGHT_WARNING_CODES.map((code) => ({ code, message: code })),
-    });
-    const fixable = [...new Set(model.checks.filter((check) => check.fixAction).map((check) => check.label))];
-    expect(fixable.length).toBeGreaterThan(0);
+  it("「写下一章」从目录进入事实核对，区分待确认事件与已生效事实", () => {
+    // 与 IdeWorkbench 的目录入口和 LiteHealthAndFactsPanel 的行内操作一致。
     const doc = readDoc("book/04-write-next-chapter.md");
-    const missing = fixable.filter((label) => !doc.includes(`「${label}」`));
-    expect(missing, `写作侧栏检查项改了名字，请同步 docs/learning/book/04-write-next-chapter.md：${missing.join("、")}`).toEqual([]);
+    expect(doc).toMatch(/「目录」[^。\n]*「事实核对」[^。\n]*「本章事实变动」/u);
+    expect(doc).toContain("「回到稿纸」");
+    expect(doc).toMatch(/待确认[^。\n]*「批准」[^。\n]*「驳回」/u);
+    expect(doc).toMatch(/「撤销该条」[^。\n]*「确认撤销」/u);
+    expect(doc).not.toMatch(/一键修|写前筹备台|全书质检|谋篇\s*›\s*章后事实/u);
   });
 
   it("「写下一章」教程讲到写前检查与废稿处理", () => {
     // 这两条是写章纪律：不讲清，作者不知道为什么被拦、写废了该怎么办
     const doc = readDoc("book/04-write-next-chapter.md");
-    // 写在「Agent 查阅提示」里，用模型拿到的线上名。
-    expect(doc).toContain("chapter_preflight");
-    expect(doc).toContain("chapter_discard_range");
-    expect(doc).toContain("一键修");
+    const [guide, hints] = doc.split("## Agent 查阅提示");
+    expect(guide).toContain("## 写前检查");
+    expect(guide).toContain("阻断项");
+    expect(guide).toContain("确认后才执行");
+    expect(hints).toContain("`chapter_preflight`");
+    expect(hints).toContain("`chapter_discard_range`");
   });
 
   it("每节写作课末尾都链到练习它的功能教程", () => {

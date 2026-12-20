@@ -10,6 +10,8 @@ import type { NarrativeRetrievalChannel } from "../channels.js";
 import { jingweiEntryToContextCard, runtimeStateToContextCards } from "../context-card.js";
 import { factToContextCard, searchFactsByEntities } from "../facts.js";
 import { queryCurrentNarrativeLedger } from "../ledger.js";
+import { narrativeFactSlotKey, normalizeSlotPart } from "../slot-key.js";
+import { queryNarrativeFactSlotHeads } from "../storage.js";
 import type { NarrativeContextCard } from "../types.js";
 
 export interface StateChannelInput {
@@ -18,6 +20,7 @@ export interface StateChannelInput {
   /** 本书经纬条目（装配时读一次传进来，免得每个通道各读一遍整本）；缺省时通道自己读。 */
   readonly jingweiEntries?: readonly StoryJingweiEntryRecord[];
   readonly currentChapter?: number;
+  readonly staleChapters?: readonly number[];
   readonly sceneSpec?: SceneSpec;
   readonly sceneText?: string;
   readonly entities?: readonly string[];
@@ -115,6 +118,7 @@ export function createStateChannel(): NarrativeRetrievalChannel<StateChannelInpu
           const recentLedger = queryCurrentNarrativeLedger(input.storage, {
             bookId: input.bookId,
             asOfChapter,
+            staleChapters: input.staleChapters,
             limit: 16,
           });
           const inferred = uniqueStrings(
@@ -185,9 +189,68 @@ export function createStateChannel(): NarrativeRetrievalChannel<StateChannelInpu
       }
 
       if (input.runtimeSnapshot) {
+        // RuntimeState 把多章事实汇成一张卡，须在汇总之前过滤失效章、已被台账新值取代或已被作废关闭的滞后事实。
+        const { currentState } = input.runtimeSnapshot;
+        const asOfChapter = visibleChapterFor(input.currentChapter);
+        const staleSet = new Set(input.staleChapters ?? []);
+        const runtimeSlotKey = (fact: { subject: string; predicate: string; object: string }) =>
+          narrativeFactSlotKey({
+            bookId: input.bookId,
+            category: "character_state",
+            subject: fact.subject,
+            predicate: fact.predicate,
+            object: fact.object,
+          });
+        const ledgerHeads = queryNarrativeFactSlotHeads(input.storage, {
+          bookId: input.bookId,
+          asOfChapter,
+          staleChapters: input.staleChapters,
+        });
+        const headByRuntimeSlot = new Map(ledgerHeads.map((head) => [runtimeSlotKey(head), head]));
+        const closedTriples = new Set(
+          input.storage.sqlite
+            .prepare<{ subject_key: string | null; predicate: string; object_key: string | null; valid_until_chapter: number }>(`
+              SELECT subject_key, predicate, object_key, valid_until_chapter
+              FROM narrative_fact
+              WHERE book_id = ? AND valid_until_chapter IS NOT NULL
+            `)
+            .all(input.bookId)
+            .filter((row) => !staleSet.has(row.valid_until_chapter) && (asOfChapter === undefined || row.valid_until_chapter <= asOfChapter))
+            .map((row) => `${row.subject_key ?? ""}\u0000${normalizeSlotPart(row.predicate)}\u0000${row.object_key ?? ""}`),
+        );
+        const activeTriples = new Set(
+          ledgerHeads.map((head) => `${normalizeSlotPart(head.subject)}\u0000${normalizeSlotPart(head.predicate)}\u0000${normalizeSlotPart(head.object)}`),
+        );
+
+        const nonStale = currentState.facts.filter((fact) => {
+          if (staleSet.has(fact.sourceChapter)) return false;
+          if (asOfChapter !== undefined && (fact.sourceChapter > asOfChapter || fact.validFromChapter > asOfChapter)) return false;
+          if (fact.validUntilChapter !== null && (asOfChapter === undefined || fact.validUntilChapter <= asOfChapter)) return false;
+          const triple = `${normalizeSlotPart(fact.subject)}\u0000${normalizeSlotPart(fact.predicate)}\u0000${normalizeSlotPart(fact.object)}`;
+          if (closedTriples.has(triple) && !activeTriples.has(triple)) return false;
+          const head = headByRuntimeSlot.get(runtimeSlotKey(fact));
+          if (head) {
+            const headChapter = head.validFromChapter ?? head.sourceChapter ?? 0;
+            if ((headChapter >= fact.validFromChapter || head.sourceType === "manual")
+              && normalizeSlotPart(head.object) !== normalizeSlotPart(fact.object)) {
+              return false;
+            }
+          }
+          return true;
+        });
+
+        const latestBySlot = new Map<string, (typeof nonStale)[number]>();
+        for (const fact of nonStale) {
+          const slot = runtimeSlotKey(fact);
+          const prev = latestBySlot.get(slot);
+          if (!prev || fact.validFromChapter >= prev.validFromChapter) {
+            latestBySlot.set(slot, fact);
+          }
+        }
+        const facts = nonStale.filter((fact) => latestBySlot.get(runtimeSlotKey(fact)) === fact);
         cards.push(...runtimeStateToContextCards({
           bookId: input.bookId,
-          snapshot: input.runtimeSnapshot,
+          snapshot: { ...input.runtimeSnapshot, currentState: { ...currentState, facts } },
           currentChapter: input.currentChapter,
         }).filter((card) => card.channel === "state").map((card) => asStateCard(card, "state channel 注入 RuntimeState 当前状态。")));
       }
@@ -197,9 +260,10 @@ export function createStateChannel(): NarrativeRetrievalChannel<StateChannelInpu
           bookId: input.bookId,
           entities: queryEntities,
           currentChapter: input.currentChapter,
+          staleChapters: input.staleChapters,
           limit,
         });
-        cards.push(...facts.map((fact) => asStateCard(factToContextCard(fact, `state channel 命中当前实体事实：${fact.subject}/${fact.object}`))));
+        cards.push(...facts.map((fact) => asStateCard(factToContextCard(fact, `state channel 命中实体事实：${fact.subject}/${fact.object}`, input.staleChapters))));
       }
 
       // 通道内保留相关度顺序；limit 截断时优先保住 fact / runtime-state，经纬作兜底。

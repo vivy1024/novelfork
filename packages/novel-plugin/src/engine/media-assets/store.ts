@@ -4,9 +4,11 @@ import { join, resolve, sep } from "node:path";
 
 import { writeFileAtomic } from "../writing-resource/atomic-write.js";
 import {
+  BookCoverStoreDocumentSchema,
   MEDIA_ASSET_ID_PATTERN,
   MediaAssetsIndexSchema,
   MediaAssetRecordSchema,
+  type BookCoverStoreDocument,
   type MediaAssetEntityRef,
   type MediaAssetKind,
   type MediaAssetRecord,
@@ -17,6 +19,7 @@ import {
 export const MEDIA_ASSETS_ROOT_REL = join("story", "media-assets");
 export const MEDIA_ASSETS_INDEX_REL = join(MEDIA_ASSETS_ROOT_REL, "index.json");
 export const MEDIA_ASSETS_BLOBS_REL = join(MEDIA_ASSETS_ROOT_REL, "blobs");
+export const BOOK_COVER_REL = join(MEDIA_ASSETS_ROOT_REL, "cover.json");
 
 export const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 120 * 1024 * 1024;
@@ -31,16 +34,19 @@ export interface DetectedMediaFormat {
 export class MediaAssetError extends Error {
   readonly code: string;
   readonly explanation: { readonly whatHappened: string; readonly whyItMatters: string; readonly suggestedAction: string };
+  readonly details?: Readonly<Record<string, unknown>>;
 
   constructor(
     code: string,
     message: string,
     explanation: { readonly whatHappened: string; readonly whyItMatters: string; readonly suggestedAction: string },
+    details?: Readonly<Record<string, unknown>>,
   ) {
     super(message);
     this.name = "MediaAssetError";
     this.code = code;
     this.explanation = explanation;
+    if (details) this.details = details;
   }
 }
 
@@ -144,7 +150,7 @@ export async function withMediaAssetsWrite<T>(bookRoot: string, task: () => Prom
   }
 }
 
-function assertSafeAssetId(assetId: string): void {
+export function assertSafeAssetId(assetId: string): void {
   if (!MEDIA_ASSET_ID_PATTERN.test(assetId)) {
     throw new MediaAssetError("INVALID_ASSET_ID", `无效的媒体资产 ID：${assetId}`, {
       whatHappened: `资产标识「${assetId}」不符合安全格式规范。`,
@@ -154,7 +160,7 @@ function assertSafeAssetId(assetId: string): void {
   }
 }
 
-function resolveBlobPathChecked(bookRoot: string, fileName: string): string {
+export function resolveBlobPathChecked(bookRoot: string, fileName: string): string {
   if (!/^[a-zA-Z0-9._-]{4,120}$/u.test(fileName) || fileName.includes("..")) {
     throw new MediaAssetError("INVALID_ASSET_FILENAME", "非法的资产文件名。", {
       whatHappened: "资产文件名包含不允许的字符或路径片段。",
@@ -173,6 +179,62 @@ function resolveBlobPathChecked(bookRoot: string, fileName: string): string {
     });
   }
   return target;
+}
+
+export function resolveBookCoverPathChecked(bookRoot: string): string {
+  const mediaDir = resolve(bookRoot, MEDIA_ASSETS_ROOT_REL);
+  const target = resolve(mediaDir, "cover.json");
+  const prefix = mediaDir.endsWith(sep) ? mediaDir : `${mediaDir}${sep}`;
+  if (!target.startsWith(prefix)) {
+    throw new MediaAssetError("PATH_TRAVERSAL_BLOCKED", "封面状态路径越界，已拒绝访问。", {
+      whatHappened: "解析后的封面记录路径超出了本书媒体资产目录。",
+      whyItMatters: "防止路径穿越读取或覆盖本书之外的文件。",
+      suggestedAction: "从作品列表重新进入本书后再试。",
+    });
+  }
+  return target;
+}
+
+export async function loadBookCoverDocument(bookRoot: string): Promise<BookCoverStoreDocument> {
+  const path = resolveBookCoverPathChecked(bookRoot);
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { schemaVersion: 1, updatedAt: 0, current: null, history: [] };
+    }
+    throw error;
+  }
+  try {
+    return BookCoverStoreDocumentSchema.parse(JSON.parse(raw));
+  } catch {
+    throw new MediaAssetError("COVER_STATE_CORRUPTED", "本书封面记录无法解析，已拒绝覆盖或清理关联资产。", {
+      whatHappened: "story/media-assets/cover.json 结构损坏或已被非预期修改。",
+      whyItMatters: "继续写入或删除资产可能破坏历史封面引用，导致已生效封面丢失。",
+      suggestedAction: "备份并检查 story/media-assets/cover.json 后重试。",
+    });
+  }
+}
+
+export async function assertMediaAssetNotReferencedByCover(bookRoot: string, assetId: string): Promise<void> {
+  const doc = await loadBookCoverDocument(bookRoot);
+  const usedByCurrent = doc.current?.assetId === assetId;
+  const usedByHistory = doc.history.some((entry) => entry.assetId === assetId);
+  if (!usedByCurrent && !usedByHistory) return;
+  throw new MediaAssetError(
+    "ASSET_IN_USE",
+    usedByCurrent
+      ? `媒体资产「${assetId}」正在作为本书当前封面使用，不能删除或就地覆写。`
+      : `媒体资产「${assetId}」被本书历史封面版本引用，不能删除或就地覆写。`,
+    {
+      whatHappened: usedByCurrent
+        ? `资产「${assetId}」正被本书当前生效的封面引用。`
+        : `资产「${assetId}」仍保存在本书封面历史版本链中，用于随时回退恢复。`,
+      whyItMatters: "删除或原地重生成该资产会导致当前封面或历史封面回退失效。",
+      suggestedAction: "如需更换画面，请上传或新生成一张候选图片并应用为新封面。",
+    },
+  );
 }
 
 export async function loadMediaAssetsIndex(bookRoot: string): Promise<MediaAssetsIndex> {
@@ -344,6 +406,7 @@ export async function readMediaAssetContent(
 export async function deleteMediaAsset(bookRoot: string, assetId: string): Promise<boolean> {
   assertSafeAssetId(assetId);
   return withMediaAssetsWrite(bookRoot, async () => {
+    await assertMediaAssetNotReferencedByCover(bookRoot, assetId);
     const idx = await loadMediaAssetsIndex(bookRoot);
     const target = idx.assets.find((a) => a.assetId === assetId);
     if (!target) return false;

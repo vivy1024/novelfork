@@ -309,6 +309,10 @@ function validateStep(
     }
     maxAutoReturns = raw.maxAutoReturns;
   }
+  if (raw.strictAcceptance !== undefined && typeof raw.strictAcceptance !== "boolean") {
+    throw new WorkflowStoreError(`Recipe #${recipeIndex + 1} step "${id}" strictAcceptance must be a boolean`);
+  }
+  const strictAcceptance = typeof raw.strictAcceptance === "boolean" ? raw.strictAcceptance : undefined;
 
   return {
     id,
@@ -317,6 +321,7 @@ function validateStep(
     enabled,
     ...(outcomes !== undefined ? { outcomes } : {}),
     ...(maxAutoReturns !== undefined ? { maxAutoReturns } : {}),
+    ...(strictAcceptance !== undefined ? { strictAcceptance } : {}),
     ...(executionMode !== undefined ? { executionMode } : {}),
     ...(agentId !== undefined ? { agentId } : {}),
     ...(agentRef !== undefined ? { agentRef } : {}),
@@ -553,7 +558,11 @@ function validateLayout(raw: unknown): WorkflowGraphRecipe["layout"] | undefined
       positions[id] = { x: Number(position.x), y: Number(position.y) };
     }
   }
-  return { positions };
+  // 作者拖过的节点（自动排版不移动）；只保留有位置的 id。
+  const pinned = Array.isArray(raw.pinned)
+    ? [...new Set(raw.pinned.filter((id): id is string => typeof id === "string" && id in positions))]
+    : [];
+  return pinned.length > 0 ? { positions, pinned } : { positions };
 }
 
 /** 图结构方案：校验字段与枚举；已发布的方案还必须通过结构检查。 */

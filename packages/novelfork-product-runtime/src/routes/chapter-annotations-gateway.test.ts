@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { AppError } from "@vivy1024/narrafork-runtime-bridge";
+import { getStorageDatabase } from "@vivy1024/novelfork-core";
+import { createWritingResourceService } from "../../../novel-plugin/src/engine/writing-resource/service";
 import { novelForkProductIntegration } from "../index";
 import { initializeNovelRuntimeStorage } from "../adapters/storage";
 import { moveChapterToTrash, restoreTrashedChapter } from "../../../novel-plugin/src/engine/chapter-trash/trash-store";
@@ -31,7 +33,7 @@ function productApp(user: typeof owner) {
 	mountAuthenticatedRoutes(app);
 	app.onError((error, c) =>
 		error instanceof AppError
-			? c.json({ code: error.code, error: error.message }, error.statusCode as never)
+			? c.json({ code: error.code, error: error.message, details: error.details }, error.statusCode as never)
 			: c.json({ error: String(error) }, 500),
 	);
 	return app;
@@ -67,8 +69,9 @@ function write(app: ReturnType<typeof productApp>, url: string, body: object, me
 
 async function createChapter(app: ReturnType<typeof productApp>, chapterNumber: number) {
 	const response = await write(app, `/api/books/${bookId}/chapters`, { chapterNumber }, "POST");
-	expect(response.status).toBe(201);
-	return ((await response.json()) as { chapter: { path: string; content: string; metadata: { chapterContentHash: string } } }).chapter;
+	const payload = await response.json();
+	expect({ status: response.status, payload }).toMatchObject({ status: 201 });
+	return (payload as { chapter: { path: string; content: string; metadata: { chapterContentHash: string } } }).chapter;
 }
 
 beforeAll(async () => {
@@ -134,14 +137,14 @@ describe("章节旁批产品网关", () => {
 
 	test("网关正文及旁批先保存时，回收保留最新稿件和旁批", async () => {
 		const app = productApp(owner);
-		const { path } = await createChapter(app, 10);
+		const { path, metadata } = await createChapter(app, 10);
 		const body = "# 新稿\r\n\r\n这是最新正文。\r\n";
 		const prefix = `/api/books/${bookId}`;
 		let release!: () => void;
 		const gate = new Promise<void>((resolve) => { release = resolve; });
 		const saved = withChapterIndexLock(bookRoot, async () => {
 			await gate;
-			expect((await write(app, `${prefix}/files`, { path, content: body })).status).toBe(200);
+			expect((await write(app, `${prefix}/files`, { path, content: body, expectedHash: metadata.chapterContentHash })).status).toBe(200);
 			expect((await write(app, `${prefix}/chapters/10/annotations`, { revision: "missing", annotations: [annotation] })).status).toBe(200);
 		});
 		const moved = moveChapterToTrash(bookRoot, { relativePath: path });
@@ -165,7 +168,7 @@ describe("章节旁批产品网关", () => {
 			await gate;
 			return moveChapterToTrash(bookRoot, { relativePath: path });
 		});
-		const editing = write(app, `${prefix}/files`, { path, content: "迟到的正文" });
+		const editing = write(app, `${prefix}/files`, { path, content: "迟到的正文", expectedHash: metadata.chapterContentHash });
 		const saving = write(app, `${prefix}/chapters/11`, { content: "迟到的正文", expectedHash: metadata.chapterContentHash });
 		const annotating = write(app, `${prefix}/chapters/11/annotations`, { revision: "missing", annotations: [annotation] });
 		try {
@@ -206,6 +209,92 @@ describe("章节旁批产品网关", () => {
 		const next = await write(app, `${prefix}/chapters/12`, { content: "改稿二", expectedHash: proseSha256("改稿一") });
 		expect(next.status).toBe(200);
 		expect(await readFile(filename, "utf8")).toBe("改稿二");
+	});
+
+	test("三种覆盖入口均拒绝无基准与已过期的稿件，不改正文、索引或变更流水", async () => {
+		const app = productApp(owner);
+		const base = `/api/books/${bookId}`;
+		const { path, metadata } = await createChapter(app, 14);
+		const chapter = `${base}/chapters/14`;
+		const files = `${base}/files`;
+		const workspace = `${base}/workspace/resources/chapter%3A14`;
+		const reconcile = async (since?: number) => (await write(app, `${base}/chapters/reconcile${since === undefined ? "" : `?since=${since}`}`, {}, "POST")).json();
+		const baseline = await reconcile();
+		const content = "新窗口写下的正文。\r\n";
+		const saved = await write(app, chapter, { content, expectedHash: metadata.chapterContentHash });
+		expect(saved.status).toBe(200);
+		const { chapterContentHash } = await saved.json();
+		expect(chapterContentHash).toBe(proseSha256(content));
+		const feed = await reconcile(baseline.revision);
+		expect(feed.changes).toContainEqual(expect.objectContaining({ chapterNumber: 14, path, kind: "modified" }));
+		const index = await readFile(join(bookRoot, "chapters/index.json"), "utf8");
+		for (const url of [chapter, workspace, files]) {
+			for (const expectedHash of [undefined, metadata.chapterContentHash]) {
+				const stale = await write(app, url, { ...(url === files ? { path } : {}), content: "旧窗口覆盖", expectedHash });
+				expect(stale.status).toBe(409);
+				expect(await stale.json()).toMatchObject({ code: "CHAPTER_CONTENT_CONFLICT", details: { explanation: {
+					whatHappened: expect.any(String), whyItMatters: expect.any(String), suggestedAction: expect.any(String),
+				} } });
+			}
+		}
+		expect(await readFile(join(bookRoot, path), "utf8")).toBe(content);
+		expect(await readFile(join(bookRoot, "chapters/index.json"), "utf8")).toBe(index);
+		expect((await reconcile(feed.revision)).changes).toEqual([]);
+		const lfOnly = content.replace("\r\n", "\n");
+		const accepted = await write(app, files, { path, content: lfOnly, expectedHash: chapterContentHash });
+		expect(accepted.status).toBe(200);
+		expect(await accepted.json()).toMatchObject({ path, chapterContentHash: proseSha256(lfOnly) });
+		expect((await reconcile(feed.revision)).changes).toContainEqual(expect.objectContaining({ path, kind: "modified" }));
+		expect((await write(app, workspace, { content: "过期基准", expectedHash: chapterContentHash })).status).toBe(409);
+		expect(await readFile(join(bookRoot, path), "utf8")).toBe(lfOnly);
+	});
+
+	test("旧书缺失或过期的基准不能物化库稿、迁移扁平章或改动索引；正确基准仍能首次保存", async () => {
+		if (!bookId) throw new Error("未完成测试建书");
+		const app = productApp(owner);
+		const base = `/api/books/${bookId}`;
+		const legacy = await createWritingResourceService({ storage: getStorageDatabase() }).create(bookId, {
+			type: "chapter", status: "accepted", chapterNumber: 17, title: "旧稿", content: "旧书的正文。\r\n",
+		});
+		const flat = join(bookRoot, "chapters/0018_平铺.md");
+		await writeFile(flat, "平铺原文");
+		const before = await listTree(bookRoot);
+		const index = await readFile(join(bookRoot, "chapters/index.json"), "utf8");
+		for (const url of [`${base}/chapters/17`, `${base}/workspace/resources/${legacy.id}`, `${base}/chapters/18`]) {
+			for (const expectedHash of [undefined, proseSha256("过期基准")]) {
+				expect((await write(app, url, { content: "过期覆盖", expectedHash })).status).toBe(409);
+			}
+		}
+		expect(await listTree(bookRoot)).toEqual(before);
+		expect(await readFile(flat, "utf8")).toBe("平铺原文");
+		expect(await readFile(join(bookRoot, "chapters/index.json"), "utf8")).toBe(index);
+		const saved = await write(app, `${base}/workspace/resources/chapter%3A17`, { content: "确认后的新稿", expectedHash: proseSha256(legacy.content) });
+		expect(saved.status).toBe(200);
+		const { resource } = await saved.json();
+		expect(await readFile(join(bookRoot, resource.path), "utf8")).toBe("确认后的新稿");
+	});
+
+	test("同一基准并发覆盖只成功一次；新建与普通 Markdown 不强制版本", async () => {
+		const app = productApp(owner);
+		const base = `/api/books/${bookId}`;
+		const { path, metadata } = await createChapter(app, 15);
+		const expectedHash = metadata.chapterContentHash;
+		const attempts = await Promise.all([
+			write(app, `${base}/chapters/15`, { content: "甲稿", expectedHash }),
+			write(app, `${base}/files`, { path, content: "乙稿", expectedHash }),
+			write(app, `${base}/workspace/resources/chapter%3A15`, { content: "丙稿", expectedHash }),
+		]);
+		expect(attempts.map(({ status }) => status).sort()).toEqual([200, 409, 409]);
+		expect(await readFile(join(bookRoot, path), "utf8")).toBe(["甲稿", "乙稿", "丙稿"][attempts.findIndex((response) => response.ok)]!);
+		const file = (path: string, content: string, mode: "create" | "overwrite") => write(app, `${base}/files`, { path, content, mode });
+		const fresh = "chapters/卷01/0016_新章.md";
+		expect((await file(fresh, "初稿", "create")).status).toBe(200);
+		expect((await file(fresh, "不应覆盖", "create")).status).toBe(409);
+		expect(await readFile(join(bookRoot, fresh), "utf8")).toBe("初稿");
+		for (const note of ["chapters/写作笔记.md", "story/0001_提纲.md", "chapters/_discarded/0001_旧稿.md"]) {
+			expect((await file(note, "笔记", "create")).status).toBe(200);
+			expect((await file(note, "新笔记", "overwrite")).status).toBe(200);
+		}
 	});
 
 	test("覆盖恢复后的工作区保存拒绝旧基准，当前资源可继续保存", async () => {

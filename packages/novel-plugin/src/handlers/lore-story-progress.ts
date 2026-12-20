@@ -30,11 +30,15 @@ export type LoreRelateResult = Readonly<{
   ok: boolean;
   summary: string;
   error?: string;
+  bookId?: string;
+  action?: "created" | "updated" | "conflict";
   entryId?: string;
   title?: string;
   category?: string;
   layer?: string;
   status?: string;
+  version?: number;
+  writeBeforeRevisionId?: string;
 }>;
 
 export interface LoreRelateInput {
@@ -111,16 +115,26 @@ export function handleLoreRelate(input: LoreRelateInput): LoreRelateResult {
     onStaleWrite: (conflict) => { staleConflict = true; recordLedgerConflict(storage, bookId, conflict); },
   });
 
+  const writeAction: "created" | "updated" | "conflict" = staleConflict
+    ? "conflict"
+    : seen
+      ? "updated"
+      : "created";
+
   return {
     ok: true,
     summary: staleConflict
       ? `关系「${title}」（${relationType}）的这次变化没有覆盖作者已改过的内容，已放进冲突待裁决交你核对。`
       : `已写入并生效关系「${title}」（${relationType}），可在经纬历史随时回滚。`,
+    bookId,
+    action: writeAction,
     entryId: entry.id,
     title: entry.title,
     category: "relationships",
     layer: "dynamic",
     status: "confirmed",
+    version: entry.version,
+    ...(!staleConflict && entry.writeBeforeRevisionId ? { writeBeforeRevisionId: entry.writeBeforeRevisionId } : {}),
   };
 }
 

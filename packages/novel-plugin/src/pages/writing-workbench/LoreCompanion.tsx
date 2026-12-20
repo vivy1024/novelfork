@@ -8,11 +8,13 @@
  * 顶部「展开 2D/3D 世界地图」交给宿主全屏 WorldAtlasShell。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Loader2, Map as MapIcon, Search, Snowflake } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Loader2, Map as MapIcon, MapPin, Search, Snowflake } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
 import { fetchJson } from "@/hooks/use-api";
 import { fetchCharacterKernels, type CharacterKernelSummary } from "./character-kernel-client";
+import { CharacterMemoryDossier, type ExplicitMapJumpTarget } from "./CharacterMemoryDossier";
 import { useNarrativeStructure } from "./useNarrativeStructure";
 import { usePacingProfile } from "./usePacingProfile";
 import { JingweiEntryEditor, type JingweiEntryData, type JingweiEntrySavePayload } from "./JingweiEntryEditor";
@@ -80,7 +82,8 @@ export interface LoreCompanionProps {
   /** 手改保存走宿主持有的既有经纬更新接口（作者权威）。 */
   readonly onSaveEntry: (entryId: string, payload: JingweiEntrySavePayload) => Promise<void | { readonly notice?: string }>;
   readonly onDeleteEntry?: (entryId: string) => Promise<void>;
-  readonly onOpenWorldMap?: () => void;
+  readonly onOpenWorldMap?: (entryId?: string | null) => void;
+  readonly onOpenChapter?: (chapterNumber: number, quote?: string) => void;
   readonly onSendToNarrator?: (message: string) => Promise<void> | void;
 }
 
@@ -90,6 +93,16 @@ interface DetailFrame {
   readonly fallbackTitle: string;
 }
 
+interface MapBindingIndex {
+  readonly boundLocationByEntryId: ReadonlyMap<string, { readonly locationId: string; readonly name: string }>;
+  readonly characterPosByEntityId: ReadonlyMap<string, { readonly locationId: string; readonly locationName: string }>;
+}
+
+const EMPTY_MAP_BINDINGS: MapBindingIndex = {
+  boundLocationByEntryId: new Map(),
+  characterPosByEntityId: new Map(),
+};
+
 export function LoreCompanion({
   bookId,
   nodes,
@@ -98,36 +111,111 @@ export function LoreCompanion({
   onSaveEntry,
   onDeleteEntry,
   onOpenWorldMap,
+  onOpenChapter,
 }: LoreCompanionProps) {
   const [filter, setFilter] = useState<LoreFilter>("all");
   const [query, setQuery] = useState("");
   const [facts, setFacts] = useState<readonly EntityFactLite[]>([]);
   const [kernels, setKernels] = useState<readonly CharacterKernelSummary[]>([]);
+  const [mapBindings, setMapBindings] = useState<MapBindingIndex>(EMPTY_MAP_BINDINGS);
+  const [mapBindingFailed, setMapBindingFailed] = useState(false);
   const [stack, setStack] = useState<readonly DetailFrame[]>([]);
   const [detail, setDetail] = useState<JingweiEntryData | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailReloadSeq, setDetailReloadSeq] = useState(0);
   const handledRequestSeqRef = useRef(0);
+  const bookReqSeqRef = useRef(0);
+  const detailReqSeqRef = useRef(0);
 
   const structure = useNarrativeStructure(bookId);
   const pacing = usePacingProfile(bookId);
 
-  // 事实与角色内核：卡片「一行状态 / 最近出场 / 冷场」的权威源
+  // 仅真实切书时清空，避免 StrictMode 重放挂载副作用时丢掉已消费的打开请求。
+  const activeBookRef = useRef(bookId);
+  useLayoutEffect(() => {
+    if (activeBookRef.current === bookId) return;
+    activeBookRef.current = bookId;
+    bookReqSeqRef.current += 1;
+    detailReqSeqRef.current += 1;
+    setFacts([]);
+    setKernels([]);
+    setMapBindings(EMPTY_MAP_BINDINGS);
+    setStack([]);
+    setDetail(null);
+    setDetailError(null);
+    setDetailLoading(false);
+  }, [bookId]);
+
+  // 事实、角色内核与世界地图显式绑定（整书卡片摘要用；按章历史回看由详情分区独立按章投影）
   useEffect(() => {
-    let cancelled = false;
+    const seq = bookReqSeqRef.current;
+    const controller = new AbortController();
     void fetchJson<{ items?: EntityFactLite[]; facts?: EntityFactLite[] }>(
       `/api/books/${encodeURIComponent(bookId)}/narrative-memory/facts`,
     )
       .then((payload) => {
-        if (!cancelled) setFacts(payload.items ?? payload.facts ?? []);
+        if (seq === bookReqSeqRef.current) setFacts(payload.items ?? payload.facts ?? []);
       })
-      .catch(() => { if (!cancelled) setFacts([]); });
+      .catch(() => { if (seq === bookReqSeqRef.current) setFacts([]); });
     void fetchCharacterKernels(bookId)
-      .then((list) => { if (!cancelled) setKernels(list); })
-      .catch(() => { if (!cancelled) setKernels([]); });
-    return () => { cancelled = true; };
-  }, [bookId]);
+      .then((list) => { if (seq === bookReqSeqRef.current) setKernels(list); })
+      .catch(() => { if (seq === bookReqSeqRef.current) setKernels([]); });
+
+    // 读取本书已落位地图的明确 jingweiEntryId / entityId 绑定（绝不用字符串同名猜测）
+    setMapBindings(EMPTY_MAP_BINDINGS);
+    setMapBindingFailed(false);
+    const mapQs = new URLSearchParams({ project: "1" });
+    if (currentChapter !== undefined && Number.isSafeInteger(currentChapter) && currentChapter > 0) {
+      mapQs.set("asOfChapter", String(currentChapter));
+    }
+    void fetch(`/api/books/${encodeURIComponent(bookId)}/world-map?${mapQs}`, { signal: controller.signal })
+      .then(async (res) => (res.ok ? res.json() : null))
+      .then((payload: {
+        map?: { locations?: ReadonlyArray<{ id?: string; name?: string; jingweiEntryId?: string; placement?: { mapId?: string } }> };
+        projection?: { characterPositions?: ReadonlyArray<{ entityId?: string; locationId?: string; locationName?: string; staleSinceChapter?: number }> };
+      } | null) => {
+        if (controller.signal.aborted || seq !== bookReqSeqRef.current) return;
+        if (!payload?.map?.locations) {
+          setMapBindingFailed(true);
+          return;
+        }
+        const placedIds = new Set<string>();
+        const byEntryId = new Map<string, { locationId: string; name: string }>();
+        for (const loc of payload.map.locations) {
+          if (typeof loc.id === "string" && loc.id && loc.placement?.mapId) {
+            placedIds.add(loc.id);
+            if (typeof loc.jingweiEntryId === "string" && loc.jingweiEntryId.trim()) {
+              byEntryId.set(loc.jingweiEntryId.trim(), {
+                locationId: loc.id,
+                name: typeof loc.name === "string" && loc.name.trim() ? loc.name.trim() : loc.id,
+              });
+            }
+          }
+        }
+        const byEntityId = new Map<string, { locationId: string; locationName: string }>();
+        for (const pos of payload.projection?.characterPositions ?? []) {
+          if (
+            typeof pos.entityId === "string"
+            && pos.entityId
+            && typeof pos.locationId === "string"
+            && placedIds.has(pos.locationId)
+            && pos.staleSinceChapter === undefined
+          ) {
+            byEntityId.set(pos.entityId, {
+              locationId: pos.locationId,
+              locationName: typeof pos.locationName === "string" && pos.locationName ? pos.locationName : pos.locationId,
+            });
+          }
+        }
+        setMapBindings({ boundLocationByEntryId: byEntryId, characterPosByEntityId: byEntityId });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted && seq === bookReqSeqRef.current) setMapBindingFailed(true);
+      });
+
+    return () => { controller.abort(); };
+  }, [bookId, currentChapter]);
 
   // 只收经纬条目节点：章节摘要/时间线等动态分类不出现在设定浏览器（它们在「大纲与伏笔」）
   const entries = useMemo(
@@ -144,7 +232,9 @@ export function LoreCompanion({
       .map((node) => {
         const entryId = entryNodeIdOf(node);
         const nodeFacts = factsForNodeOf(node, entryId, factIndex);
-        const entity = entities.find((item) => item.entryId === entryId || item.canonicalName === node.title);
+        // 优先按明确的经纬条目 ID 关联叙事实体，不跨异名合并
+        const entity = (entryId ? entities.find((item) => item.entryId === entryId) : undefined)
+          ?? entities.find((item) => !item.entryId && item.canonicalName === node.title);
         const kernel = kernels.find((item) => item.characterId === entryId);
         const face = deriveLoreCardFace({
           node,
@@ -171,18 +261,20 @@ export function LoreCompanion({
 
   const openByNameOrId = useCallback((request: { entryId?: string; name?: string }) => {
     if (request.entryId) {
+      if (request.entryId.startsWith("ent:")) return false;
       const node = entries.find((item) => entryNodeIdOf(item) === request.entryId);
       pushCard(request.entryId, node?.title ?? request.name ?? request.entryId);
       return true;
     }
     if (request.name) {
       const needle = request.name.trim();
-      const node = entries.find((item) => {
+      const matches = entries.filter((item) => {
         if (item.title === needle) return true;
         const aliases = Array.isArray(item.metadata?.aliases) ? item.metadata.aliases : [];
         return aliases.some((alias) => typeof alias === "string" && alias === needle);
       });
-      if (node) {
+      if (matches.length === 1) {
+        const node = matches[0]!;
         const entryId = entryNodeIdOf(node);
         if (entryId) {
           pushCard(entryId, node.title);
@@ -196,53 +288,139 @@ export function LoreCompanion({
   // 外部打开请求（seq 驱动，重复同名请求也能再次生效）
   useEffect(() => {
     if (!openCardRequest || openCardRequest.seq === handledRequestSeqRef.current) return;
-    handledRequestSeqRef.current = openCardRequest.seq;
-    openByNameOrId(openCardRequest);
+    if (openByNameOrId(openCardRequest)) handledRequestSeqRef.current = openCardRequest.seq;
   }, [openCardRequest, openByNameOrId]);
 
   const topFrame = stack.length > 0 ? stack[stack.length - 1]! : null;
 
-  // 载入详情：正文与字段必须拿全量条目，列表节点只带摘要
+  // 载入详情：正文与字段必须拿全量条目，列表节点只带摘要；切书或切卡立即作废旧请求
   useEffect(() => {
     if (!topFrame) {
       setDetail(null);
       setDetailError(null);
+      setDetailLoading(false);
       return;
     }
-    let cancelled = false;
+    const seq = ++detailReqSeqRef.current;
+    setDetail(null);
     setDetailLoading(true);
     setDetailError(null);
     void fetchJson<{ entry?: JingweiEntryData } | JingweiEntryData>(
       `/api/books/${encodeURIComponent(bookId)}/jingwei/entries/${encodeURIComponent(topFrame.entryId)}`,
     )
       .then((payload) => {
-        if (cancelled) return;
+        if (seq !== detailReqSeqRef.current) return;
         const entry = "entry" in payload && payload.entry ? payload.entry : payload as JingweiEntryData;
         setDetail({ ...entry, id: entry.id ?? topFrame.entryId });
       })
       .catch((cause) => {
-        if (cancelled) return;
+        if (seq !== detailReqSeqRef.current) return;
         setDetail(null);
         setDetailError(cause instanceof Error ? cause.message : "读取条目详情失败");
       })
-      .finally(() => { if (!cancelled) setDetailLoading(false); });
-    return () => { cancelled = true; };
+      .finally(() => { if (seq === detailReqSeqRef.current) setDetailLoading(false); });
+    return () => { detailReqSeqRef.current += 1; };
   }, [bookId, topFrame, detailReloadSeq]);
 
   const popCard = useCallback(() => {
     setStack((previous) => previous.slice(0, -1));
   }, []);
 
+  const topNode = useMemo(
+    () => (topFrame ? entries.find((item) => entryNodeIdOf(item) === topFrame.entryId) : undefined),
+    [entries, topFrame],
+  );
+
+  const effectiveDetail = useMemo<JingweiEntryData | null>(() => {
+    if (!detail) return null;
+    const nodeCategory = typeof topNode?.metadata?.category === "string" ? topNode.metadata.category : undefined;
+    const nodeFields = topNode?.metadata?.fields && typeof topNode.metadata.fields === "object"
+      ? (topNode.metadata.fields as Record<string, unknown>)
+      : undefined;
+    return {
+      ...detail,
+      ...(!detail.category && nodeCategory ? { category: nodeCategory } : {}),
+      ...(!detail.fields && nodeFields ? { fields: nodeFields } : {}),
+    };
+  }, [detail, topNode]);
+
+  const effectiveCategory = useMemo(
+    () => (effectiveDetail ? normalizeCategory(effectiveDetail.category ?? "").category : null),
+    [effectiveDetail],
+  );
+
+  const detailEntity = useMemo(() => {
+    if (!effectiveDetail) return undefined;
+    const matches = entities.filter((item) => item.entryId === effectiveDetail.id);
+    const entity = matches.length === 1 ? matches[0] : undefined;
+    if (!entity?.id.trim() || (effectiveCategory === "characters" && entity.entityType !== "character")) return undefined;
+    return entity;
+  }, [effectiveDetail, effectiveCategory, entities]);
+
+  const detailFacts = useMemo(() => {
+    if (!effectiveDetail) return [];
+    if (topNode) return factsForNodeOf(topNode, effectiveDetail.id, factIndex);
+    return factIndex.byEntryId.get(effectiveDetail.id) ?? [];
+  }, [effectiveDetail, topNode, factIndex]);
+
+  const detailKernel = useMemo(
+    () => (effectiveDetail ? kernels.find((k) => k.characterId === effectiveDetail.id) : undefined),
+    [effectiveDetail, kernels],
+  );
+
+  const explicitMapTarget = useMemo<ExplicitMapJumpTarget | null>(() => {
+    if (!effectiveDetail) return null;
+    if (effectiveCategory === "locations") {
+      const bound = mapBindings.boundLocationByEntryId.get(effectiveDetail.id);
+      return bound ? { focusId: effectiveDetail.id, locationName: bound.name } : null;
+    }
+    if (effectiveCategory === "characters") {
+      // 1. 优先使用世界地图投影中按叙事实体 ID（entity.entryId === detail.id）明确关联的在位点
+      if (detailEntity) {
+        const pos = mapBindings.characterPosByEntityId.get(detailEntity.id);
+        if (pos) {
+          return { focusId: `search:location:${pos.locationId}`, locationName: pos.locationName };
+        }
+      }
+      // 2. 其次检查带明确 objectEntryId 且已落位地图的位置事实（绝不用同名字符串猜测）
+      const linkedFacts = [...detailFacts]
+        .filter((f) => Boolean((f as { objectEntryId?: string }).objectEntryId))
+        .sort((a, b) => (b.validFromChapter ?? b.sourceChapter ?? 0) - (a.validFromChapter ?? a.sourceChapter ?? 0));
+      for (const fact of linkedFacts) {
+        const objEntryId = (fact as { objectEntryId?: string }).objectEntryId;
+        if (objEntryId) {
+          const bound = mapBindings.boundLocationByEntryId.get(objEntryId);
+          if (bound) return { focusId: objEntryId, locationName: bound.name };
+        }
+      }
+    }
+    return null;
+  }, [effectiveDetail, effectiveCategory, detailEntity, detailFacts, mapBindings]);
+
   const relatedEntries = useMemo(() => {
-    if (!detail?.relatedEntryIds) return undefined;
-    return detail.relatedEntryIds.map((id) => ({
+    if (!effectiveDetail?.relatedEntryIds) return undefined;
+    return effectiveDetail.relatedEntryIds.map((id) => ({
       id,
       title: entries.find((node) => entryNodeIdOf(node) === id)?.title ?? id,
     }));
-  }, [detail, entries]);
+  }, [effectiveDetail, entries]);
 
   return (
-    <div className="flex h-full min-h-0 flex-col" data-testid="lore-companion">
+    <div
+      className="flex h-full min-h-0 flex-col"
+      data-testid="lore-companion"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.defaultPrevented || stack.length === 0) return;
+        if (event.target instanceof HTMLElement) {
+          const tag = event.target.tagName;
+          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target.isContentEditable) return;
+          if (event.target.closest('[role="dialog"]')) return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        popCard();
+      }}
+    >
       {topFrame ? (
         /* 详情编辑：就地滑入，带返回栈 */
         <div className="flex min-h-0 flex-1 flex-col" data-testid="lore-detail-pane">
@@ -257,9 +435,21 @@ export function LoreCompanion({
               返回{stack.length > 1 ? ` ${stack[stack.length - 2]!.fallbackTitle}` : "列表"}
             </button>
             <span className="ml-1 truncate text-xs font-medium text-foreground">
-              {detail?.title ?? topFrame.fallbackTitle}
+              {effectiveDetail?.title ?? topFrame.fallbackTitle}
             </span>
-            {stack.length > 1 ? (
+            {effectiveCategory !== "characters" && explicitMapTarget && onOpenWorldMap ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="lore-locate-on-map"
+                onClick={() => onOpenWorldMap(explicitMapTarget.focusId)}
+                className="ml-auto h-8 gap-1 px-2 text-2xs text-primary"
+              >
+                <MapPin className="size-3.5 shrink-0" />
+                <span>定位地图</span>
+              </Button>
+            ) : stack.length > 1 ? (
               <span className="ml-auto shrink-0 text-2xs tabular-nums text-muted-foreground">{stack.length} 层</span>
             ) : null}
           </div>
@@ -280,37 +470,73 @@ export function LoreCompanion({
                   返回列表
                 </button>
               </div>
-            ) : detail ? (
-              <div className="flex flex-col">
-                {normalizeCategory(detail.category ?? "").category === "characters" ? (
-                  <div className="border-b border-border px-3 py-2">
-                    <CharacterRenamePanel
-                      bookId={bookId}
-                      entryId={detail.id}
-                      oldName={detail.title}
-                      onChanged={() => setDetailReloadSeq((seq) => seq + 1)}
-                    />
-                  </div>
-                ) : null}
-                <JingweiEntryEditor
-                  key={`${detail.id}:${detail.updatedAt ?? ""}:${detailReloadSeq}`}
+            ) : effectiveDetail ? (
+              effectiveCategory === "characters" ? (
+                <CharacterMemoryDossier
+                  key={`${bookId}:${effectiveDetail.id}`}
                   bookId={bookId}
-                  entry={detail}
-                  sourceLabel="设定与地图"
-                  onSave={onSaveEntry}
-                  {...(onDeleteEntry ? {
-                    onDelete: async (entryId: string) => {
-                      await onDeleteEntry(entryId);
-                      setStack((previous) => previous.filter((frame) => frame.entryId !== entryId));
-                    },
-                  } : {})}
-                  {...(relatedEntries ? { relatedEntries } : {})}
-                  onNavigateToEntry={(entryId) => {
-                    const node = entries.find((item) => entryNodeIdOf(item) === entryId);
-                    pushCard(entryId, node?.title ?? entryId);
-                  }}
+                  entry={effectiveDetail}
+                  {...(detailEntity ? { entity: detailEntity } : {})}
+                  wholeBookFacts={detailFacts}
+                  {...(detailKernel ? { kernel: detailKernel } : {})}
+                  {...(currentChapter !== undefined ? { currentChapter } : {})}
+                  mapBindingFailed={mapBindingFailed}
+                  explicitMapTarget={explicitMapTarget}
+                  {...(onOpenWorldMap ? { onOpenWorldMap } : {})}
+                  {...(onOpenChapter ? { onOpenChapter } : {})}
+                  settingsSlot={
+                    <div className="flex flex-col">
+                      <div className="border-b border-border px-3 py-2">
+                        <CharacterRenamePanel
+                          bookId={bookId}
+                          entryId={effectiveDetail.id}
+                          oldName={effectiveDetail.title}
+                          onChanged={() => setDetailReloadSeq((seq) => seq + 1)}
+                        />
+                      </div>
+                      <JingweiEntryEditor
+                        key={`${effectiveDetail.id}:${effectiveDetail.updatedAt ?? ""}:${detailReloadSeq}`}
+                        bookId={bookId}
+                        entry={effectiveDetail}
+                        sourceLabel="设定与地图"
+                        onSave={onSaveEntry}
+                        {...(onDeleteEntry ? {
+                          onDelete: async (entryId: string) => {
+                            await onDeleteEntry(entryId);
+                            setStack((previous) => previous.filter((frame) => frame.entryId !== entryId));
+                          },
+                        } : {})}
+                        {...(relatedEntries ? { relatedEntries } : {})}
+                        onNavigateToEntry={(entryId) => {
+                          const node = entries.find((item) => entryNodeIdOf(item) === entryId);
+                          pushCard(entryId, node?.title ?? entryId);
+                        }}
+                      />
+                    </div>
+                  }
                 />
-              </div>
+              ) : (
+                <div className="flex flex-col">
+                  <JingweiEntryEditor
+                    key={`${effectiveDetail.id}:${effectiveDetail.updatedAt ?? ""}:${detailReloadSeq}`}
+                    bookId={bookId}
+                    entry={effectiveDetail}
+                    sourceLabel="设定与地图"
+                    onSave={onSaveEntry}
+                    {...(onDeleteEntry ? {
+                      onDelete: async (entryId: string) => {
+                        await onDeleteEntry(entryId);
+                        setStack((previous) => previous.filter((frame) => frame.entryId !== entryId));
+                      },
+                    } : {})}
+                    {...(relatedEntries ? { relatedEntries } : {})}
+                    onNavigateToEntry={(entryId) => {
+                      const node = entries.find((item) => entryNodeIdOf(item) === entryId);
+                      pushCard(entryId, node?.title ?? entryId);
+                    }}
+                  />
+                </div>
+              )
             ) : null}
           </div>
         </div>
@@ -334,7 +560,7 @@ export function LoreCompanion({
                 <button
                   type="button"
                   data-testid="lore-open-world-map"
-                  onClick={onOpenWorldMap}
+                  onClick={() => onOpenWorldMap()}
                   className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md bg-primary/10 px-2 text-2xs font-medium text-primary transition-colors hover:bg-primary/15"
                   title="全屏打开 2D/3D 世界地图"
                 >

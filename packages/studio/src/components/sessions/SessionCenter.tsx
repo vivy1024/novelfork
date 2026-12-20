@@ -428,16 +428,16 @@ export function SessionCenter({
 	return (
 		<section
 			className={cn(
-				"flex h-full min-h-0 flex-1 flex-col gap-4 overflow-auto p-6",
+				"flex h-full min-h-0 w-full flex-1 flex-col gap-5 overflow-auto p-6 sm:px-8",
 				className,
 			)}
 			aria-label="叙述者中心"
 		>
-			<header className="flex flex-wrap items-start justify-between gap-3">
+			<header className="flex flex-wrap items-end justify-between gap-3 border-b border-border/70 pb-4">
 				<div>
-					<h1 className="text-2xl font-semibold">叙述者中心</h1>
+					<h1 className="nf-display text-2xl font-semibold tracking-tight text-foreground">叙述者中心</h1>
 					<p className="mt-1 text-sm text-muted-foreground">
-						作品内的对话请在写作台里管理。
+						集中管理独立创作对话与归档记录；单部作品的专属陪写对话在书籍工作台内随时开启。
 					</p>
 				</div>
 				<div className="flex flex-wrap items-center gap-2">
@@ -677,38 +677,47 @@ export function SessionCenter({
 										</div>
 									</div>
 								</CardHeader>
-								<CardContent className="flex flex-col gap-3 text-xs text-muted-foreground">
-									<div className="grid gap-1 sm:grid-cols-2">
+								<CardContent className="flex flex-col gap-2.5 text-xs text-muted-foreground">
+									<div className="grid gap-1.5 sm:grid-cols-2">
 										<span>模型：{narrator.model || "跟随默认"}</span>
 										<span>推理：{narrator.reasoningEffort ?? "默认"}</span>
 										<span>
 											权限：{PERMISSION_LABELS[narrator.permissionMode]}
 										</span>
-										<span>消息：{narrator.messageCount}</span>
-										<span className="inline-flex items-center gap-1">
-											<Terminal aria-hidden="true" className="size-3" />
-											终端：{narrator.activeTerminalCount}
-										</span>
-										<span className="inline-flex items-center gap-1">
-											<Box aria-hidden="true" className="size-3" />
-											容器：{narrator.runningContainerCount}/
-											{narrator.containerCount}
-										</span>
-										<span className="inline-flex items-center gap-1">
-											<Users aria-hidden="true" className="size-3" />
-											在线查看者：{narrator.viewers.length}
-										</span>
+										<span>消息：{narrator.messageCount} 条</span>
 									</div>
-									{narrator.binding?.kind === "novel.book" ? (
-										<p className="truncate">
-											绑定书籍：{narrator.binding.bookId}
-										</p>
-									) : null}
-									<p className="truncate">工作目录：{narrator.cwd ?? "默认"}</p>
-									<div className="flex flex-wrap gap-x-4 gap-y-1">
+									<div className="flex flex-wrap gap-x-4 gap-y-1 text-2xs">
 										<span>最后消息：{formatDate(narrator.lastMessageAt)}</span>
 										<span>最近更新：{formatDate(narrator.updatedAt)}</span>
 									</div>
+									<details className="rounded-md border border-border/60 bg-muted/20 px-2.5 py-1.5 text-2xs">
+										<summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
+											运行环境详情
+										</summary>
+										<div className="mt-2 space-y-1.5">
+											<div className="flex flex-wrap gap-x-4 gap-y-1">
+												<span className="inline-flex items-center gap-1">
+													<Terminal aria-hidden="true" className="size-3" />
+													终端：{narrator.activeTerminalCount}
+												</span>
+												<span className="inline-flex items-center gap-1">
+													<Box aria-hidden="true" className="size-3" />
+													容器：{narrator.runningContainerCount}/
+													{narrator.containerCount}
+												</span>
+												<span className="inline-flex items-center gap-1">
+													<Users aria-hidden="true" className="size-3" />
+													在线查看者：{narrator.viewers.length}
+												</span>
+											</div>
+											{narrator.binding?.kind === "novel.book" ? (
+												<p className="truncate">
+													绑定书籍：{narrator.binding.bookId}
+												</p>
+											) : null}
+											<p className="truncate">工作目录：{narrator.cwd ?? "默认"}</p>
+										</div>
+									</details>
 									{narrator.errorMessage ? (
 										<p className="text-destructive">
 											最近错误：{narrator.errorMessage}

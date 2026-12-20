@@ -8,10 +8,12 @@ import { NarrativeContextCardSchema, NarrativeFactSchema, type NarrativeContextC
 
 export interface SearchFactsByEntitiesInput extends QueryNarrativeFactsInput {
   readonly entities: readonly string[];
+  readonly staleChapters?: readonly number[];
 }
 
 export interface ExpandFactsOneHopInput {
   readonly bookId: string;
+  readonly staleChapters?: readonly number[];
   readonly entities: readonly string[];
   readonly currentChapter?: number;
   readonly categories?: readonly string[];
@@ -145,6 +147,7 @@ export function searchFactsByEntities(storage: StorageDatabase, input: SearchFac
   const ledger = queryCurrentNarrativeLedger(storage, {
     bookId: input.bookId,
     asOfChapter,
+    staleChapters: input.staleChapters,
     categories: input.categories,
     entities,
     predicates: input.predicates?.length ? [...input.predicates] : undefined,
@@ -168,6 +171,7 @@ export function expandFactsOneHop(storage: StorageDatabase, input: ExpandFactsOn
     predicates: input.predicates,
     layer: input.layer,
     currentChapter: input.currentChapter,
+    staleChapters: input.staleChapters,
     limit,
   });
 
@@ -194,6 +198,7 @@ export function expandFactsOneHop(storage: StorageDatabase, input: ExpandFactsOn
       predicates: input.predicates,
       layer: input.layer,
       currentChapter: input.currentChapter,
+      staleChapters: input.staleChapters,
       limit: maxPerEntity + direct.length,
     }).filter((fact) => !direct.some((directFact) => tupleKey(directFact) === tupleKey(fact)));
 
@@ -209,9 +214,21 @@ export function expandFactsOneHop(storage: StorageDatabase, input: ExpandFactsOn
   return result;
 }
 
-export function factToContextCard(fact: NarrativeFact, reason?: string): NarrativeContextCard {
+/** 上次确认不是当前状态。降档后只剩标题或简述时，也须保留复核提示。 */
+export function factReplayNote(
+  fact: { sourceChapter?: number | null; validUntilChapter?: number | null; category: string },
+  staleChapters: readonly number[] = [],
+): string {
+  const chapter = fact.sourceChapter;
+  if (!chapter || !staleChapters.length) return "";
+  const stale = staleChapters.find((n) => n > chapter && (fact.validUntilChapter === n || fact.category === "location"));
+  return stale ? `第${chapter}章上次确认，第${stale}章起待复核` : "";
+}
+
+export function factToContextCard(fact: NarrativeFact, reason?: string, staleChapters?: readonly number[]): NarrativeContextCard {
   const parsed = NarrativeFactSchema.parse(fact);
-  const tuple = `${parsed.subject} ${parsed.predicate} ${parsed.object}`;
+  const note = factReplayNote({ ...parsed, sourceChapter: parsed.sourceChapter ?? parsed.validFromChapter }, staleChapters);
+  const tuple = `${note ? `【${note}】` : ""}${parsed.subject} ${parsed.predicate} ${parsed.object}`;
   const content = [
     tuple,
     `分类：${parsed.category}`,

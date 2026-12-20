@@ -13,11 +13,9 @@ import {
   computeAuthorShare,
   extractRevisionPairs,
   readChapterAiDraft,
-  readChapterVaultDetail,
   saveChapterAiDraft,
   STYLE_VAULT_BLOB_RELATIVE_DIR,
   STYLE_VAULT_RELATIVE_DIR,
-  summarizeStyleVault,
 } from "./style-vault.js";
 
 const aiText = [
@@ -73,7 +71,7 @@ describe("文风金库文件", () => {
     return { number, title, fileName, wordCount: content.length, updatedAt: "2026-09-29T00:00:00.000Z" };
   }
 
-  it("保存与读取原稿；全书汇总区分有无原稿，按字数加权总占比", async () => {
+  it("保存与读取原稿；没有原稿的章节返回 null", async () => {
     const edited = `${aiText}\n她没等到车。`;
     await writeChapterIndex(bookRoot, [await chapter(1, "雨夜", edited), await chapter(2, "手写", "作者自己写的一章。")]);
     await saveChapterAiDraft(bookRoot, { chapterNumber: 1, text: aiText, source: "pipeline.write" });
@@ -81,13 +79,7 @@ describe("文风金库文件", () => {
     expect(await readChapterAiDraft(bookRoot, 1)).toMatchObject({ chapterNumber: 1, text: aiText, source: "pipeline.write" });
     expect(await readChapterAiDraft(bookRoot, 2)).toBeNull();
 
-    const summary = await summarizeStyleVault(bookRoot);
-    expect(summary.chapters.map((item) => [item.chapterNumber, item.hasAiDraft])).toEqual([[1, true], [2, false]]);
-    expect(summary.chapters[0]!.share!.authorChars).toBe("她没等到车。".length);
-    expect(summary.overallAuthorRatio).toBeCloseTo(summary.chapters[0]!.share!.authorRatio);
-
-    const detail = await readChapterVaultDetail(bookRoot, 1);
-    expect(detail).toMatchObject({ hasAiDraft: true, revisionPairs: [] });
+    expect(computeAuthorShare(aiText, edited).authorChars).toBe("她没等到车。".length);
   });
 
   it("新格式：每章只存指针，正文按 sha256 存一份；同文多章去重", async () => {
@@ -120,7 +112,7 @@ describe("文风金库文件", () => {
     expect((await readChapterAiDraft(bookRoot, 1))?.text).toBe(rewritten);
   });
 
-  it("旧格式（正文内联）照常读出并参与人工占比；重写后升级为指针", async () => {
+  it("旧格式（正文内联）照常读出；重写后升级为指针", async () => {
     const edited = `${aiText}
 她没等到车。`;
     await writeChapterIndex(bookRoot, [await chapter(1, "雨夜", edited)]);
@@ -132,13 +124,12 @@ describe("文风金库文件", () => {
     expect(await readChapterAiDraft(bookRoot, 1)).toMatchObject({
       text: aiText, source: "chapter.write", sha256: createHash("sha256").update(aiText, "utf8").digest("hex"),
     });
-    const summary = await summarizeStyleVault(bookRoot);
-    expect(summary.chapters[0]!.share!.authorChars).toBe("她没等到车。".length);
+    expect(computeAuthorShare((await readChapterAiDraft(bookRoot, 1))!.text, edited).authorChars).toBe("她没等到车。".length);
 
     await saveChapterAiDraft(bookRoot, { chapterNumber: 1, text: aiText, source: "pipeline.write" });
     const pointer = JSON.parse(await readFile(join(bookRoot, STYLE_VAULT_RELATIVE_DIR, "chapter-0001.json"), "utf8"));
     expect(pointer.schemaVersion).toBe(2);
-    expect((await summarizeStyleVault(bookRoot)).chapters[0]!.share!.authorChars).toBe("她没等到车。".length);
+    expect((await readChapterAiDraft(bookRoot, 1))?.text).toBe(aiText);
   });
 
   it("指针在但正文缺失或被改动时如实报错", async () => {
@@ -149,16 +140,13 @@ describe("文风金库文件", () => {
     await expect(readChapterAiDraft(bookRoot, 1)).rejects.toThrow("被改动过");
     await rm(blob);
     await expect(readChapterAiDraft(bookRoot, 1)).rejects.toThrow("正文缺失");
-    expect((await summarizeStyleVault(bookRoot)).chapters[0]).toMatchObject({ hasAiDraft: true, error: expect.stringContaining("正文缺失") });
   });
 
   it("原稿损坏时如实报错，不当作没有 AI 参与", async () => {
     await writeChapterIndex(bookRoot, [await chapter(1, "雨夜", aiText)]);
     await mkdir(join(bookRoot, STYLE_VAULT_RELATIVE_DIR), { recursive: true });
     await writeFile(join(bookRoot, STYLE_VAULT_RELATIVE_DIR, "chapter-0001.json"), JSON.stringify({ schemaVersion: 9 }), "utf8");
-    const summary = await summarizeStyleVault(bookRoot);
-    expect(summary.chapters[0]).toMatchObject({ hasAiDraft: true, error: expect.stringContaining("格式不对") });
-    expect(summary.overallAuthorRatio).toBeNull();
+    await expect(readChapterAiDraft(bookRoot, 1)).rejects.toThrow("格式不对");
   });
 
   it("采纳改稿写入「作者改稿」来源并排在最前，重复采纳去重，版本不符拒绝", async () => {

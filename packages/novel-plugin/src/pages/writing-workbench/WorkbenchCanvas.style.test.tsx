@@ -19,7 +19,7 @@ describe("文风预设接入划词写作", () => {
   it("新预设使用指南，保存事件只刷新当前书，空指南不回退到数字指令", async () => {
     let guideText = "克制叙述，通过选择刻画人物";
     const styleRequests = vi.fn(() => reply({ source: "preset", guideText, profile: { avgSentenceLength: 18 } }));
-    vi.stubGlobal("fetch", vi.fn(async (path: string) => String(path).endsWith("/style/profile") ? styleRequests() : reply({})));
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => String(path).endsWith("/style/preset") ? styleRequests() : reply({})));
     render(<WorkbenchCanvas node={chapter} bookId="book-a" onSave={vi.fn()} />);
     await waitFor(() => expect(screen.getByLabelText("划词文风").textContent).toBe(guideText));
     expect(screen.getByLabelText("划词文风").textContent).not.toContain("18");
@@ -35,8 +35,8 @@ describe("文风预设接入划词写作", () => {
     let finishOld!: (response: Response) => void;
     const old = new Promise<Response>((resolve) => { finishOld = resolve; });
     vi.stubGlobal("fetch", vi.fn(async (path: string) => {
-      if (String(path) === "/api/books/book-a/style/profile") return old;
-      if (String(path) === "/api/books/book-b/style/profile") return reply({ source: "preset", guideText: "乙书的写法" });
+      if (String(path) === "/api/books/book-a/style/preset") return old;
+      if (String(path) === "/api/books/book-b/style/preset") return reply({ source: "preset", guideText: "乙书的写法" });
       return reply({});
     }));
     const rendered = render(<WorkbenchCanvas node={chapter} bookId="book-a" onSave={vi.fn()} />);

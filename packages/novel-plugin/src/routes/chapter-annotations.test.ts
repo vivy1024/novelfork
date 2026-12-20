@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { chapterAnnotationsRevision } from "../engine/chapter-annotations/store.js";
+import { moveChapterToTrash, purgeTrashedChapter, restoreTrashedChapter } from "../engine/chapter-trash/trash-store.js";
 import { createChapterAnnotationsRouter } from "./chapter-annotations.js";
 
 const tempDirs: string[] = [];
@@ -133,6 +134,65 @@ describe("createChapterAnnotationsRouter", () => {
     const cleared = await (await put(6, { revision: saved.revision, annotations: [] })).json() as { revision: string; annotations: unknown[] };
     expect(cleared).toMatchObject({ revision: "missing", annotations: [] });
     await expect(stat(join(bookRoot, "story", "annotations", "chapter-0006.json"))).rejects.toThrow();
+  });
+
+  it("换稿后相同旁批内容也不接受旧修订号，普通改字、清空旁批和清除回收记录不换稿", async () => {
+    const { bookRoot, put, router, url } = await setup(7);
+    const read = async () => (await (await router.request(url(7))).json()) as { revision: string };
+    const note = annotation("a");
+    await put(7, { revision: "missing", annotations: [note] });
+    const original = await read();
+    const first = await moveChapterToTrash(bookRoot, { chapterNumber: 7 });
+    await writeFile(join(bookRoot, "chapters/0007_药园.md"), "第二稿");
+    const replacement = await read();
+    expect(replacement.revision).not.toBe("missing");
+    expect((await put(7, { revision: "missing", annotations: [note] })).status).toBe(409);
+    await writeFile(join(bookRoot, "chapters/0007_药园.md"), "第二稿正常改字");
+    expect((await put(7, { revision: replacement.revision, annotations: [note] })).status).toBe(200);
+    const second = await read();
+    await restoreTrashedChapter(bookRoot, first.trashId, { overwrite: true });
+    const restored = await read();
+    for (const stale of [original, second]) {
+      const result = await put(7, { revision: stale.revision, annotations: [] });
+      expect(result.status).toBe(409);
+      expect(await result.json()).toMatchObject({ error: { code: "CHAPTER_ANNOTATIONS_MANUSCRIPT_CHANGED" } });
+    }
+    const cleared = await put(7, { revision: restored.revision, annotations: [] });
+    expect(cleared.status).toBe(200);
+    const clearedRevision = (await cleared.json() as { revision: string }).revision;
+    expect(clearedRevision).not.toBe(replacement.revision);
+    const [displaced] = JSON.parse(await readFile(join(bookRoot, ".novelfork/trash/index.json"), "utf8"));
+    await purgeTrashedChapter(bookRoot, displaced.trashId);
+    expect((await read()).revision).toBe(clearedRevision);
+    expect((await put(7, { revision: clearedRevision, annotations: [note] })).status).toBe(200);
+  });
+
+  it("旧版裸数组旁批另存到新章时仍可读取，不混入被替换章节的旁批", async () => {
+    const { bookRoot, router, url } = await setup(3);
+    await mkdir(join(bookRoot, "story/annotations"), { recursive: true });
+    const raw = JSON.stringify([annotation("legacy")]);
+    await writeFile(join(bookRoot, "story/annotations/chapter-0003.json"), raw);
+    const entry = await moveChapterToTrash(bookRoot, { chapterNumber: 3 });
+    await restoreTrashedChapter(bookRoot, entry.trashId, { newChapterNumber: 5 });
+    expect(await readFile(join(bookRoot, "story/annotations/chapter-0005.json"), "utf8")).toBe(raw);
+    expect(await (await router.request(url(5))).json()).toMatchObject({ annotations: [annotation("legacy")] });
+  });
+
+  it("稿件标记路径越界或已损坏时，不能降级成未换稿", async () => {
+    const { bookRoot, put, router, url } = await setup(2);
+    const outside = await tempDir("novelfork-annotations-id-");
+    const metadata = join(bookRoot, ".novelfork");
+    const directory = join(metadata, "chapter-generations");
+    await mkdir(metadata);
+    await symlink(outside, directory, "junction");
+    expect((await router.request(url(2))).status).toBe(403);
+    expect((await put(2, { revision: "missing", annotations: [annotation("a")] })).status).toBe(403);
+    expect(await readdir(outside)).toEqual([]);
+    await rm(directory, { recursive: true });
+    await mkdir(directory);
+    await writeFile(join(directory, "2.txt"), "无法识别");
+    expect((await router.request(url(2))).status).toBe(503);
+    expect((await put(2, { revision: "missing", annotations: [annotation("a")] })).status).toBe(503);
   });
 
   it("越界章号与残缺请求体被拒绝，且不写盘", async () => {

@@ -56,6 +56,7 @@ describe("buildStorylineStateCard", () => {
     expect(card).toContain("剧情线当前状态 · 第25章视角");
     expect(card).toContain("林舟");
     expect(card).toContain("伤势已痊愈");
+    expect(card).not.toContain("伤势未愈");
     expect(card).toContain("山门");
     expect(card).toContain("重开大典");
     // 第 8 章已失效的封锁事实不得出现
@@ -66,9 +67,67 @@ describe("buildStorylineStateCard", () => {
     storage.close();
   });
 
+  it("按来源章和生效章双重截断，生成剧情线前排除失效机器事实", () => {
+    const storage = makeStorage();
+    try {
+      const base = { subject: "许穗", predicate: "位置", validUntilChapter: null, updatedAt: "2026-08-01T00:00:00.000Z" };
+      insert(storage, { ...base, id: "old", object: "南港", sourceChapter: 1, validUntilChapter: 3 });
+      insert(storage, { ...base, id: "stale", object: "新南港", sourceChapter: 3 });
+      insert(storage, { ...base, id: "future", object: "北港", sourceChapter: 5 });
+      insert(storage, { ...base, id: "manual", predicate: "携带", object: "书信", sourceChapter: 3 });
+      storage.sqlite.prepare("UPDATE narrative_fact SET valid_from_chapter = NULL WHERE id = 'future'").run();
+      storage.sqlite.prepare("UPDATE narrative_fact SET source_type = 'manual' WHERE id = 'manual'").run();
+      const input = { bookId: "book-1", chapterNumber: 4 };
+      expect(buildStorylineStateCard(storage, { ...input, chapterNumber: 0 })).toBe("");
+      const stale = buildStorylineStateCard(storage, { ...input, staleChapters: [3] });
+      expect(stale).toContain("书信");
+      expect(stale).toContain("南港");
+      expect(stale).toContain("上次确认");
+      expect(stale).not.toMatch(/新南港|北港/u);
+      const fresh = buildStorylineStateCard(storage, input);
+      expect(fresh).toContain("新南港");
+      expect(fresh).not.toContain("北港");
+    } finally {
+      storage.close();
+    }
+  });
+
   it("没有有效事实时返回空串", () => {
     const storage = makeStorage();
     expect(buildStorylineStateCard(storage, { bookId: "book-1", chapterNumber: 3 })).toBe("");
     storage.close();
+  });
+
+  it("跨层同槽覆盖且旧事实为 plot 主线节点时，仍只保留最新槽位状态而非旧状态", () => {
+    const storage = makeStorage();
+    try {
+      storage.sqlite.exec(`
+        CREATE TABLE narrative_event (
+          id TEXT PRIMARY KEY,
+          book_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          tier TEXT,
+          story_decision TEXT
+        );
+        INSERT INTO narrative_event (id, book_id, status, tier, story_decision)
+        VALUES ('ev-plot-old', 'book-1', 'applied', 'plot', 'turning_point'),
+               ('ev-state-new', 'book-1', 'applied', 'state', NULL);
+      `);
+      storage.sqlite.prepare(`
+        INSERT INTO narrative_fact (
+          id, book_id, subject, predicate, object, category, layer, confidence,
+          source_type, source_id, source_chapter, valid_from_chapter, valid_until_chapter,
+          created_at, updated_at
+        ) VALUES
+          ('f-canon-plot', 'book-1', '苏晚', '当前位置', '东栈桥', 'location', 'canon', 0.99, 'event', 'ev-plot-old', 1, 1, NULL, '2026-08-05T00:00:00.000Z', '2026-08-05T00:00:00.000Z'),
+          ('f-dyn-latest', 'book-1', '苏晚', '所在', '雾港灯塔', 'location', 'dynamic', 0.85, 'event', 'ev-state-new', 3, 3, NULL, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z')
+      `).run();
+
+      const card = buildStorylineStateCard(storage, { bookId: "book-1", chapterNumber: 3, maxFactsPerSubject: 1 });
+      expect(card).toContain("雾港灯塔");
+      expect(card).not.toContain("东栈桥");
+    } finally {
+      storage.close();
+    }
   });
 });

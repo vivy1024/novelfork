@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { proposeSelectionCandidate } from "../../../handlers/selection-candidate-tools";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ChapterLocationContext, RETURN_TO_MANUSCRIPT_EVENT } from "../ide/chapter-location";
 import { ChapterEditor, type SelectionCandidate } from "./ChapterEditor";
 
 // 去掉依赖浏览器布局的缩略图和浮层；正文仍用真实 TipTap。
@@ -15,6 +16,70 @@ vi.mock("@tiptap/react", async (importOriginal) => ({
   BubbleMenu: () => null,
 }));
 
+it("原句只在目标章节就绪后高亮，不改正文，不传给并排编辑器", async () => {
+  const request = { bookId: "book-1", chapterNumber: 2, quote: "煤铲撞了炉门", consumed: vi.fn() };
+  const onContentChange = vi.fn();
+  const editor = (chapterNumber: number) => <ChapterEditor bookId="book-1" chapterNumber={chapterNumber} content="煤铲撞了炉门。" onContentChange={onContentChange} />;
+  const view = (chapter: number) => <>
+    <ChapterLocationContext.Provider value={request}>{editor(chapter)}</ChapterLocationContext.Provider>
+    {editor(2)}
+  </>;
+  const { container, rerender } = render(view(1));
+  expect(request.consumed).not.toHaveBeenCalled();
+  rerender(view(2));
+  expect(await screen.findByDisplayValue(request.quote)).toBeTruthy();
+  const [primary, secondary] = container.querySelectorAll(".ProseMirror");
+  await waitFor(() => expect([...primary!.querySelectorAll(".search-highlight-current")].map(span => span.textContent).join("")).toBe(request.quote));
+  expect(secondary!.querySelector(".search-highlight-current")).toBeNull();
+  expect(request.consumed).toHaveBeenCalledTimes(1);
+  expect(onContentChange).not.toHaveBeenCalled();
+});
+
+it("原句已修改或有歧义时提示未能精确定位，不乱选第一处，回到稿纸恢复原选区与滚动位置", async () => {
+  const onContentChange = vi.fn();
+  const missingReq = { bookId: "book-1", chapterNumber: 1, quote: "早已被删改的原句", seq: 1, consumed: vi.fn() };
+  const ambiguousReq = { bookId: "book-1", chapterNumber: 1, quote: "断桥残雪", seq: 2, consumed: vi.fn() };
+
+  const renderWithReq = (req: typeof missingReq | null) => (
+    <ChapterLocationContext.Provider value={req}>
+      <ChapterEditor
+        bookId="book-1"
+        chapterNumber={1}
+        content={"第一段写断桥残雪。\n\n第二段又写断桥残雪。"}
+        onContentChange={onContentChange}
+      />
+    </ChapterLocationContext.Provider>
+  );
+
+  const { container, rerender } = render(renderWithReq(missingReq));
+  const noticeMissing = await screen.findByTestId("chapter-locate-notice");
+  expect(noticeMissing.getAttribute("data-locate-kind")).toBe("missing");
+  expect(container.querySelector(".search-highlight-current")).toBeNull();
+  expect(missingReq.consumed).toHaveBeenCalledTimes(1);
+
+  rerender(renderWithReq(ambiguousReq));
+  const noticeAmbiguous = await screen.findByTestId("chapter-locate-notice");
+  expect(noticeAmbiguous.getAttribute("data-locate-kind")).toBe("ambiguous");
+  expect(noticeAmbiguous.textContent).toContain("2 处");
+  // 有歧义时绝不自动选中或高亮第一处
+  expect(container.querySelector(".search-highlight-current")).toBeNull();
+  expect(ambiguousReq.consumed).toHaveBeenCalledTimes(1);
+
+  // 作者显式点「逐处搜索」后才打开搜索栏高亮核对
+  fireEvent.click(screen.getByTestId("chapter-locate-open-search"));
+  expect(await screen.findByDisplayValue("断桥残雪")).toBeTruthy();
+
+  // 关闭搜索并模拟「回到稿纸」恢复滚动位置
+  const scroller = container.querySelector(".chapter-editor-wrapper") as HTMLElement;
+  Object.defineProperty(scroller, "scrollTop", { value: 180, writable: true });
+  fireEvent.scroll(scroller);
+  scroller.scrollTop = 0;
+  act(() => {
+    window.dispatchEvent(new CustomEvent(RETURN_TO_MANUSCRIPT_EVENT));
+  });
+  expect(scroller.scrollTop).toBe(180);
+  expect(onContentChange).not.toHaveBeenCalled();
+});
 function candidate(overrides: Partial<SelectionCandidate> = {}): SelectionCandidate {
   return {
     kind: "selection-candidate",

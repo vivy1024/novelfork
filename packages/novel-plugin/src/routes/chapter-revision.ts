@@ -1,20 +1,17 @@
 /**
- * 整章改动「采用」接口（T5.3）与章节 Git 历史 / 回滚接口。
+ * 章节 Git 历史 / 回滚接口。
  *
- * revision-apply 由 Studio 的整章改动候选卡（ChapterRevisionCard，artifact 带 originalHash
- * 与新正文）点「采用」时调用：用 handleChapterWrite 的 expectedHash 乐观锁校验
- * 「采用那一刻的正文，确实还是候选生成时看到的那一版」，不一致就 409 告知原因，绝不悄悄覆盖。
- *
- * 现状：当前叙述者工具里没有产整章候选的工具（旧的整章候选工具已下线）。叙述者改旧章走原生
- * Read/Edit/Write + chapter.commit（mode=revision），划词改写走 chapter.propose_selection；
- * 这条接口只服务历史会话里留下的整章候选卡。采用后走 chapter-change-effects 的改稿副作用，不自动重结算。
+ * 叙述者改旧章走原生 Read/Edit/Write + chapter.commit（mode=revision），划词改写走 chapter.propose_selection；
+ * 旧的整章候选卡与它的「采用」接口已随无生产者的历史结果卡一并删除。
  */
 
 import { Hono } from "hono";
-import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { withChapterIndexLock } from "../engine/writing-resource/chapter-index-lock.js";
+import { readChapterManuscriptId } from "../engine/chapter-annotations/store.js";
+import { proseSha256 } from "../engine/writing-resource/prose-digest.js";
 import { countChapterLength, getStorageDatabase, isSafeBookId, StateManager } from "@vivy1024/novelfork-core";
 
-import { handleChapterWrite } from "../handlers/chapter-write.js";
 import {
   listBookChapterCommits,
   readBookChapterAtCommit,
@@ -22,7 +19,7 @@ import {
 } from "../engine/writing-resource/book-git-commit.js";
 import { applyChapterContentChange } from "../engine/writing-resource/chapter-change-effects.js";
 import { createWritingResourceFileStore } from "../engine/writing-resource/file-store.js";
-import { CHAPTERS_DIRECTORY } from "../engine/writing-resource/chapter-layout.js";
+import { CHAPTERS_DIRECTORY, listChapterFiles } from "../engine/writing-resource/chapter-layout.js";
 import { resolveChapterFile } from "../engine/writing-resource/chapter-path-guard.js";
 import { join } from "node:path";
 
@@ -36,6 +33,22 @@ async function readBody(c: { req: { json: () => Promise<unknown> } }): Promise<R
 }
 
 const HEX_64 = /^[0-9a-f]{64}$/u;
+
+function restoreConflict(reason: "missing-baseline" | "changed" | "locked") {
+  const explanation = {
+    whatHappened: reason === "missing-baseline"
+      ? "缺少打开章节时的版本基准，未恢复历史版本。"
+      : reason === "locked" ? "当前书籍正在写入，未恢复历史版本。" : "章节正文已在别处变更或移出，未恢复历史版本。",
+    whyItMatters: "直接恢复可能覆盖另一窗口或叙述者刚写入的正文。",
+    suggestedAction: "保留当前草稿，重新读取章节并核对历史版本后再恢复。",
+  };
+  return {
+    ok: false,
+    error: reason === "locked" ? "chapter-write-locked" : "chapter-concurrent-modification",
+    summary: Object.values(explanation).join("\n"),
+    explanation,
+  };
+}
 
 /**
  * 索引里的 fileName 不可信：先经章节路径守卫验证它严格落在 chapters/ 内
@@ -56,57 +69,6 @@ function resolveChapterRelativePath(bookRoot: string, fileName: string): string 
 export function createChapterRevisionRouter(options: CreateChapterRevisionRouterOptions = {}): Hono {
   const app = new Hono();
 
-  app.post("/api/books/:bookId/chapters/:chapterNumber/revision-apply", async (c) => {
-    const bookId = c.req.param("bookId");
-    if (!isSafeBookId(bookId)) {
-      return c.json({ ok: false, error: "invalid-book-id", summary: "书籍 ID 不合法" }, 400);
-    }
-    const bookRoot = options.resolveBookRoot?.(bookId);
-    if (!bookRoot) {
-      return c.json({ ok: false, error: "book-root-unavailable", summary: "找不到这本书的可信目录，无法落盘。" }, 404);
-    }
-    const chapterNumber = Number(c.req.param("chapterNumber"));
-    if (!Number.isSafeInteger(chapterNumber) || chapterNumber < 1) {
-      return c.json({ ok: false, error: "invalid-chapter-number", summary: "章号必须是正整数" }, 400);
-    }
-
-    const body = await readBody(c);
-    const originalHash = typeof body.originalHash === "string" ? body.originalHash.trim() : "";
-    const content = typeof body.content === "string" ? body.content : "";
-    if (!HEX_64.test(originalHash)) {
-      return c.json({
-        ok: false,
-        error: "invalid-original-hash",
-        summary: "originalHash 缺失或不是 64 位小写十六进制。请从叙述者结果卡的候选里点「采用」，不要手工拼请求。",
-      }, 400);
-    }
-    if (!content.trim()) {
-      return c.json({ ok: false, error: "empty-content", summary: "新正文不能为空。" }, 400);
-    }
-
-    const result = await handleChapterWrite(
-      { bookId, chapterNumber, content, expectedHash: originalHash },
-      { bookRoot, storage: getStorageDatabase(), purpose: "revision" },
-    );
-    if (!result.ok) {
-      const status = result.error === "chapter-concurrent-modification" ? 409 : 422;
-      return c.json({
-        ok: false,
-        error: result.error,
-        summary: result.summary,
-        ...(result.explanation ? { explanation: result.explanation } : {}),
-        ...(result.data !== undefined ? { data: result.data } : {}),
-      }, status);
-    }
-    return c.json({
-      ok: true,
-      kind: "chapter-revision-applied",
-      newHash: createHash("sha256").update(content, "utf8").digest("hex"),
-      summary: result.summary,
-      data: result.data,
-    });
-  });
-
   // 列出章节在书根 Git 仓库中的历史版本（支持返回指定 commit 的预览内容）
   app.get("/api/books/:bookId/chapters/:chapterNumber/history", async (c) => {
     const bookId = c.req.param("bookId");
@@ -121,13 +83,12 @@ export function createChapterRevisionRouter(options: CreateChapterRevisionRouter
     if (!Number.isSafeInteger(chapterNumber) || chapterNumber < 1) {
       return c.json({ ok: false, error: "invalid-chapter-number", summary: "章号必须是正整数" }, 400);
     }
-    const fileStore = createWritingResourceFileStore(() => bookRoot);
-    const existing = await fileStore.findAcceptedChapter(bookId, chapterNumber);
+    // 与恢复预检使用同一只读路径。浏览历史不能为旧书迁移文件或补写索引。
+    const existing = (await listChapterFiles(bookRoot)).find((file) => file.number === chapterNumber);
     if (!existing) {
       return c.json({ ok: false, error: "chapter-not-found", summary: `第 ${chapterNumber} 章不存在。` }, 404);
     }
-    const fileName = String((existing.metadata as { fileName?: unknown } | undefined)?.fileName ?? "").trim();
-    const relativePath = resolveChapterRelativePath(bookRoot, fileName);
+    const relativePath = resolveChapterRelativePath(bookRoot, existing.relativePath);
     if (!relativePath) {
       return c.json({
         ok: false,
@@ -182,26 +143,20 @@ export function createChapterRevisionRouter(options: CreateChapterRevisionRouter
       return c.json({ ok: false, error: "missing-commit-sha", summary: "请提供要恢复的 commitSha。" }, 400);
     }
 
-    const stateManager = new StateManager("", { resolveBookDir: () => bookRoot });
-    let releaseLock: (() => Promise<void>) | undefined;
-    try {
-      releaseLock = await stateManager.acquireBookLock(bookId);
-    } catch (error) {
-      return c.json({
-        ok: false,
-        error: "chapter-write-locked",
-        summary: `当前书籍正在写入，请稍后重试：${error instanceof Error ? error.message : String(error)}`,
-      }, 409);
+    const expectedHash = body.expectedHash;
+    if (expectedHash === undefined) return c.json(restoreConflict("missing-baseline"), 409);
+    if (typeof expectedHash !== "string" || !HEX_64.test(expectedHash)) {
+      return c.json({ ...restoreConflict("missing-baseline"), error: "invalid-expected-hash" }, 400);
     }
 
-    try {
-      const fileStore = createWritingResourceFileStore(() => bookRoot);
-      const existing = await fileStore.findAcceptedChapter(bookId, chapterNumber);
-      if (!existing) {
-        return c.json({ ok: false, error: "chapter-not-found", summary: `第 ${chapterNumber} 章不存在。` }, 404);
+    const restoreLocked = async () => {
+      if (body.expectedManuscriptId !== undefined && body.expectedManuscriptId !== await readChapterManuscriptId(bookRoot, chapterNumber)) {
+        return c.json(restoreConflict("changed"), 409);
       }
-      const fileName = String((existing.metadata as { fileName?: unknown } | undefined)?.fileName ?? "").trim();
-      const relativePath = resolveChapterRelativePath(bookRoot, fileName);
+      // 与工作区共用串行锁。先只读检查，过期请求绝不能触发 fileStore 的建索引与卷布局迁移。
+      const target = (await listChapterFiles(bookRoot)).find((file) => file.number === chapterNumber);
+      if (!target) return c.json(restoreConflict("changed"), 409);
+      const relativePath = resolveChapterRelativePath(bookRoot, target.relativePath);
       if (!relativePath) {
         return c.json({
           ok: false,
@@ -209,12 +164,17 @@ export function createChapterRevisionRouter(options: CreateChapterRevisionRouter
           summary: `第 ${chapterNumber} 章在索引中的文件名不合法（含越界路径），已拒绝按它恢复；请检查 chapters/index.json。`,
         }, 422);
       }
-      const previousWordCount = existing.wordCount ?? 0;
-
+      const current = await readFile(join(bookRoot, relativePath), "utf8").catch(() => null);
+      if (current === null || proseSha256(current) !== expectedHash) return c.json(restoreConflict("changed"), 409);
       const snapshot = await readBookChapterAtCommit(bookRoot, relativePath, commitSha);
       if (!snapshot.ok || snapshot.content === undefined) {
         return c.json({ ok: false, error: "restore-failed", summary: snapshot.reason ?? "读取目标历史版本失败。" }, 404);
       }
+      // Git 取快照期间外部编辑器仍可写盘，写回前复核实际索引选中的那一份。
+      const fileStore = createWritingResourceFileStore(() => bookRoot);
+      const existing = await fileStore.findAcceptedChapter(bookId, chapterNumber);
+      if (!existing || proseSha256(existing.content) !== expectedHash) return c.json(restoreConflict("changed"), 409);
+      const previousWordCount = existing.wordCount;
       const restoredContent = snapshot.content;
       const wordCount = countChapterLength(restoredContent, "zh_chars");
       const updated = await fileStore.update(bookId, existing.id, { content: restoredContent, wordCount });
@@ -225,13 +185,15 @@ export function createChapterRevisionRouter(options: CreateChapterRevisionRouter
       // fileStore.update 已把正文原子落盘并更新索引；git 侧只负责暂存与 revert 提交，
       // 不再重写一遍正文文件（skipFileWrite）。git 失败不影响已落盘正文，
       // 但必须如实以 committed: false + gitWarning 返回，不得包装成完全成功。
+      // 旧平铺章在确认写入时才可能迁入卷目录；历史快照沿用旧路径，新路径也需纳入这次恢复。
+      const savedPath = typeof updated.metadata.chapterPath === "string" ? updated.metadata.chapterPath : relativePath;
       const gitRes = await restoreBookChapterFromCommit({
         bookRoot,
         chapterNumber,
         title: existing.title,
         relativePath,
         commitSha,
-        extraStagePaths: ["chapters/index.json"],
+        extraStagePaths: ["chapters/index.json", savedPath],
         skipFileWrite: true,
       });
       const gitWarning = gitRes.committed === true
@@ -257,8 +219,9 @@ export function createChapterRevisionRouter(options: CreateChapterRevisionRouter
         ok: true,
         chapterNumber,
         title: existing.title,
-        relativePath,
-        content: restoredContent,
+        relativePath: savedPath,
+        content: updated.content,
+        chapterContentHash: proseSha256(updated.content),
         wordCount,
         restoredFromSha: gitRes.restoredFromSha ?? snapshot.shortSha ?? commitSha,
         committed: gitRes.committed === true,
@@ -267,9 +230,22 @@ export function createChapterRevisionRouter(options: CreateChapterRevisionRouter
         ...(gitWarning ? { gitWarning } : {}),
         summary: `已将第 ${chapterNumber} 章恢复至历史版本 ${gitRes.restoredFromSha ?? snapshot.shortSha ?? commitSha}${gitWarning ? "（正文已落盘，但 git 恢复提交未成功，详见 gitWarning）" : ""}。`,
       });
-    } finally {
-      if (releaseLock) await releaseLock().catch(() => {});
-    }
+    };
+
+    return withChapterIndexLock(bookRoot, async () => {
+      const stateManager = new StateManager("", { resolveBookDir: () => bookRoot });
+      let releaseLock: () => Promise<void>;
+      try {
+        releaseLock = await stateManager.acquireBookLock(bookId);
+      } catch {
+        return c.json(restoreConflict("locked"), 409);
+      }
+      try {
+        return await restoreLocked();
+      } finally {
+        await releaseLock().catch(() => {});
+      }
+    });
   });
 
   return app;

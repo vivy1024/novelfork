@@ -43,7 +43,7 @@ export interface LiteHealthAndFactsPanelProps {
   readonly currentChapter?: number;
   /** 当前稿纸正文（穿帮词扫描用，零 Token 本地规则）。 */
   readonly content?: string;
-  readonly onOpenChapter?: (chapterNumber: number) => void;
+  readonly onOpenChapter?: (chapterNumber: number, quote?: string) => void;
   readonly onSendToNarrator?: (message: string) => Promise<void> | void;
   readonly onRequestTargetedFix?: (issue: ContinuityIssueLite, prompt: string) => void;
 }
@@ -276,7 +276,7 @@ export function LiteHealthAndFactsPanel({
       <figcaption className="flex min-h-8 flex-wrap items-center gap-x-1 text-2xs text-muted-foreground">
         <span>{label}</span>
         {onOpenChapter ? (
-          <button type="button" onClick={() => onOpenChapter(quote.chapter)} className="min-h-8 rounded px-1 tabular-nums text-primary hover:bg-primary/10">
+          <button type="button" onClick={() => onOpenChapter(quote.chapter, quote.text)} className="min-h-8 rounded px-1 tabular-nums text-primary hover:bg-primary/10">
             第 {quote.chapter} 章
           </button>
         ) : <span className="tabular-nums">第 {quote.chapter} 章</span>}

@@ -27,12 +27,14 @@ import {
   updatePracticeSession,
   validateDualReviewSubmission,
   type DualReviewResult,
+  type PracticePrompt,
   type PracticeSession,
 } from "../engine/practice/index.js";
 
 export interface PracticeToolDeps {
   readonly bookRoot: string;
-  readonly bookId: string;
+  /** 个人库没有书籍身份；只有 IME 需要用书籍 ID 读取经纬。 */
+  readonly bookId?: string;
   /** IME 词库导出需要读经纬存储；不需要的 action 可不传。 */
   readonly storage?: StorageDatabase;
 }
@@ -73,14 +75,19 @@ function sessionPayload(session: PracticeSession): Record<string, unknown> {
 }
 
 /** practice_open：开题（种子轮换 + 主题改写 + 可选脱敏素材卡），可顺带存初稿。 */
-export async function handlePracticeOpen(deps: PracticeToolDeps, input: Readonly<Record<string, unknown>>): Promise<PracticeToolResult> {
-  const offset = await countPracticeSessions(deps.bookRoot);
+export async function handlePracticeOpen(
+  deps: PracticeToolDeps,
+  input: Readonly<Record<string, unknown>>,
+  selectedSeed?: PracticePrompt,
+): Promise<PracticeToolResult> {
+  const offset = selectedSeed ? 0 : await countPracticeSessions(deps.bookRoot);
   const topic = readString(input, "topic");
   const techniqueHint = readString(input, "techniqueHint");
   // 参照书优先 referenceBookTitle，兼容复用拆书系共用的 bookTitle 字段。
   const referenceBookTitle = readString(input, "referenceBookTitle") || readString(input, "bookTitle");
 
   const composed = await composePracticePrompt(deps.bookRoot, {
+    ...(selectedSeed ? { selectedSeed } : {}),
     ...(topic ? { topic } : {}),
     ...(techniqueHint ? { techniqueHint } : {}),
     ...(referenceBookTitle ? { referenceBookTitle } : {}),
@@ -150,15 +157,7 @@ async function storeDraft(deps: PracticeToolDeps, sessionId: string, draftText: 
   }));
   if (!updated) return fail("session-not-found", `练笔会话 ${sessionId} 不存在或编号不合法。`);
 
-  const protocol = buildDualReviewProtocol({
-    promptText: session.prompt.prompt,
-    technique: session.prompt.technique,
-    constraints: session.prompt.constraints,
-    draftText: normalized,
-    draftRound: round,
-    ...(session.prompt.referenceCard ? { referenceCard: session.prompt.referenceCard } : {}),
-    ...(round === 2 && session.review?.oneThingToChange ? { previousOneThing: session.review.oneThingToChange } : {}),
-  });
+  const protocol = buildPracticeReviewProtocol(session, normalized, round);
 
   return succeed(
     `已存第 ${round} 稿（${charCount(normalized)} 字）。看稿协议在 protocol 字段：把它发给模型看稿，看稿产出用 practice_review 交回，宿主做结构校验——两视角齐全、各带一个追问、只改一件事，不合格原样打回。`,
@@ -170,6 +169,19 @@ async function storeDraft(deps: PracticeToolDeps, sessionId: string, draftText: 
       protocolNote: "看稿协议只看不写：任何改写、续写、示范正文都会被宿主一票否决。",
     },
   );
+}
+
+/** 首次交稿与仅重试看稿必须使用相同的题目、稿件和上一轮要求。 */
+export function buildPracticeReviewProtocol(session: PracticeSession, draftText: string, round: 1 | 2): string {
+  return buildDualReviewProtocol({
+    promptText: session.prompt.prompt,
+    technique: session.prompt.technique,
+    constraints: session.prompt.constraints,
+    draftText,
+    draftRound: round,
+    ...(session.prompt.referenceCard ? { referenceCard: session.prompt.referenceCard } : {}),
+    ...(round === 2 && session.review?.oneThingToChange ? { previousOneThing: session.review.oneThingToChange } : {}),
+  });
 }
 
 /** practice_draft：交稿（第一稿或改后第二稿）。 */
@@ -215,6 +227,7 @@ export async function handlePracticeReview(deps: PracticeToolDeps, input: Readon
   await updatePracticeSession(deps.bookRoot, sessionId, (current) => ({
     ...current,
     review,
+    reviewRound: current.draft2 ? 2 : 1,
     reviewJargon: validation.jargonHits,
     reviewAt: new Date().toISOString(),
   }));
@@ -265,7 +278,7 @@ export async function handlePracticeSession(deps: PracticeToolDeps, input: Reado
 }
 
 /** practice_ime_dict：导出输入法词库（搜狗/QQ 拼音退化纯词 txt 或 Rime dict.yaml）。 */
-export async function handlePracticeImeDict(deps: PracticeToolDeps, input: Readonly<Record<string, unknown>>): Promise<PracticeToolResult> {
+export async function handlePracticeImeDict(deps: PracticeToolDeps & { readonly bookId: string }, input: Readonly<Record<string, unknown>>): Promise<PracticeToolResult> {
   const format = normalizeImeFormat(input.format);
   if (!format) {
     return fail("invalid-format", "format 只支持 sogou | rime：sogou 是纯词 txt（仓库无拼音依赖，词 + 空拼音退化格式），rime 是 dict.yaml。");

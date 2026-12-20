@@ -95,10 +95,11 @@ export function RuntimeNativeNarratorPanelMount({
 		}) => renderToolResult({
 			toolName: input.toolName,
 			result: input.result,
+			...(bookId ? { bookId } : {}),
 			onAction: input.onAction ?? onAction,
 			...(onOpenArtifact ? { onOpenArtifact } : {}),
 		}),
-		[onAction, onOpenArtifact],
+		[bookId, onAction, onOpenArtifact],
 	);
 
 	useEffect(() => {
