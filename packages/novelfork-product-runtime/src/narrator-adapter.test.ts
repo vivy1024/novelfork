@@ -33,7 +33,7 @@ describe("产品注册给 Runtime 的书籍叙述者适配器", () => {
 		expect(byTool.get("chapter_commit")).toMatchObject({ id: "novelfork.chapter.commit", defaultMode: "resident" });
 		expect(byTool.get("workflow_step")?.defaultMode).toBe("resident");
 		expect(byTool.get("chapter_discard_range")).toMatchObject({ id: "novelfork.chapter.discard-range", defaultMode: "manual" });
-		expect(byTool.get("market_radar")?.defaultMode).toBe("resident");
+		expect(byTool.get("market_radar")?.defaultMode).toBe("auto");
 	});
 
 	test("Runtime 的套路校验全部接受（id 合法、工具都已注册、互不抢占）", async () => {

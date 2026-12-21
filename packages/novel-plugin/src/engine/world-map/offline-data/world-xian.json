@@ -1,0 +1,208 @@
+{
+  "name": "Natural Earth · 西安 2026",
+  "file": "world-xian.pmtiles",
+  "version": "1.0.0",
+  "attribution": "Made with Natural Earth · © OpenStreetMap contributors · openstreetmap.org/copyright · ODbL 1.0 · Geofabrik",
+  "archive": "PMTiles v3",
+  "format": "pbf",
+  "tileCompression": "gzip",
+  "minzoom": 0,
+  "maxzoom": 14,
+  "bounds": [
+    -180,
+    -85.05112878,
+    180,
+    85.05112878
+  ],
+  "city": {
+    "name": "西安市",
+    "year": 2026,
+    "osmId": "244082124",
+    "center": [
+      108.9423363,
+      34.261004
+    ],
+    "bounds": [
+      108.84,
+      34.18,
+      109.04,
+      34.34
+    ],
+    "zoom": 13,
+    "mainRoads": [
+      "motorway",
+      "trunk",
+      "primary"
+    ],
+    "landmarks": [
+      "attraction",
+      "monument",
+      "museum",
+      "park",
+      "university",
+      "library",
+      "memorial",
+      "castle",
+      "archaeological",
+      "theatre"
+    ]
+  },
+  "crs": {
+    "geographic": "WGS 84 (EPSG:4326)",
+    "order": [
+      "longitude",
+      "latitude"
+    ],
+    "tiles": "Web Mercator (EPSG:3857), XYZ, MVT extent 4096",
+    "limits": "按 ±180° 和 Web Mercator 纬度上限裁剪；两极无覆盖。"
+  },
+  "coverage": "z0–6 为全球陆地和城市概览，z4–6 补充南海小岛自然轮廓；z7–14 仅西安市区样区。无行政界线，不适用于导航、测绘或历史推断。",
+  "vector_layers": [
+    {
+      "id": "land",
+      "description": "全球陆地轮廓",
+      "geometry": "Polygon",
+      "minzoom": 0,
+      "maxzoom": 6,
+      "fields": {}
+    },
+    {
+      "id": "islet",
+      "description": "南海小岛自然轮廓的面内定位点，不表示面积或归属",
+      "geometry": "Point",
+      "minzoom": 2,
+      "maxzoom": 6,
+      "fields": {}
+    },
+    {
+      "id": "place",
+      "description": "全球城市及西安样区中心",
+      "geometry": "Point",
+      "minzoom": 0,
+      "maxzoom": 14,
+      "fields": {
+        "name": "String",
+        "rank": "Number",
+        "sample": "Boolean"
+      }
+    },
+    {
+      "id": "water",
+      "description": "样区面状水域",
+      "geometry": "Polygon",
+      "minzoom": 7,
+      "maxzoom": 14,
+      "fields": {
+        "name": "String",
+        "class": "String"
+      }
+    },
+    {
+      "id": "road",
+      "description": "样区道路，z9–10 仅主路，z11 起含支路和步道",
+      "geometry": "LineString",
+      "minzoom": 9,
+      "maxzoom": 14,
+      "fields": {
+        "name": "String",
+        "name:zh": "String",
+        "class": "String"
+      }
+    },
+    {
+      "id": "landmark",
+      "description": "样区具名地标，面取内点",
+      "geometry": "Point",
+      "minzoom": 12,
+      "maxzoom": 14,
+      "fields": {
+        "name": "String",
+        "name:zh": "String",
+        "class": "String"
+      }
+    }
+  ],
+  "registrationSamples": [
+    {
+      "layer": "landmark",
+      "id": 254488435,
+      "name": "钟楼",
+      "coordinates": [
+        108.9423419,
+        34.2610119
+      ]
+    },
+    {
+      "layer": "landmark",
+      "id": 6817037487,
+      "name": "永宁门",
+      "coordinates": [
+        108.9423179,
+        34.2531039
+      ]
+    },
+    {
+      "layer": "landmark",
+      "id": 92223044,
+      "name": "大雁塔",
+      "coordinates": [
+        108.95942592506293,
+        34.2197968
+      ]
+    },
+    {
+      "layer": "road",
+      "id": 28484384,
+      "name": "东大街",
+      "coordinates": [
+        108.9584619,
+        34.2610911
+      ]
+    }
+  ],
+  "licenses": {
+    "naturalEarth": {
+      "license": "Public domain",
+      "attribution": "Made with Natural Earth.",
+      "url": "https://www.naturalearthdata.com/about/terms-of-use/",
+      "crs": "EPSG:4326",
+      "release": "5.1.2 (2022)"
+    },
+    "osm": {
+      "license": "ODbL-1.0",
+      "attribution": "© OpenStreetMap contributors · Geofabrik",
+      "url": "https://www.openstreetmap.org/copyright",
+      "terms": "https://opendatacommons.org/licenses/odbl/1-0/",
+      "crs": "EPSG:4326",
+      "release": "2026-01-01T21:21:30Z"
+    }
+  },
+  "sources": {
+    "land": {
+      "license": "naturalEarth",
+      "version": "4.1.0",
+      "url": "https://naturalearth.s3.amazonaws.com/5.1.2/110m_physical/ne_110m_land.zip",
+      "sha256": "1926c621afd6ac67c3f36639bb1236134a48d82226dc675d3e3df53d02d2a3de"
+    },
+    "cities": {
+      "license": "naturalEarth",
+      "version": "5.1.2",
+      "url": "https://naturalearth.s3.amazonaws.com/5.1.2/110m_cultural/ne_110m_populated_places_simple.zip",
+      "sha256": "3f3d99a9a5d84605bb3be07b94c9122b4d69d7545de478b314d75f5b0742afdf"
+    },
+    "islands": {
+      "license": "naturalEarth",
+      "version": "5.1.2",
+      "url": "https://naturalearth.s3.amazonaws.com/5.1.2/10m_physical/ne_10m_minor_islands.zip",
+      "sha256": "47c0b3ce26df7b4dbabdbb251023918cb2f5c83462a426288f1f253da7284db2"
+    },
+    "osm": {
+      "license": "osm",
+      "version": "2026-01-01",
+      "url": "https://download.geofabrik.de/asia/china/shaanxi/shaanxi-260101-free.shp.zip",
+      "sha256": "4bc0862bfa5102d4e9884ac37e32b36ccb39c00f5c26d53858da602606b7caf2"
+    }
+  },
+  "sha256": "d0350b06ba9f772783c436592c50991384938be3f4bc0d795f58eb27ed68f822",
+  "bytes": 1824767
+}

@@ -32,6 +32,7 @@ import {
   detectSpatialContinuityIssues,
   type SpatialContinuityReport,
 } from "./spatial-query.js";
+import { readNarrativeRevisionKey } from "../narrative-memory/projection-revision.js";
 import type {
   CharacterLocationPin,
   FactionStance,
@@ -280,11 +281,115 @@ function loadProjectionSources(storage: StorageDatabase, bookId: string, usableC
 // 主入口
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// 投影缓存（LRU）
+// ---------------------------------------------------------------------------
+//
+// 缓存键 =（书籍 × 投影章 × 视角角色 × 失效章集合 × 磁盘文档内容指纹 × 数据库版本戳）。
+// - 磁盘文档：JSON 语义指纹——任何字段变化（文档版本/修订号对应的实际内容变化）即失效；
+// - 数据库：写入侧版本戳（narrative_revision 按书计数器，由投影依赖表的
+//   AFTER INSERT/UPDATE/DELETE 触发器推进），按书点查。跨连接/跨进程写入同样触发。
+// 缓存结果深冻结后才入缓存，调用方拿到的共享对象是只读快照，绝不回传可变内部状态。
+// 深冻结只发生在缓存未命中时（代价远小于重算投影），命中路径零拷贝。
+
+const PROJECTION_CACHE_CAPACITY = 32;
+
+const projectionCache: Map<string, Promise<WorldProjectionResult>> = new Map();
+
+interface ProjectionCacheStats {
+  hits: number;
+  misses: number;
+}
+
+const projectionCacheStats: ProjectionCacheStats = { hits: 0, misses: 0 };
+
+/** 测试钩子：投影缓存命中/未命中计数与当前条目数。 */
+export function inspectProjectionCache(): { hits: number; misses: number; size: number } {
+  return { ...projectionCacheStats, size: projectionCache.size };
+}
+
+/** 测试钩子：清空投影缓存与统计。 */
+export function clearProjectionCache(): void {
+  projectionCache.clear();
+  projectionCacheStats.hits = 0;
+  projectionCacheStats.misses = 0;
+}
+
+/** 磁盘地图文档的内容指纹：投影读取的字段全部在序列化内，任何文档变化即产生新键。 */
+function projectionMapFingerprint(map: WorldMapDocument): string {
+  try {
+    return JSON.stringify(map);
+  } catch {
+    return "";
+  }
+}
+
+/** 深冻结（防循环引用与重复访问；投影结果都是纯 JSON 结构，成本远低于重算）。 */
+function deepFreeze<T>(value: T, seen = new Set<object>()): T {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  for (const key of Object.keys(value)) {
+    deepFreeze((value as Record<string, unknown>)[key], seen);
+  }
+  return Object.freeze(value);
+}
+
+function projectionCacheKey(input: ResolveWorldProjectionInput): string | null {
+  const mapFingerprint = projectionMapFingerprint(input.map);
+  if (!mapFingerprint) return null;
+  const revision = input.storage ? readNarrativeRevisionKey(input.storage, input.bookId) : "no-storage";
+  if (revision === null) return null;
+  const stale = [...new Set(input.staleChapters ?? [])].sort((a, b) => a - b);
+  return JSON.stringify([
+    input.bookId,
+    input.asOfChapter ?? null,
+    input.povCharacter ?? null,
+    stale,
+    mapFingerprint,
+    revision,
+  ]);
+}
+
 /**
- * 现算三源合流投影。任何一源不可用都降级为纯磁盘地图，绝不抛出——
+ * 现算三源合流投影（带 LRU 缓存）。任何一源不可用都降级为纯磁盘地图，绝不抛出——
  * 世界地图是写作链路上的增强层，不是硬依赖。
+ * 相同输入直接命中缓存返回冻结快照；文档内容或数据库内容变化即重新计算。
  */
 export async function resolveWorldProjection(input: ResolveWorldProjectionInput): Promise<WorldProjectionResult> {
+  const key = projectionCacheKey(input);
+  if (!key) {
+    // 无法确认文档或数据库版本时不共享结果。
+    return deepFreeze(await resolveWorldProjectionUncached(input));
+  }
+  const hit = projectionCache.get(key);
+  if (hit) {
+    projectionCacheStats.hits += 1;
+    // LRU：命中后重新置顶。
+    projectionCache.delete(key);
+    projectionCache.set(key, hit);
+    return hit;
+  }
+  projectionCacheStats.misses += 1;
+  const computed = (async () => deepFreeze(await resolveWorldProjectionUncached(input)))();
+  projectionCache.set(key, computed);
+  if (projectionCache.size > PROJECTION_CACHE_CAPACITY) {
+    const oldest = projectionCache.keys().next().value;
+    if (oldest !== undefined) projectionCache.delete(oldest);
+  }
+  try {
+    return await computed;
+  } catch (error) {
+    // 失败结果不缓存：删掉占位，避免后续调用一直拿到同一个 rejection。
+    if (projectionCache.get(key) === computed) projectionCache.delete(key);
+    throw error;
+  }
+}
+
+/**
+ * 无缓存的投影实现（缓存未命中时的计算本体）。
+ */
+async function resolveWorldProjectionUncached(input: ResolveWorldProjectionInput): Promise<WorldProjectionResult> {
   const { map: baseMap, bookId, asOfChapter, storage } = input;
   const withinCutoff = (chapter: number) => Number.isSafeInteger(chapter) && chapter > 0
     && (asOfChapter === undefined || chapter <= asOfChapter);

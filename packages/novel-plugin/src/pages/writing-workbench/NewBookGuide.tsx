@@ -68,8 +68,8 @@ export interface NewBookGuideProps {
   bookTitle: string;
   /** 开书引导提交成功后回调；带上 guided-setup 的返回体供上层做后续编排。 */
   onComplete: (outcome?: GuidedSetupOutcome) => void;
-  /** 每层的「帮我想 3 个方向」与胶囊「和叙述者讨论」：把中文指令送进当前叙述者。 */
-  onSendToNarrator?: (message: string) => Promise<void> | void;
+  /** 「帮我想 3 个方向」与「和叙述者讨论」只预填指令，由作者确认发送。 */
+  onPrefillNarrator?: (text: string) => void;
 }
 
 /**
@@ -351,7 +351,7 @@ function formatAnchorPosition(anchor: WritingMethod["pacingAnchors"][number]): s
 // Component
 // ---------------------------------------------------------------------------
 
-export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }: NewBookGuideProps) {
+export function NewBookGuide({ bookId, bookTitle, onComplete, onPrefillNarrator }: NewBookGuideProps) {
   const [setupStatus, setSetupStatus] = useState<SetupLoadStatus>("loading");
   const [setupError, setSetupError] = useState<string | null>(null);
   const [loadedMethod, setLoadedMethod] = useState<WritingMethod | null>(null);
@@ -645,19 +645,13 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
   };
 
   // 「帮我想 3 个方向」：只让叙述者出差异化候选供作者挑，严禁替他定稿。
-  const handleAskThreeDirections = async (layer: LayerIndex) => {
-    if (!onSendToNarrator) return;
+  const handleAskThreeDirections = (layer: LayerIndex) => {
     const meta = GUIDE_LAYERS[layer];
     const content = layerContentText(layer);
-    setError(null);
-    try {
-      await onSendToNarrator([
-        `我正在开新书，进行到「${meta.shortTitle}」这一步。请就这一步给我 3 个差异化方向供我挑选，每个方向两三句话说清它会带来什么不一样的故事，不要替我定稿、不要直接写进设定。`,
-        content ? `\n我目前已经写了：\n${content}` : "\n我这一步还没写内容，请从零开始发散。",
-      ].join("\n"));
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "未能把请求发给叙述者，请重试。");
-    }
+    onPrefillNarrator?.([
+      `我正在开新书，进行到「${meta.shortTitle}」这一步。请就这一步给我 3 个差异化方向供我挑选，每个方向两三句话说清它会带来什么不一样的故事，不要替我定稿、不要直接写进设定。`,
+      content ? `\n我目前已经写了：\n${content}` : "\n我这一步还没写内容，请从零开始发散。",
+    ].join("\n"));
   };
 
   const handleSubmit = async () => {
@@ -1033,7 +1027,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
                   {activeLayer === 3 ? <SlidersHorizontal className="size-3.5" /> : null}
                   <span className="font-medium">第 {activeLayer + 1} 层 · {currentLayerMeta.shortTitle}</span>
                 </div>
-                {onSendToNarrator ? (
+                {onPrefillNarrator ? (
                   <button
                     type="button"
                     onClick={() => handleAskThreeDirections(activeLayer)}
@@ -1214,7 +1208,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
                     bookId={bookId}
                     stage="story-core"
                     currentContent={[answers.genre?.value, hasSavedPremise ? savedPremise : answers.premise?.value].filter((v) => v?.trim()).join("\n")}
-                    {...(onSendToNarrator ? { onSendToNarrator } : {})}
+                    {...(onPrefillNarrator ? { onPrefillNarrator } : {})}
                   />
                 </div>
               </div>
@@ -1283,7 +1277,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
                     bookId={bookId}
                     stage="protagonist"
                     currentContent={answers.protagonist?.mode === "random" ? "" : (answers.protagonist?.value ?? "")}
-                    {...(onSendToNarrator ? { onSendToNarrator } : {})}
+                    {...(onPrefillNarrator ? { onPrefillNarrator } : {})}
                   />
                 </div>
 
@@ -1544,7 +1538,7 @@ export function NewBookGuide({ bookId, bookTitle, onComplete, onSendToNarrator }
                     bookId={bookId}
                     stage="volume-beats"
                     currentContent={storySkeleton}
-                    {...(onSendToNarrator ? { onSendToNarrator } : {})}
+                    {...(onPrefillNarrator ? { onPrefillNarrator } : {})}
                   />
                 </div>
 

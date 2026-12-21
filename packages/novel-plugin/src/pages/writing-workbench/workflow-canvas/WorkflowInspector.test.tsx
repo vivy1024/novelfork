@@ -148,3 +148,36 @@ describe("WorkflowInspector 审校工序自动打回轮数", () => {
     expect((screen.getByLabelText("最多自动打回重写轮数") as HTMLInputElement).value).toBe("5");
   });
 });
+
+describe("写作门禁开关（工序覆盖本书设置）", () => {
+  it("落盘工序显示「严格验收」「没写到也拦」，缺省都是「跟随本书设置」；不显示本卷目标", () => {
+    renderInspector(stepNode({ kind: "post-settlement", name: "落盘", tools: ["chapter.commit"] }));
+    expandAdvancedLayer();
+    expect((screen.getByLabelText("严格验收") as HTMLSelectElement).value).toBe("inherit");
+    expect((screen.getByLabelText("没写到也拦") as HTMLSelectElement).value).toBe("inherit");
+    expect(screen.queryByLabelText("写前提示「本卷目标」")).toBeNull();
+    expect(screen.getByTestId("writing-gate-strictAcceptance").textContent).toContain("跟随本书设置");
+  });
+
+  it("切到开 / 关下发布尔值，切回跟随本书设置下发 null（清掉工序开关）", () => {
+    const { props } = renderInspector(stepNode({ kind: "post-settlement", name: "落盘", tools: ["chapter.commit"], blockUnfulfilledBlueprint: true }));
+    expandAdvancedLayer();
+    const select = screen.getByLabelText("没写到也拦") as HTMLSelectElement;
+    expect(select.value).toBe("on");
+    fireEvent.change(select, { target: { value: "off" } });
+    fireEvent.change(select, { target: { value: "inherit" } });
+    fireEvent.change(screen.getByLabelText("严格验收"), { target: { value: "on" } });
+    const patches = props.onOps.mock.calls.map(([ops]) => (ops as Array<{ patch?: Record<string, unknown> }>)[0]?.patch);
+    expect(patches).toEqual([{ blockUnfulfilledBlueprint: false }, { blockUnfulfilledBlueprint: null }, { strictAcceptance: true }]);
+  });
+
+  it("写前工序显示「写前提示本卷目标」", () => {
+    const { props } = renderInspector(stepNode({ kind: "context-load", name: "装配上下文", tools: ["chapter.preflight"] }));
+    expandAdvancedLayer();
+    const select = screen.getByLabelText("写前提示「本卷目标」") as HTMLSelectElement;
+    expect(select.value).toBe("inherit");
+    expect(screen.queryByLabelText("没写到也拦")).toBeNull();
+    fireEvent.change(select, { target: { value: "on" } });
+    expect((props.onOps.mock.calls[0]![0] as Array<{ patch?: Record<string, unknown> }>)[0]?.patch).toEqual({ volumeGoalReminder: true });
+  });
+});

@@ -317,14 +317,15 @@ export function B4EvidenceDrawer({
                         {onQuoteParagraph ? (
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
                               onQuoteParagraph(
                                 `《${evidence.slug}》第${loadedChapter.chapterNumber}${unit}第${paraNo}段`,
                                 para,
-                              )
-                            }
-                            aria-label={`引用第 ${paraNo} 段到研究对话`}
-                            className="inline-flex min-h-7 items-center gap-1 rounded px-1.5 text-2xs text-muted-foreground hover:bg-card hover:text-primary"
+                              );
+                              onClose();
+                            }}
+                            aria-label={`引用第 ${paraNo} 段到对话输入框`}
+                            className="inline-flex min-h-8 items-center gap-1 rounded px-1.5 text-2xs text-muted-foreground hover:bg-card hover:text-primary"
                           >
                             <Quote className="size-3" />
                             <span>引用</span>

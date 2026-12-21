@@ -4,7 +4,7 @@
  * 组合四个标签页：地点详情 / 路线与寻路 / 舞台卡（`StageInspectorTab`）/ 地图设置与历史（`MapSettingsInspectorTab`）。
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   Bookmark,
   Check,
@@ -18,11 +18,14 @@ import {
   Trash2,
 } from "lucide-react";
 
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { fetchJson, useAuthorizedMediaUrl } from "@/hooks/use-api";
 import type { MediaAssetRecord } from "../../../engine/media-assets/types";
+import { Pos2DSchema, PosPlanetSchema, PosSpaceSchema } from "../../../engine/world-map/types";
 import { canIllustrateLocation, rehearsalImageUrl } from "../../../engine/world-map/rehearsal-contract";
 import { MapSettingsInspectorTab } from "./MapSettingsInspectorTab";
 import { StageInspectorTab } from "./StageInspectorTab";
@@ -34,6 +37,7 @@ import {
   formatDurationHours,
   LOCATION_KIND_META,
   TERRAIN_META,
+  type LocationPlacement,
   type MapNode,
   type ShortestPathResult,
   type SpatialContinuityReport,
@@ -44,6 +48,46 @@ import {
   type WorldProjectionResult,
   type WorldRouteTerrain,
 } from "./world-map-client-types";
+
+const coordinateSources = { cbdb: "资料库", web: "联网", inferred: "推断", author: "作者" };
+
+function LocationCoordinates({ placement, onConfirm }: {
+  placement: LocationPlacement;
+  onConfirm: (placement: LocationPlacement) => void;
+}) {
+  const id = useId();
+  const { mapId, pos, source, reference } = placement;
+  const fields = "u" in pos ? [["u", "横向 U"], ["v", "纵向 V"]]
+    : "lat" in pos ? [["lon", "经度"], ["lat", "纬度"]] : [["x", "X"], ["y", "Y"], ["z", "Z"]];
+  const [draft, setDraft] = useState(() => Object.fromEntries(Object.entries(pos).map(([key, value]) => [key, String(value)])));
+  const schema = "u" in pos ? Pos2DSchema : "lat" in pos ? PosPlanetSchema : PosSpaceSchema;
+  const result = schema.safeParse(Object.fromEntries(fields.map(([key]) => [key, draft[key] === "" ? NaN : Number(draft[key])])));
+  const changed = Object.entries(pos).some(([key, value]) => Number(draft[key]) !== value);
+  const hint = "u" in pos ? "从左上角起算，横向和纵向均为 0 到 1。"
+    : "lat" in pos ? "经度 −180° 到 180°，纬度 −85° 到 85°。" : "请填写 X、Y、Z 三个数值。";
+  return (
+    <section aria-label="地点坐标" className="flex flex-col gap-2 tabular-nums">
+      <p className="font-medium">坐标来源：{source ? coordinateSources[source] : "未记录"}</p>
+      {source === "inferred" && <Alert><AlertDescription>
+        <strong>推断坐标，尚未核实。</strong>请对照地图核实，必要时修改后再确认。
+      </AlertDescription></Alert>}
+      {reference && <p className="text-muted-foreground [overflow-wrap:anywhere]">坐标依据：{reference}</p>}
+      <FieldGroup className="flex-row gap-2">
+        {fields.map(([key, label]) => {
+          const invalid = result.error?.issues.some((issue) => issue.path[0] === key) || draft[key] === "";
+          return <Field key={key} className="min-w-0 gap-1" data-invalid={invalid}>
+            <FieldLabel htmlFor={`${id}-${key}`}>{label}</FieldLabel>
+            <Input type="number" step="any" required name={key} autoComplete="off" id={`${id}-${key}`} value={draft[key]} aria-invalid={invalid}
+              aria-describedby={`${id}-range`} onChange={(event) => setDraft({ ...draft, [key]: event.currentTarget.value })} />
+          </Field>;
+        })}
+      </FieldGroup>
+      <p id={`${id}-range`} role={result.success ? undefined : "alert"} className={result.success ? "text-muted-foreground" : "text-destructive"}>{hint}</p>
+      <Button type="button" variant="outline" disabled={!result.success || (!changed && source === "author")}
+        onClick={() => result.success && onConfirm({ mapId, pos: result.data, source: "author" })}>确认坐标</Button>
+    </section>
+  );
+}
 
 export type InspectorTabKey = "location" | "route" | "stage" | "settings";
 
@@ -503,6 +547,12 @@ export function WorldAtlasInspector({
                     </select>
                   </label>
                 </div>
+
+                {selectedLocation.placement && (
+                  <LocationCoordinates key={JSON.stringify([selectedLocation.id, selectedLocation.placement])}
+                    placement={selectedLocation.placement}
+                    onConfirm={(placement) => updateLocation(selectedLocation.id, { placement })} />
+                )}
 
                 <label className="flex items-center gap-2 text-2xs text-foreground">
                   <input

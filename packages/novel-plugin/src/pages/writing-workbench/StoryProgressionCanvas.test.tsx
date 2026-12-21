@@ -7,8 +7,10 @@ vi.mock("./ForeshadowCenterPanel", () => ({
     currentChapter,
     onOpenChapter,
     onOpenWorldMap,
+    onPrefillNarrator,
   }: {
     bookId: string;
+    onPrefillNarrator?: (text: string) => void;
     currentChapter?: number;
     onOpenChapter?: (chapterNumber: number, quote?: string) => void;
     onOpenWorldMap?: (entryId?: string | null) => void;
@@ -16,6 +18,7 @@ vi.mock("./ForeshadowCenterPanel", () => ({
     <div data-testid="mock-foreshadow-center" data-book={bookId} data-chapter={currentChapter ?? ""}>
       <button type="button" onClick={() => onOpenChapter?.(30)}>打开第 30 章</button>
       <button type="button" onClick={() => onOpenChapter?.(30, "桥墩铜牌原句")}>打开第 30 章原句</button>
+      <button type="button" onClick={() => onPrefillNarrator?.("伏笔")}>预填伏笔</button>
       <button type="button" onClick={() => onOpenWorldMap?.("loc-bridge")}>定位断桥</button>
     </div>
   ),
@@ -27,13 +30,16 @@ vi.mock("./OutlineOverviewPanel", () => ({
     currentChapter,
     onOpenBoardProgress,
     onOpenStoryTree,
+    onPrefillNarrator,
   }: {
     bookId: string;
+    onPrefillNarrator?: (text: string) => void;
     currentChapter?: number;
     onOpenBoardProgress?: () => void;
     onOpenStoryTree?: () => void;
   }) => (
     <div data-testid="mock-outline-overview" data-book={bookId} data-chapter={String(currentChapter ?? "")}>
+      <button type="button" onClick={() => onPrefillNarrator?.("卷纲")}>预填卷纲</button>
       <button type="button" onClick={() => onOpenBoardProgress?.()}>看伏笔中心</button>
       <button type="button" onClick={() => onOpenStoryTree?.()}>看编年史</button>
     </div>
@@ -63,6 +69,15 @@ describe("StoryProgressionCanvas 大纲与脉络两分段", () => {
       "大纲总览",
       "伏笔中心",
     ]);
+  });
+
+  it("总览和伏笔中心共用预填回调，切换页签不会自动填入", async () => {
+    const onPrefillNarrator = vi.fn();
+    render(<StoryProgressionCanvas bookId="book-1" onPrefillNarrator={onPrefillNarrator} />);
+    fireEvent.click(await screen.findByText("预填卷纲"));
+    fireEvent.click(screen.getByRole("tab", { name: /伏笔中心/ }));
+    fireEvent.click(await screen.findByText("预填伏笔"));
+    expect(onPrefillNarrator.mock.calls).toEqual([["卷纲"], ["伏笔"]]);
   });
 
   it("可切换到独立伏笔中心并透传章节号与跳转回调", async () => {

@@ -1,5 +1,6 @@
 import { readChapterManuscriptId } from "../../../novel-plugin/src/engine/chapter-annotations/store";
 import { workspaceSnapshot, type WorkspaceSnapshot } from "./workspace-snapshot";
+import { mergeDisabledCoreToolsTrait } from "./novel-narrator-core-tool-pruning";
 import { randomUUID } from "node:crypto";
 import {
 	cp,
@@ -155,6 +156,10 @@ export type ProductBookBasicSettingsPatch = {
 	customSensitiveWords?: string;
 	/** 严格验收（默认关）：见 core BookConfigSchema.strictAcceptance。 */
 	strictAcceptance?: boolean;
+	/** 没写到也拦（默认关）：见 core BookConfigSchema.blockUnfulfilledBlueprint。 */
+	blockUnfulfilledBlueprint?: boolean;
+	/** 写前提示本卷目标（默认关）：见 core BookConfigSchema.volumeGoalReminder。 */
+	volumeGoalReminder?: boolean;
 };
 
 export type ProductActor = { userId: string; role: "admin" | "user" };
@@ -293,6 +298,8 @@ const productNarratorColumns = {
 
 export type ProductModelStatus = {
 	setupRequired: boolean;
+	/** 已启用且凭据完整；即便还没选模型，也可直接去模型设置。 */
+	hasProvider: boolean;
 	label?: string;
 };
 
@@ -601,16 +608,18 @@ function getConfiguredProductProviders(): ConfiguredProductProvider[] {
 export function getProductModelStatus(): ProductModelStatus {
 	const credentialed = getCredentialedProductProviders();
 	const configured = credentialed.find((provider) => provider.model !== null);
-	if (configured) return { setupRequired: false, label: `已配置：${configured.label}` };
+	if (configured) return { setupRequired: false, hasProvider: true, label: `已配置：${configured.label}` };
 	if (credentialed.length > 0) {
 		const names = credentialed.map((provider) => provider.label).join("、");
 		return {
 			setupRequired: true,
+			hasProvider: true,
 			label: `供应商 ${names} 还没有可用的模型：请为它设置默认模型，或把全局默认模型设为它的模型。`,
 		};
 	}
 	return {
 		setupRequired: true,
+		hasProvider: false,
 		label: "尚未配置 AI 供应商：请在设置中添加供应商，并填写 API Key 与服务地址。",
 	};
 }
@@ -1269,7 +1278,14 @@ function purgeBookScopedStorage(storage: StorageDatabase, bookId: string): void 
 				 WHERE m.type = 'table' AND p.name = 'book_id'`,
 			)
 			.all() as Array<{ name: string }>;
-		for (const { name } of tables) {
+		// narrative_revision 是叙事投影的版本台账：narrative_fact 等被跟踪表上的
+		// DELETE 触发器会在每删一行时 UPSERT 回一条 revision（版本递增语义是为连载中的书
+		// 设计的，不知道这本书正在被整体清除）。把它排到最后删，触发器先建的行也一并清掉。
+		const ordered = [
+			...tables.filter(({ name }) => name !== "narrative_revision"),
+			...tables.filter(({ name }) => name === "narrative_revision"),
+		];
+		for (const { name } of ordered) {
 			if (BOOK_DELETE_CONTROL_TABLES.has(name)) continue;
 			storage.sqlite.prepare(`DELETE FROM "${name.replaceAll('"', '""')}" WHERE book_id = ?`).run(bookId);
 		}
@@ -2024,7 +2040,8 @@ export class NovelForkProductBookService {
 		if (!source) throw new NotFoundError("Narrator", operation.narratorId);
 
 		const timestamp = now();
-		const traits = [...new Set(["novelfork-product", "novelist", "chapter-write", ...extraTraits])];
+		const baseTraits = [...new Set(["novelfork-product", "novelist", "chapter-write", ...extraTraits])];
+		const traits = mergeDisabledCoreToolsTrait(baseTraits) ?? baseTraits;
 		const [narrator] = await runtimeDb
 			.insert(narrators)
 			.values({
@@ -3353,22 +3370,34 @@ export class NovelForkProductBookService {
 
 	private async ensureProductNarratorWriteMode(narratorId: string): Promise<void> {
 		const narrator = await runtimeDb.query.narrators.findFirst({ where: eq(narrators.id, narratorId) });
-		if (narrator?.permissionMode !== "readOnly" || !narrator.traits?.includes("novelfork-product"))
+		if (!narrator || !narrator.traits?.includes("novelfork-product")) return;
+		// 核心工具裁剪（老书回填，幂等）：与 readOnly 升级无关，只要清单还没合进去就补。
+		const prunedTraits = mergeDisabledCoreToolsTrait(narrator.traits);
+		if (narrator.permissionMode !== "readOnly") {
+			// 只需补裁剪 trait 时单独落库，不动其他字段。
+			if (prunedTraits) {
+				await runtimeDb
+					.update(narrators)
+					.set({ traits: prunedTraits, updatedAt: now() })
+					.where(eq(narrators.id, narratorId));
+			}
 			return;
+		}
 		// Upgrade the P0 narrator shape on the server side. Raw narrator PATCH
 		// remains blocked for bound books, so users cannot turn this into a
 		// generic writable Runtime narrator from the browser.
+		const upgradedTraits = [
+			...new Set(
+				narrator.traits.filter((trait: string) => trait !== "read-only").concat("chapter-write"),
+			),
+		];
 		await runtimeDb
 			.update(narrators)
 			.set({
 				permissionMode: "default",
 				// 历史内置提示清空，回落到每轮注入的内置提示；作者定制的提示词原样保留。
 				...(isHistoricalBuiltInNovelistPrompt(narrator.systemPrompt) ? { systemPrompt: null } : {}),
-				traits: [
-						...new Set(
-							narrator.traits.filter((trait: string) => trait !== "read-only").concat("chapter-write"),
-						),
-				],
+				traits: mergeDisabledCoreToolsTrait(upgradedTraits) ?? upgradedTraits,
 				updatedAt: now(),
 			})
 			.where(eq(narrators.id, narratorId));
@@ -3710,7 +3739,8 @@ export class NovelForkProductBookService {
 				status: "idle",
 				cwd: root,
 				variant: "primary",
-				traits: ["novelfork-product", "novelist", "chapter-write"],
+				traits: mergeDisabledCoreToolsTrait(["novelfork-product", "novelist", "chapter-write"])
+					?? ["novelfork-product", "novelist", "chapter-write"],
 				createdAt: timestamp,
 				updatedAt: timestamp,
 			});

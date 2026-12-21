@@ -288,6 +288,29 @@ export async function getPluginManager(): Promise<typeof import("../../narrafork
 }
 
 /**
+ * 懒加载「为叙述者启用一个可选工具」：与 /load 走同一个 Runtime 加载通道
+ * （changeLoadedToolGroup）。静态 import 会在产品 bootstrap 期求值 Runtime 服务
+ * 模块图并锁死 product-host，所以只在运行时按需 import。产品用它把工作流当前工序
+ * 要求、但档位为「自动」的小说工具就地装入会话，让工序收窄下的工具无需先经 ToolSearch。
+ * 传入的是线上名（wire name，点号换下划线）；幂等，已启用时返回 already_loaded。
+ * 注意：不能走 narrator-session 的 loadOptionalTool——它只认内置可选工具清单，
+ * 产品贡献的工具不在其中。
+ */
+export async function loadOptionalToolForNarrator(
+	narratorId: string,
+	toolName: string,
+): Promise<"loaded" | "loaded_new_epoch" | "already_loaded" | "denied" | "denied_trait" | "denied_admin" | "unloaded" | "not_loaded"> {
+	const { changeLoadedToolGroup } = await import(
+		"../../narrafork-runtime-private/server/services/tool-loading-service"
+	);
+	return changeLoadedToolGroup(
+		narratorId,
+		{ id: toolName, description: toolName, toolNames: [toolName] },
+		true,
+	);
+}
+
+/**
  * Lazy-load project teardown. A static re-export would evaluate
  * chapter/git services during product bootstrap and lock product-host
  * before main.ts can register the NovelFork integration.

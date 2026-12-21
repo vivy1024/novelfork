@@ -44,6 +44,34 @@ function renderPage(overrides: Partial<SettingsNextPageProps> = {}) {
 }
 
 describe("设置页：只有一层导航，Runtime 原页是唯一的设置界面", () => {
+  it.each(["/settings/appearance", "/settings/host/embedding", "/settings/host/media-providers"])(
+    "未配置模型时不让向导接管 %s", async (path) => {
+      renderPage({ route: { kind: "settings", path } });
+      expect((await screen.findByTestId("runtime-page-host-mock")).getAttribute("data-path")).toBe(path);
+      expect(NOVELFORK_SETTINGS_EXTENSION.manualSetupWizard).toBe(true);
+    },
+  );
+
+  it("向导推荐服务端提供的书库，说明书的存放位置", async () => {
+    const recommendation = NOVELFORK_SETTINGS_EXTENSION.projectDirRecommendation!;
+    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ path: "D:/我的书库" }));
+    try {
+      expect(recommendation.label).toContain("书库");
+      expect(recommendation.description).toContain("你的书会存在这里");
+      expect(await recommendation.load()).toBe("D:/我的书库");
+      expect(request.mock.calls[0]?.[0]).toBe("/api/novelfork/prepare-library");
+      expect(request.mock.calls[0]?.[1]?.method).toBe("POST");
+    } finally {
+      request.mockRestore();
+    }
+  });
+
+  it("自动选模后告诉作者去哪修改；失败时不声称成功", () => {
+    const notice = NOVELFORK_SETTINGS_EXTENSION.initialModelNotice!;
+    expect(notice("example:chat")).toMatch(/example:chat.*默认模型和摘要模型.*设置 → 模型/);
+    expect(notice(null)).toContain("手动选择");
+  });
+
   it("默认打开 Runtime 原生设置页，Studio 不再叠加页签栏", async () => {
     renderPage();
 

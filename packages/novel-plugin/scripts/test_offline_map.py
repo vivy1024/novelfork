@@ -11,7 +11,7 @@ import mercantile
 import shapely
 from pmtiles.reader import MemorySource, Reader, all_tiles
 
-META = Path(__file__).resolve().parents[1] / "src/engine/world-map/offline-data/world-washington.json"
+META = Path(__file__).resolve().parents[1] / "src/engine/world-map/offline-data/world-xian.json"
 SPEC = json.loads(META.read_text(encoding="utf-8"))
 SOURCE = MemorySource(META.with_suffix(".pmtiles").read_bytes())
 ARCHIVE = Reader(SOURCE)
@@ -64,21 +64,58 @@ class OfflineMapTest(unittest.TestCase):
                     props = feature["properties"]
                     self.assertEqual(props.keys(), info["fields"].keys())
                     if name == "road" and z < 11:
-                        self.assertIn(props["class"], ("S1100", "S1200"))
+                        self.assertIn(props["class"], SPEC["city"]["mainRoads"])
                     if name == "landmark":
                         self.assertTrue(props["name"])
         self.assertEqual(len(seen), ARCHIVE.header()["addressed_tiles_count"])
         # 按源 ID 去重；有缓冲区的跨片道路、陆地、水面不能重复计数。
         self.assertEqual(len(ids[0, "land"]), 127)
-        self.assertEqual(len(ids[6, "place"]), 243)
-        self.assertEqual(ids[14, "district"], {int(SPEC["city"]["geoid"])})
-        self.assertEqual(len(ids[14, "road"]), 4390)
-        self.assertEqual(len(ids[14, "landmark"]), 418)
-        self.assertEqual(len(ids[14, "water"]), 141)
+        self.assertEqual(len(ids[6, "place"]), 244)
+        self.assertEqual(len(ids[14, "road"]), 17781)
+        self.assertEqual(len(ids[14, "landmark"]), 278)
+        self.assertEqual(len(ids[14, "water"]), 235)
+
+    def test_chinese_labels(self):
+        names = {}
+        for (z, _, _), data in all_tiles(SOURCE):
+            if z != 14:
+                continue
+            for key, layer in decode(data).items():
+                if key not in ("road", "landmark"):
+                    continue
+                for feature in layer["features"]:
+                    props = feature["properties"]
+                    names[props["name"]] = props["name:zh"]
+                    if props["name:zh"]:
+                        self.assertRegex(props["name:zh"], r"[\u3400-\u9fff]")
+        self.assertEqual(names["Antique Market"], "")
+        self.assertEqual(names["东大街"], "东大街")
+        self.assertEqual(names["莲湖路 Liánhú Rd"], "莲湖路")
+
+    def test_no_external_boundaries(self):
+        # 检查全部实际矢量而非仅清单。全球不允许任何线，样区只允许道路。
+        for (z, x, y), data in all_tiles(SOURCE):
+            for name, layer in decode(data).items():
+                self.assertIn(name, {"land", "islet", "place"} if z <= 6 else {"place", "road", "landmark", "water"})
+                for feature in layer["features"]:
+                    props = feature["properties"]
+                    self.assertNotRegex(str(props).lower(), r"disput|boundary|admin_level|border|藏南|阿克赛钦|台湾国界")
+                    if "LineString" in feature["geometry"]["type"]:
+                        self.assertEqual(name, "road")
+                        bounds = mercantile.bounds(x, y, z)
+                        self.assertTrue(shapely.box(*bounds).intersects(shapely.box(*SPEC["city"]["bounds"])))
+        # 全域缩放下小岛轮廓会被量化，定位点仍应存在。
+        for lon, lat in [(112.3255, 16.943), (114.361, 9.768)]:
+            tile, point = read_at(lon, lat, 3)
+            self.assertTrue(any(shapely.geometry.shape(f["geometry"]).distance(point) <= 1 for f in tile["islet"]["features"]))
+        # 台湾、海南、西沙、南沙物理轮廓；只验证落在陆地，不判定行政归属。
+        for lon, lat in [(120.9, 23.7), (109.6, 19.1), (112.3255, 16.943), (114.361, 9.768)]:
+            tile, point = read_at(lon, lat, 6)
+            self.assertTrue(any(shapely.geometry.shape(f["geometry"]).distance(point) <= 1 for f in tile["land"]["features"]), (lon, lat))
 
     def test_registration(self):
         city = SPEC["city"]
-        center = {"layer": "place", "id": int(city["geoid"]), "name": city["name"], "coordinates": city["center"]}
+        center = {"layer": "place", "id": int(city["osmId"]), "name": city["name"], "coordinates": city["center"]}
         for sample in [center, *SPEC["registrationSamples"]]:
             lon, lat = sample["coordinates"]
             for z in range(0 if sample == center else 12, SPEC["maxzoom"] + 1):

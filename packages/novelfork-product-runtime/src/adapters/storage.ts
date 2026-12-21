@@ -1,4 +1,5 @@
 import { closeStorageDatabase, initializeStorageDatabase, runStorageMigrations } from "@vivy1024/novelfork-core";
+import { ensureNarrativeRevisionInfrastructure } from "@vivy1024/novelfork-novel-plugin/engine";
 import { getDbDir } from "@vivy1024/narrafork-runtime-bridge/runtime-db";
 import { transferRuntimeProductData } from "../db/compatibility-transfer";
 import {
@@ -97,6 +98,8 @@ export function initializeNovelRuntimeStorage() {
 	recordStorageIntegrityAlert(checkStartupStorageIntegrity(storage));
 	runStorageMigrations(storage);
 	runNovelForkProductMigrations(storage);
+	// 打开旧库时就补齐已有表的触发器，首次访问可能是只读试演。
+	ensureNarrativeRevisionInfrastructure(storage);
 	initializeNovelForkProductDatabase(storage);
 	transferRuntimeProductData(storage);
 	return storage;

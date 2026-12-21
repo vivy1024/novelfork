@@ -8,6 +8,7 @@ import {
   type WorkbenchOpenRequest,
 } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench/ide";
 import type {
+  DissectChapterTarget,
   ResourceSaveBaseline,
   ResourceSaveResult,
   SelectionCandidate,
@@ -20,6 +21,7 @@ import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { resolveWorkbenchDeepLink, type WorkbenchDeepLinkTarget } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench";
 
+import { requestComposerAppend } from "@vivy1024/narrafork-runtime-bridge/frontend/composer-append";
 import { runtimeJson } from "./auth";
 import {
   createRuntimeProductClient,
@@ -28,6 +30,7 @@ import {
   type RuntimeWorkspaceResource,
   type RuntimeWorkspaceSnapshot,
 } from "./product-contract";
+import type { ShellSessionItem } from "../shell/shell-route";
 import type { ToolResultArtifact } from "../tool-results/types";
 import { RuntimeNarratorPanelMount } from "./RuntimeNarratorPanelMount";
 import { RuntimeProjectSettingsMount } from "./RuntimeProjectSettingsMount";
@@ -44,10 +47,14 @@ export interface RuntimeWritingWorkbenchRouteProps {
   readonly onZoneChange?: (zone: StudioWorkbenchZone) => void;
   readonly onCanvasContextChange: (context: WorkbenchCanvasContext) => void;
   readonly onNavigateToConversation: (narratorId: string) => void;
+  readonly modelSetupRequired?: boolean;
+  readonly shellSessions?: readonly ShellSessionItem[];
+  readonly onConfigureModel?: () => void;
   readonly onChanged?: () => void | Promise<void>;
   readonly client?: RuntimeProductClient;
   /** 本书设置里跳到「工作流画布」。 */
   readonly onOpenWorkflows?: () => void;
+  readonly onOpenGlobalDissect?: (target: DissectChapterTarget) => void;
   readonly onBackToShelf?: () => void;
   readonly dissectMode?: "practice";
   readonly dissectDocPath?: string;
@@ -325,9 +332,13 @@ function BookWritingWorkbench({
   onZoneChange,
   onCanvasContextChange,
   onNavigateToConversation,
+  modelSetupRequired,
+  shellSessions,
+  onConfigureModel,
   onChanged,
   client: suppliedClient,
   onOpenWorkflows,
+  onOpenGlobalDissect,
   onBackToShelf,
   dissectMode,
   dissectDocPath,
@@ -571,8 +582,27 @@ function BookWritingWorkbench({
     }
   }, [bookId, client, creatingSession, onChanged]);
 
+  // 原生面板里换模型不会重载工作台。复用外壳定期刷新的同书会话能力，不另开轮询，也不改会话绑定。
+  useEffect(() => {
+    if (!shellSessions) return;
+    const updates = new Map(shellSessions.filter((session) => session.projectId === bookId)
+      .map((session) => [session.id, session.canSend]));
+    setNarrators((current) => {
+      let changed = false;
+      const next = current.map((candidate) => {
+        const send = updates.get(candidate.id);
+        if (send === undefined || send === candidate.capabilities.send) return candidate;
+        changed = true;
+        return { ...candidate, capabilities: { ...candidate.capabilities, send } };
+      });
+      return changed ? next : current;
+    });
+  }, [bookId, shellSessions]);
+
   const activeNarrator = narrators.find((candidate) => candidate.id === activeNarratorId) ?? null;
   const boundNarrator = activeNarrator?.bookId === bookId && activeNarrator.capabilities.read ? activeNarrator : null;
+  // 叙述者可能使用自己的模型或继承全局默认。优先采用服务端对当前会话的判断。
+  const needsModel = boundNarrator?.capabilities.send === undefined ? modelSetupRequired : narratorCannotSend(boundNarrator);
   const bookRoot = boundNarrator?.cwd;
   const narratorId = boundNarrator?.id;
   const liveStreamRef = useRef<LiveChapterStreamState | null>(null);
@@ -587,6 +617,7 @@ function BookWritingWorkbench({
         reason: `narrator-tool:${event.canonicalToolName}`,
         scopes: event.scopes,
         toolName: event.toolName,
+        ...(event.practice ? { practice: event.practice } : {}),
       });
     };
     if (event.reloadWorkspace) {
@@ -642,6 +673,26 @@ function BookWritingWorkbench({
     setOpenRequest((previous) => ({ bookId, node, seq: (previous?.seq ?? 0) + 1 }));
     if (activeZone && activeZone !== "write") onZoneChange?.("write");
   }, [bookId, narratorId, liveToolUseId, liveOverlay, activeZone, onZoneChange]);
+
+  // 原生输入框在恢复草稿后追加内容。队列最多暂存 4 条、每条 4000 个 UTF-16 单元，
+  // 优先沿换行切分长引文；超过队列容量时不把残缺内容当成完整草稿交给作者。
+  const handlePrefillNarrator = useCallback((text: string) => {
+    if (!boundNarrator || currentBookIdRef.current !== bookId || !text.trim()) return;
+    const parts: string[] = [];
+    let rest = text;
+    while (rest.length > 4000 && parts.length < 4) {
+      const newline = rest.lastIndexOf("\n", 4000);
+      const cut = newline >= 2000 ? newline : /[\uD800-\uDBFF]/.test(rest.charAt(3999)) ? 3999 : 4000;
+      parts.push(rest.slice(0, cut));
+      rest = rest.slice(cut + (rest[cut] === "\n" ? 1 : 0));
+    }
+    if (rest) parts.push(rest);
+    if (parts.length > 4) {
+      setOpenNotice("内容太长，未填入对话。请缩短选段或分次引用。");
+      return;
+    }
+    for (const part of parts) requestComposerAppend(boundNarrator.id, part);
+  }, [boundNarrator, bookId]);
 
   /**
    * 写作视图的动作按钮：把已确认的写章请求交给当前书籍已授权的叙述者。
@@ -751,9 +802,20 @@ function BookWritingWorkbench({
           runtimeFetch={handleRuntimeFetch}
           onResourceCreated={() => reload().then(() => undefined)}
           {...(onOpenWorkflows ? { onOpenWorkflows } : {})}
+          {...(onOpenGlobalDissect ? { onOpenGlobalDissect } : {})}
           {...(onBackToShelf ? { onBackToShelf } : {})}
           {...(dissectMode ? { dissectMode } : {})}
           {...(dissectDocPath ? { dissectDocPath } : {})}
+          chatNoticeSlot={needsModel ? (
+            <Alert role="status" className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-none border-0 bg-warning/10 px-3 py-2 text-xs leading-relaxed">
+              <span className="min-w-0 flex-[1_1_10rem]">
+                {boundNarrator ? "当前对话没有可用模型，AI 暂时无法回复。" : "还没有设置默认模型，AI 暂时无法回复。"}
+              </span>
+              {onConfigureModel ? (
+                <Button type="button" variant="outline" onClick={onConfigureModel}>去设置模型</Button>
+              ) : null}
+            </Alert>
+          ) : null}
           chatSlot={boundNarrator ? (
             <RuntimeNarratorPanelMount
               key={boundNarrator.id}
@@ -768,6 +830,7 @@ function BookWritingWorkbench({
             />
           ) : undefined}
           onSwitchToAgent={boundNarrator ? () => onNavigateToConversation(boundNarrator.id) : undefined}
+          onPrefillNarrator={boundNarrator ? handlePrefillNarrator : undefined}
           onSendToNarrator={boundNarrator ? handleSendToNarrator : undefined}
           onGuideComplete={handleGuideComplete}
           bookSessions={narrators.map((narrator) => ({

@@ -38,10 +38,13 @@ interface BookConfig {
   language: "zh" | "en";
   targetChapters: number | null;
   chapterWordCount: number;
-  arcTrackingMode: "off" | "rule" | "llm";
   customSensitiveWords: string;
   /** 严格验收（默认关）：新章触犯蓝图禁区或仍有严重审计问题时不保存。 */
   strictAcceptance: boolean;
+  /** 没写到也拦（默认关）：蓝图要求的内容没写到时新章不保存。工作流工序可覆盖。 */
+  blockUnfulfilledBlueprint: boolean;
+  /** 写前提示本卷目标（默认关）。工作流工序可覆盖。 */
+  volumeGoalReminder: boolean;
 }
 
 interface BookRuleSummary {
@@ -151,12 +154,7 @@ const PLATFORM_OPTIONS = [
   { value: "qidian", label: "起点中文网" },
   { value: "other", label: "其他" },
 ] as const;
-const LANGUAGE_OPTIONS = [{ value: "zh", label: "中文" }, { value: "en", label: "English" }] as const;
-const ARC_TRACKING_OPTIONS = [
-  { value: "off", label: "关闭" },
-  { value: "rule", label: "规则引擎" },
-  { value: "llm", label: "模型精炼" },
-] as const;
+const LANGUAGE_OPTIONS = [{ value: "zh", label: "中文" }, { value: "en", label: "英文" }] as const;
 
 function useDebounce<T extends (...args: never[]) => unknown>(fn: T, delay: number): T {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -260,9 +258,10 @@ export function BookSettingsPanel({ bookId, repositoryPath, projectSettingsSlot,
           language: book.language === "en" ? "en" : "zh",
           targetChapters: typeof book.targetChapters === "number" ? book.targetChapters : null,
           chapterWordCount,
-          arcTrackingMode: book.arcTrackingMode === "rule" || book.arcTrackingMode === "llm" ? book.arcTrackingMode : "off",
           customSensitiveWords: typeof book.customSensitiveWords === "string" ? book.customSensitiveWords : "",
           strictAcceptance: book.strictAcceptance === true,
+          blockUnfulfilledBlueprint: book.blockUnfulfilledBlueprint === true,
+          volumeGoalReminder: book.volumeGoalReminder === true,
         });
         setConfigLoading(false);
       })
@@ -296,7 +295,10 @@ export function BookSettingsPanel({ bookId, repositoryPath, projectSettingsSlot,
     return () => { cancelled = true; };
   }, [bookId, layersReloadToken]);
 
+  /** 防抖窗口内尚未保存的设置补丁（合并多项改动）。 */
+  const pendingPatchRef = useRef<Partial<BookConfig>>({});
   const saveConfig = useCallback(async (partial: Partial<BookConfig>) => {
+    pendingPatchRef.current = {};
     setSaveStatus({ state: "saving" });
     try {
       await fetchJson(`/api/books/${encodeURIComponent(bookId)}`, {
@@ -315,9 +317,12 @@ export function BookSettingsPanel({ bookId, repositoryPath, projectSettingsSlot,
     }
   }, [bookId]);
   const debouncedSave = useDebounce(saveConfig, 1000);
+  // 防抖期间改了多项（比如连拨几个开关）要合并成一次补丁，否则只会存下最后一项。
   const updateConfig = useCallback((key: keyof BookConfig, value: string | number | boolean | null) => {
     setConfig((current) => current ? { ...current, [key]: value } : current);
-    void debouncedSave({ [key]: value });
+    pendingPatchRef.current = { ...pendingPatchRef.current, [key]: value };
+    const patch = pendingPatchRef.current;
+    void debouncedSave(patch);
   }, [debouncedSave]);
   const chapterWordCountCheck = checkChapterWordCount(chapterWordCountText);
   const updateChapterWordCount = useCallback((text: string) => {
@@ -522,7 +527,7 @@ export function BookSettingsPanel({ bookId, repositoryPath, projectSettingsSlot,
                 <p id="strict-acceptance-hint" className="text-muted-foreground">
                   {config.strictAcceptance
                     ? "已开启：新章正文触犯蓝图禁区、或仍有严重审计问题时不保存；蓝图必须写清小节拍、信息增量与价值翻转。"
-                    : "关闭时只给修改建议，正文照常保存。工作流的落盘工序默认按严格验收处理。"}
+                    : "关闭时只给修改建议，正文照常保存。工作流的落盘工序可以单独开关；本书从没设过这项时，工作流入库默认按严格验收处理。"}
                 </p>
               </div>
               <Switch
@@ -532,9 +537,41 @@ export function BookSettingsPanel({ bookId, repositoryPath, projectSettingsSlot,
                 className="mt-0.5"
               />
             </div>
+            <div className="flex min-h-8 items-start justify-between gap-3 text-xs" data-testid="book-settings-block-unfulfilled">
+              <div className="min-w-0 space-y-0.5">
+                <span className="font-medium text-foreground">没写到也拦</span>
+                <p className="text-muted-foreground">
+                  {config.blockUnfulfilledBlueprint
+                    ? "已开启：蓝图里定好要写的内容（每场结果、情绪转折、要交代的信息、章末钩子等）没写到，新章不保存，先补再交。"
+                    : "关闭时没写到的内容只提醒补写，正文照常保存。工作流里的落盘工序可以单独开关，优先于这里。"}
+                </p>
+              </div>
+              <Switch
+                checked={config.blockUnfulfilledBlueprint}
+                onCheckedChange={(checked) => updateConfig("blockUnfulfilledBlueprint", checked)}
+                aria-label={config.blockUnfulfilledBlueprint ? "关闭没写到也拦" : "开启没写到也拦"}
+                className="mt-0.5"
+              />
+            </div>
+            <div className="flex min-h-8 items-start justify-between gap-3 text-xs" data-testid="book-settings-volume-goal-reminder">
+              <div className="min-w-0 space-y-0.5">
+                <span className="font-medium text-foreground">写前提示「本卷目标」</span>
+                <p className="text-muted-foreground">
+                  {config.volumeGoalReminder
+                    ? "已开启：每章动笔前，把这一卷要达成的目标、主线节点和本章在卷里的位置放进写作资料最前面。"
+                    : "关闭时不额外提示本卷目标。工作流里的写前工序可以单独开关，优先于这里。"}
+                </p>
+              </div>
+              <Switch
+                checked={config.volumeGoalReminder}
+                onCheckedChange={(checked) => updateConfig("volumeGoalReminder", checked)}
+                aria-label={config.volumeGoalReminder ? "关闭写前提示本卷目标" : "开启写前提示本卷目标"}
+                className="mt-0.5"
+              />
+            </div>
             <div className="space-y-1.5 text-xs text-muted-foreground" data-testid="book-settings-default-workflow">
               <div className="flex items-center justify-between gap-2">
-                <span>默认工作流</span>
+                <span className="whitespace-nowrap shrink-0">默认工作流</span>
                 {onOpenWorkflows ? (
                   <Button type="button" variant="outline" size="xs" onClick={onOpenWorkflows}>编辑/管理工作流</Button>
                 ) : null}

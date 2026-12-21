@@ -75,7 +75,7 @@ function RegistrationForm({ registration, onRegister }: { registration?: GeoRegi
   return (
     <form className="flex flex-col gap-3 text-xs" onSubmit={submit}>
       <p>将本图四边对齐地球。北向上，WGS84 经度在前、纬度在后，按墨卡托投影换算。只改配准，不改落点和故事距离。</p>
-      <Button type="button" variant="outline" onClick={() => onRegister(sampleRegistration)}>按华盛顿样区配准</Button>
+      <Button type="button" variant="outline" onClick={() => onRegister(sampleRegistration)}>按西安样区配准</Button>
       <FieldGroup className="grid grid-cols-2 gap-2">
         {(Object.keys(fields) as (keyof typeof fields)[]).map((key) => (
           <Field key={key} data-invalid={invalid?.field === key}>
@@ -127,7 +127,7 @@ function useEarthMap(mode: EarthMode, story: ReturnType<typeof earthStory>, { cu
       try {
         map = new gl.Map({
           container, style: earthStyle(tiles, mode, getComputedStyle(container), story.data, [], false, language),
-          center: initialCamera?.center ?? [0, 20], zoom: initialCamera?.zoom ?? 0, maxZoom: 17, attributionControl: false, dragRotate: false, pitchWithRotate: false,
+          center: initialCamera?.center ?? sampleCamera.center, zoom: initialCamera?.zoom ?? sampleCamera.zoom, maxZoom: 17, attributionControl: false, dragRotate: false, pitchWithRotate: false,
           canvasContextAttributes: { preserveDrawingBuffer: false }, fadeDuration: 0,
           locale: { "Map.Title": "离线地球，可用方向键平移，加减键缩放" },
         });
@@ -193,7 +193,7 @@ export default function OfflineEarthView(props: OfflineEarthProps) {
   const packs = useStreetPacks(props.bookId);
   const installed = packs.files;
   const coverage = installed.some((file) => !file.region) ? "全球街道" : installed.length
-    ? `${installed.length} 个区域包及华盛顿样区` : `${manifest.city.year} 年街道仅覆盖华盛顿特区`;
+    ? `${installed.length} 个区域包及西安样区` : `${manifest.city.year} 年内置街道仅覆盖西安中心城区`;
   const [mode, setMode] = useState<EarthMode>(doc.futureEarthYear ? "future" : "modern");
   const [language, setLanguage] = useState<EarthLabelLanguage>(readLabelLanguage);
   const [panel, setPanel] = useState<keyof typeof panels | null>(null);
@@ -240,12 +240,13 @@ export default function OfflineEarthView(props: OfflineEarthProps) {
           <Button variant="ghost" disabled={!map} onClick={() => map?.jumpTo({ center: [0, 20], zoom: 0 })}>
             <Globe2 data-icon="inline-start" />全球
           </Button>
-          <Button variant="ghost" disabled={!map} onClick={() => map?.jumpTo(sampleCamera)}>华盛顿样区</Button>
+          <Button variant="ghost" disabled={!map} onClick={() => map?.fitBounds([73, 3, 136, 54], { padding: 24, duration: 0 })}>中国全域</Button>
+          <Button variant="ghost" disabled={!map} onClick={() => map?.jumpTo(sampleCamera)}>西安样区</Button>
           {registration && <Button variant="ghost" disabled={!map} onClick={() => map && fitRegistration(map, registration)}>本图范围</Button>}
           {mode !== "historical" && <label className="inline-flex min-h-8 items-center gap-1 text-xs text-muted-foreground">
             地名
             <select className="h-8 rounded-md bg-secondary px-1 text-foreground" aria-label="底图地名语言" value={language}
-              title="没有译名时显示原名，不改变作品地点" onChange={event => {
+              title="中文模式隐藏无中文名的底图标签，不改变作品地点" onChange={event => {
                 const next = event.currentTarget.value as EarthLabelLanguage;
                 setLanguage(next);
                 try { localStorage.setItem(labelKey, next); } catch { /* 仅本次生效。 */ }
@@ -333,8 +334,8 @@ export default function OfflineEarthView(props: OfflineEarthProps) {
         )}
       </div>
       <footer className="max-h-16 shrink-0 overflow-auto bg-card px-3 py-1 text-2xs text-muted-foreground">
-        {installed.length > 0 && mode !== "historical" && <>© OpenStreetMap 贡献者 · openstreetmap.org/copyright · Protomaps · </>}
-        {manifest.attribution} · v{manifest.version}
+        {installed.length > 0 && mode !== "historical" && <>Protomaps · </>}
+        {manifest.attribution} · v{manifest.version} · 仅示自然海岸，不表示国界
       </footer>
     </section>
   );

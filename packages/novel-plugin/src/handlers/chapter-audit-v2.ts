@@ -18,6 +18,7 @@ import { classifyCanonScope, isEntityCanonRelevant } from "../engine/narrative-m
 import { createStoryJingweiEntryRepository } from "../engine/jingwei/repositories/entry-repo.js";
 import { createStoryJingweiSectionRepository } from "../engine/jingwei/repositories/section-repo.js";
 import { detectIntraChapterDupParagraphs } from "../engine/agents/post-write-validator.js";
+import { scanCustomSensitiveWords } from "../engine/agents/sensitive-words.js";
 import {
   checkRegisterGuardrail,
   type CheckRegisterGuardrailInput,
@@ -69,6 +70,11 @@ export interface AuditV2Input {
    * - S22：数值流水异常与未披露设定越界。
    */
   readonly continuityFindings?: readonly AuditContinuityFindingInput[];
+  /**
+   * 本书禁用词（book.json customSensitiveWords 已按行解析去重）：中文按子串、英文不区分大小写。
+   * 命中记为硬约束（H10），严格验收下拦截入库，非严格时照常入库并给修改建议。
+   */
+  readonly customSensitiveWords?: readonly string[];
 }
 
 export interface AuditV2Violation {
@@ -339,6 +345,22 @@ export function mapContinuityFindingsToViolations(findings: readonly AuditContin
   return { hard, soft };
 }
 
+/**
+ * H10：本书禁用词（author 自定义）硬约束检测。
+ * 与 canon H2 的字面命中不同：清单是作者逐词明示的「不得出现」，命中即必须改，
+ * 不存在「角色在讨论这个词」的豁免口径——作者要表达例外会从清单里去掉它。
+ */
+function checkCustomSensitiveWords(content: string, words: readonly string[] | undefined): AuditV2Violation[] {
+  if (!words || words.length === 0) return [];
+  return scanCustomSensitiveWords(content, words).map((hit) => ({
+    ruleId: "H10",
+    severity: "hard" as const,
+    location: hit.snippets[0] ?? `「${hit.word}」`,
+    description: `正文命中本书禁用词「${hit.word}」×${hit.count}：${hit.snippets.slice(0, 3).join("；")}${hit.count > 3 ? "；等" : ""}`,
+    suggestion: `删除或替换所有「${hit.word}」（本书在「本书设置 › 写作参数 › 敏感词」里把它列为禁用词），改完重新提交。`,
+  }));
+}
+
 export function handleChapterAuditV2(input: AuditV2Input): AuditV2Result {
   const { content, canonEntries, sceneSpec, povCharacter, checks } = input;
   const wordCount = countWords(content);
@@ -405,11 +427,14 @@ export function handleChapterAuditV2(input: AuditV2Input): AuditV2Result {
 
   // H2 一律 soft（见 checkCanonViolations 的误报说明），放进 softViolations。
   const canonViolations = runCanon ? checkCanonViolations(content, canonEntries) : [];
+  const runSensitiveWords = !enabledChecks || enabledChecks.has("sensitive") || enabledChecks.has("continuity");
+  const customSensitiveViolations = runSensitiveWords ? checkCustomSensitiveWords(content, input.customSensitiveWords) : [];
   const hardViolations = [
     ...canonViolations.filter((v) => v.severity === "hard"),
     ...(runPov ? checkPovViolations(content, sceneSpec, povCharacter) : []),
     ...registerViolations.filter((v) => v.severity === "hard"),
     ...continuityHardViolations,
+    ...customSensitiveViolations,
   ];
 
   const softViolations = [

@@ -1,4 +1,7 @@
+import { mkdir } from "node:fs/promises";
 import { NotFoundError, skillService, ValidationError } from "@vivy1024/narrafork-runtime-bridge";
+import { denyUnlessAdmin } from "./admin-write-guard";
+import { getControlledBooksRoot } from "../services/book-binding";
 import { getStorageDatabase } from "@vivy1024/novelfork-core";
 import { searchBook } from "../../../novel-plugin/src/engine/book-search";
 import { planWorkflowTeam, readWorkflowRecipes, workflowTeamIdForBook } from "@vivy1024/novelfork-novel-plugin/engine";
@@ -77,6 +80,8 @@ const bookBasicSettingsPatchSchema = z
 		arcTrackingMode: z.enum(["off", "rule", "llm"]).optional(),
 		customSensitiveWords: z.string().max(50_000).optional(),
 		strictAcceptance: z.boolean().optional(),
+		blockUnfulfilledBlueprint: z.boolean().optional(),
+		volumeGoalReminder: z.boolean().optional(),
 	})
 	.strict()
 	.refine((value) => Object.keys(value).length > 0, "至少提供一项可保存的书籍设置");
@@ -163,6 +168,15 @@ function handlerData(result: {
  * server-owned binding before the route touches Runtime or Core data.
  */
 export const novelForkProductBooksRoutes = forwardErrorsToParent(new Hono());
+
+// 向导只推荐服务端实际用来建书的目录。首次使用还没有书时，目录可能尚不存在。
+novelForkProductBooksRoutes.post("/prepare-library", async (c) => {
+	const denied = await denyUnlessAdmin(c);
+	if (denied) return denied;
+	const path = getControlledBooksRoot();
+	await mkdir(path, { recursive: true });
+	return c.json({ path });
+});
 
 novelForkProductBooksRoutes.get("/bootstrap", async (c) => {
 	const currentActor = actor(c);

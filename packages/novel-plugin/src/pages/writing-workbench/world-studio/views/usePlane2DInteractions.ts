@@ -152,8 +152,7 @@ export function usePlane2DInteractions({
     onExecuteCommand(createMoveLocationCommand({
       locationId: loc.id,
       locationName: loc.name,
-      mapId: currentMap.id,
-      fromPos,
+      fromPlacement: { ...loc.placement, mapId: currentMap.id, pos: fromPos },
       toPos,
       ...(loc.pinned ? { fromPinned: true } : {}),
     }));
@@ -225,7 +224,7 @@ export function usePlane2DInteractions({
         name: `新地点 ${doc.locations.length + 1}`,
         kind: "custom",
         ...(currentMap.representsLocationId ? { parentLocationId: currentMap.representsLocationId } : {}),
-        placement: { mapId: currentMap.id, pos },
+        placement: { mapId: currentMap.id, pos, source: "author" },
         provenance: { source: "author", status: "confirmed" },
       };
       onExecuteCommand(createAddLocationCommand(newLoc));

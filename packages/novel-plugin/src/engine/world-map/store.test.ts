@@ -419,6 +419,14 @@ describe("树操作：wrapRootMapAbove / deleteMapNode / rebuildMapLayer / resto
     expect(restored.locations.find((l) => l.id === "loc-alley")!.placement?.mapId).toBe("map-city");
   });
 
+  it("配准图重建星球沿用配准投影并保留落位来源", () => {
+    const base = makeMap();
+    base.maps[0].geoRegistration = { west: 100, east: 120, south: 20, north: 40, crs: "WGS84", projection: "web-mercator", source: "test@1" };
+    base.locations[0].placement = { mapId: DEFAULT_ROOT_MAP_ID, pos: { u: 0.5, v: 0 }, source: "inferred", reference: "据原文推断" };
+    const { doc } = rebuildMapLayer(base, DEFAULT_ROOT_MAP_ID, "planet-3d", { scaleTier: "planet" });
+    expect(doc.locations[0].placement).toMatchObject({ pos: { lon: 110, lat: 40 }, source: "inferred", reference: "据原文推断" });
+  });
+
   it("rebuildMapLayer：2D→星球换算落点；涉及星图全部进托盘", () => {
     const base = makeMap();
     const res = rebuildMapLayer(base, DEFAULT_ROOT_MAP_ID, "planet-3d", { scaleTier: "planet", name: "母星" });

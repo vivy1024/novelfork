@@ -487,6 +487,19 @@ export class NovelRuntimeHostAdapter {
 				))
 				: resolved.tools;
 
+		// 工序收窄下的「自动档直用」兼容：本趟可见的小说工具若其套路档位为 auto，
+		// 会话启动时不会被预装，模型即便看到它也调不动。这里把工作流运行期间可见、
+		// 但尚未启用的工具就地 /load（走 Runtime 自己的 loadOptionalTool 通道，声明以
+		// 前缀保持兼容的方式追加进历史，等同模型自己 ToolSearch 加载）。只在有运行/
+		// 收窄时做这件事：无工作流运行时 auto 工具仍是「ToolSearch 按需发现」，
+		// 不为每趟白付预装体积。加载是幂等的，已启用时立即返回，失败不阻塞对话。
+		if (run || controllingRun) {
+			await this.ensureVisibleToolsLoaded(
+				narratorId,
+				visibleTools.map((tool) => tool.definition.name),
+			);
+		}
+
 		// Runtime later validates the final provider-facing name with
 		// /^[A-Za-z0-9_-]{1,64}$/, so the product boundary must expose wire names
 		// here rather than letting dotted catalog names disappear at the last step.
@@ -510,6 +523,41 @@ export class NovelRuntimeHostAdapter {
 				? [...basePromptExtensions, ...appendedExtensions]
 				: basePromptExtensions,
 		};
+	}
+
+	/**
+	 * 工序收窄下的 auto 工具就地加载（幂等、尽力而为）：
+	 * 档位为 auto 的小说工具不经会话预装，工序要求它们时模型若没有先 ToolSearch 就调不动。
+	 * 这里在每趟组装时把可见工具按线上名逐个 /load；已启用时 Runtime 直接返回 already_loaded，
+	 * 未启用时声明以追加方式进历史，当趟即可执行（含并行调用）。任何一个加载失败只记日志，
+	 * 不拦对话——模型仍可显式 ToolSearch 兜底。
+	 */
+	private async ensureVisibleToolsLoaded(
+		narratorId: string,
+		canonicalNames: readonly string[],
+	): Promise<void> {
+		const { loadOptionalToolForNarrator } = await import("@vivy1024/narrafork-runtime-bridge");
+		await Promise.all(
+			canonicalNames.map(async (canonical) => {
+				const wire = this.toWireToolName(canonical);
+				try {
+					await loadOptionalToolForNarrator(narratorId, wire);
+				} catch (error) {
+					// 加载失败只记日志不拦对话：模型仍可显式 ToolSearch 兜底。
+					void import("@vivy1024/narrafork-runtime-bridge")
+						.then(({ logger }) =>
+							logger.warn("novel tool autoload failed", {
+								narratorId,
+								tool: wire,
+								error: error instanceof Error ? error.message : String(error),
+							}),
+						)
+						.catch(() => {
+							// 单测环境没有 Runtime logger；静默即可。
+						});
+				}
+			}),
+		);
 	}
 
 	/**

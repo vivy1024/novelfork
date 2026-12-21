@@ -19,6 +19,7 @@
       "@vivy1024/novelfork-core/compliance": ["../core/src/compliance/index.ts"],
       "@vivy1024/novelfork-core/*": ["../core/src/*"],
       "@vivy1024/narrafork-runtime-bridge/frontend/narrator-panel": ["../narrafork-runtime-bridge/src/frontend/narrator-panel.ts"],
+      "@vivy1024/narrafork-runtime-bridge/frontend/composer-append": ["../narrafork-runtime-bridge/src/frontend/composer-append.ts"],
       "@vivy1024/narrafork-runtime-bridge/frontend/query-client": ["../narrafork-runtime-bridge/src/frontend/query-client.ts"],
       "@vivy1024/narrafork-runtime-bridge/frontend/narrator-ws": ["../narrafork-runtime-bridge/src/frontend/narrator-ws.ts"],
       "@vivy1024/narrafork-runtime-bridge/frontend/provider-settings": ["../narrafork-runtime-bridge/src/frontend/provider-settings.ts"],

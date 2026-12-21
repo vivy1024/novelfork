@@ -264,24 +264,19 @@ describe("NewBookGuide 雪花法四层立书向导", () => {
     }
   });
 
-  it("没有可用模型时只在建书向导提示本次发送失败", async () => {
-    const { fireEvent, render, screen } = await import("@testing-library/react");
+  it("没有预填回调时不展示三方向入口", async () => {
+    const { render, screen } = await import("@testing-library/react");
     const { NewBookGuide } = await import("./NewBookGuide");
-    const onSendToNarrator = vi.fn().mockRejectedValue(new Error("还没有配置写作模型，请去设置配置。"));
-    render(<NewBookGuide bookId="book-no-model" bookTitle="三方向测试" onComplete={vi.fn()} onSendToNarrator={onSendToNarrator} />);
-
-    fireEvent.click(screen.getByTestId("guide-three-directions-1"));
-    expect((await screen.findByRole("alert")).textContent).toBe("还没有配置写作模型，请去设置配置。");
-    expect(onSendToNarrator).toHaveBeenCalledOnce();
-    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    render(<NewBookGuide bookId="book-no-prefill" bookTitle="三方向测试" onComplete={vi.fn()} />);
+    expect(screen.queryByTestId("guide-three-directions-1")).toBeNull();
   });
 
-  it("每层有「让叙述者帮我想 3 个方向」，发送的是求候选不代写的中文指令", async () => {
+  it("每层有「让叙述者帮我想 3 个方向」，只预填求候选不代写的中文指令", async () => {
     const { fireEvent, render, screen } = await import("@testing-library/react");
     const { NewBookGuide } = await import("./NewBookGuide");
 
-    const onSendToNarrator = vi.fn();
-    render(<NewBookGuide bookId="book-5" bookTitle="三方向测试" onComplete={() => {}} onSendToNarrator={onSendToNarrator} />);
+    const onPrefillNarrator = vi.fn();
+    render(<NewBookGuide bookId="book-5" bookTitle="三方向测试" onComplete={() => {}} onPrefillNarrator={onPrefillNarrator} />);
 
     // 第 1 层：先写点内容，再点三方向
     fireEvent.click(screen.getByRole("button", { name: "仙侠" }));
@@ -290,8 +285,8 @@ describe("NewBookGuide 雪花法四层立书向导", () => {
     });
     fireEvent.click(screen.getByTestId("guide-three-directions-1"));
 
-    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
-    const message = String(onSendToNarrator.mock.calls[0]?.[0] ?? "");
+    expect(onPrefillNarrator).toHaveBeenCalledTimes(1);
+    const message = String(onPrefillNarrator.mock.calls[0]?.[0] ?? "");
     expect(message).toContain("3 个差异化方向");
     expect(message).toContain("不要替我定稿");
     expect(message).toContain("账房发现欠条能改命数");

@@ -896,6 +896,14 @@ export async function handleWorldMapWrite(
         if (!built.op) {
           return batchInvalid(step.index, built.error ?? "参数无效", "参数不完整", built.error ?? "按工具说明补齐参数后重试。", ledger);
         }
+        if (built.op.kind === "place_location" && built.op.place.source === "cbdb") {
+          const { reference, pos } = built.op.place;
+          const { cbdbLibrary } = await import("../engine/world-map/cbdb-library.js");
+          if (!pos || typeof pos !== "object" || !("lat" in pos) || typeof reference !== "string"
+            || !await cbdbLibrary().matches(reference, pos)) {
+            return batchInvalid(step.index, "CBDB 依据与坐标不一致。", "无法核对当年坐标", "重查 historical_place 并原样使用候选 pos 和 reference，或标明是推断。", ledger);
+          }
+        }
         const result = applyMapWriteOps(finalMap, [built.op], {
           ...(input.toolUseId ? { toolUseId: input.toolUseId } : {}),
           reason,

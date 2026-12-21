@@ -1,8 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dispatchWritingProgress } from "../writing-progress-event";
+import { B4InlinePracticeSandbox } from "../B4InlinePracticeSandbox";
 import {
-  buildPromptRequestMessage,
   buildReviewRequestMessage,
   practiceDraftStorageKey,
   PracticeWorkshopPanel,
@@ -50,14 +50,11 @@ describe("练笔面板纯函数", () => {
     expect(message).toContain("p-20260101t000000-ab12");
     expect(message).toContain("practice_draft");
     expect(message).toContain("practice_review");
+    expect(message).toContain("practiceReview");
+    expect(message).toContain("practiceSessionId");
+    expect(message).not.toContain("sessionId");
     expect(message).toContain("不要替我改写");
     expect(message).toContain("正文一二三");
-  });
-
-  it("出题请求空主题不带 topic", () => {
-    expect(buildPromptRequestMessage("")).toContain("practice_open");
-    expect(buildPromptRequestMessage("")).not.toContain("topic 是");
-    expect(buildPromptRequestMessage("雪夜")).toContain("「雪夜」");
   });
 });
 
@@ -367,6 +364,64 @@ describe("练笔工坊面板", () => {
     await waitFor(() => expect(editor.value).toBe(revised));
     fireEvent.click(screen.getByRole("button", { name: "交给 AI 看稿" }));
     expect(onSendToNarrator).toHaveBeenCalledWith(expect.stringContaining(revised));
+  });
+
+  it.each(["工坊", "沙盒"])("%s：单书交稿跟踪到同书同题看稿落盘；失败保留错误，重试不再交稿", async (source) => {
+    const bookId = `book-${source}`;
+    const id = summaryFixture()[0]!.id;
+    const sample = detailFixture().session;
+    const session: PracticeSessionDetail = { ...sample, draft1: undefined, draft2: undefined, review: undefined, drafts: undefined };
+    const fetchJson = vi.fn(async (path: string) => {
+      if (path.endsWith("/practice/sessions")) return { sessions: summaryFixture() };
+      if (path.endsWith("/practice/prompts")) return { seeds: [] };
+      return { session: { ...session } };
+    });
+    const onSendToNarrator = vi.fn();
+    const props = { bookId, fetchJson, onSendToNarrator };
+    const workshop = source === "工坊";
+    if (workshop) {
+      render(<PracticeWorkshopPanel {...props} />);
+      fireEvent.click(await screen.findByTestId(`practice-session-${id}`));
+    } else {
+      render(<B4InlinePracticeSandbox {...props} referenceBookTitle="参考书" referenceBookKind="novel" />);
+      await screen.findByText(sample.prompt.prompt);
+    }
+    const editor = await screen.findByTestId(workshop ? "practice-draft-editor" : "b4-practice-textarea");
+    const button = screen.getByTestId<HTMLButtonElement>(workshop ? "practice-send-review" : "b4-send-review-btn");
+    fireEvent.change(editor, { target: { value: "自己的初稿" } });
+    fireEvent.click(button);
+    await waitFor(() => expect(onSendToNarrator).toHaveBeenCalledTimes(1));
+    const emit = (action: "practice_draft" | "practice_review", error?: string, book = bookId, target = id) =>
+      dispatchWritingProgress({ bookId: book, reason: "narrator-tool:book.import", scopes: ["practice"], practice: { action, practiceSessionId: target, error } });
+    emit("practice_review", "别的书", "other");
+    emit("practice_review", "别的题", bookId, "other");
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
+    session.draft1 = "自己的初稿";
+    emit("practice_draft");
+    await waitFor(() => expect(button.disabled).toBe(true));
+    emit("practice_review", "需要补一个追问");
+    expect(await screen.findByText("需要补一个追问")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "重试看稿" }));
+    expect(onSendToNarrator).toHaveBeenCalledTimes(2);
+    expect(onSendToNarrator.mock.calls[1]![0]).not.toContain("practice_draft");
+    expect(onSendToNarrator.mock.calls[1]![0]).toContain("practiceReview");
+    session.review = sample.review;
+    session.reviewRound = 1;
+    emit("practice_review");
+    await screen.findByText(sample.review.oneThingToChange);
+    expect(screen.queryByText("需要补一个追问")).toBeNull();
+    fireEvent.change(editor, { target: { value: "我的第二稿" } });
+    fireEvent.click(button);
+    await waitFor(() => expect(onSendToNarrator).toHaveBeenCalledTimes(3));
+    session.draft2 = "我的第二稿";
+    emit("practice_draft");
+    expect(button.disabled).toBe(true);
+    session.review = { ...sample.review, oneThingToChange: "第二稿反馈" };
+    session.reviewRound = 2;
+    emit("practice_review");
+    await screen.findByText("第二稿反馈");
   });
 
   it("等待首轮看稿期间，已落盘的第一稿不可修改或重复提交", async () => {

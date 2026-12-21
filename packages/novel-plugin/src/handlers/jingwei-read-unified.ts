@@ -65,8 +65,10 @@ export interface JingweiReadInput {
   storage?: StorageDatabase;
   /** 可信宿主注入的书籍目录；scope=spatial 时据此读取世界地图。 */
   bookRoot?: string;
+  /** 古地名查证使用的公历年（非章节号）。 */
+  year?: number;
   /** scope=spatial：动作（默认 overview）。 */
-  spatialAction?: "street_packs" | "overview" | "tree" | "path" | "location" | "audit" | "read_scope" | "scene" | "evidence" | "changes";
+  spatialAction?: "historical_place" | "street_packs" | "overview" | "tree" | "path" | "location" | "audit" | "read_scope" | "scene" | "evidence" | "changes";
   observer?: "author" | "reader" | "character";
   povCharacter?: string;
   compareChapter?: number;
@@ -192,6 +194,7 @@ export type JingweiReadSpatialResponse =
         povCharacter?: string;
         asOfChapter?: number;
         streetPacks?: Record<string, unknown>;
+        historicalPlace?: Record<string, unknown>;
         scene?: Record<string, unknown>;
         evidence?: Record<string, unknown>;
         changes?: Record<string, unknown>;
@@ -454,6 +457,23 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
     return spatialFailure("视角不明确。请指定截止章；角色视角请提供唯一姓名或实体 ID。", "invalid-observer");
   }
   const restricted = view.kind !== "author";
+  if (action === "historical_place") {
+    if (restricted) return spatialFailure("仅作者可查证古地名。", "restricted-action");
+    const location = typeof input.location === "string" ? input.location.trim() : "";
+    const year = input.year;
+    if (!location || location.length > 200 || !year || !Number.isSafeInteger(year) || Math.abs(year) > 9999) {
+      return spatialFailure("请传地名 location 和公历整数年 year，公元前用负数，不设 0 年。", "invalid-historical-place");
+    }
+    const { cbdbLibrary } = await import("../engine/world-map/cbdb-library.js");
+    const result = await cbdbLibrary().query(location, year);
+    const { cbdb, candidates } = result;
+    const summary = cbdb.status === "missing" ? "首次查证需下载 CBDB（约 134 MB，仅限非商用，跨书共享）。自动尝试 Hugging Face 和 hf-mirror.com，也可在地图资源从本地文件导入。先提示作者并征得同意，再调用 jingwei.write(action=download_cbdb)，安装后重查。"
+      : cbdb.status === "failed" ? `${cbdb.explanation?.what}${cbdb.explanation?.next}`
+      : cbdb.status !== "ready" ? `CBDB ${cbdb.status === "verifying" ? "校验中" : "下载中"}，已接收 ${cbdb.bytes}${cbdb.total ? `/${cbdb.total}` : ""} 字节。稍后重查，勿重复下载。`
+      : candidates?.some((c) => c.pos) ? `CBDB 同年候选 ${candidates.length} 条。结合隶属与上下文消歧，勿盲选；place_location 传所选 pos、source、reference。`
+      : "CBDB 无当年可用坐标（秦汉、魏晋南北朝等覆盖稀疏）。可联网查证并标 web + URL，或依上下文推断标 inferred + 依据；不确定就留在托盘。";
+    return { ok: true, summary, data: { action, observer: "author", untrusted: true, historicalPlace: result } };
+  }
   if (action === "street_packs") {
     if (restricted) return spatialFailure("仅作者可读取本书地图资源。", "restricted-action");
     try {
@@ -842,7 +862,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
               kind: loc.kind,
               breadcrumb: buildLocationBreadcrumb(map, loc.id).join(" / ") || loc.name,
               inTray: !loc.placement,
-              ...(loc.placement ? { placement: { mapId: loc.placement.mapId, pos: loc.placement.pos } } : {}),
+              ...(loc.placement ? { placement: loc.placement } : {}),
               // v1 兼容透传：旧前端直接读 x/y 渲染。
               ...(typeof loc.x === "number" ? { x: loc.x } : {}),
               ...(typeof loc.y === "number" ? { y: loc.y } : {}),
@@ -903,7 +923,7 @@ async function handleSpatialRead(input: JingweiReadInput): Promise<JingweiReadSp
     }
 
     default:
-      return spatialFailure(`未知的 spatialAction：${String(action)}。支持 street_packs | overview | tree | path | location | audit | read_scope | scene | evidence | changes。`, "invalid-spatial-action");
+      return spatialFailure(`未知的 spatialAction：${String(action)}。支持 historical_place | street_packs | overview | tree | path | location | audit | read_scope | scene | evidence | changes。`, "invalid-spatial-action");
   }
 }
 

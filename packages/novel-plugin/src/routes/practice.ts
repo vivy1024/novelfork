@@ -146,7 +146,7 @@ export function createPracticeRouter(options: CreatePracticeRouterOptions): Hono
     if (error) return c.json(error, 400);
     const sessionId = c.req.param("id");
     const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
-    const result = await handlePracticeDraft({ bookRoot }, { ...body, sessionId });
+    const result = await handlePracticeDraft({ bookRoot }, { ...body, practiceSessionId: sessionId });
     if (!result.ok) {
       const status = result.error === "session-not-found" ? 404 : result.error === "draft-already-exists" ? 409 : 400;
       return c.json(failure(result.error ?? "practice-draft-failed", result.summary, result.data), status);
@@ -160,7 +160,7 @@ export function createPracticeRouter(options: CreatePracticeRouterOptions): Hono
     if (error) return c.json(error, 400);
     const sessionId = c.req.param("id");
     const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
-    const result = await handlePracticeReview({ bookRoot }, { ...body, sessionId });
+    const result = await handlePracticeReview({ bookRoot }, { ...body, practiceSessionId: sessionId });
     if (!result.ok) {
       const status = result.error === "session-not-found"
         ? 404
@@ -185,7 +185,7 @@ export function createPracticeRouter(options: CreatePracticeRouterOptions): Hono
   app.get(`${base}/sessions/:id`, async (c) => {
     const { error, bookRoot } = resolveScope(c);
     if (error) return c.json(error, 400);
-    const result = await handlePracticeSession({ bookRoot }, { sessionId: c.req.param("id") });
+    const result = await handlePracticeSession({ bookRoot }, { practiceSessionId: c.req.param("id") });
     if (!result.ok) {
       const status = result.error === "session-not-found" ? 404 : 400;
       return c.json(failure(result.error ?? "practice-session-failed", result.summary), status);

@@ -72,7 +72,7 @@ import {
   annotationDocPath,
   annotationOrdinalOf,
   buildCompareCommand,
-  buildReadNextChapterCommand,
+  buildReadChapterCommand,
   listReadingBooks,
   parseAnnotationMarkdown,
   parseEvidenceMarkdown,
@@ -134,6 +134,10 @@ export type {
   StudyFocusDimension,
 };
 
+export interface DissectChapterTarget extends DissectBookIdentity {
+  readonly ordinal: number;
+}
+
 export interface DissectOpenTargetRequest {
   readonly slug: string;
   readonly kind: DissectBookKind;
@@ -175,6 +179,8 @@ export interface DissectLibraryPanelProps {
   onCompareViewChange?: (active: boolean) => void;
   compareRunState?: CompareRunState;
   onStudyAction?: (request: StudyAction) => void;
+  onOpenGlobalDissect?: (target: DissectChapterTarget) => void;
+  skipBookmarkRestore?: boolean;
   onCancelStudyAction?: () => void;
   onSelectedBookChange?: (slug: string | null, kind?: DissectBookKind | null) => void;
   onAvailableBooksChange?: (books: readonly DissectBookIdentity[]) => void;
@@ -183,6 +189,9 @@ export interface DissectLibraryPanelProps {
   onOpenSettings?: () => void;
   sidebarHost?: HTMLElement | null;
   fetchJson?: (path: string, init?: RequestInit) => Promise<unknown>;
+  /** 拆书引用和单书分析只预填输入框，由作者确认后发送。 */
+  onPrefillNarrator?: (text: string) => void;
+  /** 仅供单书练笔明确请求看稿时发送。 */
   onSendToNarrator?: (message: string) => Promise<void> | void;
   openDocPath?: string;
   openDocSeq?: number;
@@ -247,6 +256,8 @@ export function DissectLibraryPanel({
   onCompareViewChange,
   compareRunState,
   onStudyAction,
+  onOpenGlobalDissect,
+  skipBookmarkRestore,
   onCancelStudyAction,
   onSelectedBookChange,
   onAvailableBooksChange,
@@ -255,6 +266,7 @@ export function DissectLibraryPanel({
   onOpenSettings,
   sidebarHost,
   fetchJson = defaultFetch,
+  onPrefillNarrator,
   onSendToNarrator,
   onDirtyChange,
   openDocPath,
@@ -318,6 +330,11 @@ export function DissectLibraryPanel({
   const [edit, setEdit] = useState<{ path: string; title: string; original: string; draft: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   const [pendingSwitch, setPendingSwitch] = useState<(() => void) | null>(null);
   const [flashPending, setFlashPending] = useState(false);
   const dirtyTitle = edit && edit.draft !== edit.original ? edit.title : null;
@@ -681,7 +698,7 @@ export function DissectLibraryPanel({
       .then((res) => {
         if (!res || !alive.current || request.current !== seq) return;
         const all = listReadingBooks(res.tree);
-        if (compareView || openDocPath) return;
+        if (compareView || openDocPath || openTargetRequest || skipBookmarkRestore) return;
         const bookmark = readDissectBookmark(scopeKey);
         if (bookmark?.activeInDesk) {
           const matched = all.find(
@@ -868,11 +885,16 @@ export function DissectLibraryPanel({
     if (targetReqHandled.current === openTargetRequest.seq) return;
     targetReqHandled.current = openTargetRequest.seq;
     const { slug, kind, ordinal } = openTargetRequest;
-    const exists = books.some((b) => b.info.slug === slug && b.info.kind === kind);
-    if (!exists) {
+    const match = books.find((b) => b.info.slug === slug && b.info.kind === kind);
+    if (!match) {
       setError(
         `《${slug}》（${kind === "knowledge" ? "知识书" : "小说"}）已不在当前拆书库中，无法打开原书；历史分析结论仍可正常阅读。`,
       );
+      return;
+    }
+    const total = match.info.meta?.totalChapters;
+    if (ordinal && total && ordinal > total) {
+      setError(`《${slug}》没有第 ${ordinal} ${unitLabelForKind(kind)}，请重新选择。`);
       return;
     }
     leaveEditor(() => {
@@ -1077,28 +1099,23 @@ export function DissectLibraryPanel({
   };
 
   const quoteToNarrator = useCallback(
-    (label: string, body: string) => {
-      if (!onSendToNarrator) return;
-      const message = wrapQuoteForNarrator(label, body);
-      void Promise.resolve(onSendToNarrator(message)).catch((e: unknown) =>
-        setError(e instanceof Error ? e.message : "引用失败"),
-      );
-    },
-    [onSendToNarrator],
+    (label: string, body: string) => onPrefillNarrator?.(wrapQuoteForNarrator(label, body)),
+    [onPrefillNarrator],
   );
 
-  const canAnalyze = personal ? !!onStudyAction : !!onSendToNarrator;
+  const canAnalyze = personal ? !!onStudyAction : !!onPrefillNarrator;
 
   const analyze = (req: StudyAction) => {
     if (personal) return onStudyAction?.(req);
-    if (!onSendToNarrator) return;
-    const command =
-      req.action === "read"
-        ? buildReadNextChapterCommand(req.slug, req.ordinal ?? 1)
-        : buildCompareCommand(req.slugs.length > 0 ? req.slugs : books.map((entry) => entry.node.title));
-    void Promise.resolve(onSendToNarrator(command)).catch((e: unknown) =>
-      setError(e instanceof Error ? e.message : "发送失败"),
-    );
+    if (req.action === "read") {
+      onPrefillNarrator?.(buildReadChapterCommand(req.slug, req.ordinal ?? 1, unitLabelForKind(req.bookKind ?? "novel")));
+      return;
+    }
+    onPrefillNarrator?.(buildCompareCommand(
+      req.slugs.map((slug, i) => ({ slug, kind: req.bookKinds[i]! })),
+      COMPARE_DIMENSION_META[req.focusDimension ?? "opening"].label,
+      req.chapterOrdinal,
+    ));
   };
 
   const nextUnreadOrdinal = useMemo(() => {
@@ -1421,7 +1438,7 @@ export function DissectLibraryPanel({
               </Button>
             ) : null}
 
-            {onSendToNarrator && view.kind === "doc" && docContent ? (
+            {onPrefillNarrator && view.kind === "doc" && docContent ? (
               <Button
                 type="button"
                 size="sm"
@@ -1531,16 +1548,6 @@ export function DissectLibraryPanel({
           onOpenImport={openImport}
           onOpenSearch={personal ? () => openFullSearch() : undefined}
           onOpenCompare={() => openCompare()}
-          onAnalyzeCompareLegacy={
-            !personal && canAnalyze
-              ? () =>
-                  analyze({
-                    action: "compare",
-                    slugs: books.slice(0, 3).map((b) => b.info.slug),
-                    bookKinds: books.slice(0, 3).map((b) => b.info.kind),
-                  })
-              : undefined
-          }
           onRequestDelete={(target) => setDeleteTarget(target)}
         />
       ) : null}
@@ -1620,16 +1627,9 @@ export function DissectLibraryPanel({
             onOpenEvidenceDrawer={(target) => setEvidenceDrawerTarget(target)}
             onOpenDoc={(path, title) => openDoc(path, title, view.slug, undefined, view.bookKind)}
             onOpenCompare={() => openCompare({ slug: view.slug, kind: view.bookKind }, null)}
-            onAnalyzeCompareLegacy={
-              !personal && canAnalyze
-                ? () =>
-                    analyze({
-                      action: "compare",
-                      slugs: books.slice(0, 3).map((b) => b.info.slug),
-                      bookKinds: books.slice(0, 3).map((b) => b.info.kind),
-                    })
-                : undefined
-            }
+            onOpenGlobalDissect={onOpenGlobalDissect
+              ? () => onOpenGlobalDissect({ slug: view.slug, kind: view.bookKind, ordinal: view.ordinal })
+              : undefined}
             onAnalyzeChapter={(targetOrd) =>
               analyze({
                 action: "read",
@@ -1639,8 +1639,8 @@ export function DissectLibraryPanel({
               })
             }
             onAnchorJump={handleAnchorJump}
-            onQuoteSegment={onSendToNarrator ? quoteSegment : undefined}
-            onQuoteText={onSendToNarrator ? quoteToNarrator : undefined}
+            onQuoteSegment={onPrefillNarrator ? quoteSegment : undefined}
+            onQuoteText={onPrefillNarrator ? quoteToNarrator : undefined}
             onSendToNarrator={onSendToNarrator}
             onOpenFullPractice={
               onStartPracticeForBook
@@ -1734,7 +1734,7 @@ export function DissectLibraryPanel({
           onOpenBookChapter={(slug, ord, kind) => openBookStudy(slug, ord, kind)}
           onPracticeBook={onStartPracticeForBook}
           onOpenSettings={onOpenSettings}
-          onQuoteText={onSendToNarrator ? quoteToNarrator : undefined}
+          onQuoteText={onPrefillNarrator ? quoteToNarrator : undefined}
           onOpenImport={openImport}
         />
       ) : null}
@@ -1797,7 +1797,7 @@ export function DissectLibraryPanel({
             );
           }
         }}
-        onQuoteParagraph={onSendToNarrator ? quoteToNarrator : undefined}
+        onQuoteParagraph={onPrefillNarrator ? quoteToNarrator : undefined}
       />
     </section>
   );

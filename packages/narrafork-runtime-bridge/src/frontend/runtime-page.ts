@@ -31,6 +31,14 @@ export interface EmbeddedSettingsExtension {
 			readonly adminOnly?: boolean;
 		}>;
 	}>;
+	readonly manualSetupWizard?: boolean;
+	readonly projectDirRecommendation?: {
+		readonly label: string;
+		readonly description: string;
+		readonly load: () => Promise<string>;
+	};
+	/** 提供通知时启用首次选模；null 表示没有找到可用对话模型或未能保存。 */
+	readonly initialModelNotice?: (model: string | null) => string;
 	readonly AppearanceSection?: unknown;
 	readonly hidePluginThemes?: boolean;
 	readonly About?: unknown;

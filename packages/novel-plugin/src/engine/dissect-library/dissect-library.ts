@@ -661,8 +661,6 @@ function buildPerChapterBaselineMarkdown(ch: Chapter): string {
     "",
     hookList,
     "",
-    "> 提示：以上为本地结构化扫描底稿，点击右上「精拆本章」可结合模型提取本章节拍推进、情绪曲线、信息差与可迁移写法。",
-    "",
   ].join("\n");
 }
 

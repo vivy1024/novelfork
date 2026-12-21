@@ -68,6 +68,20 @@ describe("write.preflight 预检卡", () => {
 });
 
 describe("book.dissect 采纳卡", () => {
+  it.each([
+    { action: "practice_draft", ok: false, title: "练笔交稿失败", summary: "练笔编号不合法。" },
+    { action: "practice_review", ok: true, title: "练笔看稿结果", summary: "已存入练笔记录。" },
+  ])("$action 不套用拆书预览", ({ action, ok, title, summary }) => {
+    render(<>{renderToolResult({
+      toolName: "book.import",
+      result: { renderer: "book.dissect", ok, summary, data: { action } },
+    })}</>);
+    expect(screen.getByText(title)).toBeTruthy();
+    expect(screen.getByText(summary)).toBeTruthy();
+    expect(screen.queryByText(/拆书结果|这只是预览/)).toBeNull();
+    if (!ok) expect(screen.getByRole("alert").textContent).toBe(summary);
+  });
+
   it("说明产物是 needs-review 待确认，而非直接入 canon", () => {
     render(<>{renderToolResult({
       toolName: "book.import",

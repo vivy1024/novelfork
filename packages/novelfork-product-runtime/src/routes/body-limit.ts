@@ -1,4 +1,5 @@
 import type { Context, Hono, MiddlewareHandler } from "hono";
+import { CBDB_BYTES } from "../../../novel-plugin/src/engine/world-map/cbdb-release";
 
 /**
  * 产品路由的请求体上限（T-11）。
@@ -76,6 +77,7 @@ function isUnder(path: string, prefix: string): boolean {
 export function resolveProductBodyLimit(path: string): number | null {
 	if (!PRODUCT_PATH_PREFIXES.some((prefix) => isUnder(path, prefix))) return null;
 	if (path === ARCHIVE_IMPORT_PATH) return ARCHIVE_IMPORT_BODY_LIMIT_BYTES;
+	if (/^\/api\/books\/[^/]+\/world-map\/cbdb\/import$/u.test(path)) return CBDB_BYTES;
 	if (LONG_TEXT_PATHS.some((pattern) => pattern.test(path))) return LONG_TEXT_BODY_LIMIT_BYTES;
 	if (IMAGE_UPLOAD_PATHS.some((pattern) => pattern.test(path))) return IMAGE_UPLOAD_BODY_LIMIT_BYTES;
 	return PRODUCT_BODY_LIMIT_BYTES;

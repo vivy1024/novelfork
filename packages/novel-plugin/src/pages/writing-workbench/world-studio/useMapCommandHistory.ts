@@ -183,26 +183,25 @@ export function createPlaceLocationCommand(params: {
 export function createMoveLocationCommand(params: {
   readonly locationId: string;
   readonly locationName: string;
-  readonly mapId: string;
-  readonly fromPos: Pos;
+  readonly fromPlacement: LocationPlacement;
   readonly toPos: Pos;
   /** 拖动前是否已固定（撤销时还原）。 */
   readonly fromPinned?: boolean;
 }): MapCommand {
-  const { locationId, locationName, mapId, fromPos, toPos, fromPinned } = params;
-  const apply = (doc: WorldAtlasDocument, pos: Pos, pinned: boolean | undefined): WorldAtlasDocument => ({
+  const { locationId, locationName, fromPlacement, toPos, fromPinned } = params;
+  const apply = (doc: WorldAtlasDocument, placement: LocationPlacement, pinned: boolean | undefined): WorldAtlasDocument => ({
     ...doc,
     locations: doc.locations.map((loc) => {
       if (loc.id !== locationId) return loc;
       const { pinned: _old, ...rest } = loc;
-      return { ...rest, placement: { mapId, pos }, ...(pinned ? { pinned: true } : {}) };
+      return { ...rest, placement, ...(pinned ? { pinned: true } : {}) };
     }),
   });
   return {
     id: nextCommandId("move"),
     label: `移动地点「${locationName}」`,
-    redo: (doc) => apply(doc, toPos, true),
-    undo: (doc) => apply(doc, fromPos, fromPinned),
+    redo: (doc) => apply(doc, { mapId: fromPlacement.mapId, pos: toPos, source: "author" }, true),
+    undo: (doc) => apply(doc, fromPlacement, fromPinned),
   };
 }
 

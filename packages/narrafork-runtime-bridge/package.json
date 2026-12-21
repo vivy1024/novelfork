@@ -22,6 +22,11 @@
       "import": "./src/frontend/narrator-panel.ts",
       "default": "./src/frontend/narrator-panel.ts"
     },
+    "./frontend/composer-append": {
+      "types": "./src/frontend/composer-append.ts",
+      "import": "./src/frontend/composer-append.ts",
+      "default": "./src/frontend/composer-append.ts"
+    },
     "./frontend/query-client": {
       "types": "./src/frontend/query-client.ts",
       "import": "./src/frontend/query-client.ts",

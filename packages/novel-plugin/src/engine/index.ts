@@ -214,6 +214,7 @@ export {
 } from "./narrative-memory/writing-injection-preserve.js";
 export type { WritingInjectionPreserveSnapshot } from "./narrative-memory/writing-injection-preserve.js";
 export { getLatestNarrativeRetrievalLog, insertRetrievalLog } from "./narrative-memory/storage.js";
+export { ensureNarrativeRevisionInfrastructure } from "./narrative-memory/projection-revision.js";
 export { findHardOverflowWarning, hardOverflowExplanation, HARD_OVERFLOW_WARNING_PREFIX } from "./narrative-memory/overflow-guard.js";
 
 // ─── Unified Media Assets / Providers / Async Jobs (Slice 2A) ─────────────

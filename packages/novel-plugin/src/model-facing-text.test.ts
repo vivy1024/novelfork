@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 
 import { BUNDLED_WRITING_SKILLS } from "./engine/writing-skills/bundled-skills.generated.js";
 import { NOVEL_RUNTIME_TOOL_CATALOG } from "./handlers/tool-registry.js";
+import { getNovelToolRoutine } from "./handlers/tool-routines.js";
 import { NOVEL_RUNTIME_SYSTEM_PROMPT } from "./runtime-contribution.js";
 import { NOVEL_TOOL_SCHEMAS } from "./tool-schemas.js";
 
@@ -26,9 +27,13 @@ import { NOVEL_TOOL_SCHEMAS } from "./tool-schemas.js";
  * 刻意练笔工坊（practice_open/draft/review/sessions/session/ime_dict 6 个 action）同样收进 book.import
  * 不新增顶层工具名；action 路由说明须点到双视角看稿协议与「只改一件事」校验这两个行为差异点，
  * 预算上调至 4030。
+ * 2026-06 工具前缀瘦身改造：工具分档 resident/auto/manual，resident 才逐轮进请求前缀，
+ * auto 只在 ToolSearch 按需加载后进上下文——描述是 ToolSearch 的检索文档，需要完整中文
+ * 能力关键词，字数预算按档拆分：resident 预算控制每轮固定开销，auto 预算宽松以保住检索命中率。
  */
 const MAX_SYSTEM_PROMPT_CHARS = 6800;
-const MAX_TOOL_DESCRIPTION_CHARS = 4030;
+const MAX_RESIDENT_TOOL_DESCRIPTION_CHARS = 2000;
+const MAX_AUTO_TOOL_DESCRIPTION_CHARS = 2600;
 const MAX_SINGLE_TOOL_DESCRIPTION_CHARS = 900;
 const MAX_PREFLIGHT_DESCRIPTION_CHARS = 265;
 
@@ -95,8 +100,16 @@ describe("面向模型的文本门禁", () => {
 
   it("系统提示与工具说明不超过字数预算", () => {
     expect(NOVEL_RUNTIME_SYSTEM_PROMPT.length).toBeLessThanOrEqual(MAX_SYSTEM_PROMPT_CHARS);
-    const total = readyTools.reduce((sum, tool) => sum + tool.description.length, 0);
-    expect(total).toBeLessThanOrEqual(MAX_TOOL_DESCRIPTION_CHARS);
+    // 分档预算：resident 逐轮进前缀须严控；auto 描述是 ToolSearch 的检索文档，
+    // 只在加载后才计入上下文，可以写得相对完整以提高检索命中率。
+    const residentTotal = readyTools
+      .filter((tool) => getNovelToolRoutine(tool.name)?.defaultMode === "resident")
+      .reduce((sum, tool) => sum + tool.description.length, 0);
+    const autoTotal = readyTools
+      .filter((tool) => getNovelToolRoutine(tool.name)?.defaultMode !== "resident")
+      .reduce((sum, tool) => sum + tool.description.length, 0);
+    expect(residentTotal).toBeLessThanOrEqual(MAX_RESIDENT_TOOL_DESCRIPTION_CHARS);
+    expect(autoTotal).toBeLessThanOrEqual(MAX_AUTO_TOOL_DESCRIPTION_CHARS);
     const oversized = readyTools.filter((tool) => tool.description.length > MAX_SINGLE_TOOL_DESCRIPTION_CHARS).map((tool) => tool.name);
     expect(oversized).toEqual([]);
     const preflight = readyTools.find((tool) => tool.name === "chapter.preflight");

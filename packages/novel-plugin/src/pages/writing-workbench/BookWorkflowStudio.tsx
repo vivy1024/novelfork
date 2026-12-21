@@ -9,7 +9,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Bot, CheckCircle2, Download, Play, ScrollText, Sparkles, Star, Upload, Workflow, X } from "lucide-react";
+import { AlertCircle, Bot, CheckCircle2, Download, Play, ScrollText, Star, Upload, Workflow, X } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -223,19 +223,6 @@ export function BookWorkflowStudio({
     setDirty(false);
   };
 
-  const handleDistillFromSession = async () => {
-    if (!onSendToNarrator) return;
-    setError(null);
-    try {
-      await onSendToNarrator(
-        "请总结我们刚才在这个会话里实际采用的写章步骤、调用的工具、技能和写作帮手，调用 workflow_manage(action=\"distill\", name=\"...\", steps=[...]) 沉淀为一份可复用工作流草稿。",
-      );
-      onBackToWrite?.();
-    } catch (error) {
-      setError(errorExplanation(error));
-    }
-  };
-
   const handleExportSelected = async () => {
     if (!selected) return;
     setBusy(true);
@@ -405,7 +392,7 @@ export function BookWorkflowStudio({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {mode === "canvas" ? (
             <>
               <input
@@ -424,7 +411,7 @@ export function BookWorkflowStudio({
                 disabled={busy || dirty}
                 onClick={() => importFileInputRef.current?.click()}
                 data-testid="wf-studio-import-json"
-                className="gap-1"
+                className="gap-1 whitespace-nowrap shrink-0"
                 title={dirty ? "请先保存当前画布修改再导入" : "导入单个工作流方案 JSON 包（同名自动改名避免覆盖）"}
               >
                 <Upload className="size-3.5" />
@@ -438,7 +425,7 @@ export function BookWorkflowStudio({
                   disabled={busy}
                   onClick={() => void handleExportSelected()}
                   data-testid="wf-studio-export-json"
-                  className="gap-1"
+                  className="gap-1 whitespace-nowrap shrink-0"
                   title={`导出「${selected.name}」为可复用的单方案 JSON 文件`}
                 >
                   <Download className="size-3.5" />
@@ -455,29 +442,15 @@ export function BookWorkflowStudio({
               disabled={busy || dirty || !narratorId}
               onClick={() => void handleQuickRunSelected()}
               data-testid="wf-studio-run-selected"
-              className="gap-1"
+              className="gap-1 whitespace-nowrap shrink-0"
               title={!narratorId ? "需先在右侧连接叙述者对话" : dirty ? "请先保存当前画布修改再运行" : `立即对第 ${currentChapter ?? 1} 章运行「${selected.name}」`}
             >
-              <Play className="size-3.5" />
+              <Play className="size-3.5 shrink-0" />
               运行此方案（第 {currentChapter ?? 1} 章）
             </Button>
           ) : null}
-          {onSendToNarrator ? (
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              onClick={handleDistillFromSession}
-              data-testid="wf-distill-from-session"
-              className="gap-1"
-              title="让主叙述者把最近会话的写章套路直接沉淀成一份新工作流草稿"
-            >
-              <Sparkles className="size-3.5 text-primary" />
-              从会话沉淀
-            </Button>
-          ) : null}
           {onBackToWrite ? (
-            <Button type="button" size="xs" variant="outline" onClick={onBackToWrite} data-testid="wf-back-to-write">
+            <Button type="button" size="xs" variant="outline" onClick={onBackToWrite} data-testid="wf-back-to-write" className="whitespace-nowrap shrink-0">
               回码字台
             </Button>
           ) : null}

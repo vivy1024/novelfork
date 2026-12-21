@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
  * 大纲总览面板测试：
- * 1. 已写章点亮可跳正文；待写章点击把写作意图送进叙述者（只商量不动稿纸）；
+ * 1. 已写章点亮可跳正文，待写章仅切换选择；
  * 2. 卷纲规律胶囊段挂出、stage 正确；
  * 3. 空卷状态没有指向已删「写前筹备」页的悬空入口。
  */
@@ -18,10 +18,11 @@ vi.mock("./use-writing-progress-refresh", () => ({
   useWritingProgressRefresh: () => undefined,
 }));
 
-const capsuleSectionCalls: Array<{ bookId?: string; stage: string }> = [];
+type CapsuleProps = { bookId?: string; stage: string; onPrefillNarrator?: (text: string) => void };
+const capsuleSectionCalls: CapsuleProps[] = [];
 vi.mock("./craft/CraftCapsuleRow", () => ({
-  CraftCapsuleSection: (props: { bookId?: string; stage: string }) => {
-    capsuleSectionCalls.push({ bookId: props.bookId, stage: props.stage });
+  CraftCapsuleSection: (props: CapsuleProps) => {
+    capsuleSectionCalls.push(props);
     return <div data-testid={`mock-capsule-section-${props.stage}`} />;
   },
 }));
@@ -67,37 +68,24 @@ describe("OutlineOverviewPanel 大纲总览", () => {
     expect(onOpenChapter).toHaveBeenCalledWith(1);
   });
 
-  it("待写章点击把商量意图送进叙述者，带上已排场景，且明确不替作者动笔", async () => {
+  it("章节和场景视图中点击待写章只选中，不打开正文或预填对话", async () => {
     const { fireEvent, render, screen } = await import("@testing-library/react");
     structureState = readyFixture;
     const { OutlineOverviewPanel } = await import("./OutlineOverviewPanel");
-    const onSendToNarrator = vi.fn();
+    const onPrefillNarrator = vi.fn();
     const onOpenChapter = vi.fn();
-
-    render(
-      <OutlineOverviewPanel bookId="book-1" currentChapter={3} onSendToNarrator={onSendToNarrator} onOpenChapter={onOpenChapter} />,
-    );
+    render(<OutlineOverviewPanel bookId="book-1" onPrefillNarrator={onPrefillNarrator} onOpenChapter={onOpenChapter} />);
 
     fireEvent.click(screen.getByText("第4章"));
+    expect(screen.getByTestId("outline-chapter-slot-4").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("outline-selection-banner").textContent).toContain("1 场");
+    fireEvent.click(screen.getByTestId("outline-zoom-scene"));
+    expect(screen.getByTestId("outline-scene-card-4").textContent).toContain("夜探账房");
+    fireEvent.click(screen.getByText("第5章"));
+    expect(screen.getByTestId("outline-selection-banner").textContent).toContain("第 5 章");
+    expect(screen.queryByText("打开正文")).toBeNull();
     expect(onOpenChapter).not.toHaveBeenCalled();
-    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
-    const message = String(onSendToNarrator.mock.calls[0]?.[0] ?? "");
-    expect(message).toContain("第 4 章");
-    expect(message).toContain("夜探账房");
-    expect(message).toContain("不要直接动笔写正文");
-  });
-
-  it("待写章在没传叙述者回调时不可点，绝不会落到已删的筹备页", async () => {
-    const { render, screen } = await import("@testing-library/react");
-    structureState = readyFixture;
-    const { OutlineOverviewPanel } = await import("./OutlineOverviewPanel");
-
-    render(<OutlineOverviewPanel bookId="book-1" currentChapter={3} />);
-
-    const undrafted = screen.getByText("第4章").closest("button");
-    expect(undrafted?.disabled).toBe(true);
-    // 整块面板里不存在任何指向「写前筹备」页的入口
-    expect(screen.queryByText(/筹备/)).toBeNull();
+    expect(onPrefillNarrator).not.toHaveBeenCalled();
   });
 
   it("卷纲规律胶囊段按 volume-beats 挂载并带上 bookId", async () => {
@@ -105,28 +93,26 @@ describe("OutlineOverviewPanel 大纲总览", () => {
     structureState = readyFixture;
     const { OutlineOverviewPanel } = await import("./OutlineOverviewPanel");
 
-    render(<OutlineOverviewPanel bookId="book-1" />);
+    const onPrefillNarrator = vi.fn();
+    render(<OutlineOverviewPanel bookId="book-1" onPrefillNarrator={onPrefillNarrator} />);
 
     expect(screen.getByTestId("mock-capsule-section-volume-beats")).toBeTruthy();
-    expect(capsuleSectionCalls.some((call) => call.stage === "volume-beats" && call.bookId === "book-1")).toBe(true);
+    expect(capsuleSectionCalls).toContainEqual({ stage: "volume-beats", bookId: "book-1", onPrefillNarrator });
   });
 
-  it("空卷状态提供让叙述者起草第一卷的入口，没有任何筹备页字样", async () => {
-    const { fireEvent, render, screen } = await import("@testing-library/react");
+  it("空卷状态引导作者在经纬里添加卷纲，不提供代发入口", async () => {
+    const { render, screen } = await import("@testing-library/react");
     structureState = {
       status: "ready" as const,
       data: { currentChapter: 0, volumes: [], chapters: [], scenes: [] },
     };
     const { OutlineOverviewPanel } = await import("./OutlineOverviewPanel");
-    const onSendToNarrator = vi.fn();
+    render(<OutlineOverviewPanel bookId="book-1" onPrefillNarrator={vi.fn()} />);
 
-    render(<OutlineOverviewPanel bookId="book-1" onSendToNarrator={onSendToNarrator} />);
-
-    expect(screen.getByTestId("outline-overview-empty")).toBeTruthy();
+    const empty = screen.getByTestId("outline-overview-empty");
+    expect(empty.textContent).toContain("经纬");
+    expect(empty.querySelector("button")).toBeNull();
     expect(screen.queryByText(/筹备/)).toBeNull();
-    fireEvent.click(screen.getByText("让叙述者起草第一卷卷纲"));
-    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
-    expect(String(onSendToNarrator.mock.calls[0]?.[0] ?? "")).toContain("第一卷卷纲");
   });
 
   it("P3 · 当前章醒目高亮，切换卷/章节/场景层级与比例缩放时保留选择，支持空卷与百章长卷", async () => {

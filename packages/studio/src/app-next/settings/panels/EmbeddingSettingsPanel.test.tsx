@@ -50,7 +50,9 @@ describe("EmbeddingSettingsPanel", () => {
 
   it("loads independent embedding defaults, not chat providers", async () => {
     render(<EmbeddingSettingsPanel client={client} />);
-    expect(await screen.findByRole("heading", { name: "Embedding 提供商" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "向量模型" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "向量服务配置" })).toBeTruthy();
+    expect(screen.getByText(/默认使用硅基流动 bge-m3，可改为其他兼容服务/)).toBeTruthy();
     expect(client.get).toHaveBeenCalledTimes(1);
     expect((screen.getByLabelText("接口地址") as HTMLInputElement).value).toBe("https://api.siliconflow.cn/v1");
     expect((screen.getByLabelText("向量模型") as HTMLInputElement).value).toBe("BAAI/bge-m3");
@@ -60,7 +62,7 @@ describe("EmbeddingSettingsPanel", () => {
 
   it("saves key and probes connectivity through the product embedding API", async () => {
     render(<EmbeddingSettingsPanel client={client} />);
-    await screen.findByRole("heading", { name: "Embedding 提供商" });
+    await screen.findByRole("heading", { name: "向量模型" });
 
     fireEvent.change(screen.getByLabelText("向量模型 API Key"), { target: { value: "sk-embed" } });
     fireEvent.click(screen.getByRole("button", { name: "保存向量模型" }));

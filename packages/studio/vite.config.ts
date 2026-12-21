@@ -142,6 +142,7 @@ export default defineConfig({
       "node:events": resolve(__dirname, "src/lib/browser-node-stubs.ts"),
       "node:zlib": resolve(__dirname, "src/lib/browser-node-stubs.ts"),
       "@vivy1024/narrafork-runtime-bridge/frontend/narrator-panel": resolve(runtimePaths.frontendRoot, "components/narrator/EmbeddedNarratorDockHost.tsx"),
+      "@vivy1024/narrafork-runtime-bridge/frontend/composer-append": resolve(runtimePaths.frontendRoot, "lib/composer-append-queue.ts"),
       "@vivy1024/narrafork-runtime-bridge/frontend/query-client": resolve(runtimePaths.frontendRoot, "lib/query-client.ts"),
       "@vivy1024/narrafork-runtime-bridge/frontend/narrator-ws": resolve(runtimePaths.frontendRoot, "lib/narrator-ws-manager.ts"),
       "@vivy1024/narrafork-runtime-bridge/frontend/provider-settings": resolve(runtimePaths.frontendRoot, "components/providers/EmbeddedProviderSettingsHost.tsx"),
@@ -169,7 +170,7 @@ export default defineConfig({
   // different Tiptap major versions. Let Vite resolve each package from its
   // importing workspace instead of collapsing both versions into one optimized dep.
   optimizeDeps: {
-    include: ["tiptap-markdown", "markdown-it-task-lists", ...runtimeSyncExternalStoreShims.map(({ id }) => id)],
+    include: ["tiptap-markdown", "tiptap-markdown > markdown-it-task-lists", ...runtimeSyncExternalStoreShims.map(({ id }) => id)],
     exclude: [
       "@tiptap/core",
       "@tiptap/extension-code-block",

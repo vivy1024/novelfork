@@ -9,6 +9,7 @@ import { AlertTriangle, ChevronDown, ChevronUp, Plus, Sparkles, Trash2, X } from
 import type { NovelParallelSubagentConfig, NovelWorkflowStepKind } from "../../../engine/workflows/novel-workflows.js";
 import { MAX_AUDIT_AUTO_RETURNS } from "../../../engine/workflows/run-state-machine.js";
 import { writesChapter } from "../../workflows/workflow-step-list-model";
+import { BEFORE_WRITING_GATES, PERSIST_GATES, WritingGateFields } from "./WritingGateFields";
 import { getStepPromptPresetsForKind, STEP_PROMPT_PRESETS } from "../../../engine/workflows/step-prompt-presets.js";
 import {
   START_NODE_ID,
@@ -170,6 +171,11 @@ const FAILURE_LABEL_PERSIST = { stop: FAILURE_LABEL.stop, retry: FAILURE_LABEL.r
 /** 审校类工序（与引擎 REVIEW_GATE_KINDS 中的审校两型一致）：可配置不通过时自动打回上游重写的轮数。 */
 function isAuditStepKind(kind: NovelWorkflowStepKind): boolean {
   return kind === "audit" || kind === "adversarial-audit";
+}
+
+/** 写前工序（装配上下文 / 写正文，或会调写前预检）：可配置「写前提示本卷目标」。 */
+function isBeforeWritingStep(step: WorkflowStepNode): boolean {
+  return step.kind === "context-load" || step.kind === "writer-generate" || (step.tools ?? []).includes("chapter.preflight");
 }
 
 const RESULT_STRATEGY_LABEL = {
@@ -808,19 +814,9 @@ function StepFields({
         <p className="text-2xs text-muted-foreground" data-testid="persist-no-skip-note">这道工序负责把正文写进书里，失败不能跳过：跳过会让运行显示完成，正文却没进书。</p>
       ) : null}
       {stepWritesChapter(step.tools) ? (
-        <label className="flex min-h-8 items-start gap-2 text-xs text-foreground" data-testid="persist-strict-acceptance">
-          <input
-            type="checkbox"
-            className="mt-0.5"
-            checked={step.strictAcceptance !== false}
-            disabled={!editable}
-            onChange={(event) => update({ strictAcceptance: event.target.checked ? null : false })}
-          />
-          <span>
-            严格验收（默认开）
-            <span className="block text-2xs text-muted-foreground">正文触犯蓝图禁区、或仍有严重审计问题时不入库；关掉后只给修改建议。</span>
-          </span>
-        </label>
+        <WritingGateFields step={step} gates={PERSIST_GATES} editable={editable} onUpdate={update} />
+      ) : isBeforeWritingStep(step) ? (
+        <WritingGateFields step={step} gates={BEFORE_WRITING_GATES} editable={editable} onUpdate={update} />
       ) : null}
       {isAuditStepKind(step.kind) ? (
         <label className={labelClass}>

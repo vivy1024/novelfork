@@ -2,11 +2,7 @@
  * T4b · 改章 stale 横幅——挂在写作区章节编辑器上方。
  *
  * 正文 dirty 时防抖调 settlement-status 路由比对指纹；
- * changed=true 则显示黄条提醒「记忆可能过期」，并给出两条重结算路径：
- *   - 「让叙述者重结算」：由宿主通过 onAskResettle 注入，走对话里的叙述者；
- *   - 「直接重结算」：直接调 POST …/chapters/:n/resettle，由服务端用作者配置的
- *     默认模型结算，不要求先开叙述者会话。没有可用模型时后端返回三段式说明，
- *     这里如实展示，不用规则兜底冒充结算成功。
+ * changed=true 则显示黄条提醒「记忆可能过期」，可直接用作者配置的默认模型重结算。
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -20,8 +16,6 @@ export interface ChapterSettlementBannerProps {
   readonly chapterNumber: number;
   /** 当前编辑器正文（dirty 时才传，clean 不查）。 */
   readonly content: string;
-  /** 点击按钮后由宿主发起重结算（发叙述者指令或直调工具）。 */
-  readonly onAskResettle?: () => void;
 }
 
 type CheckState =
@@ -30,7 +24,7 @@ type CheckState =
   | { status: "changed" }
   | { status: "fresh" };
 
-export function ChapterSettlementBanner({ bookId, chapterNumber, content, onAskResettle }: ChapterSettlementBannerProps) {
+export function ChapterSettlementBanner({ bookId, chapterNumber, content }: ChapterSettlementBannerProps) {
   const [state, setState] = useState<CheckState>({ status: "idle" });
   const [resettling, setResettling] = useState(false);
   const [resettleError, setResettleError] = useState<string | null>(null);
@@ -103,16 +97,6 @@ export function ChapterSettlementBanner({ bookId, chapterNumber, content, onAskR
         size="xs"
         variant="outline"
         className="h-6 shrink-0 gap-1 text-2xs"
-        disabled={!onAskResettle}
-        title={onAskResettle ? undefined : "先在对话里开启叙述者会话"}
-        onClick={onAskResettle}
-      >
-        让叙述者重结算
-      </Button>
-      <Button
-        size="xs"
-        variant="outline"
-        className="h-6 shrink-0 gap-1 text-2xs"
         disabled={resettling}
         title="用作者配置的默认模型直接重结算这一章，不必打开叙述者会话"
         onClick={() => void resettleDirectly()}
@@ -121,9 +105,6 @@ export function ChapterSettlementBanner({ bookId, chapterNumber, content, onAskR
         {resettling ? <Loader2 className="size-3 animate-spin" /> : null}
         直接重结算
       </Button>
-      {!onAskResettle ? (
-        <span className="shrink-0 text-xs text-warning/80" data-testid="chapter-stale-no-narrator">先在对话里开启叙述者会话</span>
-      ) : null}
       {resettleError ? (
         <span role="alert" className="basis-full text-2xs text-destructive" data-testid="chapter-stale-resettle-error">
           {resettleError}

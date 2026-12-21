@@ -917,19 +917,6 @@ export function WorkflowTimelinePanel({
                 {runningSteps.length > 1 ? `，${runningSteps.length} 道并行` : ""}。
               </div>
               {runningSteps.map((step) => (step.note ? <ExplanationBlock key={step.stepId} note={step.note} tone="warn" /> : null))}
-              {onSendToNarrator ? (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    setActionError(null);
-                    try { await onSendToNarrator(buildWorkflowKickoffMessage(detail.run.recipeName, detail.run.chapterNumber)); }
-                    catch (error) { setActionError(error instanceof Error ? error.message : "未能提醒叙述者继续，请重试。"); }
-                  }}
-                  className="rounded border px-2 py-1 text-xs text-muted-foreground hover:bg-muted"
-                >
-                  叙述者没动静？提醒它继续
-                </button>
-              ) : null}
             </div>
           ) : null}
 

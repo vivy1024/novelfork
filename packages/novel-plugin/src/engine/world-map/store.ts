@@ -25,6 +25,7 @@ import {
   type WorldMapCollabWrite,
 } from "./collab-ledger.js";
 import { migrateV1ToV2, WorldMapV1DocumentSchema } from "./legacy-v1.js";
+import { projectEarthPosition } from "./geo-registration.js";
 import { assertKindAllowed, familyOfKind, migratePositions } from "./map-kinds.js";
 import {
   createEmptyWorldMap,
@@ -964,8 +965,15 @@ export function rebuildMapLayer(
     placementSnapshots[loc.id] = loc.placement;
     const result = migrationByRef.get(loc.id);
     if (result?.migrated && result.pos) {
+      // 已配准图不是全球等距圆柱图；重建星球要用原配准反算，不能让查证坐标漂移。
+      const earth = target.geoRegistration && frame.kind === "planet" ? projectEarthPosition(target, loc.placement.pos) : null;
+      if (target.geoRegistration && frame.kind === "planet" && (!earth || Math.abs(earth[1]) > 85)) {
+        trayPlacements += 1;
+        return { ...loc, placement: undefined };
+      }
       migratedPlacements += 1;
-      return { ...loc, placement: { mapId: newMapId, pos: result.pos } };
+      const pos = earth ? { lon: earth[0], lat: earth[1] } : result.pos;
+      return { ...loc, placement: { ...loc.placement, mapId: newMapId, pos } };
     }
     trayPlacements += 1;
     return { ...loc, placement: undefined };

@@ -109,7 +109,21 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("BookWorkflowStudio 单方案 JSON 导入导出", () => {
+describe("BookWorkflowStudio 工作流方案", () => {
+  it("画布只保留运行此方案，启动后切到日志并唤醒一次叙述者", async () => {
+    const onSendToNarrator = vi.fn();
+    render(<BookWorkflowStudio bookId="book-1" currentChapter={3} narratorId="nar-1" onSendToNarrator={onSendToNarrator} />);
+    const run = await screen.findByRole("button", { name: /运行此方案/ });
+    expect(screen.queryByTestId("wf-distill-from-session")).toBeNull();
+    expect(screen.queryByTestId("mock-timeline")).toBeNull();
+    fireEvent.click(run);
+    await screen.findByTestId("mock-timeline");
+    expect(screen.queryByRole("button", { name: /运行此方案/ })).toBeNull();
+    expect(requestMock).toHaveBeenCalledWith("/api/books/book-1/workflow-runs", expect.objectContaining({ method: "POST" }));
+    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
+    expect(onSendToNarrator).toHaveBeenCalledWith(`run ${sampleRecipe.name} #3`);
+  });
+
   it("点击导出 JSON 调用 export 接口并触发下载提示", async () => {
     const createObjectURL = vi.fn(() => "blob:workflow-export");
     const revokeObjectURL = vi.fn();

@@ -264,6 +264,9 @@ export type Pos = z.infer<typeof PosSchema>;
 export const LocationPlacementSchema = z.object({
   mapId: z.string().trim().min(1).max(120),
   pos: PosSchema,
+  /** 落位依据随坐标一起替换；推断状态由 source 派生，不等同于地点本身的审核状态。 */
+  source: z.enum(["cbdb", "web", "inferred", "author"]).optional(),
+  reference: z.string().trim().min(1).max(400).optional(),
 }).strict();
 export type LocationPlacement = z.infer<typeof LocationPlacementSchema>;
 

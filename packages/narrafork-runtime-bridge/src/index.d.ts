@@ -478,6 +478,20 @@ export const getDbPath: () => string;
 export const generateId: (...args: any[]) => string;
 export const requireAdmin: (...args: any[]) => any;
 export const deleteProjectById: (id: string) => Promise<void>;
+/** 为叙述者就地启用一个可选工具（/load 同通道）；幂等。传入线上名（点号换下划线）。 */
+export function loadOptionalToolForNarrator(
+	narratorId: string,
+	toolName: string,
+): Promise<
+	| "loaded"
+	| "loaded_new_epoch"
+	| "already_loaded"
+	| "denied"
+	| "denied_trait"
+	| "denied_admin"
+	| "unloaded"
+	| "not_loaded"
+>;
 export function clearAgedToolCallPayloads(
 	olderThanDays: number,
 ): Promise<{ changed: boolean; toolCalls: number; approxBytes: number; freedBytes: number }>;

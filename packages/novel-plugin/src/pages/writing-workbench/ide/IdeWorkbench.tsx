@@ -35,7 +35,7 @@ import { useIdeTabs, type TabKind, type TabView } from "./use-ide-tabs";
 import { mapBookFileEntryToNode, useBookFileTree } from "./use-book-file-tree";
 import type { BookWritingStateSummary } from "../../../handlers/writing-state-shared";
 import { BookSettingsPanel, type BookSettingsSection } from "../panels/BookSettingsPanel";
-import { DissectLibraryPanel } from "../DissectLibraryPanel";
+import { DissectLibraryPanel, type DissectChapterTarget } from "../DissectLibraryPanel";
 import { ChapterDirectorySidebar, chapterNodePath, normalizeChapterDirectoryPath, type ChapterDirectoryMutation, type ChapterDirectoryChange, type ChapterStageStatus, type PlannedOutlineChapterItem, type VolumeGroupMeta } from "../ChapterDirectorySidebar";
 import type { ResourceSaveBaseline, ResourceSaveResult, SaveResource } from "../use-resource-autosave";
 import { useNarrativeStructure } from "../useNarrativeStructure";
@@ -91,7 +91,6 @@ import {
 } from "./ide-layout-state";
 import { IdePaneResizeHandle } from "./IdePaneResizeHandle";
 import { enterFocusMode, exitFocusMode, FOCUS_MODE_IDLE, type FocusModeState } from "./focus-mode";
-import { toWireToolName } from "../../../engine/workflows/run-brief";
 
 // React Flow 与可选 3D 只在打开地图时加载。
 const LazyWorldMapStudio = lazy(() => import("../world-studio/WorldMapStudio").then(({ WorldMapStudio }) => ({ default: WorldMapStudio })));
@@ -223,15 +222,20 @@ export interface IdeWorkbenchProps {
   onCreateChapter?: () => void;
   onGuideComplete?: (outcome?: GuidedSetupOutcome) => void;
   chapterActions?: ChapterActionHandlers;
+  /** 固定在陪写栏标题下，空会话也保留新建对话入口。 */
+  chatNoticeSlot?: ReactNode;
   chatSlot?: ReactNode;
   /** 宿主按当前书籍可信绑定提供的原生项目设置。 */
   projectSettingsSlot?: ReactNode;
   /** 本书设置里「去『套路 › 工作流』修改」：由宿主决定怎么跳转。 */
   onOpenWorkflows?: () => void;
+  onOpenGlobalDissect?: (target: DissectChapterTarget) => void;
   onBackToShelf?: () => void;
   onSwitchToAgent?: () => void;
   /** 写作视图的「生成蓝图 / 直接写章」：把已确认的指示交给当前叙述者执行。 */
   onSendToNarrator?: (message: string) => Promise<void> | void;
+  /** 只追加到当前会话草稿，不发送。 */
+  onPrefillNarrator?: (text: string) => void;
   bookSessions?: readonly { id: string; title: string; updatedAt?: string }[];
   activeSessionId?: string | null;
   onSwitchSession?: (sessionId: string) => void;
@@ -406,12 +410,15 @@ export function IdeWorkbench({
   onBeforeLeaveChange,
   onGuideComplete,
   chapterActions,
+  chatNoticeSlot,
   chatSlot,
   projectSettingsSlot,
   onOpenWorkflows,
+  onOpenGlobalDissect,
   onBackToShelf,
   onSwitchToAgent,
   onSendToNarrator,
+  onPrefillNarrator,
   bookSessions,
   activeSessionId,
   onSwitchSession,
@@ -1977,14 +1984,14 @@ export function IdeWorkbench({
   }), [draftVisible, handleChatToggle, handleCloseTab, leaveFocusModeWithoutRestore, handleOpenWriteView, handleOpenLorePanel, handleOpenStorylineTab, openOverlay, toggleFocusMode]);
   useIdeKeybindings(keybindingActions);
 
-  // ── 命令面板 ──
-  const sendNarratorCommand = useCallback(async (message: string) => {
-    try {
-      await onSendToNarrator?.(message);
-    } catch (error) {
-      toast(error instanceof Error ? error.message : "未能把指示发给叙述者。", "error");
+  const prefillNarrator = useMemo(() => onPrefillNarrator ? (text: string) => {
+    if (!chatVisibleRef.current || (!idePanesUseOverlay(layoutModeRef.current) && railCollapsedRef.current)) {
+      handleChatToggle();
     }
-  }, [onSendToNarrator]);
+    onPrefillNarrator(text);
+  } : undefined, [handleChatToggle, onPrefillNarrator]);
+
+  // ── 命令面板 ──
   const ideCommandOptions = useMemo(() => ({
     switchView: keybindingActions.switchView,
     toggleSidebar: keybindingActions.toggleSidebar,
@@ -1992,15 +1999,8 @@ export function IdeWorkbench({
     setShowSettings,
     closeTab: keybindingActions.closeTab,
     closeAllTabs: handleCloseAllTabs,
-    // 导入是写操作：交给叙述者执行，保留 Runtime 的权限确认；没有叙述者会话时明说而不静默。
-    openImportWizard: onSendToNarrator
-      ? () => sendNarratorCommand(
-        `我要导入一本已有的旧书继续写。请先问我要导入的文本或文件，然后用 ${toWireToolName("book.import")}（action=import_chapters，autoSettle=true，extractBrief=true）导入；拆书产物先留在 needs-review，等我确认再入 canon。`,
-      )
-      : () => { void alertDialog({ title: "导入旧书", description: "先在对话里开启叙述者会话，再导入旧书。" }); },
-    sendToNarrator: sendNarratorCommand,
     openStorylineTab: handleOpenStorylineTab,
-  }), [onSendToNarrator, sendNarratorCommand, alertDialog, keybindingActions, setShowSettings, handleCloseAllTabs, handleOpenStorylineTab]);
+  }), [keybindingActions, setShowSettings, handleCloseAllTabs, handleOpenStorylineTab]);
   const ideCommands = useIdeCommands(ideCommandOptions);
 
   // Quick Open: flatten file tree + jingwei entries into palette commands
@@ -2922,6 +2922,7 @@ export function IdeWorkbench({
       onOpenEntityDetail={handleOpenEntityFromGraph}
       onOpenEntityDrawer={handleOpenEntityFromGraph}
       onSendToNarrator={onSendToNarrator}
+      onPrefillNarrator={prefillNarrator}
       {...(activeSessionId ? { narratorId: activeSessionId } : {})}
       selectionCandidate={selectionCandidate}
       onDismissSelectionCandidate={onDismissSelectionCandidate}
@@ -2945,6 +2946,7 @@ export function IdeWorkbench({
         onSwitchToAgent={onSwitchToAgent}
         {...(overlayPanes ? { onClose: () => setChatVisible(false) } : {})}
       />
+      {chatNoticeSlot}
       <div className="min-h-0 flex-1 overflow-hidden">
         {chatSlot ?? (
           <div className="flex h-full min-h-0 flex-col items-center justify-center gap-4 p-6">
@@ -3208,7 +3210,6 @@ export function IdeWorkbench({
                       <BookCreationReminderBar
                         bookId={bookId}
                         {...(runtimeFetch ? { fetchImpl: runtimeFetch } : {})}
-                        {...(onSendToNarrator ? { onSendToNarrator } : {})}
                       />
                     </div>
                     {/* 底部固定入口：工作流（节点流编排）与本书设置，全屏接管走中栏浮层。 */}
@@ -3274,15 +3275,15 @@ export function IdeWorkbench({
                       onSplitRight={(tabId) => setSplitNodeId(tabId)}
                     />
                   )}
-                  {draftVisible && bookId && rippleNotice && rippleNotice.bookId === bookId && rippleNotice.generation === fileReadGenerationRef.current && onSendToNarrator ? (
+                  {draftVisible && bookId && rippleNotice && rippleNotice.bookId === bookId && rippleNotice.generation === fileReadGenerationRef.current && prefillNarrator ? (
                     <div className="shrink-0 border-b border-border/60 px-3 py-1.5">
                       <ChapterRippleNotice
                         key={rippleNotice.request}
                         bookId={bookId}
                         editedChapter={rippleNotice.editedChapter}
                         affectedBlueprints={rippleNotice.affectedBlueprints}
-                        onAskNarratorCheckBlueprints={async (prompt) => {
-                          await onSendToNarrator(prompt);
+                        onPrefillNarrator={(prompt) => {
+                          prefillNarrator(prompt);
                           setRippleNotice(current => current === rippleNotice ? null : current);
                         }}
                         onDismiss={() => setRippleNotice(current => current === rippleNotice ? null : current)}
@@ -3331,6 +3332,7 @@ export function IdeWorkbench({
                               onLocateEntryOnWorldMap={handleOpenWorldMap}
                               worldMapFocusEntryId={worldMapRequest?.entryId}
                               onSendToNarrator={onSendToNarrator}
+                              onPrefillNarrator={prefillNarrator}
                               {...(activeSessionId ? { narratorId: activeSessionId } : {})}
                               selectionCandidate={selectionCandidate}
                               onDismissSelectionCandidate={onDismissSelectionCandidate}
@@ -3367,7 +3369,7 @@ export function IdeWorkbench({
                           chapterContent={railChapterContent}
                           onJumpToChapter={handleJumpToChapter}
                           onOpenJingweiEntry={handleOpenJingweiEntry}
-                          {...(onSendToNarrator ? { onSendToNarrator } : {})}
+                          {...(prefillNarrator ? { onPrefillNarrator: prefillNarrator } : {})}
                         />
                       </EditorErrorBoundary>
                     </div>
@@ -3460,7 +3462,7 @@ export function IdeWorkbench({
                                 }
                               }}
                               onOpenWorldMap={(entryId) => handleOpenWorldMap(typeof entryId === "string" ? entryId : null)}
-                              onSendToNarrator={onSendToNarrator}
+                              onPrefillNarrator={prefillNarrator}
                             />
                           ) : overlayKind === "workflow" && bookId ? (
                             <BookWorkflowStudio
@@ -3472,7 +3474,7 @@ export function IdeWorkbench({
                             />
                           ) : overlayKind === "dissect" && bookId ? (
                             <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
-                              <div role="tablist" aria-label="拆书库用途" className="flex shrink-0 items-center gap-1 border-b border-border bg-card/60 px-3 py-1.5">
+                              <div role="tablist" aria-label="拆书库用途" className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border bg-card/60 px-3 py-1.5">
                                 {([
                                   ["dissect", "本书笔记"],
                                   ["personal", "个人拆书库"],
@@ -3485,7 +3487,7 @@ export function IdeWorkbench({
                                     aria-selected={dissectOverlayMode === mode}
                                     data-testid={`dissect-overlay-mode-${mode}`}
                                     onClick={() => changeDissectMode(mode)}
-                                    className={`min-h-8 rounded-md px-3 text-xs font-medium transition-colors duration-150 motion-reduce:transition-none ${
+                                    className={`min-h-8 shrink-0 whitespace-nowrap rounded-md px-3 text-xs font-medium transition-colors duration-150 motion-reduce:transition-none ${
                                       dissectOverlayMode === mode
                                         ? "bg-primary/12 text-primary"
                                         : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
@@ -3496,7 +3498,7 @@ export function IdeWorkbench({
                                 ))}
                                 <span className="ml-auto hidden text-2xs text-muted-foreground sm:inline">
                                   {dissectOverlayMode === "personal"
-                                    ? "调阅你的个人拆书库，点击段落或报告「引用给叙述者」即可送入右栏对话"
+                                    ? "与主页共用书架，引用会填入本书对话"
                                     : dissectOverlayMode === "dissect"
                                       ? "查看归属当前作品的拆书档案"
                                       : "针对单一技法进行隔离短篇练习"}
@@ -3515,6 +3517,8 @@ export function IdeWorkbench({
                                   <DissectLibraryPanel
                                     key={`${bookId}:${dissectOverlayMode}`}
                                     personal={dissectOverlayMode === "personal"}
+                                    onOpenGlobalDissect={onOpenGlobalDissect}
+                                    onPrefillNarrator={prefillNarrator}
                                     bookId={bookId}
                                     defaultSidebarCollapsed
                                     fetchJson={dissectLibraryFetch}
@@ -3556,7 +3560,7 @@ export function IdeWorkbench({
                                   closeCenterOverlay();
                                   handleGuideCompleteWithOnboarding(outcome);
                                 }}
-                                {...(onSendToNarrator ? { onSendToNarrator } : {})}
+                                {...(prefillNarrator ? { onPrefillNarrator: prefillNarrator } : {})}
                               />
                             </div>
                           ) : null}
@@ -3611,6 +3615,7 @@ export function IdeWorkbench({
                         onLocateEntryOnWorldMap={handleOpenWorldMap}
                         worldMapFocusEntryId={worldMapRequest?.entryId}
                         onSendToNarrator={onSendToNarrator}
+                        onPrefillNarrator={prefillNarrator}
                         {...(activeSessionId ? { narratorId: activeSessionId } : {})}
                         selectionCandidate={selectionCandidate}
                         onDismissSelectionCandidate={onDismissSelectionCandidate}

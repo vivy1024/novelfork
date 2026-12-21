@@ -7,6 +7,8 @@
  * - practice_review 检测到替写内容一票否决，结构不合格按 problems 原样打回。
  */
 
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import {
@@ -63,6 +65,44 @@ const DRAFT_CHAR_LIMIT = 30_000;
 function readString(input: Readonly<Record<string, unknown>>, key: string): string {
   const value = input[key];
   return typeof value === "string" ? value.trim() : "";
+}
+
+/** 文件本身由 loadPracticeSession 核验；工具还须防止父目录通过链接指向别书。 */
+async function hasLocalPracticeDirectory(bookRoot: string): Promise<boolean> {
+  const practice = join(bookRoot, "practice");
+  for (const path of [practice, join(practice, "sessions")]) {
+    try {
+      const stat = await lstat(path);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      throw error;
+    }
+  }
+  return true;
+}
+
+/** REST 沿用 sessionId 响应；工具只向模型暴露业务编号，不与宿主会话混用。 */
+export async function handlePracticeTool(
+  action: string,
+  deps: PracticeToolDeps & { readonly bookId: string },
+  input: Readonly<Record<string, unknown>>,
+): Promise<PracticeToolResult> {
+  if (action !== "practice_ime_dict" && !await hasLocalPracticeDirectory(deps.bookRoot)) {
+    return fail("invalid-practice-directory", "练笔目录不是本书的普通目录，请检查目录链接后重试。", { action });
+  }
+  let result: PracticeToolResult;
+  switch (action) {
+    case "practice_open": result = await handlePracticeOpen(deps, input); break;
+    case "practice_draft": result = await handlePracticeDraft(deps, input); break;
+    case "practice_review": result = await handlePracticeReview(deps, input); break;
+    case "practice_sessions": result = await handlePracticeSessions(deps); break;
+    case "practice_session": result = await handlePracticeSession(deps, input); break;
+    case "practice_ime_dict": result = await handlePracticeImeDict(deps, input); break;
+    default: return fail("invalid-action", "不支持的练笔操作。", { action });
+  }
+  const { sessionId, ...data } = result.data ?? {};
+  return { ...result, data: { ...data, action, ...(sessionId ? { practiceSessionId: sessionId } : {}) } };
 }
 
 function sessionPayload(session: PracticeSession): Record<string, unknown> {
@@ -186,15 +226,17 @@ export function buildPracticeReviewProtocol(session: PracticeSession, draftText:
 
 /** practice_draft：交稿（第一稿或改后第二稿）。 */
 export async function handlePracticeDraft(deps: PracticeToolDeps, input: Readonly<Record<string, unknown>>): Promise<PracticeToolResult> {
-  const sessionId = readString(input, "sessionId");
-  if (!sessionId) return fail("missing-session-id", "缺少 sessionId：先用 practice_open 开题拿到会话编号。");
+  const sessionId = readString(input, "practiceSessionId");
+  if (!sessionId) return fail("missing-session-id", "缺少 practiceSessionId：先用 practice_open 开题拿到本书的练笔编号。");
+  if (!isValidSessionId(sessionId)) return fail("invalid-session-id", "练笔编号不合法，请从本书的 practice_sessions 列表里取 id。");
   return storeDraft(deps, sessionId, readString(input, "draft"));
 }
 
 /** practice_review：交看稿结果，宿主结构校验通过后落盘。 */
 export async function handlePracticeReview(deps: PracticeToolDeps, input: Readonly<Record<string, unknown>>): Promise<PracticeToolResult> {
-  const sessionId = readString(input, "sessionId");
-  if (!sessionId) return fail("missing-session-id", "缺少 sessionId：指定这次看稿属于哪次练笔。");
+  const sessionId = readString(input, "practiceSessionId");
+  if (!sessionId) return fail("missing-session-id", "缺少 practiceSessionId：指定这次看稿属于本书的哪次练笔。");
+  if (!isValidSessionId(sessionId)) return fail("invalid-session-id", "练笔编号不合法，请从本书的 practice_sessions 列表里取 id。");
   const session = await loadPracticeSession(deps.bookRoot, sessionId);
   if (!session) return fail("session-not-found", `练笔会话 ${sessionId} 不存在或编号不合法。`);
   if (!session.draft1?.trim()) {
@@ -207,7 +249,7 @@ export async function handlePracticeReview(deps: PracticeToolDeps, input: Readon
     // 第二稿的看稿允许覆盖第一稿看稿（会话进入「改后复检」）。
   }
 
-  // 优先 practiceReview（schema 声明字段），兼容 review（与协议提示词里的字段名一致）。
+  // 工具使用 practiceReview，REST 仍可用 review。
   const reviewInput = input.practiceReview ?? input.review;
   const validation = validateDualReviewSubmission(reviewInput);
   const advice = jargonAdvice(validation.jargonHits);
@@ -224,13 +266,14 @@ export async function handlePracticeReview(deps: PracticeToolDeps, input: Readon
   }
 
   const review: DualReviewResult = validation.result;
-  await updatePracticeSession(deps.bookRoot, sessionId, (current) => ({
+  const updated = await updatePracticeSession(deps.bookRoot, sessionId, (current) => ({
     ...current,
     review,
     reviewRound: current.draft2 ? 2 : 1,
     reviewJargon: validation.jargonHits,
     reviewAt: new Date().toISOString(),
   }));
+  if (!updated) return fail("session-not-found", "练笔记录已失效，未写入看稿结果，请刷新练笔列表。");
 
   return succeed(
     [
@@ -260,13 +303,12 @@ export async function handlePracticeSessions(deps: PracticeToolDeps): Promise<Pr
 
 /** practice_session：单次练笔详情 + 前后稿对照。 */
 export async function handlePracticeSession(deps: PracticeToolDeps, input: Readonly<Record<string, unknown>>): Promise<PracticeToolResult> {
-  const sessionId = readString(input, "sessionId");
-  if (!sessionId || !isValidSessionId(sessionId)) {
-    return fail("invalid-session-id", "缺少或不合法的 sessionId：从 practice_sessions 列表里取。");
+  const sessionId = readString(input, "practiceSessionId");
+  if (!isValidSessionId(sessionId)) {
+    return fail("invalid-session-id", "缺少或不合法的 practiceSessionId：从本书的 practice_sessions 列表里取 id。");
   }
   const session = await loadPracticeSession(deps.bookRoot, sessionId);
-  if (!session) return fail("session-not-found", `练笔会话 ${sessionId} 不存在。`);
-  const comparison = comparePracticeDrafts(session);
+  if (!session) return fail("session-not-found", `本书不存在练笔会话 ${sessionId}，请从 practice_sessions 重新选择。`);
   const stage = session.draft2?.trim()
     ? "已交第二稿"
     : session.review

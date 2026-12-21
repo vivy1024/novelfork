@@ -265,7 +265,7 @@ export function buildDualReviewProtocol(input: DualReviewProtocolInput): string 
     "",
     "最后把两个视角收敛成**恰好一件**「下一稿只改这一件事」：最要紧的一件，一句话说清改哪里、往哪个方向改。多于一件等于没说，宿主会打回。",
     "",
-    "写完看稿后，把结果按下面的 JSON 结构交给宿主校验（practice_review 的 review 参数；这是机器校验格式，不是给人看的排版）：",
+    "看稿结果只输出下面的 JSON 对象。若通过 book.import 的 practice_review 提交，用 practiceSessionId 指定本次练笔，practiceReview 传入该对象：",
     "",
     "```json",
     "{",

@@ -167,7 +167,7 @@ export function EmbeddingSettingsPanel({ client = defaultClient }: EmbeddingSett
 
   return (
     <SettingsPage
-      title="Embedding 提供商"
+      title="向量模型"
       description="独立配置向量模型（默认硅基流动 bge-m3），不占用 AI 供应商里的对话模型。"
       actions={
         <Button type="button" variant="outline" onClick={() => void handleTest()} disabled={testing || saving}>
@@ -184,10 +184,10 @@ export function EmbeddingSettingsPanel({ client = defaultClient }: EmbeddingSett
       ) : null}
 
       <SettingsGroup
-        title="硅基流动 bge-m3"
+        title="向量服务配置"
         description={configured
-          ? "当前已配置 API Key，语义增益可以写入实体向量。"
-          : "还没有 API Key：关系图只能用共现，bellGain 不会被语义调制。"}
+          ? "默认使用硅基流动 bge-m3，可改为其他兼容服务。当前已配置 API Key，语义增益可以写入实体向量。"
+          : "默认使用硅基流动 bge-m3，可改为其他兼容服务。还没有 API Key：关系图只能用共现，bellGain 不会被语义调制。"}
       >
         <FieldGroup className="grid gap-4 sm:grid-cols-2">
           <Field className="sm:col-span-2">

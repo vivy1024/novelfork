@@ -8,8 +8,9 @@
  *   → AI 原稿 → 章后结算（显式工具调用）→ 结算后连续性体检 → 审计落盘 → Git 记录。
  * 区别只有：new 必须有本会话本章的写章记录（预检通过 + 蓝图），并把蓝图场景落盘、卷区间硬拦、做蓝图兑现验收；
  * revision 只改已有章节，不要蓝图。
- * 严格验收（book.json strictAcceptance 或调用方显式给出，工作流落盘默认打开）下，触犯蓝图禁区拒绝入库，
- * 其余 critical 问题按 requireFactCheckPass 拒存；蓝图「未兑现」始终只是建议修订。
+ * 写作门禁按「进行中工作流的工序开关 > 本书设置 > 默认」解析（engine/workflows/writing-gates.ts）：
+ * 严格验收下触犯蓝图禁区拒绝入库，其余 critical 问题按 requireFactCheckPass 拒存；
+ * 「没写到也拦」打开时蓝图「未兑现」也拒绝入库，关闭时只是建议修订。
  */
 
 import type { Logger } from "@vivy1024/novelfork-core";
@@ -25,6 +26,8 @@ import {
   type BlueprintFulfillmentReport,
 } from "../engine/agents/blueprint-fulfillment.js";
 import { evaluateGate, selectFactContinuityIssues } from "../engine/agents/severity-gate.js";
+import { findActiveWritingGateRun, resolveWritingGates, type BookWritingGateConfig, type WritingGateSource } from "../engine/workflows/writing-gates.js";
+import { parseCustomSensitiveWords } from "../engine/agents/sensitive-words.js";
 import { createWritingResourceService } from "../engine/writing-resource/service.js";
 import { withChapterIndexLock } from "../engine/writing-resource/chapter-index-lock.js";
 import { autoCommitBookChapter, type AutoCommitBookChapterResult } from "../engine/writing-resource/book-git-commit.js";
@@ -81,9 +84,12 @@ export interface ChapterCommitInput {
   readonly requireFactCheckPass?: boolean;
   /**
    * 严格验收：触犯蓝图禁区（S1）拒绝入库，并等价于 requireFactCheckPass。
-   * 缺省取 book.json 的 strictAcceptance（默认关）；工作流落盘工序默认传 true。
+   * 缺省按「进行中工作流的工序开关 > book.json strictAcceptance > 默认」解析（engine/workflows/writing-gates.ts）。
+   * 显式给出时以它为准（仅测试/迁移）。
    */
   readonly strictAcceptance?: boolean;
+  /** 没写到也拦：蓝图要求的内容未兑现也拒绝入库。缺省与 strictAcceptance 同一套解析；显式给出时以它为准。 */
+  readonly blockUnfulfilledBlueprint?: boolean;
   /** 当前叙述者已读取的技能证据，只用于出口合规的依赖加载提醒。 */
   readonly loadedSkills?: readonly RuntimeLoadedSkill[];
   /** 已有章节正文指纹；给出时开头就要与之相符。 */
@@ -208,6 +214,8 @@ export interface ChapterCommitOutput {
   readonly blueprintFulfillment?: Omit<BlueprintFulfillmentReport, "issues">;
   /** 本次是否按严格验收入库（触犯蓝图禁区拒存、事实过检）。 */
   readonly strictAcceptance: boolean;
+  /** 本次是否打开「没写到也拦」（蓝图未兑现拒存）。 */
+  readonly blockUnfulfilledBlueprint: boolean;
   readonly pipelineStages: readonly ChapterCommitStage[];
   readonly gitCommit?: AutoCommitBookChapterResult;
 }
@@ -233,6 +241,8 @@ export type ChapterCommitErrorCode =
   | "source-term-leak"
   /** 严格验收下正文触犯蓝图禁区（S1）。 */
   | "blueprint-forbid-violated"
+  /** 「没写到也拦」打开时，蓝图要求的内容没写到。 */
+  | "blueprint-unfulfilled"
   | "book-locked";
 
 export interface ChapterCommitError {
@@ -497,6 +507,17 @@ function validateSceneSpec(sceneSpec: SceneSpec | undefined): ChapterCommitError
   return null;
 }
 
+/** 拦截说明里「这道门为什么开着」的一句话：讲清是工序开关、本书设置还是工作流默认。 */
+function describeGateSource(label: string, source: WritingGateSource, explicit: boolean): string {
+  if (explicit) return `本次提交显式要求${label}`;
+  switch (source) {
+    case "workflow-step": return `当前工作流的工序打开了${label}（工序开关优先于本书设置）`;
+    case "workflow-default": return `本书没设过严格验收，工作流落盘按默认开启${label}`;
+    case "book": return `本书设置打开了${label}`;
+    default: return `${label}已打开`;
+  }
+}
+
 async function resolveStorage(options: ChapterCommitOptions): Promise<StorageDatabase> {
   if (options.storage) return options.storage;
   const { getStorageDatabase } = await import("@vivy1024/novelfork-core");
@@ -586,9 +607,14 @@ async function commitChapterUnlocked(
     }
 
     const bookDir = state.bookDir(bookId);
-    // 严格验收：调用方显式给出时以它为准（工作流落盘工序默认 true），否则取本书设置（默认关）。
-    const strictAcceptance = input.strictAcceptance ?? book.strictAcceptance === true;
     const storage = await resolveStorage(options);
+    // 写作门禁：调用方显式给出时以它为准；否则「本运行工序开关 > 本书设置 > 默认」（没有进行中的工作流就只看本书设置）。
+    const writingGates = resolveWritingGates({
+      book: book as BookWritingGateConfig,
+      run: findActiveWritingGateRun(storage, options.sessionId, bookId),
+    });
+    const strictAcceptance = input.strictAcceptance ?? writingGates.strictAcceptance.value;
+    const blockUnfulfilledBlueprint = input.blockUnfulfilledBlueprint ?? writingGates.blockUnfulfilledBlueprint.value;
     const chapterNumber = requestedChapter ?? await state.getNextChapterNumber(bookId);
 
     // 并发保护基线：开头读到的正式稿（含「本来没有这一章」）就是本次写入的前提。
@@ -766,6 +792,9 @@ async function commitChapterUnlocked(
     } catch (err) {
       logger?.warn(`[chapter.commit] 第 ${chapterNumber} 章未披露设定越界检测失败（不影响保存）：${err instanceof Error ? err.message : String(err)}`);
     }
+    // 本书禁用词（本书设置 › 写作参数 › 敏感词）：命中记为 critical 审计问题，
+    // 严格验收（或 requireFactCheckPass）拒存；宽松时照常入库并在审计结果里给出修改建议。
+    const customSensitiveWords = parseCustomSensitiveWords(book.customSensitiveWords);
     const auditV2 = handleChapterAuditV2({
       bookId,
       chapterNumber,
@@ -775,6 +804,7 @@ async function commitChapterUnlocked(
       canonEntries,
       ...(registerGuardrail ? { registerGuardrail } : {}),
       ...(continuityFindings.length > 0 ? { continuityFindings } : {}),
+      ...(customSensitiveWords.length > 0 ? { customSensitiveWords } : {}),
     });
     let auditResult: AuditResult = {
       passed: auditV2.passed,
@@ -822,12 +852,12 @@ async function commitChapterUnlocked(
     // H2 命中只是关键词级粗筛：按 warning 记、不拒存，但一律送人工复核。
     const canonReviewHits = auditV2.softViolations.filter((issue) => issue.ruleId === "H2");
     let needsHumanReview = finalGate.hasRevisable || canonReviewHits.length > 0;
-    // 严格验收（book.json strictAcceptance，工作流落盘工序默认打开）：触犯蓝图禁区（S1）拒绝入库，并等价于 requireFactCheckPass。
+    // 严格验收（工序开关 > 本书设置；本书没设过时工作流落盘默认打开）：触犯蓝图禁区（S1）拒绝入库，并等价于 requireFactCheckPass。
     if (strictAcceptance && blueprintFulfillment && blueprintFulfillment.counts.violated > 0) {
       const violated = blueprintFulfillment.items.filter((item) => item.verdict === "violated");
       const explanation = [
         `发生了什么：第${chapterNumber}章触犯了 ${violated.length} 条蓝图禁区：${violated.map((item) => `「${item.target}」${item.evidence ? `（正文：「${item.evidence}」）` : ""}`).join("、")}。`,
-        "为什么要看：本书开启了严格验收（工作流落盘默认开启），触犯禁区属于必须先改的问题，正文不会保存成正式章节。",
+        `为什么要看：${describeGateSource("严格验收", writingGates.strictAcceptance.source, input.strictAcceptance !== undefined)}，触犯禁区属于必须先改的问题，正文不会保存成正式章节。`,
         "建议怎么做：改掉触犯禁区的段落后重新提交；若作者决定放开这条禁区，先重新提交蓝图（chapter.blueprint）。",
       ].join("\n");
       return {
@@ -839,7 +869,24 @@ async function commitChapterUnlocked(
         commitGates,
       };
     }
-    // 事实过检：蓝图「未兑现」是建议修订（S2），不在这里拒存。
+    // 没写到也拦（工序开关 > 本书设置，默认关）：蓝图要求的内容未兑现也拒绝入库；关闭时「未兑现」只是建议修订（S2）。
+    if (blockUnfulfilledBlueprint && blueprintFulfillment && blueprintFulfillment.counts.unfulfilled > 0) {
+      const unfulfilled = blueprintFulfillment.items.filter((item) => item.verdict === "unfulfilled");
+      const explanation = [
+        `发生了什么：第${chapterNumber}章有 ${unfulfilled.length} 条蓝图要求没写到：${unfulfilled.map((item) => `${item.sceneIndex > 0 ? `第${item.sceneIndex}场` : "全章"}「${item.target}」${item.reason ? `（${item.reason}）` : ""}`).join("、")}。`,
+        `为什么要看：${describeGateSource("「没写到也拦」", writingGates.blockUnfulfilledBlueprint.source, input.blockUnfulfilledBlueprint !== undefined)}，蓝图里定好的内容没落到正文上，正文不会保存成正式章节。`,
+        "建议怎么做：按上面逐条把缺的内容补进正文后重新提交；若作者决定这一章改走向，先重新提交蓝图（chapter.blueprint），或请作者在本书设置 / 工作流工序里关掉「没写到也拦」。",
+      ].join("\n");
+      return {
+        ok: false,
+        code: "blueprint-unfulfilled",
+        error: `第${chapterNumber}章没有保存：蓝图要求的内容没写到（没写到也拦）。\n${explanation}`,
+        summary: "正文没写到蓝图要求的内容，已按「没写到也拦」拦下未保存。",
+        explanation,
+        commitGates,
+      };
+    }
+    // 事实过检：蓝图「未兑现」由上面的「没写到也拦」决定，不在这里拒存。
     const blockingCritical = auditResult.issues.filter((issue) => issue.severity === "critical" && issue.category !== BLUEPRINT_FULFILLMENT_CATEGORY);
     if ((requireFactCheckPass || strictAcceptance) && blockingCritical.length > 0) {
       const remainingFactIssues = selectFactContinuityIssues(blockingCritical).length;
@@ -1193,6 +1240,7 @@ async function commitChapterUnlocked(
           }
         : {}),
       strictAcceptance,
+      blockUnfulfilledBlueprint,
       pipelineStages,
       ...(needsHumanReview ? { needsHumanReview: true } : {}),
       ...(narrativeSettlement ? { narrativeSettlement } : {}),

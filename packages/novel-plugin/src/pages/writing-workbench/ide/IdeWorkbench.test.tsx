@@ -389,6 +389,17 @@ describe("IdeWorkbench 窄屏覆盖层与自由分栏", () => {
     vi.restoreAllMocks();
   });
 
+  it("陪写栏提醒与新建对话入口共存，不替代空会话区", async () => {
+    stubHostWidth(1440);
+    const onCreateSession = vi.fn();
+    render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()}
+      onCreateSession={onCreateSession} chatNoticeSlot={<span>模型提醒</span>} />);
+    const pane = within(await screen.findByTestId("ide-chat-pane"));
+    expect(pane.getByText("模型提醒")).toBeTruthy();
+    fireEvent.click(pane.getByText("新建对话"));
+    expect(onCreateSession).toHaveBeenCalledOnce();
+  });
+
   it("窄屏默认只保留编辑区，顶栏直接提供目录与陪写入口，查设定自动收起遮罩并可一键回稿纸", async () => {
     saveHarness.renderPanels = true;
     stubHostWidth(390);
@@ -971,7 +982,7 @@ describe("IdeWorkbench 保存归属与缓存", () => {
     });
   });
 
-  it("只接收最新涟漪回包；空结果清空；切书和旧通知的异步发送不影响新通知", async () => {
+  it("只接收最新涟漪回包；检查只展开并预填对话，切书后旧请求不影响新通知", async () => {
     const previews: Array<ReturnType<typeof deferred<Response>>> = [];
     const body: unknown[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -983,13 +994,13 @@ describe("IdeWorkbench 保存归属与缓存", () => {
       }
       return jsonResponse({ entries: [], facts: [], changes: [] });
     }));
-    const sent = deferred<void>();
-    const onSendToNarrator = vi.fn().mockReturnValue(sent.promise);
+    const onPrefillNarrator = vi.fn();
+    const onSendToNarrator = vi.fn();
     const onSave = vi.fn().mockResolvedValue({ contentHash: "saved" });
     const first = liveChapter();
     const second = { ...first, id: "chapter:2", path: "chapters/0002_后续.md", metadata: { chapterNumber: 2 } };
     setupTabs([first, second], first.id);
-    const props = { bookId: "ripple-a", nodes: [first, second], selectedNode: null, onOpen: vi.fn(), onSave, onSendToNarrator };
+    const props = { bookId: "ripple-a", nodes: [first, second], selectedNode: null, onOpen: vi.fn(), onSave, onSendToNarrator, onPrefillNarrator };
     const { rerender } = render(<IdeWorkbench {...props} />);
     const save = (node: WorkbenchResourceNode, text: string) => act(async () => {
       expect(await saveHarness.canvases.get(node.id)!.onSave(node, text, { previousText: "实际保存基准", expectedHash: "source" }))
@@ -1006,11 +1017,16 @@ describe("IdeWorkbench 保存归属与缓存", () => {
     await reply(1);
     await reply(0);
     expect(notice()?.textContent).toContain("第 2 章已修改");
+    if (screen.getByTestId("topbar-chat-toggle").getAttribute("aria-pressed") === "true") {
+      fireEvent.click(screen.getByTestId("topbar-chat-toggle"));
+    }
     fireEvent.click(within(notice()!).getByRole("button", { name: /让 AI 检查/ }));
-    await save(first, "异步发送期间又保存");
+    expect(onPrefillNarrator).toHaveBeenCalledWith(expect.stringContaining("第 6 章 未写章纲"));
+    expect(onSendToNarrator).not.toHaveBeenCalled();
+    expect(screen.getByTestId("topbar-chat-toggle").getAttribute("aria-pressed")).toBe("true");
+    expect(notice()).toBeNull();
+    await save(first, "预填后再次保存");
     await reply(2);
-    expect(notice()?.textContent).toContain("第 1 章已修改");
-    await act(async () => { sent.resolve(); });
     expect(notice()?.textContent).toContain("第 1 章已修改");
     await save(first, "没有涟漪");
     await reply(3, false);
@@ -1349,7 +1365,7 @@ describe("IdeWorkbench 静默交互修复", () => {
     vi.unstubAllGlobals();
   });
 
-  it("章节目录底部入口上方挂载立书五步待对齐提醒条，并透传叙述者与鉴权取数", async () => {
+  it("章节目录底部挂载立书五步提醒条，只透传鉴权取数", async () => {
     stubHostWidth(1440);
     saveHarness.renderPanels = true;
     const onSendToNarrator = vi.fn();
@@ -1358,7 +1374,7 @@ describe("IdeWorkbench 静默交互修复", () => {
     await screen.findByTestId("ide-workbench");
     await waitFor(() => expect(saveHarness.bookCreationReminder).toBeTruthy());
     expect(saveHarness.bookCreationReminder?.bookId).toBe("book-1");
-    expect(saveHarness.bookCreationReminder?.onSendToNarrator).toBe(onSendToNarrator);
+    expect(saveHarness.bookCreationReminder).not.toHaveProperty("onSendToNarrator");
     expect(saveHarness.bookCreationReminder?.fetchImpl).toBe(runtimeFetch);
   });
 
@@ -1532,20 +1548,10 @@ describe("IdeWorkbench 静默交互修复", () => {
     await waitFor(() => expect(saveHarness.tabs!.openTab).toHaveBeenCalledWith("chapter:1", expect.any(String), "chapter", "resources"));
   });
 
-  it("命令面板的「导入旧书」：没有叙述者会话时弹出提示，不静默", async () => {
-    render(<IdeWorkbench nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} />);
-    await screen.findByTestId("ide-workbench");
-    await act(async () => { await saveHarness.commands!.openImportWizard(); });
-    expect(saveHarness.alert).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringContaining("叙述者会话") }));
-  });
-
-  it("命令面板的「导入旧书」：有叙述者会话时把导入指令交给叙述者", async () => {
-    const onSendToNarrator = vi.fn();
-    render(<IdeWorkbench nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} onSendToNarrator={onSendToNarrator} />);
-    await screen.findByTestId("ide-workbench");
-    act(() => { saveHarness.commands!.openImportWizard(); });
-    expect(onSendToNarrator).toHaveBeenCalledWith(expect.stringContaining("book_import（action=import_chapters"));
-    expect(saveHarness.alert).not.toHaveBeenCalled();
+  it("命令面板不再代发导入或拆书请求", () => {
+    render(<IdeWorkbench nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} onSendToNarrator={vi.fn()} />);
+    expect(saveHarness.commands).not.toHaveProperty("openImportWizard");
+    expect(saveHarness.commands).not.toHaveProperty("sendToNarrator");
   });
 
   it("命令面板与宿主 focusRequest 落到右栏「大纲与伏笔」的对应页签；章后事实落到「手机与体检」", async () => {
@@ -1677,7 +1683,8 @@ describe("IdeWorkbench 静默交互修复", () => {
     saveHarness.practice = null;
     const runtimeFetch = vi.fn(async () => ({}));
     const onSendToNarrator = vi.fn();
-    render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} runtimeFetch={runtimeFetch} onSendToNarrator={onSendToNarrator} onZoneChange={vi.fn()} activeZone="dissect" />);
+    const onPrefillNarrator = vi.fn();
+    render(<IdeWorkbench bookId="book-1" nodes={[]} selectedNode={null} onOpen={vi.fn()} onSave={vi.fn()} runtimeFetch={runtimeFetch} onSendToNarrator={onSendToNarrator} onPrefillNarrator={onPrefillNarrator} onZoneChange={vi.fn()} activeZone="dissect" />);
     const overlay = await screen.findByTestId("center-overlay");
     expect(overlay.getAttribute("data-overlay-kind")).toBe("dissect");
     expect(await screen.findByTestId("dissect-probe")).toBeTruthy();
@@ -1698,6 +1705,9 @@ describe("IdeWorkbench 静默交互修复", () => {
     expect(await screen.findByTestId("dissect-probe")).toBeTruthy();
     expect(saveHarness.dissect?.personal).toBe(true);
     expect(saveHarness.dissect?.onSendToNarrator).toBe(onSendToNarrator);
+    act(() => saveHarness.dissect?.onPrefillNarrator?.("引用原文"));
+    expect(onPrefillNarrator).toHaveBeenCalledWith("引用原文");
+    expect(onSendToNarrator).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId("dissect-overlay-mode-dissect"));
     expect(saveHarness.dissect?.personal).toBe(false);
   });

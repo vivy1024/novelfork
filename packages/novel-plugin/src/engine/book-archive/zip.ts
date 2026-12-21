@@ -178,9 +178,9 @@ function findEndOfCentralDirectory(view: DataView): number {
 
 /**
  * 读 zip：只接受单卷、非加密、非 zip64、stored/deflate 条目；
- * 拒绝符号链接、不安全路径与重复条目；逐条校验解压长度与 CRC。目录条目忽略。
+ * 拒绝符号链接、不安全路径与重复条目；忽略目录。这里只校验目录，调用方仍须核验解压长度与内容摘要。
  */
-export function readZip(bytes: Uint8Array, limits: ZipReadLimits = DEFAULT_ZIP_READ_LIMITS): Map<string, Uint8Array> {
+export function zipPayloads(bytes: Uint8Array, limits: ZipReadLimits = DEFAULT_ZIP_READ_LIMITS) {
   if (bytes.length < 22) throw new ZipFormatError("not-zip", "上传的文件太小，不是 zip 档案。");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const u16 = (at: number): number => view.getUint16(at, true);
@@ -199,7 +199,7 @@ export function readZip(bytes: Uint8Array, limits: ZipReadLimits = DEFAULT_ZIP_R
   if (centralOffset + centralSize > endOffset) throw new ZipFormatError("corrupt", "档案中央目录越界，文件已损坏。");
 
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  const result = new Map<string, Uint8Array>();
+  const result = new Map<string, { payload: Uint8Array; method: number; uncompressedSize: number; crc: number }>();
   let cursor = centralOffset;
   let totalBytes = 0;
   for (let index = 0; index < entryCount; index += 1) {
@@ -259,7 +259,15 @@ export function readZip(bytes: Uint8Array, limits: ZipReadLimits = DEFAULT_ZIP_R
     const localName = bytes.subarray(localOffset + 30, localOffset + 30 + localNameLength);
     if (!bytesEqual(localName, rawName)) throw new ZipFormatError("corrupt", `档案条目「${name}」的本地头与中央目录不一致。`);
 
-    const payload = bytes.subarray(dataStart, dataEnd);
+    result.set(name, { payload: bytes.subarray(dataStart, dataEnd), method, uncompressedSize, crc });
+  }
+  return result;
+}
+
+/** 读小档案；大型地图数据包复用目录校验后自行流式解压并验证摘要。 */
+export function readZip(bytes: Uint8Array, limits: ZipReadLimits = DEFAULT_ZIP_READ_LIMITS): Map<string, Uint8Array> {
+  const result = new Map<string, Uint8Array>();
+  for (const [name, { payload, method, uncompressedSize, crc }] of zipPayloads(bytes, limits)) {
     let data: Uint8Array;
     if (method === METHOD_STORED) {
       data = payload.slice();

@@ -263,7 +263,29 @@ function BookDissectCardView({
 
 /** book.import 拆书采纳卡：抽取结果落在 dissection_staging，确认后才经 jingwei.write 提升。 */
 export const BookDissectCard: ToolResultRenderer = (context: ToolResultRendererContext) => {
-  const data = asRecord(getToolResultData(context.result));
+  const result = asRecord(context.result);
+  const data = asRecord(getToolResultData(context.result)) ?? (result?.ok === false ? result : null);
   if (!data) return null;
+  // book.import 同时承载拆书与练笔，交稿成功不代表点评已生成。
+  const action = getString(data.action) || getString(result?.action);
+  const failed = result?.ok === false || data.ok === false;
+  const practice = action.startsWith("practice_") || Boolean(data.practiceSessionId);
+  if (practice || failed) {
+    const label = action === "practice_draft" ? "练笔交稿" : action === "practice_review" ? "练笔看稿" : practice ? "练笔" : "操作";
+    const summary = getString(data.summary) || getString(result?.summary);
+    return (
+      <ToolResultSurface
+        testId={practice ? "tool-result-practice" : "tool-result-book-import-error"}
+        title={`${label}${failed ? "失败" : "结果"}`}
+        icon={<ClipboardCheck className="size-4 text-primary" />}
+      >
+        {failed ? (
+          <p role="alert" className="break-words text-xs text-destructive">{summary || "请检查操作内容后重试。"}</p>
+        ) : (
+          <p className="break-words text-xs text-foreground">{summary || "请在练笔工坊查看记录。"}</p>
+        )}
+      </ToolResultSurface>
+    );
+  }
   return <BookDissectCardView data={data} onAction={context.onAction} />;
 };

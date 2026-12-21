@@ -241,7 +241,7 @@ export function createStudyAssistantRouter(options: CreateStudyAssistantRouterOp
       if (existing) {
         protocol = buildPracticeReviewProtocol(session, existing, round);
       } else {
-        const result = await handlePracticeDraft({ bookRoot }, { sessionId, draft });
+        const result = await handlePracticeDraft({ bookRoot }, { practiceSessionId: sessionId, draft });
         if (!result.ok) {
           throw new AssistantError(result.error === "draft-already-exists" ? 409 : 400, result.error ?? "practice-draft-failed", result.summary);
         }
@@ -263,7 +263,7 @@ export function createStudyAssistantRouter(options: CreateStudyAssistantRouterOp
         throw new AssistantError(409, "practice-session-changed", "看稿期间记录已变动，未写入结果，请刷新后确认。");
       }
       if (c.req.raw.signal.aborted) throw cancelled();
-      const result = await handlePracticeReview({ bookRoot }, { sessionId, review: json.value });
+      const result = await handlePracticeReview({ bookRoot }, { practiceSessionId: sessionId, review: json.value });
       if (!result.ok) throw new AssistantError(422, result.error ?? "review-rejected", "模型看稿未通过双视角或禁止替写校验，未保存本轮意见。");
       return c.json({ ...result.data, draftSaved: true, round });
     } catch (error) {

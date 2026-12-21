@@ -7,22 +7,25 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createStorageDatabase, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
+import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ensureNarrativeMemorySchema } from "../engine/narrative-memory/storage.js";
+import { ensureJingweiLedgerSchema } from "./jingwei-ledger-store.js";
 import { buildWriteChapterRecall } from "./write-recall.js";
 
 const tempDirs: string[] = [];
 
-async function createFixture(): Promise<{ storage: StorageDatabase; bookRoot: string }> {
+async function createFixture(bookExtra: Record<string, unknown> = {}): Promise<{ storage: StorageDatabase; bookRoot: string }> {
   const dir = await mkdtemp(join(tmpdir(), "novelfork-write-recall-"));
   tempDirs.push(dir);
   const bookRoot = join(dir, "book");
   await mkdir(join(bookRoot, "story"), { recursive: true });
-  await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: "book-1", title: "测试书" }), "utf8");
+  await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: "book-1", title: "测试书", ...bookExtra }), "utf8");
   const storage = createStorageDatabase({ databasePath: join(dir, "novelfork.db") });
+  runStorageMigrations(storage);
   ensureNarrativeMemorySchema(storage);
+  ensureJingweiLedgerSchema(storage);
   return { storage, bookRoot };
 }
 
@@ -98,6 +101,58 @@ describe("buildWriteChapterRecall persistRetrievalLog 口径", () => {
         sceneText: "主角回到山门。",
       });
       expect(retrievalLogCount(storage)).toBe(1);
+    } finally {
+      storage.close();
+    }
+  });
+});
+
+describe("buildWriteChapterRecall 本书禁用词写前注入", () => {
+  it("book.json 配了敏感词时，写前召回含「本书禁用词」清单（hard 通道）", async () => {
+    const { storage, bookRoot } = await createFixture({ customSensitiveWords: "魔尊\n禁词甲\n" });
+    try {
+      const pack = await buildWriteChapterRecall({
+        storage,
+        bookId: "book-1",
+        bookRoot,
+        chapterNumber: 3,
+        sceneText: "主角回到山门。",
+      });
+      expect(pack.sections.hard).toContain("本书禁用词");
+      expect(pack.sections.hard).toContain("魔尊");
+      expect(pack.sections.hard).toContain("禁词甲");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("空清单不影响召回：无禁用词提示，召回照常产出", async () => {
+    const { storage, bookRoot } = await createFixture({ customSensitiveWords: "  \n\n" });
+    try {
+      const pack = await buildWriteChapterRecall({
+        storage,
+        bookId: "book-1",
+        bookRoot,
+        chapterNumber: 3,
+        sceneText: "主角回到山门。",
+      });
+      expect(pack.sections.hard).not.toContain("本书禁用词");
+    } finally {
+      storage.close();
+    }
+  });
+
+  it("未配置 customSensitiveWords 的书照常召回，无禁用词提示", async () => {
+    const { storage, bookRoot } = await createFixture();
+    try {
+      const pack = await buildWriteChapterRecall({
+        storage,
+        bookId: "book-1",
+        bookRoot,
+        chapterNumber: 3,
+        sceneText: "主角回到山门。",
+      });
+      expect(pack.sections.hard).not.toContain("本书禁用词");
     } finally {
       storage.close();
     }

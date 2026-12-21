@@ -2,6 +2,7 @@ import { BookOpen, ImagePlus } from "lucide-react";
 
 import type { EmbeddedSettingsExtension } from "@vivy1024/narrafork-runtime-bridge/frontend/runtime-page";
 
+import { createRuntimeAdminRequest } from "../runtime-admin/client";
 import { AboutPanel } from "./panels/AboutPanel";
 import { AppearancePanel } from "./panels/AppearancePanel";
 import { EmbeddingSettingsPanel } from "./panels/EmbeddingSettingsPanel";
@@ -15,6 +16,20 @@ import { MediaProvidersSettingsPanel } from "./panels/MediaProvidersSettingsPane
  * Runtime 已有的（OLED、用户）由 Runtime 原页自己负责，不在这里重复。
  */
 export const NOVELFORK_SETTINGS_EXTENSION: EmbeddedSettingsExtension = {
+  manualSetupWizard: true,
+  initialModelNotice: (model) => model
+    ? `已将 ${model} 设为默认模型和摘要模型。可在「设置 → 模型」中更改。`
+    : "服务商已添加，但未能自动设置对话模型。请在「设置 → 模型」中手动选择。",
+  projectDirRecommendation: {
+    label: "推荐使用书库目录",
+    description: "你的书会存在这里。也可以为其他会话另选起始目录，书库位置不会改变。",
+    async load() {
+      const { path } = await createRuntimeAdminRequest()<{ path: string }>(
+        "/api/novelfork/prepare-library", { method: "POST" },
+      );
+      return path;
+    },
+  },
   groups: [
     {
       id: "novel",

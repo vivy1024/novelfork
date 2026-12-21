@@ -132,6 +132,12 @@ describe("product body limit policy (T-11)", () => {
 		expect(IMAGE_UPLOAD_BODY_LIMIT_BYTES).toBeLessThan(LONG_TEXT_BODY_LIMIT_BYTES);
 	});
 
+	test("仅为 CBDB 原始压缩包开通固定大小的导入入口", () => {
+		expect(resolveProductBodyLimit("/api/books/b1/world-map/cbdb/import")).toBe(134170695);
+		expect(resolveProductBodyLimit("/api/books/b1/world-map/cbdb")).toBe(PRODUCT_BODY_LIMIT_BYTES);
+		expect(resolveProductBodyLimit("/api/books/b1/world-map/cbdb/import/other")).toBe(PRODUCT_BODY_LIMIT_BYTES);
+	});
+
 	test("仅封面图片上传放宽，版本更新和媒体生成仍用默认上限", () => {
 		expect(resolveProductBodyLimit("/api/books/b1/cover/upload")).toBe(IMAGE_UPLOAD_BODY_LIMIT_BYTES);
 		expect(resolveProductBodyLimit("/api/books/b1/cover")).toBe(PRODUCT_BODY_LIMIT_BYTES);

@@ -619,6 +619,66 @@ describe("write.preflight 本章到期伏笔", () => {
   });
 });
 
+describe("write.preflight 写前提示「本卷目标」", () => {
+  async function seedVolume(): Promise<string> {
+    const { handleOutlineVolume } = await import("./outline-volume.js");
+    const bookRoot = join(tmpdir(), `novelfork-preflight-volume-${crypto.randomUUID()}`);
+    tempDirs.push(bookRoot);
+    await mkdir(join(bookRoot, "story"), { recursive: true });
+    await writeFile(join(bookRoot, "book.json"), JSON.stringify({ id: "book-1", title: "测试书", targetChapters: 90 }), "utf8");
+    const saved = await handleOutlineVolume({
+      bookId: "book-1",
+      bookRoot,
+      action: "set",
+      storage: activeStorage,
+      volumes: [{ title: "开篇卷", chapterRange: { from: 1, to: 30 }, goal: "让主角立住复仇动机", status: "active" }],
+    });
+    expect(saved.ok).toBe(true);
+    return bookRoot;
+  }
+  const withGate = (base: CockpitState, volumeGoalReminder?: boolean): CockpitState => ({
+    ...base,
+    loadBookConfig: async (id: string) => ({ ...(await base.loadBookConfig(id)), ...(volumeGoalReminder === undefined ? {} : { volumeGoalReminder }) }) as any,
+  });
+
+  it("旧书不配置：召回包里不额外放本卷目标段（行为不变）", async () => {
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const bookRoot = await seedVolume();
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 1,
+      userDirectives: "开篇写主角回到师门，大师兄欲言又止。",
+      storage: activeStorage,
+      bookRoot,
+      buildRecall: true,
+      cockpitState: withGate(cockpitState({ formalChapterCount: 0, focus: null })),
+    });
+    expect(result.blockers).toEqual([]);
+    expect(result.volumeGoalReminder).toBeUndefined();
+    expect(result.recall?.text).not.toContain("【本卷目标（写前提示）】");
+  });
+
+  it("本书打开：本卷目标段放进召回包（紧跟召回包标题），结果里也带回这一段", async () => {
+    const { handleWritePreflight } = await import("./write-preflight.js");
+    const bookRoot = await seedVolume();
+    const result = await handleWritePreflight({
+      bookId: "book-1",
+      chapterNumber: 1,
+      userDirectives: "开篇写主角回到师门，大师兄欲言又止。",
+      storage: activeStorage,
+      bookRoot,
+      buildRecall: true,
+      cockpitState: withGate(cockpitState({ formalChapterCount: 0, focus: null }), true),
+    });
+    expect(result.blockers).toEqual([]);
+    expect(result.volumeGoalReminder).toContain("让主角立住复仇动机");
+    const text = result.recall?.text ?? "";
+    expect(text).toContain("【本卷目标（写前提示）】");
+    expect(text).toContain("第 1 卷《开篇卷》");
+    expect(text.indexOf("【本卷目标（写前提示）】")).toBeGreaterThan(text.indexOf("章写前召回包】"));
+  });
+});
+
 describe("write.preflight 带出本章规划留白（T2.6）", () => {
   it("作者在场景上存的留白出现在结果的 sceneGaps 里；没有留白时省略", async () => {
     const { handleWritePreflight } = await import("./write-preflight.js");

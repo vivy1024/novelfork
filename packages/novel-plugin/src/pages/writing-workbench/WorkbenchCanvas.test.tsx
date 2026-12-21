@@ -8,9 +8,9 @@ vi.mock("@tiptap/react", async (importOriginal) => ({
   BubbleMenu: () => null,
 }));
 
-const settlementProbe = vi.hoisted(() => ({ props: [] as Array<{ onAskResettle?: () => void }> }));
+const settlementProbe = vi.hoisted(() => ({ props: [] as Array<{ content: string }> }));
 vi.mock("./ChapterSettlementBanner", () => ({
-  ChapterSettlementBanner: (props: { onAskResettle?: () => void }) => {
+  ChapterSettlementBanner: (props: { content: string }) => {
     settlementProbe.props.push(props);
     return null;
   },
@@ -365,21 +365,16 @@ describe("WorkbenchCanvas", () => {
     expect(screen.getByRole("alert").textContent).toMatch(/详情.*未加载|hydrate/);
   });
 
-  it("改章横幅的重结算通道只在与叙述者相连时才提供", async () => {
+  it("改章横幅使用当前编辑器的正文检查结算状态", async () => {
     settlementProbe.props.length = 0;
     const props = {
       node: node({ metadata: { isChapter: true, chapterNumber: 3 }, content: "初始正文" }),
       bookId: "book-1",
       onSave: vi.fn(),
     };
-    const { rerender } = render(<WorkbenchCanvas {...props} />);
+    render(<WorkbenchCanvas {...props} />);
     editTiptap("章节正文", "修改过的正文");
-    await waitFor(() => expect(settlementProbe.props.length).toBeGreaterThan(0));
-    // 没有 onSendToNarrator：不传 onAskResettle，由横幅自己呈现禁用态
-    expect(settlementProbe.props.at(-1)!.onAskResettle).toBeUndefined();
-
-    rerender(<WorkbenchCanvas {...props} onSendToNarrator={vi.fn()} />);
-    await waitFor(() => expect(settlementProbe.props.at(-1)?.onAskResettle).toBeTypeOf("function"));
+    await waitFor(() => expect(settlementProbe.props.at(-1)?.content).toContain("修改过的正文"));
   });
 
   it("码字工具条支持词频与穿帮词透镜，点击胶囊可打开替换定位", async () => {

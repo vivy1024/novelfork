@@ -3,8 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * 立书五步待对齐提醒条测试：
  * 1. 没有待对齐项时整块不渲染；有提醒时默认一行摘要，点开就地展开清单；
- * 2. 「标记已对齐」调用后端并清除该条提醒；
- * 3. 「让叙述者帮我核对」送进叙述者的是只追问不改稿的中文指令。
+ * 2. 仅提供「标记已对齐」，调用后端清除该条提醒。
  */
 
 const remindersFixture = [
@@ -66,6 +65,7 @@ describe("BookCreationReminderBar 待对齐提醒条", () => {
 
     fireEvent.click(bar.querySelector("button")!);
     expect(screen.getByTestId("reminder-align-volume-beats")).toBeTruthy();
+    expect(bar.querySelectorAll("li button")).toHaveLength(1);
   });
 
   it("「标记已对齐」调用后端并更新提醒列表", async () => {
@@ -85,24 +85,5 @@ describe("BookCreationReminderBar 待对齐提醒条", () => {
     });
     const alignCall = fetchCalls.find((call) => call.path.includes("/steps/volume-beats/mark-aligned"))!;
     expect(alignCall.init?.method).toBe("POST");
-  });
-
-  it("「让叙述者帮我核对」发送的是只追问不改稿的中文指令", async () => {
-    const { fireEvent, render, screen, waitFor } = await import("@testing-library/react");
-    stateResponse = { reminders: remindersFixture, stepOrder: [], stepLabels: stepLabelsFixture };
-    const { BookCreationReminderBar } = await import("./BookCreationReminderBar");
-    const onSendToNarrator = vi.fn();
-
-    render(<BookCreationReminderBar bookId="book-1" onSendToNarrator={onSendToNarrator} />);
-    const bar = await waitFor(() => screen.getByTestId("book-creation-reminder-bar"));
-    fireEvent.click(bar.querySelector("button")!);
-
-    fireEvent.click(screen.getByTestId("reminder-ask-volume-beats"));
-
-    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
-    const message = String(onSendToNarrator.mock.calls[0]?.[0] ?? "");
-    expect(message).toContain("主角");
-    expect(message).toContain("卷纲节拍");
-    expect(message).toContain("不要替我改稿");
   });
 });

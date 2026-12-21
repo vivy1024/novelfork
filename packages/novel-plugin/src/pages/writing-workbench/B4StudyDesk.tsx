@@ -111,7 +111,6 @@ export interface B4PersonalBookshelfProps {
   readonly onOpenImport: () => void;
   readonly onOpenSearch?: () => void;
   readonly onOpenCompare: () => void;
-  readonly onAnalyzeCompareLegacy?: () => void;
   readonly onRequestDelete: (target: DissectBookIdentity) => void;
 }
 
@@ -134,7 +133,6 @@ export function B4PersonalBookshelf({
   onOpenImport,
   onOpenSearch,
   onOpenCompare,
-  onAnalyzeCompareLegacy,
   onRequestDelete,
 }: B4PersonalBookshelfProps) {
   const [expandNotes, setExpandNotes] = useState(false);
@@ -162,7 +160,7 @@ export function B4PersonalBookshelf({
             读书有痕 · 拆书有法 · 练笔有据
           </h3>
           <p className="text-sm leading-relaxed text-muted-foreground">
-            导入值得细读的标杆小说或写作方法论知识书。点开任意一册，即可在书房案头同屏对照只读原文、核验技法卡片，并在隔离练笔沙盒中完成迁移实操与双视角看稿。
+            先导入小说或写作书，预览分章后保存。打开一章，选一张技法卡，点「练这一手」写一段，再请 AI 点评。练笔不会改动正文。
           </p>
         </div>
         <div className="flex flex-wrap justify-center gap-2.5">
@@ -183,7 +181,7 @@ export function B4PersonalBookshelf({
       <div className="mx-auto max-w-6xl space-y-5">
         {/* 书架案头栏 */}
         <div className="rounded-lg border border-border bg-card p-4 sm:p-5">
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="nf-display text-lg font-semibold text-foreground">
@@ -213,30 +211,17 @@ export function B4PersonalBookshelf({
                 </Button>
               ) : null}
 
-              {books.length >= 2 ? (
-                personal ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={onOpenCompare}
-                    className="h-8 gap-1.5 text-xs"
-                  >
-                    <Scale className="size-3.5" />
-                    <span>多书横评</span>
-                  </Button>
-                ) : canAnalyze && onAnalyzeCompareLegacy ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={onAnalyzeCompareLegacy}
-                    className="h-8 gap-1.5 text-xs"
-                  >
-                    <Scale className="size-3.5" />
-                    <span>让 AI 横评</span>
-                  </Button>
-                ) : null
+              {books.length >= 2 && (personal || canAnalyze) ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={onOpenCompare}
+                  className="h-8 gap-1.5 text-xs"
+                >
+                  <Scale className="size-3.5" />
+                  <span>多书横评</span>
+                </Button>
               ) : null}
 
               <Button
@@ -308,7 +293,7 @@ export function B4PersonalBookshelf({
             没有匹配的参考书，可调整筛选条件或导入新书。
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,19rem),1fr))] gap-4">
             {filteredBooks.map(({ node, info }) => {
               const unit = info.kind === "knowledge" ? "节" : "章";
               const total = info.meta?.totalChapters ?? 0;
@@ -330,13 +315,14 @@ export function B4PersonalBookshelf({
                   className="group flex flex-col justify-between rounded-lg border border-border border-l-4 border-l-primary/70 bg-card p-4 transition-colors motion-reduce:transition-none hover:border-primary/60"
                 >
                   <div>
-                    <div className="flex items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <button
                         type="button"
                         onClick={() => onEnterBookStudy(node.title, info.kind, resumeOrd)}
-                        className="min-w-0 flex-1 text-left"
+                        className="min-h-8 min-w-0 flex-[1_1_10rem] text-left"
+                        title={node.title}
                       >
-                        <h3 className="nf-display truncate text-base font-semibold text-foreground group-hover:text-primary">
+                        <h3 className="nf-display line-clamp-2 break-words text-base font-semibold text-foreground group-hover:text-primary">
                           《{node.title}》
                         </h3>
                       </button>
@@ -501,8 +487,8 @@ export interface B4StudyDeskProps {
   readonly onOpenEvidenceDrawer: (target: B4EvidenceTarget) => void;
   readonly onOpenDoc: (path: string, title: string) => void;
   readonly onOpenCompare: () => void;
-  readonly onAnalyzeCompareLegacy?: () => void;
   readonly onAnalyzeChapter: (ordinal?: number) => void;
+  readonly onOpenGlobalDissect?: () => void;
   readonly onAnchorJump: (target: AnchorJumpTarget) => void;
   readonly onQuoteSegment?: (segment: AnnotationSegment) => void;
   readonly onQuoteText?: (label: string, body: string) => void;
@@ -550,8 +536,8 @@ export function B4StudyDesk({
   onOpenEvidenceDrawer,
   onOpenDoc,
   onOpenCompare,
-  onAnalyzeCompareLegacy,
   onAnalyzeChapter,
+  onOpenGlobalDissect,
   onAnchorJump,
   onQuoteSegment,
   onQuoteText,
@@ -692,11 +678,11 @@ export function B4StudyDesk({
     : `第 ${ordinal} ${unit}`;
 
   return (
-    <div className="relative min-h-0 flex-1 overflow-y-auto p-4 sm:p-5" data-testid="b4-study-desk">
+    <div className="relative min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-5 [container:study/inline-size]" data-testid="b4-study-desk">
       <div className="mx-auto max-w-[1600px] space-y-4">
         {/* 顶部 B4 隔离声明与模式控制头 */}
         <header className="rounded-lg border border-border bg-card p-4">
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -753,9 +739,9 @@ export function B4StudyDesk({
                 </span>
               </div>
               <p className="mt-1 text-xs text-muted-foreground">
-                {bookKind === "knowledge"
-                  ? `左侧研读《${slug}》只读小节原文与可核验方法论卡片，右侧在隔离沙盒中将写作原则转化为具体场景练习。`
-                  : `左侧对照《${slug}》只读原文与可核验拆书技法卡片，右侧在隔离沙盒中针对性练笔并获得实时规则反馈与双视角看稿。`}
+                {personal
+                  ? "对照原文，选「练这一手」开始练笔。AI 精读结果保存在「档案与报告」的研究笔记里。"
+                  : "对照原文，选「练这一手」开始练笔。叙述者完成精读后，可在「逐段批注」里查看。"}
               </p>
             </div>
 
@@ -932,35 +918,29 @@ export function B4StudyDesk({
                     onClick={() => onAnalyzeChapter(personal ? undefined : nextUnreadOrdinal)}
                     className="h-8 text-xs"
                   >
-                    让 AI 精读下一章
+                    让 AI 精读下一{unit}
+                  </Button>
+                </>
+              ) : personal && onOpenGlobalDissect ? (
+                <>
+                  <span className="text-xs text-muted-foreground">AI 精读在主页的拆书与练笔中进行</span>
+                  <Button type="button" size="sm" variant="outline" className="h-8 text-xs" onClick={onOpenGlobalDissect}>
+                    前往拆书与练笔
                   </Button>
                 </>
               ) : null}
 
-              {hasMultipleBooks ? (
-                personal ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={onOpenCompare}
-                    className="h-8 gap-1 text-xs"
-                  >
-                    <Scale className="size-3.5" />
-                    <span>多书横评</span>
-                  </Button>
-                ) : canAnalyze && onAnalyzeCompareLegacy ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={onAnalyzeCompareLegacy}
-                    className="h-8 gap-1 text-xs"
-                  >
-                    <Scale className="size-3.5" />
-                    <span>让 AI 横评</span>
-                  </Button>
-                ) : null
+              {hasMultipleBooks && (personal || canAnalyze) ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={onOpenCompare}
+                  className="h-8 gap-1 text-xs"
+                >
+                  <Scale className="size-3.5" />
+                  <span>多书横评</span>
+                </Button>
               ) : null}
 
               {onStartEditNote && !editForm ? (
@@ -1159,21 +1139,21 @@ export function B4StudyDesk({
             </div>
           </section>
         ) : (
-          <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+          <div className="grid grid-cols-1 gap-5 [@container_study_(min-width:58rem)]:grid-cols-12">
             {/* 左栏（或专注阅读双栏）：拆书技法卡片 + 只读原文对照 */}
             <div
               className={
                 practicePaneOpen
-                  ? "space-y-4 xl:col-span-5"
+                  ? "space-y-4 [@container_study_(min-width:58rem)]:col-span-5"
                   : sourceCompareOpen
-                    ? "grid grid-cols-1 gap-5 xl:col-span-12 xl:grid-cols-12"
-                    : "space-y-4 xl:col-span-12"
+                    ? "grid grid-cols-1 gap-5 [@container_study_(min-width:58rem)]:col-span-12 [@container_study_(min-width:58rem)]:grid-cols-12"
+                    : "space-y-4 [@container_study_(min-width:58rem)]:col-span-12"
               }
             >
               {/* 技法卡片 / 逐段批注面板 */}
               <div
                 className={`rounded-lg border border-border bg-card p-4 ${
-                  !practicePaneOpen && sourceCompareOpen ? "xl:order-2 xl:col-span-5" : ""
+                  !practicePaneOpen && sourceCompareOpen ? "[@container_study_(min-width:58rem)]:order-2 [@container_study_(min-width:58rem)]:col-span-5" : ""
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1384,7 +1364,7 @@ export function B4StudyDesk({
                   aria-label="参考书只读原文对照"
                   data-testid="readonly-source-compare"
                   className={`rounded-lg border border-border bg-card p-4 ${
-                    !practicePaneOpen ? "xl:order-1 xl:col-span-7" : ""
+                    !practicePaneOpen ? "[@container_study_(min-width:58rem)]:order-1 [@container_study_(min-width:58rem)]:col-span-7" : ""
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2.5">
@@ -1392,7 +1372,7 @@ export function B4StudyDesk({
                       参考书只读对照 · {chapterHeading}
                     </span>
                     <span className="text-2xs text-muted-foreground tabular-nums">
-                      {chapterPair?.metrics?.words ?? 0} 字 · 点击段右图标可送入研究对话
+                      {chapterPair?.metrics?.words ?? 0} 字{onQuoteText ? " · 点击段右图标可引用到对话输入框" : ""}
                     </span>
                   </div>
 
@@ -1446,7 +1426,7 @@ export function B4StudyDesk({
                               <button
                                 type="button"
                                 aria-label={`引用第 ${paraNo} 段原文`}
-                                title="引用此段到研究对话"
+                                title="引用此段到对话输入框"
                                 onClick={() =>
                                   onQuoteText(`${slug} 第${ordinal}${unit}第${paraNo}段`, para)
                                 }
@@ -1466,7 +1446,7 @@ export function B4StudyDesk({
 
             {/* 右栏：B4 同屏隔离练笔沙盒 + 实时规则反馈 + AI 双视角点评与重写 */}
             {practicePaneOpen ? (
-              <div className="xl:col-span-7">
+              <div className="[@container_study_(min-width:58rem)]:col-span-7">
                 <B4InlinePracticeSandbox
                   key={`${bookKind}:${slug}`}
                   bookId={bookId}

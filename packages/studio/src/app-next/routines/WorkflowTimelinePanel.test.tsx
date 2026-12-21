@@ -113,6 +113,7 @@ describe("WorkflowTimelinePanel 执行监视器（Studio DOM 集成）", () => {
     expect(kickoff).toContain("workflow_step");
     expect(kickoff).not.toContain("起草高压反转");
     expect(screen.getByTestId("workflow-running-card").textContent).toContain("拉取悬疑大纲");
+    expect(screen.queryByRole("button", { name: /提醒它继续/ })).toBeNull();
   });
 
   it("等待确认：展示待审正文；批准带上版本号；打回必须写意见", async () => {

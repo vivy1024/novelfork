@@ -184,7 +184,7 @@ export function useChapterLiveStream({
     const subscribed = new Set<string>();
     const handledDomainToolIds = new Set<string>();
     // tool_completed 帧不带入参；流式参数帧的 extractedFields 才带 action（memory.events 等按 action 细分派发）。
-    const toolInputActions = new Map<string, string>();
+    const toolInputActions = new Map<string, { action: string; practiceSessionId?: string }>();
     const subscribeTo = (id: string | null | undefined) => {
       if (!id || subscribed.has(id) || disposed) return;
       subscribed.add(id);
@@ -230,7 +230,12 @@ export function useChapterLiveStream({
             ? input.action.trim()
             : typeof extracted?.action === "string" ? extracted.action.trim() : "";
           if (action) {
-            toolInputActions.set(frameToolUseId, action);
+            // 只保留定位信息；看稿协议或稿件太长时，完成帧的 JSON 会被截断。
+            const id = input?.practiceSessionId ?? extracted?.practiceSessionId;
+            toolInputActions.set(frameToolUseId, {
+              action,
+              ...(typeof id === "string" ? { practiceSessionId: id } : {}),
+            });
             if (toolInputActions.size > 512) {
               const oldest = toolInputActions.keys().next().value;
               if (oldest) toolInputActions.delete(oldest);
@@ -243,7 +248,7 @@ export function useChapterLiveStream({
           const domainEvent = resolveCompletedDomainToolSync(
             frame.toolName,
             frameToolUseId,
-            trackedAction ? { input: { action: trackedAction } } : undefined,
+            { input: trackedAction, output: frame.output, status: frame.status },
           );
           if (domainEvent && !handledDomainToolIds.has(domainEvent.toolUseId)) {
             handledDomainToolIds.add(domainEvent.toolUseId);

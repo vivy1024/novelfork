@@ -30,7 +30,6 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { toast } from "@/components/ui/toast";
 import { Input } from "@/components/ui/input";
 import { fetchJson } from "@/hooks/use-api";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -48,7 +47,7 @@ export interface ForeshadowCenterPanelProps {
   readonly onOpenChapter?: (chapterNumber: number, quote?: string) => void;
   readonly onOpenEntityDetail?: (entity: string, entryId?: string) => void;
   readonly onOpenWorldMap?: (entryId?: string | null) => void;
-  readonly onSendToNarrator?: (message: string) => Promise<void> | void;
+  readonly onPrefillNarrator?: (text: string) => void;
 }
 
 type StatusFilter = "all" | "open" | "overdue" | "watch" | "paid";
@@ -123,11 +122,10 @@ type InspectionProps = {
   item: ForeshadowDebt;
   currentChapter: number;
   through: number | null;
-  flash: (message: string) => void;
-} & { [K in "onOpenChapter" | "onOpenEntityDetail" | "onOpenWorldMap" | "onSendToNarrator"]: ForeshadowCenterPanelProps[K] };
+} & { [K in "onOpenChapter" | "onOpenEntityDetail" | "onOpenWorldMap" | "onPrefillNarrator"]: ForeshadowCenterPanelProps[K] };
 
 function ForeshadowInspection({
-  bookId, item, currentChapter, through, flash, onOpenChapter, onOpenEntityDetail, onOpenWorldMap, onSendToNarrator,
+  bookId, item, currentChapter, through, onOpenChapter, onOpenEntityDetail, onOpenWorldMap, onPrefillNarrator,
 }: InspectionProps) {
   const base = `/api/books/${encodeURIComponent(bookId)}`;
   const id = encodeURIComponent(item.entryId);
@@ -183,20 +181,15 @@ function ForeshadowInspection({
   const windowText = through !== null ? "" : item.targetRange
     ? item.targetRange.from === item.targetRange.to ? `第 ${item.targetRange.from} 章` : `第 ${item.targetRange.from}–${item.targetRange.to} 章`
     : typeof fields?.targetRange === "string" ? fields.targetRange.trim() : "";
-  const askNarrator = async () => {
-    try {
-      await onSendToNarrator?.([
-        `我想商量伏笔「${item.title}」的推进或回收安排（当前处于第 ${currentChapter} 章）。`,
-        `经纬当前状态：${isPaid ? "已回收" : "待回收"}${windowText ? `，预定窗口：${windowText}` : ""}。`,
-        ...(through !== null ? [`仅参考截至第 ${through} 章的证据。`] : []),
-        ...(description ? [`伏笔描述：${description.slice(0, 200)}`] : []),
-        ...(constraint ? [`回收要求：${constraint.slice(0, 160)}`] : []),
-        "请只给出 2–3 个供我挑选的推进或回收构思，不要自动修改伏笔回收状态，也不要直接改写章节正文。",
-      ].join("\n"));
-      flash("已把伏笔构思请求发给叙述者");
-    } catch (error) {
-      toast(error instanceof Error ? error.message : "未能发送请求给叙述者，请重试。", "error");
-    }
+  const prefillIdeas = () => {
+    onPrefillNarrator?.([
+      `我想商量伏笔「${item.title}」的推进或回收安排（当前处于第 ${currentChapter} 章）。`,
+      `经纬当前状态：${isPaid ? "已回收" : "待回收"}${windowText ? `，预定窗口：${windowText}` : ""}。`,
+      ...(through !== null ? [`仅参考截至第 ${through} 章的证据。`] : []),
+      ...(description ? [`伏笔描述：${description.slice(0, 200)}`] : []),
+      ...(constraint ? [`回收要求：${constraint.slice(0, 160)}`] : []),
+      "请只给出 2–3 个供我挑选的推进或回收构思，不要自动修改伏笔回收状态，也不要直接改写章节正文。",
+    ].join("\n"));
   };
   return (
     <>
@@ -285,8 +278,8 @@ function ForeshadowInspection({
               <ExternalLink data-icon="inline-start" />编辑经纬设定卡
             </Button>
           )}
-          {onSendToNarrator && (
-            <Button type="button" variant="outline" data-testid={`foreshadow-ask-narrator-${item.entryId}`} onClick={askNarrator}>
+          {onPrefillNarrator && (
+            <Button type="button" variant="outline" data-testid={`foreshadow-ask-narrator-${item.entryId}`} onClick={prefillIdeas}>
               <Sparkles data-icon="inline-start" />让叙述者给推进构思
             </Button>
           )}
@@ -307,7 +300,7 @@ function BookForeshadows({
   onOpenChapter,
   onOpenEntityDetail,
   onOpenWorldMap,
-  onSendToNarrator,
+  onPrefillNarrator,
 }: ForeshadowCenterPanelProps) {
   const { state, reload } = useNarrativeStructure(bookId);
   useWritingProgressRefresh(bookId, reload, { scopes: ["hooks", "chapter", "memory", "outline", "jingwei"], debounceMs: 150 });
@@ -622,20 +615,7 @@ function BookForeshadows({
         {filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border py-12 text-center text-xs text-muted-foreground">
             <p>{debts.length === 0 ? "当前还没有记录伏笔。" : "当前筛选条件下没有匹配的伏笔。"}</p>
-            {debts.length === 0 && onSendToNarrator ? (
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                className="gap-1"
-                onClick={async () => {
-                  try { await onSendToNarrator("请从已写正文中梳理已经埋下但尚未回收的关键伏笔，整理成待确认清单。"); }
-                  catch (error) { toast(error instanceof Error ? error.message : "未能发送伏笔梳理请求，请重试。", "error"); }
-                }}
-              >
-                <Sparkles className="size-3" /> 让助手从正文梳理伏笔
-              </Button>
-            ) : null}
+            {debts.length === 0 ? <p>可以在右侧对话里让叙述者梳理伏笔。</p> : null}
           </div>
         ) : (
           <ul className="divide-y divide-border/60 rounded-lg border border-border bg-card">
@@ -750,8 +730,7 @@ function BookForeshadows({
                         onOpenChapter={onOpenChapter}
                         onOpenEntityDetail={onOpenEntityDetail}
                         onOpenWorldMap={onOpenWorldMap}
-                        onSendToNarrator={onSendToNarrator}
-                        flash={flash}
+                        onPrefillNarrator={onPrefillNarrator}
                       />
                     </div>
                   ) : null}

@@ -3,7 +3,7 @@
  *
  * 挂在立书与大纲的输入处：默认只露一行大白话标题（克制的引用式小字），
  * 点开就地展开「为什么违反会崩」与自查三问；右侧「和叙述者讨论」把胶囊的
- * 提问指令加上作者当前已写内容送进叙述者——只追问，绝不替作者改稿。
+ * 提问指令和作者当前已写内容预填到对话框——只追问，绝不替作者改稿。
  *
  * 数据一次拉取后缓存、按 stage 分发（craft-capsule-client）；
  * 没有该阶段的胶囊或读取失败时整块不渲染，绝不干扰写作。
@@ -13,7 +13,6 @@ import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, MessageCircleQuestion } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { toast } from "@/components/ui/toast";
 import {
   capsulesForStage,
   fetchCraftCapsules,
@@ -26,7 +25,7 @@ export interface CraftCapsuleRowProps {
   readonly capsule: CraftCapsuleLite;
   /** 作者当前输入框里的内容：点「和叙述者讨论」时一并带去，供它对着追问。 */
   readonly currentContent?: string;
-  readonly onSendToNarrator?: (message: string) => Promise<void> | void;
+  readonly onPrefillNarrator?: (text: string) => void;
 }
 
 function buildCoachMessage(capsule: CraftCapsuleLite, currentContent?: string): string {
@@ -39,7 +38,7 @@ function buildCoachMessage(capsule: CraftCapsuleLite, currentContent?: string): 
   ].join("\n");
 }
 
-export function CraftCapsuleRow({ capsule, currentContent, onSendToNarrator }: CraftCapsuleRowProps) {
+export function CraftCapsuleRow({ capsule, currentContent, onPrefillNarrator }: CraftCapsuleRowProps) {
   const [expanded, setExpanded] = useState(false);
   const questions = capsule.selfCheckQuestions.slice(0, 3);
 
@@ -63,14 +62,11 @@ export function CraftCapsuleRow({ capsule, currentContent, onSendToNarrator }: C
           />
           <span className="min-w-0 flex-1 text-2xs leading-snug text-foreground/85">{capsule.title}</span>
         </button>
-        {onSendToNarrator ? (
+        {onPrefillNarrator ? (
           <button
             type="button"
             data-testid={`craft-capsule-ask-${capsule.id}`}
-            onClick={async () => {
-              try { await onSendToNarrator(buildCoachMessage(capsule, currentContent)); }
-              catch (error) { toast(error instanceof Error ? error.message : "未能把讨论请求发给叙述者，请重试。", "error"); }
-            }}
+            onClick={() => onPrefillNarrator(buildCoachMessage(capsule, currentContent))}
             className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-md px-1.5 text-2xs text-primary transition-colors duration-150 ease-out hover:bg-primary/10 motion-reduce:transition-none"
           >
             <MessageCircleQuestion className="size-3" strokeWidth={1.8} />
@@ -101,12 +97,12 @@ export interface CraftCapsuleSectionProps {
   readonly bookId?: string;
   readonly stage: CraftCapsuleStageId;
   readonly currentContent?: string;
-  readonly onSendToNarrator?: (message: string) => Promise<void> | void;
+  readonly onPrefillNarrator?: (text: string) => void;
   readonly fetchImpl?: CraftCapsuleFetchImpl;
 }
 
 /** 某个输入处对应的整组胶囊（拉取/过滤/渲染一体，失败静默隐藏）。 */
-export function CraftCapsuleSection({ bookId, stage, currentContent, onSendToNarrator, fetchImpl }: CraftCapsuleSectionProps) {
+export function CraftCapsuleSection({ bookId, stage, currentContent, onPrefillNarrator, fetchImpl }: CraftCapsuleSectionProps) {
   const [all, setAll] = useState<readonly CraftCapsuleLite[] | null>(null);
 
   useEffect(() => {
@@ -135,7 +131,7 @@ export function CraftCapsuleSection({ bookId, stage, currentContent, onSendToNar
           key={capsule.id}
           capsule={capsule}
           {...(currentContent !== undefined ? { currentContent } : {})}
-          {...(onSendToNarrator ? { onSendToNarrator } : {})}
+          {...(onPrefillNarrator ? { onPrefillNarrator } : {})}
         />
       ))}
     </div>

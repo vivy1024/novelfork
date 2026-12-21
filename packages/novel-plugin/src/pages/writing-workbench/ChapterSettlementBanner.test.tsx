@@ -18,30 +18,15 @@ afterEach(() => {
 });
 
 describe("ChapterSettlementBanner 改章 stale 横幅", () => {
-  it("结算后正文被改过时显示横幅；有叙述者通道时按钮可点", async () => {
-    const onAskResettle = vi.fn();
-    render(<ChapterSettlementBanner bookId="book-1" chapterNumber={3} content="改动后的正文" onAskResettle={onAskResettle} />);
+  it("正文改过时只提供直接重结算", async () => {
+    render(<ChapterSettlementBanner bookId="book-1" chapterNumber={3} content="改动后的正文" />);
 
     await waitFor(() => expect(screen.getByTestId("chapter-stale-banner")).toBeTruthy(), { timeout: 3000 });
     expect(fetchJson).toHaveBeenCalledWith(
       expect.stringContaining("settlement-status"),
       expect.objectContaining({ method: "POST" }),
     );
-    const button = screen.getByRole("button", { name: "让叙述者重结算" });
-    expect(button).not.toHaveProperty("disabled", true);
-    fireEvent.click(button);
-    expect(onAskResettle).toHaveBeenCalledTimes(1);
-    expect(screen.queryByTestId("chapter-stale-no-narrator")).toBeNull();
-  });
-
-  it("没有叙述者通道时按钮禁用并给出说明，不再静默吞掉点击", async () => {
-    render(<ChapterSettlementBanner bookId="book-1" chapterNumber={3} content="改动后的正文" />);
-
-    await waitFor(() => expect(screen.getByTestId("chapter-stale-banner")).toBeTruthy(), { timeout: 3000 });
-    const button = screen.getByRole("button", { name: "让叙述者重结算" });
-    expect(button).toHaveProperty("disabled", true);
-    expect(button.getAttribute("title")).toContain("叙述者会话");
-    expect(screen.getByTestId("chapter-stale-no-narrator").textContent).toContain("先在对话里开启叙述者会话");
+    expect(screen.getAllByRole("button")).toEqual([screen.getByRole("button", { name: "直接重结算" })]);
   });
 
   it("指纹未变时不显示横幅", async () => {
@@ -52,10 +37,6 @@ describe("ChapterSettlementBanner 改章 stale 横幅", () => {
     expect(screen.queryByTestId("chapter-stale-banner")).toBeNull();
   });
 
-  /**
-   * 「直接重结算」不依赖叙述者会话：没有 onAskResettle 时原按钮禁用，
-   * 这条路仍要能用 —— 它直接调 resettle 路由，由服务端用作者配置的默认模型结算。
-   */
   it("没有叙述者通道时仍可直接重结算，成功后横幅消失", async () => {
     fetchJson.mockImplementation(async (path: string) => {
       if (String(path).includes("settlement-status")) return { changed: true };

@@ -309,10 +309,14 @@ function validateStep(
     }
     maxAutoReturns = raw.maxAutoReturns;
   }
-  if (raw.strictAcceptance !== undefined && typeof raw.strictAcceptance !== "boolean") {
-    throw new WorkflowStoreError(`Recipe #${recipeIndex + 1} step "${id}" strictAcceptance must be a boolean`);
+  const gateFlags: Record<string, boolean> = {};
+  for (const key of ["strictAcceptance", "blockUnfulfilledBlueprint", "volumeGoalReminder"] as const) {
+    const flag: unknown = raw[key];
+    if (flag !== undefined && typeof flag !== "boolean") {
+      throw new WorkflowStoreError(`Recipe #${recipeIndex + 1} step "${id}" ${key} must be a boolean`);
+    }
+    if (typeof flag === "boolean") gateFlags[key] = flag;
   }
-  const strictAcceptance = typeof raw.strictAcceptance === "boolean" ? raw.strictAcceptance : undefined;
 
   return {
     id,
@@ -321,7 +325,7 @@ function validateStep(
     enabled,
     ...(outcomes !== undefined ? { outcomes } : {}),
     ...(maxAutoReturns !== undefined ? { maxAutoReturns } : {}),
-    ...(strictAcceptance !== undefined ? { strictAcceptance } : {}),
+    ...gateFlags,
     ...(executionMode !== undefined ? { executionMode } : {}),
     ...(agentId !== undefined ? { agentId } : {}),
     ...(agentRef !== undefined ? { agentRef } : {}),

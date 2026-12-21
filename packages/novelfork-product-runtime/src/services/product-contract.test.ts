@@ -101,7 +101,7 @@ describe("product model status", () => {
 				defaultModel: "gemini-2.5-flash",
 			},
 		];
-		expect(getProductModelStatus()).toEqual({ setupRequired: false, label: "已配置：Gemini" });
+		expect(getProductModelStatus()).toEqual({ setupRequired: false, hasProvider: true, label: "已配置：Gemini" });
 	});
 
 	test("does not count an incomplete or disabled Gemini provider", () => {
@@ -115,20 +115,20 @@ describe("product model status", () => {
 				defaultModel: "gemini-2.5-flash",
 			},
 		];
-		expect(getProductModelStatus()).toEqual({ setupRequired: true, label: NO_PROVIDER_LABEL });
+		expect(getProductModelStatus()).toEqual({ setupRequired: true, hasProvider: false, label: NO_PROVIDER_LABEL });
 		settings.geminiProviders[0] = {
 			...settings.geminiProviders[0],
 			apiKey: "key",
 			disabled: true,
 		};
-		expect(getProductModelStatus()).toEqual({ setupRequired: true, label: NO_PROVIDER_LABEL });
+		expect(getProductModelStatus()).toEqual({ setupRequired: true, hasProvider: false, label: NO_PROVIDER_LABEL });
 	});
 
 	test("counts a NUG provider without its own default model when the global default model belongs to it", () => {
 		// NUG 从网关目录选模型，常见配置是供应商默认模型留空、全局默认模型写完整 ID
 		settings.agent.defaultModel = "like:antigravity:gemini-3.8-flash-high";
 		settings.nugProviders = [nugProvider()];
-		expect(getProductModelStatus()).toEqual({ setupRequired: false, label: "已配置：like" });
+		expect(getProductModelStatus()).toEqual({ setupRequired: false, hasProvider: true, label: "已配置：like" });
 		expect(canSendToConfiguredModel(null)).toBe(true);
 		expect(canSendToConfiguredModel("like:kiro:claude-sonnet-4.5")).toBe(true);
 	});
@@ -136,7 +136,7 @@ describe("product model status", () => {
 	test("treats the follow-default sentinel as no provider default model", () => {
 		settings.agent.defaultModel = "like:antigravity:gemini-3.8-flash-high";
 		settings.nugProviders = [nugProvider({ defaultModel: FOLLOW_DEFAULT_MODEL })];
-		expect(getProductModelStatus()).toEqual({ setupRequired: false, label: "已配置：like" });
+		expect(getProductModelStatus()).toEqual({ setupRequired: false, hasProvider: true, label: "已配置：like" });
 	});
 
 	test("names the provider that lacks a model instead of claiming none is configured", () => {
@@ -144,6 +144,7 @@ describe("product model status", () => {
 		settings.nugProviders = [nugProvider()];
 		const status = getProductModelStatus();
 		expect(status.setupRequired).toBe(true);
+		expect(status.hasProvider).toBe(true);
 		expect(status.label).toContain("供应商 like 还没有可用的模型");
 		// 叙述者自己选了 like 的完整模型 ID 时仍可发送。
 		expect(canSendToConfiguredModel("like:antigravity:gemini-3.8-flash-high")).toBe(true);
@@ -163,7 +164,7 @@ describe("product model status", () => {
 		// NUG 的默认模型是「网关通道:模型」（如 kiro:claude-opus-5.5），冒号属于通道名，不是供应商前缀；
 		// 不补供应商前缀，新叙述者会拿到 kiro:claude-opus-5.5，Runtime 按 kiro 找供应商而报「未配置」。
 		settings.nugProviders = [nugProvider({ defaultModel: "kiro:claude-opus-5.5" })];
-		expect(getProductModelStatus()).toEqual({ setupRequired: false, label: "已配置：like" });
+		expect(getProductModelStatus()).toEqual({ setupRequired: false, hasProvider: true, label: "已配置：like" });
 		expect(getProductNarratorModel()).toBe("like:kiro:claude-opus-5.5");
 		// 已经带本供应商前缀的完整 ID 原样保留，不重复加前缀。
 		settings.nugProviders = [nugProvider({ defaultModel: "like:kiro:claude-opus-5.5" })];
@@ -173,7 +174,7 @@ describe("product model status", () => {
 	test("does not let a provider without credentials send", () => {
 		settings.agent.defaultModel = "like:antigravity:gemini-3.8-flash-high";
 		settings.nugProviders = [nugProvider({ apiKey: "" })];
-		expect(getProductModelStatus()).toEqual({ setupRequired: true, label: NO_PROVIDER_LABEL });
+		expect(getProductModelStatus()).toEqual({ setupRequired: true, hasProvider: false, label: NO_PROVIDER_LABEL });
 		expect(canSendToConfiguredModel(null)).toBe(false);
 	});
 

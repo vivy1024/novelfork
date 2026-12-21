@@ -11,6 +11,9 @@ import { readChapterAnnotations } from "../../../novel-plugin/src/engine/chapter
 import { listLedgerEntries } from "../../../novel-plugin/src/handlers/jingwei-ledger-store";
 import { createJingweiPremiseRepository } from "../../../novel-plugin/src/engine/jingwei/repositories/premise-repo";
 import { createBookRepository } from "../../../novel-plugin/src/engine/jingwei/repositories/book-repo";
+import { readBookSettlementFreshness } from "../../../novel-plugin/src/engine/narrative-memory/settlement-freshness";
+import { readChapterSettlementRecord } from "../../../novel-plugin/src/engine/narrative-memory/settlement-idempotency";
+import { handleWritePreflight, listRecentMemoryChapterSummaries } from "../../../novel-plugin/src/handlers/write-preflight";
 
 let root: string;
 const owner: ProductActor = { userId: `sample-owner-${crypto.randomUUID()}`, role: "user" };
@@ -101,6 +104,27 @@ describe("原创示例作品", () => {
     expect(await readFile(join(trustedRoot, "story/volume_outline.md"), "utf8")).toContain("第4章");
   });
 
+  test("示例原稿逐章结算，第4章写前预检可召回前三章", async () => {
+    const actor: ProductActor = { userId: `sample-preflight-${crypto.randomUUID()}`, role: "user" };
+    const { bookId } = await createSampleBookSeeder({ books })(actor);
+    const { root: bookRoot } = await books.getTrustedBookConfiguration(bookId, actor);
+    const storage = getStorageDatabase();
+    const preflight = await handleWritePreflight({
+      bookId, bookRoot, storage, chapterNumber: 4, sessionId: crypto.randomUUID(), buildRecall: true,
+      userDirectives: "按第4章章纲续写，林岚与苏晚拒绝补盖准归印。",
+    });
+    expect(preflight.blockers).toEqual([]);
+    expect(preflight.ok).toBe(true);
+    expect(preflight.recall?.text).toContain("乳牙");
+    expect(preflight.recentChapters.map(({ number }) => number).sort()).toEqual([1, 2, 3]);
+    expect(preflight.recentChapters.find(({ number }) => number === 3)?.summary).toContain("陈长生");
+    expect(preflight.memoryHealth).toMatchObject({ timeline: "ok", facts: "ok", events: "ok" });
+    const freshness = await readBookSettlementFreshness(storage, bookId, bookRoot);
+    expect(freshness.chapters.map(({ status }) => status)).toEqual(["fresh", "fresh", "fresh"]);
+    expect(listRecentMemoryChapterSummaries(storage, bookId, 4).map(({ number }) => number)).toEqual([3, 2, 1]);
+    expect(listLedgerEntries(storage, bookId, "chapter-summaries")).toHaveLength(3);
+  });
+
   test("并发重入只创建一本，重复打开不覆盖作者改过的正文、书名与旁批", async () => {
     const seed = createSampleBookSeeder({ books });
     const actor: ProductActor = { userId: `sample-concurrent-${crypto.randomUUID()}`, role: "user" };
@@ -128,6 +152,28 @@ describe("原创示例作品", () => {
     expect(listLedgerEntries(getStorageDatabase(), result.bookId, "characters")).toHaveLength(3);
     await expect(novelForkProductBookService.getTrustedBookConfiguration(result.bookId, owner)).rejects.toThrow();
     expect((await novelForkProductBookService.getWorkspace(result.bookId, actor)).resources.filter((resource) => resource.kind === "chapter")).toHaveLength(3);
+  });
+
+  test("建书中断后只补结原稿，不重复结算、不把预置事实套在作者改稿上", async () => {
+    const actor: ProductActor = { userId: `sample-modified-${crypto.randomUUID()}`, role: "user" };
+    const seed = createSampleBookSeeder({ books: {
+      ...books,
+      async saveWorkspaceResource(...args) {
+        const saved = await books.saveWorkspaceResource(...args);
+        if (args[1] === "chapter:2") throw new Error("第二章保存后中断");
+        return saved;
+      },
+    } });
+    await expect(seed(actor)).rejects.toThrow("第二章保存后中断");
+    const bookId = createCalls[createCalls.length - 1]!.input.bookId!;
+    const { resource } = await books.createWorkspaceChapter(bookId, { chapterNumber: 2 }, actor);
+    await books.saveWorkspaceResource(bookId, resource.id, "# 第二章\n\n　　他们没有出门验灯。\n", actor, { expectedHash: String(resource.metadata.chapterContentHash) });
+    await createSampleBookSeeder({ books })(actor);
+    const storage = getStorageDatabase();
+    expect(readChapterSettlementRecord(storage, { bookId, chapterNumber: 1 })?.settlementCount).toBe(1);
+    expect(readChapterSettlementRecord(storage, { bookId, chapterNumber: 2 })).toBeUndefined();
+    expect(listRecentMemoryChapterSummaries(storage, bookId, 4).map(({ number }) => number)).toEqual([3, 1]);
+    expect(listLedgerEntries(storage, bookId, "chapter-summaries").map(({ fields }) => fields.chapterNumber).sort()).toEqual([1, 3]);
   });
 
   test("可信根鉴权失败时不会访问任何领域数据", async () => {

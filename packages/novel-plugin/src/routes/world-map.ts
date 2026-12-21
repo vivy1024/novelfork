@@ -25,6 +25,8 @@ import { parseWorldObserver } from "../engine/world-map/world-observer.js";
 import { readWorldMapCollab, worldMapSelectionStore } from "../engine/world-map/collab-ledger.js";
 import { undoWorldMapAgentWrite } from "../engine/world-map/collab-undo.js";
 import { readWorldEvidence } from "../engine/world-map/world-evidence.js";
+import { CBDB_BYTES } from "../engine/world-map/cbdb-release.js";
+import { cbdbLibrary } from "../engine/world-map/cbdb-library.js";
 import { streetAction } from "../engine/world-map/street-contract.js";
 import { streetLibraryFor } from "../engine/world-map/street-library.js";
 import { StreetError } from "../engine/world-map/street-source.js";
@@ -173,13 +175,30 @@ export function createWorldMapRouter(
     }
   }
 
-  async function streets(bookId: string, url: string) {
+  async function assertMapResourceAccess(bookId: string, url: string) {
     assertBookId(bookId);
     const { observer, povCharacter } = observerArgs(url);
     if ((observer ?? "author") !== "author" || povCharacter != null) {
       throw new WorldMapError("仅作者可管理地球参考包。", "WORLD_MAP_INVALID_INPUT");
     }
     await assertBookExists(bookId);
+  }
+  const cbdbPath = "/api/books/:bookId/world-map/cbdb";
+  app.get(cbdbPath, async (c) => {
+    await assertMapResourceAccess(c.req.param("bookId"), c.req.url);
+    c.header("Cache-Control", "no-store");
+    return c.json({ cbdb: await cbdbLibrary().status() });
+  });
+  app.post(cbdbPath, async (c) => {
+    await assertMapResourceAccess(c.req.param("bookId"), c.req.url);
+    const body = await c.req.json().catch(() => null);
+    if (body?.action !== "install" || Object.keys(body).length !== 1) {
+      throw new WorldMapError("古地名包仅支持安装或重试。", "WORLD_MAP_INVALID_INPUT");
+    }
+    return c.json({ cbdb: await cbdbLibrary().install() });
+  });
+  async function streets(bookId: string, url: string) {
+    await assertMapResourceAccess(bookId, url);
     return streetLibraryFor(resolveBookRoot(bookId));
   }
   const streetPath = "/api/books/:bookId/world-map/streets";

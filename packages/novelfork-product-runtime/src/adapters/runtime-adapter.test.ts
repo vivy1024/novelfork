@@ -550,7 +550,7 @@ RUNTIME_WRITING_SKILL_MARKER
 		const byTool = new Map(routines.map((routine) => [routine.toolNames[0], routine]));
 		expect(byTool.get("chapter_commit")).toMatchObject({ id: "novelfork.chapter.commit", defaultMode: "resident" });
 		expect(byTool.get("workflow_step")?.defaultMode).toBe("resident");
-		expect(byTool.get("market_radar")).toMatchObject({ id: "novelfork.market.radar", defaultMode: "resident" });
+		expect(byTool.get("market_radar")).toMatchObject({ id: "novelfork.market.radar", defaultMode: "auto" });
 		expect(byTool.get("chapter_discard_range")?.defaultMode).toBe("manual");
 		expect(byTool.get("memory_settle")?.id).toBe("novelfork.memory.settle");
 		for (const routine of routines) {

@@ -1,16 +1,16 @@
 import type { Map as MapLibreMap } from "maplibre-gl";
 import { PMTiles, TileType, type Source } from "pmtiles";
-import manifest from "../../../../engine/world-map/offline-data/world-washington.json";
+import manifest from "../../../../engine/world-map/offline-data/world-xian.json";
 import type { GeoRegistration } from "../../../../engine/world-map/geo-registration";
 import type { earthStory } from "./offline-earth-story";
 import { earthLabel, type EarthLabelLanguage } from "./earth-place-names";
 
 export { manifest };
 export type EarthMode = "modern" | "historical" | "parallel" | "future";
-const archiveUrl = new URL("../../../../engine/world-map/offline-data/world-washington.pmtiles", import.meta.url);
+const archiveUrl = new URL("../../../../engine/world-map/offline-data/world-xian.pmtiles", import.meta.url);
 const [west, south, east, north] = manifest.city.bounds;
 export const sampleRegistration: GeoRegistration = {
-  source: `world-washington@${manifest.version}`, crs: "WGS84", projection: "web-mercator", west, south, east, north,
+  source: `world-xian@${manifest.version}`, crs: "WGS84", projection: "web-mercator", west, south, east, north,
 };
 
 /** 开发服务器按段返回；静态宿主若忽略 Range，只存本次视图的一份小包，不让每张瓦片重取整包。 */
@@ -69,6 +69,18 @@ export function frameBounds(r: GeoRegistration): [number, number, number, number
   return [r.west, r.south, r.east < r.west ? r.east + 360 : r.east, r.north];
 }
 
+// 公开地理资料中的代表坐标，仅作文字锚点，不推导岸线、界线或范围。
+// 全域尺度下西沙、中沙、黄岩岛很近，分别向左、下、右排字，坐标本身不偏移。
+const islandLabels = [
+  ["东沙群岛", 116.7, 20.71667, "left"],
+  ["西沙群岛", 112, 16.667, "right"],
+  ["中沙群岛", 114.5, 16, "top"],
+  ["南沙群岛", 114, 10, "top"],
+  ["黄岩岛", 117.85, 15.11667, "left"],
+  ["海南岛", 109.7, 19.2, "right"],
+  ["台湾岛", 121, 23.5, "left"],
+] as const;
+
 /** MapLibre 直接读取主题颜色；省略 glyphs、sprite 和远程样式，6.x 用系统字体在本地栅格化字形。 */
 export function earthStyle(tiles: string, mode: EarthMode, theme: CSSStyleDeclaration, data: ReturnType<typeof earthStory>["data"],
   streets: import("./offline-streets").StreetSources = [], planet = false, language: EarthLabelLanguage = "zh-CN"): ReturnType<MapLibreMap["getStyle"]> {
@@ -96,6 +108,9 @@ export function earthStyle(tiles: string, mode: EarthMode, theme: CSSStyleDeclar
       { id: "ocean", type: "background", paint: { "background-color": water, "background-opacity": 0.22 } },
       { id: "land", type: "fill", source: "world", "source-layer": "land", paint: { "fill-color": paper } },
       { id: "shore", type: "line", source: "world", "source-layer": "land", paint: { "line-color": water, "line-opacity": 0.45 } },
+      // 低缩放的岛屿面小于像素，用同一自然地貌的内点定位，不连接、不表达疆界。
+      { id: "islets", type: "circle", source: "world", "source-layer": "islet", minzoom: 2, maxzoom: 8,
+        paint: { "circle-radius": 1.3, "circle-color": paper, "circle-stroke-color": water, "circle-stroke-width": 0.6 } },
     ],
   };
   if (mode !== "historical") {
@@ -103,13 +118,11 @@ export function earthStyle(tiles: string, mode: EarthMode, theme: CSSStyleDeclar
     style.layers.push(
       { id: "cities", type: "symbol", source: "world", "source-layer": "place", maxzoom: 7,
         layout: { ...base, "text-field": cityLabel, "text-size": 12, "symbol-sort-key": ["get", "rank"], "text-padding": 5 }, paint: names },
-      { id: "district", type: "fill", source: "city", "source-layer": "district",
-        paint: { "fill-color": color("card"), "fill-outline-color": quiet } },
       { id: "water", type: "fill", source: "city", "source-layer": "water", paint: { "fill-color": water, "fill-opacity": 0.36 } },
       { id: "road", type: "line", source: "city", "source-layer": "road",
         paint: { "line-color": quiet, "line-opacity": modern ? 0.47 : 0.2,
           "line-width": ["interpolate", ["linear"], ["zoom"], 9, 0.5, 12, 0.85, 16, 3] } },
-      { id: "main-road", type: "line", source: "city", "source-layer": "road", filter: ["in", "class", "S1100", "S1200"],
+      { id: "main-road", type: "line", source: "city", "source-layer": "road", filter: ["in", "class", ...manifest.city.mainRoads],
         paint: { "line-color": color("warning"), "line-opacity": modern ? 0.85 : 0.3, "line-width": 1.8 } },
       { id: "city-name", type: "symbol", source: "city", "source-layer": "place", minzoom: 7, maxzoom: 12,
         layout: { ...base, "text-field": cityLabel, "text-size": 15 }, paint: names },
@@ -139,9 +152,26 @@ export function earthStyle(tiles: string, mode: EarthMode, theme: CSSStyleDeclar
       if (modern) for (const layer of ["places", "roads"] as const) {
         style.layers.push({ id: `${source}-${layer}-names`, type: "symbol", source, "source-layer": layer,
           minzoom: layer === "roads" ? 12 : 7,
+          // 只取聚落，不把外源国别、地区或争议政区作为城市名标出。
+          filter: layer === "places" ? ["in", "kind", "locality", "neighbourhood", "macrohood", "microhood"] : ["==", "$type", "LineString"],
           layout: { ...base, "symbol-placement": layer === "roads" ? "line" : "point", "text-size": layer === "roads" ? 11 : 13,
             "text-field": streetLabel }, paint: names });
       }
+    }
+    if (language === "zh-CN") {
+      style.sources.islandNames = { type: "geojson", data: {
+        type: "FeatureCollection",
+        features: islandLabels.map(([name, lon, lat, anchor]) => ({
+          type: "Feature", geometry: { type: "Point", coordinates: [lon, lat] }, properties: { name, anchor },
+        })),
+      } };
+      // 在普通底图标签之上优先放置，允许自身通过碰撞检查，但为后排普通标签留出占位。
+      style.layers.push({ id: "island-names", type: "symbol", source: "islandNames", minzoom: 2, maxzoom: 8,
+        layout: { ...base, "text-anchor": ["get", "anchor"], "text-radial-offset": 0.5,
+          "text-size": ["interpolate", ["linear"], ["zoom"], 2, 10, 3, 12, 5, 14],
+          "text-allow-overlap": true, "text-ignore-placement": false, "symbol-sort-key": -1 },
+        paint: { ...names, "text-halo-width": 1.8 },
+      });
     }
   }
   style.layers.push(

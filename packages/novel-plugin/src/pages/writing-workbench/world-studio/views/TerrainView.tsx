@@ -49,6 +49,7 @@ import {
   type TerrainLayerZone,
 } from "./TerrainLayer";
 import { TerrainNewVersionDrawer } from "./TerrainNewVersionDrawer";
+import { readTerrainParamsForMap } from "../phaser-atlas/terrain-static";
 
 export type TerrainInteractionMode = "pan" | "raise" | "lower" | "measure";
 export type TerrainBrushSizeKey = "sm" | "md" | "lg";
@@ -93,15 +94,7 @@ export interface TerrainViewProps {
   readonly onUpdateLocationPos?: (locationId: string, pos: Pos2D) => void;
 }
 
-function readInitialTerrainParams(mapNode: MapNode): TerrainGenerationParams {
-  const activeVersion = (mapNode.activeVersionId ? mapNode.versions.find((v) => v.versionId === mapNode.activeVersionId) : undefined) ?? mapNode.versions[0];
-  const base = normalizeTerrainParams(activeVersion?.generationParams ?? null);
-  if (mapNode.frame.kind === "2d" && mapNode.frame.aspect > 0 && !activeVersion?.generationParams) {
-    const aspect = Math.min(3, Math.max(0.6, mapNode.frame.aspect));
-    return normalizeTerrainParams({ ...base, height: Math.round(base.width / aspect) });
-  }
-  return base;
-}
+const readInitialTerrainParams = readTerrainParamsForMap;
 
 const thematicColorForRatio = (t: number) => {
   const clamped = Math.min(1, Math.max(0, t));

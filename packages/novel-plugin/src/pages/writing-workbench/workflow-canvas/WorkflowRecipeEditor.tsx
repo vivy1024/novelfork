@@ -688,33 +688,33 @@ export function WorkflowRecipeEditor({
           ) : null}
 
           <span className="mx-1 hidden h-3.5 w-px bg-border sm:inline-block" aria-hidden />
-          <div className="flex items-center gap-1">
-            <button type="button" className={toolButton} onClick={() => addNode("step")} disabled={!editable}>
-              <Plus className="size-3" />
+          <div className="flex max-w-full items-center gap-1 overflow-x-auto">
+            <button type="button" className={`${toolButton} shrink-0 whitespace-nowrap`} onClick={() => addNode("step")} disabled={!editable}>
+              <Plus className="size-3 shrink-0" />
               工序
             </button>
-            <button type="button" className={toolButton} onClick={() => addNode("runner")} disabled={!editable}>
-              <Plus className="size-3" />
+            <button type="button" className={`${toolButton} shrink-0 whitespace-nowrap`} onClick={() => addNode("runner")} disabled={!editable}>
+              <Plus className="size-3 shrink-0" />
               执行器
             </button>
-            <button type="button" className={toolButton} onClick={() => addNode("gate")} disabled={!editable}>
-              <Plus className="size-3" />
+            <button type="button" className={`${toolButton} shrink-0 whitespace-nowrap`} onClick={() => addNode("gate")} disabled={!editable}>
+              <Plus className="size-3 shrink-0" />
               门禁
             </button>
-            <button type="button" className={toolButton} onClick={() => addNode("join")} disabled={!editable}>
-              <GitMerge className="size-3" />
+            <button type="button" className={`${toolButton} shrink-0 whitespace-nowrap`} onClick={() => addNode("join")} disabled={!editable}>
+              <GitMerge className="size-3 shrink-0" />
               汇合
             </button>
-            <button type="button" className={toolButton} onClick={() => addNode("end")} disabled={!editable}>
-              <Flag className="size-3" />
+            <button type="button" className={`${toolButton} shrink-0 whitespace-nowrap`} onClick={() => addNode("end")} disabled={!editable}>
+              <Flag className="size-3 shrink-0" />
               终点
             </button>
-            <button type="button" className={toolButton} onClick={autoLayout} disabled={!editable} title="自动整理节点布局（拖动过的节点保持原位）">
-              <LayoutGrid className="size-3" />
+            <button type="button" className={`${toolButton} shrink-0 whitespace-nowrap`} onClick={autoLayout} disabled={!editable} title="自动整理节点布局（拖动过的节点保持原位）">
+              <LayoutGrid className="size-3 shrink-0" />
               排版
             </button>
             {editable && (working.layout?.pinned?.length ?? 0) > 0 ? (
-              <button type="button" className={toolButton} onClick={unpinAll} title="解除拖动固定，下次排版重排全部节点" data-testid="workflow-unpin-all">
+              <button type="button" className={`${toolButton} shrink-0 whitespace-nowrap`} onClick={unpinAll} title="解除拖动固定，下次排版重排全部节点" data-testid="workflow-unpin-all">
                 解除固定
               </button>
             ) : null}

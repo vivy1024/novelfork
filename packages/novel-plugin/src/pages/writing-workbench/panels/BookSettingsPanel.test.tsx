@@ -378,6 +378,26 @@ describe("BookSettingsPanel 写作参数", () => {
     expect(JSON.parse(String((put[1] as RequestInit).body))).toEqual({ strictAcceptance: true });
   });
 
+  it("没写到也拦、写前提示本卷目标默认关；连拨两个开关合并成一次 PUT，不丢前一项", async () => {
+    render(<BookSettingsPanel bookId="book-1" onBack={vi.fn()} />);
+    const unfulfilled = await screen.findByTestId("book-settings-block-unfulfilled");
+    const volume = screen.getByTestId("book-settings-volume-goal-reminder");
+    const unfulfilledToggle = unfulfilled.querySelector("[role=switch]") as HTMLButtonElement;
+    const volumeToggle = volume.querySelector("[role=switch]") as HTMLButtonElement;
+    expect(unfulfilledToggle.getAttribute("aria-checked")).toBe("false");
+    expect(volumeToggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(unfulfilledToggle);
+    fireEvent.click(volumeToggle);
+    expect(unfulfilled.textContent).toContain("没写到，新章不保存");
+    expect(volume.textContent).toContain("这一卷要达成的目标");
+    await waitFor(() => {
+      expect(fetchJson.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "PUT")).toBe(true);
+    }, { timeout: 4000 });
+    const puts = fetchJson.mock.calls.filter(([, init]) => (init as RequestInit | undefined)?.method === "PUT");
+    expect(puts).toHaveLength(1);
+    expect(JSON.parse(String((puts[0]![1] as RequestInit).body))).toEqual({ blockUnfulfilledBlueprint: true, volumeGoalReminder: true });
+  });
+
   it("每章字数低于 1000 时就地说明且不保存；改对后保存并派发写作进度事件", async () => {
     const progress = vi.fn();
     window.addEventListener(WRITING_PROGRESS_EVENT, progress);

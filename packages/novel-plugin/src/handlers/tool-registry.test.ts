@@ -433,14 +433,30 @@ describe("小说工具套路（一个工具一个）", () => {
     for (const legacy of Object.keys(LEGACY_NOVEL_TOOL_ROUTINE_GROUPS)) expect(ids).not.toContain(legacy);
   });
 
-  it("默认档位：24 个高频工具常驻，只有破坏性作废工具默认手动", () => {
+  it("默认档位：写章主循环常驻，其余自动，破坏性作废工具默认手动", () => {
     const manual = ready.filter((entry) => entry.risk === "destructive").map((entry) => entry.name);
     // 破坏性工具不能常驻，必须显式开启或 /load 才可用。
     expect(manual).toEqual(["chapter.discard_range"]);
     for (const name of manual) expect(routineOf(name)?.defaultMode, name).toBe("manual");
-    for (const entry of ready.filter((tool) => !manual.includes(tool.name))) {
-      expect(routineOf(entry.name)?.defaultMode, entry.name).toBe("resident");
-    }
+    // resident 只留每章必走的主循环链路（2026-06 工具前缀瘦身）：概览/预检/蓝图/入库/目录/
+    // 经纬读写/记忆召回与结算，外加工作流运行期间与状态机对话的唯一通道 workflow.step。
+    const resident = [
+      "book.overview",
+      "chapter.preflight",
+      "chapter.blueprint",
+      "chapter.commit",
+      "chapter.list",
+      "jingwei.read",
+      "jingwei.write",
+      "memory.read",
+      "memory.search",
+      "memory.settle",
+      "workflow.step",
+    ];
+    for (const name of resident) expect(routineOf(name)?.defaultMode, name).toBe("resident");
+    const rest = ready.filter((tool) => !manual.includes(tool.name) && !resident.includes(tool.name));
+    expect(rest.length).toBeGreaterThan(0);
+    for (const entry of rest) expect(routineOf(entry.name)?.defaultMode, entry.name).toBe("auto");
   });
 
   it("套路名带分组前缀，便于在可选工具页成组阅读", () => {

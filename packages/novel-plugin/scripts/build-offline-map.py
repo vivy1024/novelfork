@@ -4,7 +4,7 @@
   export PYTHONPATH=.narrafork/artifacts/map-deps
   python -m pip install --target "$PYTHONPATH" -r packages/novel-plugin/scripts/offline-map-requirements.txt
   python -BS packages/novel-plugin/scripts/build-offline-map.py
-可选 --source-dir 路径：只读该目录内以 URL 原名保存的六份 ZIP，禁止回退联网。
+可选 --source-dir 路径：只读该目录内以 URL 原名保存的四份 ZIP，禁止回退联网。
 可选 --check：重新生成后做逐字节比对，不写入。压缩库版本也会影响哈希。
 """
 
@@ -12,6 +12,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import re
 from io import BytesIO
 from pathlib import Path
 from urllib.request import urlopen
@@ -26,71 +27,94 @@ from pmtiles.tile import Compression, TileType, zxy_to_tileid
 from pmtiles.writer import Writer
 from pyproj import Transformer
 
-META = Path(__file__).resolve().parents[1] / "src/engine/world-map/offline-data/world-washington.json"
+META = Path(__file__).resolve().parents[1] / "src/engine/world-map/offline-data/world-xian.json"
 ARCHIVE = META.with_suffix(".pmtiles")
 SPEC = json.loads(META.read_text(encoding="utf-8"))
 CITY = SPEC["city"]
 LAYERS = {layer["id"]: layer for layer in SPEC["vector_layers"]}
 GLOBAL_ZOOM = LAYERS["land"]["maxzoom"]
 EXTENT = 4096
-# 固定使用 EPSG:1188 的零平移，避免因本机安装的地区网格不同而改变坐标。
-TO_WGS84 = Transformer.from_pipeline("urn:ogc:def:coordinateOperation:EPSG::1188")
+SAMPLE = shapely.box(*CITY["bounds"])
 TO_METERS = Transformer.from_crs(4326, 3857, always_xy=True)
 
 
-def records(key, source_dir):
+def source_zip(key, source_dir):
     source = SPEC["sources"][key]
     url = source["url"]
     name = url.rsplit("/", 1)[1]
     if source_dir is None:
-        with urlopen(url, timeout=45) as response:
+        with urlopen(url, timeout=180) as response:
             raw = response.read()
     else:
         raw = (source_dir / name).read_bytes()
     if hashlib.sha256(raw).hexdigest() != source["sha256"]:
         raise ValueError(f"{name} 与固定来源不符，请复核版本、许可和样区后再更新哈希。")
-    # 不将上游 ZIP 解压到磁盘，只按预期名称读取散列已核对的文件。
-    with ZipFile(BytesIO(raw)) as archive:
-        parts = {ext: BytesIO(archive.read(name[:-3] + ext)) for ext in ("shp", "shx", "dbf")}
-        with shapefile.Reader(**parts) as reader:
-            for item in reader.iterShapeRecords():
-                geom = shapely.geometry.shape(item.shape.__geo_interface__)
-                if key == "land":
-                    # Natural Earth 110m 的一条环自交，先修复，再裁掉投影外的南极区域。
-                    if not geom.is_valid:
-                        geom = shapely.make_valid(geom, method="structure", keep_collapsed=False)
-                    geom = geom.intersection(shapely.box(*SPEC["bounds"]))
-                if source["license"] == "census":
-                    geom = shapely.transform(geom, TO_WGS84.transform, interleaved=False)
-                yield item.record, geom
+    return ZipFile(BytesIO(raw))
+
+
+def records(archive, base, bbox=None):
+    # 不解压到磁盘，仅读取白名单内的物理地貌、城市、道路、水域与地标。
+    parts = {ext: BytesIO(archive.read(f"{base}.{ext}")) for ext in ("shp", "shx", "dbf")}
+    with shapefile.Reader(**parts) as reader:
+        for item in reader.iterShapeRecords(bbox=bbox):
+            geom = shapely.geometry.shape(item.shape.__geo_interface__)
+            if not geom.is_valid:
+                geom = shapely.make_valid(geom, method="structure", keep_collapsed=False)
+            yield item.record, geom
+
+
+def natural_earth(key, source_dir, bbox=None):
+    base = Path(SPEC["sources"][key]["url"]).stem
+    with source_zip(key, source_dir) as archive:
+        yield from records(archive, base, bbox)
 
 
 def load_layers(source_dir):
     layers = {name: [] for name in LAYERS}
 
     def add(layer, fid, geom, props, minzoom=0, maxzoom=SPEC["maxzoom"]):
+        # Geofabrik 提取只有原名；仅为样区含汉字的原名补中文字段，剔除空格后的拉丁转写。
+        if layer in ("road", "landmark"):
+            zh = re.split(r"\s+[A-Za-z]", props["name"], maxsplit=1)[0].strip()
+            props["name:zh"] = zh if re.search(r"[\u3400-\u9fff]", zh) else ""
         projected = shapely.transform(geom, TO_METERS.transform, interleaved=False)
         layers[layer].append((minzoom, maxzoom, projected, {"id": int(fid), "properties": props}))
 
-    for row, geom in records("land", source_dir):
-        add("land", row.oid, geom, {})
-    for row, geom in records("cities", source_dir):
-        # 样区全程使用同一 TIGER 内点，不能在换级时跳回 Natural Earth 概略位置。
-        if row.ne_id != 1159151573:
-            props = {"name": row.name, "rank": row.scalerank, "sample": False}
-            add("place", row.ne_id, geom, props, min(row.scalerank, GLOBAL_ZOOM), GLOBAL_ZOOM)
-    for row, geom in records("district", source_dir):
-        center = TO_WGS84.transform(float(row.INTPTLON), float(row.INTPTLAT))
-        if (row.GEOID, list(center), list(geom.bounds)) != (CITY["geoid"], CITY["center"], CITY["bounds"]):
-            raise ValueError("样区内点或边界与清单不一致。")
-        add("district", row.GEOID, geom, {"name": CITY["name"]})
-        add("place", row.GEOID, shapely.Point(center), {"name": CITY["name"], "rank": 0, "sample": True})
-    for layer, id_field in [("water", "HYDROID"), ("road", "LINEARID"), ("landmark", "POINTID")]:
-        for row, geom in records(layer, source_dir):
-            if layer == "landmark" and not row.FULLNAME:
-                continue
-            local = layer == "road" and row.MTFCC not in ("S1100", "S1200")
-            add(layer, row[id_field], geom, {"name": row.FULLNAME, "class": row.MTFCC}, 11 if local else 0)
+    for row, geom in natural_earth("land", source_dir):
+        add("land", row.oid, geom.intersection(shapely.box(*SPEC["bounds"])), {})
+    # 补充南海小岛实际岸线，不读取任何行政、归属或争议属性。小比例尺会量化掉细小岛礁。
+    for row, geom in natural_earth("islands", source_dir, (109, 3, 119, 22)):
+        add("land", 10000 + row.oid, geom, {}, 4)
+        # 海岸小于一个像素时仅用面内点定位，不夸大实际陆地面积。
+        add("islet", 10000 + row.oid, geom.representative_point(), {})
+    for row, geom in natural_earth("cities", source_dir):
+        props = {"name": row.name, "rank": row.scalerank, "sample": False}
+        add("place", row.ne_id, geom, props, min(row.scalerank, GLOBAL_ZOOM), GLOBAL_ZOOM)
+
+    with source_zip("osm", source_dir) as archive:
+        def local(key):
+            return records(archive, f"gis_osm_{key}_free_1", CITY["bounds"])
+
+        center = next(geom for row, geom in local("places") if row.osm_id == CITY["osmId"] and row.name == CITY["name"])
+        if [center.x, center.y] != CITY["center"]:
+            raise ValueError("西安中心与清单不一致。")
+        add("place", CITY["osmId"], center, {"name": CITY["name"], "rank": 0, "sample": True})
+        for layer, key in [("water", "water_a"), ("road", "roads")]:
+            for row, geom in local(key):
+                clipped = geom.intersection(SAMPLE)
+                if clipped.is_empty:
+                    continue
+                minor = layer == "road" and row.fclass not in CITY["mainRoads"]
+                add(layer, row.osm_id, clipped, {"name": row.name, "class": row.fclass}, 11 if minor else 0)
+        seen = set()
+        for key in ("pois", "pois_a"):
+            for row, geom in local(key):
+                if not row.name or row.fclass not in CITY["landmarks"] or row.osm_id in seen:
+                    continue
+                point = geom.representative_point()
+                if SAMPLE.covers(point):
+                    seen.add(row.osm_id)
+                    add("landmark", row.osm_id, point, {"name": row.name, "class": row.fclass})
     return layers
 
 

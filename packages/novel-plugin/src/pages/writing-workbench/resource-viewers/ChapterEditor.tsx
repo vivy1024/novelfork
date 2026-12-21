@@ -15,7 +15,8 @@ import {
   type LengthLanguage,
 } from "@vivy1024/novelfork-core/utils/length-metrics";
 import { Loader2, RotateCcw } from "lucide-react";
-import { ChapterEditorPaperBar } from "./ChapterEditorPaperBar";
+import { ChapterEditorPaperBar, type ChapterReviewMode } from "./ChapterEditorPaperBar";
+import { buildNarrativeRiskAuditMessage } from "../narrative-risk-audit-request";
 import { CHINESE_PARAGRAPH_INDENT, formatChineseNovelProse, type ChapterMarkdownParser } from "./chapter-format";
 import { applyParagraphDiffHunks, computeParagraphDiffHunks } from "./paragraph-diff";
 import { fetchJson } from "@/hooks/use-api";
@@ -34,7 +35,7 @@ import {
   type EditorAuditHighlight,
 } from "../ide/AuditIssueExtension";
 import {
-  buildAuditFixProposalMessage,
+  buildAuditFixTask,
   isAutoFixableIssue,
   locateAuditIssueQuote,
   LOCATE_IN_EDITOR_EVENT,
@@ -145,9 +146,10 @@ export function buildSelectionInstruction(
   manualFlags: readonly DeslopManualFlag[] = [],
   styleProfileSummary?: string,
   customConstraints?: readonly string[],
+  task = `请${NARRATOR_TASK_LABELS[request.action]}。`,
 ): string {
   const lines = [
-    `请${NARRATOR_TASK_LABELS[request.action]}。`,
+    task,
     `目标章节：第 ${request.chapterNumber} 章。`,
     "",
     "选中原文：",
@@ -817,7 +819,7 @@ export function ChapterEditor({
   const [cleaning, setCleaning] = useState(false);
   const [cleanResult, setCleanResult] = useState<ZeroTokenCleanResult | null>(null);
   const [cleanNotice, setCleanNotice] = useState<string | null>(null);
-  const [sendingGentleReview, setSendingGentleReview] = useState(false);
+  const [sendingReview, setSendingReview] = useState(false);
   const [lensOpen, setLensOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -931,8 +933,9 @@ export function ChapterEditor({
     highlight: EditorAuditHighlight;
     top: number;
     left: number;
+    sending?: boolean;
+    status?: string;
   } | null>(null);
-  const [auditPopupStatus, setAuditPopupStatus] = useState<string | null>(null);
   const auditIssuesRef = useRef<readonly AuditIssueLite[]>(auditIssues);
   auditIssuesRef.current = auditIssues;
   const dismissedAuditKeysRef = useRef<Set<string>>(dismissedAuditKeys);
@@ -941,7 +944,6 @@ export function ChapterEditor({
 
   useEffect(() => {
     setActiveAuditPopup(null);
-    setAuditPopupStatus(null);
     setDismissedAuditKeys(new Set());
     setCleanResult(null);
     setCleanNotice(null);
@@ -1009,7 +1011,6 @@ export function ChapterEditor({
           const box = containerBoxRef.current?.getBoundingClientRect();
           const top = box ? Math.max(44, rect.bottom - box.top + 6) : 56;
           const left = box ? Math.max(12, Math.min(rect.left - box.left, Math.max(12, box.width - 340))) : 16;
-          setAuditPopupStatus(null);
           setActiveAuditPopup({ highlight, top, left });
         },
       }),
@@ -1276,22 +1277,28 @@ export function ChapterEditor({
     applyChapterMarkdown(formatChineseNovelProse(current, getChapterMarkdownParser(editor).md));
   };
 
-  const sendGentleReview = async () => {
-    if (!onSendToNarrator || !chapterNumber || isLiveWrite || sendingGentleReview) return;
+  const sendReview = async (mode: ChapterReviewMode) => {
+    if (!onSendToNarrator || !chapterNumber || isLiveWrite || sendingReview) return;
     const current = readChapterMarkdown(editor);
     if (!current.trim()) return;
-    setSendingGentleReview(true);
+    setSendingReview(true);
+    setCleanNotice(null);
     try {
-      await onSendToNarrator([
-        `请对照第 ${chapterNumber} 章当前正文，最多给出 3 条带原文原句引用的可选改进建议。`,
-        "不打分、不套八股模板；日常或过渡章不要强塞章末悬念或反转。如果已经很顺畅，就直说无需硬改。只给建议，不修改正文。",
-        "【当前正文】",
-        current,
-      ].join("\n"));
+      const message = mode === "narrative"
+        ? buildNarrativeRiskAuditMessage({ chapterNumber, content: current })
+        : mode === "adversarial"
+          ? `请按当前作品创作工作流装配的审查工序，对第 ${chapterNumber} 章正文进行多视角对抗式审查，只输出问题清单，不修改正文。\n\n${current}`
+          : [
+              `请对照第 ${chapterNumber} 章当前正文，最多给出 3 条带原文原句引用的可选改进建议。`,
+              "不打分、不套八股模板；日常或过渡章不要强塞章末悬念或反转。如果已经很顺畅，就直说无需硬改。只给建议，不修改正文。",
+              "【当前正文】",
+              current,
+            ].join("\n");
+      await onSendToNarrator(message);
     } catch (error) {
       setCleanNotice(error instanceof Error ? error.message : "未能将审稿请求发给叙述者，请重试。");
     } finally {
-      setSendingGentleReview(false);
+      setSendingReview(false);
     }
   };
 
@@ -1447,7 +1454,7 @@ export function ChapterEditor({
           onFind={() => setSearchMode("replace")}
           onToggleReading={() => setReading(!reading)}
           onClean={runZeroTokenClean}
-          onReview={onSendToNarrator && chapterNumber && liveText.trim() && !isLiveWrite && !sendingGentleReview ? sendGentleReview : undefined}
+          onReview={onSendToNarrator && chapterNumber && liveText.trim() && !isLiveWrite && !sendingReview ? sendReview : undefined}
           onToggleLens={() => setLensOpen((prev) => !prev)}
           onToggleHistory={bookId && chapterNumber ? toggleHistoryDrawer : undefined}
           onPaperModeChange={(mode) => {
@@ -1571,32 +1578,21 @@ export function ChapterEditor({
               可规则替换 {cleanResult.editCount} 处
               {cleanResult.manualFlags.length > 0 ? ` · 另有 ${cleanResult.manualFlags.length} 处需语义判断` : ""}
             </span>
+            {cleanResult.manualFlags.length > 0 && (
+              <details className="mt-1">
+                <summary className="cursor-pointer">查看片段，选中原文后可用「人味化」处理</summary>
+                <ul className="max-h-24 overflow-y-auto">
+                  {cleanResult.manualFlags.map((flag, index) => (
+                    <li key={index}>「{flag.excerpt}」{flag.reason}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {cleanResult.editCount > 0 ? (
               <button type="button" className="rounded bg-primary px-2 py-0.5 text-primary-foreground hover:bg-primary/90" onClick={applyZeroTokenClean}>
                 应用 {cleanResult.editCount} 处清理
-              </button>
-            ) : null}
-            {cleanResult.manualFlags.length > 0 && onSendToNarrator && chapterNumber ? (
-              <button
-                type="button"
-                className="rounded border border-border px-2 py-0.5 hover:bg-muted"
-                onClick={async () => {
-                  const summary = cleanResult.manualFlags
-                    .slice(0, 6)
-                    .map((flag, i) => `${i + 1}. 「${flag.excerpt}」— ${flag.reason}（${flag.instruction}）`)
-                    .join("\n");
-                  try {
-                    await onSendToNarrator(`请针对第 ${chapterNumber} 章以下需语义润色的片段做局部去 AI 味改写，保留情节原意：\n${summary}`);
-                    setCleanResult(null);
-                    setCleanNotice("已将需语义判断的片段交给叙述者处理。");
-                  } catch (error) {
-                    setCleanNotice(error instanceof Error ? error.message : "未能发送语义润色请求，请重试。");
-                  }
-                }}
-              >
-                送叙述者处理语义项
               </button>
             ) : null}
             <button type="button" className="rounded px-2 py-0.5 text-muted-foreground hover:bg-muted" onClick={() => setCleanResult(null)}>
@@ -1755,7 +1751,6 @@ export function ChapterEditor({
           const box = containerBoxRef.current?.getBoundingClientRect();
           const top = box ? Math.max(44, rect.bottom - box.top + 6) : 56;
           const left = box ? Math.max(12, Math.min(rect.left - box.left, Math.max(12, box.width - 340))) : 16;
-          setAuditPopupStatus(null);
           setActiveAuditPopup({ highlight: match, top, left });
         }}
       >
@@ -1826,7 +1821,7 @@ export function ChapterEditor({
           <p className="mt-1 truncate rounded bg-muted/60 px-2 py-1 text-2xs text-muted-foreground">
             定位片段：{activeAuditPopup.highlight.quote}
           </p>
-          {auditPopupStatus ? <p className="mt-1 text-2xs text-primary">{auditPopupStatus}</p> : null}
+          {activeAuditPopup.status ? <p role="status" className="mt-1 text-2xs text-primary">{activeAuditPopup.status}</p> : null}
           <div className="mt-2 flex flex-wrap justify-end gap-1.5">
             <button
               type="button"
@@ -1853,29 +1848,41 @@ export function ChapterEditor({
             >
               选中原文
             </button>
-            {onSendToNarrator && chapterNumber ? (
+            {onSendToNarrator && bookId && chapterNumber && !readonly ? (
               <button
                 type="button"
-                disabled={!isAutoFixableIssue(
+                disabled={activeAuditPopup.sending || !isAutoFixableIssue(
                   activeAuditPopup.highlight.issue,
                   locateAuditIssueQuote(editor.getText(), activeAuditPopup.highlight.issue),
                 )}
-                className="rounded bg-primary px-2 py-1 text-2xs text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
+                className="min-h-8 rounded bg-primary px-2 py-1 text-2xs text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
                 onClick={async () => {
-                  const message = buildAuditFixProposalMessage({
-                    chapterNumber,
-                    issue: activeAuditPopup.highlight.issue,
-                    quote: activeAuditPopup.highlight.quote,
-                  });
+                  const { highlight } = activeAuditPopup;
+                  const { issue, from, to, quote } = highlight;
+                  // 结果只回到发起请求的气泡，不能覆盖随后打开的另一条审稿意见。
+                  const updateStatus = (status: string, sending = false) => {
+                    setActiveAuditPopup((popup) => popup?.highlight === highlight ? { ...popup, status, sending } : popup);
+                  };
+                  updateStatus("正在生成修订请求…", true);
                   try {
-                    await onSendToNarrator(message);
-                    setAuditPopupStatus("已发送给叙述者生成局部修订候选。");
+                    const constraints = await fetchCustomConstraints(bookId);
+                    if (editor.isDestroyed) return;
+                    if (to > editor.state.doc.content.size || editor.state.doc.textBetween(from, to, " ") !== quote) {
+                      updateStatus("原文已变化，请重新点击正文波浪线。");
+                      return;
+                    }
+                    const request: SelectionRequest = {
+                      requestId: crypto.randomUUID(), bookId, chapterNumber, from, to, sourceText: quote, action: "rewrite",
+                    };
+                    const message = buildSelectionInstruction(request, [], styleProfileSummary, constraints, buildAuditFixTask(issue));
+                    await onSendToNarrator(message, request);
+                    updateStatus("已发送给叙述者，候选返回后可在稿纸上确认。");
                   } catch (error) {
-                    setAuditPopupStatus(error instanceof Error ? error.message : "未能发送局部修订请求，请重试。");
+                    updateStatus(error instanceof Error ? error.message : "未能发送局部修订请求，请重试。");
                   }
                 }}
               >
-                送叙述者原地修
+                生成修订提案
               </button>
             ) : null}
           </div>

@@ -8,6 +8,7 @@ import {
 } from "./books";
 import { bundledPluginRoutes } from "./bundled-plugins";
 import { novelDomainRoutes } from "./domain";
+import { getControlledBooksRoot } from "../services/book-binding";
 import { novelForkProductBookService } from "../services/book-provision";
 import {
 	getProductBootstrapCapabilities,
@@ -50,6 +51,22 @@ describe("NovelFork product route inventory", () => {
 		}
 	});
 
+	test("只有管理员可请求真实书库目录，客户端不能指定目录", async () => {
+		const app = new Hono<{ Variables: { user: { sub: string; sid: string; role: "admin" | "user" } } }>();
+		let role: "admin" | "user" = "user";
+		app.use("*", async (c, next) => {
+			c.set("user", { sub: "library-test", sid: "library-test-session", role });
+			await next();
+		});
+		app.route("/", novelForkProductBooksRoutes);
+		const request = () => app.request("/prepare-library", { method: "POST", body: JSON.stringify({ path: "source" }) });
+		expect((await request()).status).toBe(403);
+		role = "admin";
+		const response = await request();
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({ path: getControlledBooksRoot() });
+	});
+
 	test("keeps the product bootstrap and book lifecycle surface explicit", () => {
 		expect(inventory(novelForkProductBooksRoutes)).toEqual(
 			[
@@ -58,6 +75,7 @@ describe("NovelFork product route inventory", () => {
 				"GET /books/:bookId/resources",
 				"GET /books/:bookId/status",
 				"GET /bootstrap",
+				"POST /prepare-library",
 				"POST /books",
 				"POST /books/import",
 				"POST /books/sample",

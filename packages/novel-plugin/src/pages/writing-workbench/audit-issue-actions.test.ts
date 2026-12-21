@@ -4,7 +4,7 @@ import {
   extractQuotedHint,
   isAutoFixableIssue,
   locateAuditIssueQuote,
-  buildAuditFixProposalMessage,
+  buildAuditFixTask,
 } from "./audit-issue-actions";
 
 const CONTENT = "林舟抬手抹掉鼻血，键盘上已经溅了三滴。守门人仍旧站在通道尽头。";
@@ -37,15 +37,10 @@ describe("audit-issue-actions", () => {
     expect(isAutoFixableIssue({ severity: "warning", category: "文风检查" }, { quote: null, strategy: "none" })).toBe(false);
   });
 
-  it("修订提案消息要求 spot-fix 且不直接覆盖正文", () => {
-    const message = buildAuditFixProposalMessage({
-      chapterNumber: 12,
-      issue: { severity: "warning", category: "文风检查", description: "总结盖章", suggestion: "删掉总结句" },
-      quote: "键盘上已经溅了三滴",
-    });
-    expect(message).toContain("第 12 章");
-    expect(message).toContain("不要直接覆盖正文");
-    expect(message).toContain("spot-fix");
-    expect(message).toContain("键盘上已经溅了三滴");
+  it("局部修订携带审稿意见和建议，范围限于选中原文", () => {
+    const task = buildAuditFixTask({ severity: "warning", category: "文风检查", description: "总结盖章", suggestion: "删掉总结句" });
+    expect(task).toContain("只改选中原文");
+    expect(task).toContain("[warning] 文风检查 — 总结盖章");
+    expect(task).toContain("建议：删掉总结句");
   });
 });

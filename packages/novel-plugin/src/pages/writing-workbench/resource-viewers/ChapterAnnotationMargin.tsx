@@ -14,7 +14,6 @@ import { MessageSquarePlus, Pin, Send, X } from "lucide-react";
 import {
   ANNOTATION_KIND_LABELS,
   buildAnnotationNarratorMessage,
-  buildBatchAnnotationNarratorMessage,
   createAnnotation,
   normalizeQuote,
   removeAnnotation,
@@ -225,12 +224,7 @@ export function ChapterAnnotationMargin({
   const unresolved = sorted.filter((item) => !item.resolvedAt);
   const canResolve = unresolved.some((item) => item.sentAt);
   const applyBatch = () => {
-    if (typeof chapterNumber !== "number") return;
-    if (onApplyAnnotations) {
-      void sendAnnotations(unresolved, () => onApplyAnnotations(unresolved));
-    } else if (onSendToNarrator) {
-      void sendAnnotations(unresolved, () => onSendToNarrator(buildBatchAnnotationNarratorMessage(chapterNumber, unresolved)));
-    }
+    if (onApplyAnnotations) void sendAnnotations(unresolved, () => onApplyAnnotations(unresolved));
   };
 
   const resolveAllSent = () => {
@@ -283,7 +277,7 @@ export function ChapterAnnotationMargin({
           <div className="sticky top-0 z-10 flex items-center justify-between gap-1 border-b border-border/50 bg-background/85 px-2 py-1.5 backdrop-blur-sm">
             <span className="text-2xs text-muted-foreground">旁批 {annotations.length > 0 ? annotations.length : ""}</span>
             <div className="flex items-center gap-0.5">
-              {typeof chapterNumber === "number" && unresolved.length > 0 && (onApplyAnnotations || onSendToNarrator) ? (
+              {unresolved.length > 0 && onApplyAnnotations ? (
                 <button
                   type="button"
                   data-testid="annotation-rail-batch-btn"
@@ -401,7 +395,7 @@ export function ChapterAnnotationMargin({
 
           {unresolved.length > 0 ? (
             <div className="flex shrink-0 flex-wrap items-center gap-x-2 bg-muted/25 px-3 py-1">
-              {onApplyAnnotations || onSendToNarrator ? (
+              {onApplyAnnotations ? (
                 <button
                   type="button"
                   data-testid="batch-apply-annotations-btn"

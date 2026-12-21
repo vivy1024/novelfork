@@ -88,7 +88,7 @@ export interface StoryProgressionCanvasProps {
   readonly onOpenWriteView?: () => void;
   readonly onOpenEntityDetail?: (entity: string, entryId?: string) => void;
   readonly onOpenWorldMap?: (entryId?: string | null) => void;
-  readonly onSendToNarrator?: (message: string) => Promise<void> | void;
+  readonly onPrefillNarrator?: (text: string) => void;
   /**
    * 宿主接管「全屏编排」（如工作台中栏浮层）。传入后全屏按钮改走宿主，
    * 不再使用组件内 fixed 全屏——内嵌在右栏窄抽屉里时，fixed 全屏会盖掉
@@ -109,7 +109,7 @@ export function StoryProgressionCanvas({
   onOpenChapter,
   onOpenEntityDetail,
   onOpenWorldMap,
-  onSendToNarrator,
+  onPrefillNarrator,
   onRequestFullscreen,
 }: StoryProgressionCanvasProps) {
   const [view, setView] = useState<StoryProgressionView>(() => normalizeStoryProgressionView(initialViewName(initialView)));
@@ -224,7 +224,7 @@ export function StoryProgressionCanvas({
                 {...(onOpenChapter ? { onOpenChapter } : {})}
                 onOpenBoardProgress={() => setView("clues")}
                 onOpenStoryTree={() => setView("clues")}
-                {...(onSendToNarrator ? { onSendToNarrator } : {})}
+                {...(onPrefillNarrator ? { onPrefillNarrator } : {})}
               />
             </Suspense>
           </div>
@@ -237,7 +237,7 @@ export function StoryProgressionCanvas({
               {...(onOpenChapter ? { onOpenChapter } : {})}
               {...(onOpenEntityDetail ? { onOpenEntityDetail: openEntityDetail } : {})}
               {...(onOpenWorldMap ? { onOpenWorldMap } : {})}
-              {...(onSendToNarrator ? { onSendToNarrator } : {})}
+              {...(onPrefillNarrator ? { onPrefillNarrator } : {})}
             />
           </div>
         ) : null}

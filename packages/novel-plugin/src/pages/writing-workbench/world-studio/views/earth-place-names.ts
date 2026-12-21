@@ -2,7 +2,7 @@ import type { ExpressionSpecification } from "maplibre-gl";
 
 export type EarthLabelLanguage = "zh-CN" | "en" | "local";
 
-// Natural Earth 110m 在内置 world-washington 1.0.0 的 place 层仅保留了 name。
+// 内置包的 Natural Earth 城市只保留原名，西安样区使用 OSM 中文地名。
 // 只为此包补译，不能用裸同名匹配外部街道包，更不能翻译作者的故事地点。
 export const worldPlaceNamesZh: Readonly<Record<string, string>> = {
   "Los Angeles": "洛杉矶", "New York": "纽约", London: "伦敦", Istanbul: "伊斯坦布尔",
@@ -11,7 +11,7 @@ export const worldPlaceNamesZh: Readonly<Record<string, string>> = {
   Bogota: "波哥大", Cairo: "开罗", Shanghai: "上海", Tokyo: "东京", Mumbai: "孟买",
   Paris: "巴黎", Santiago: "圣地亚哥", Kolkata: "加尔各答", "Rio de Janeiro": "里约热内卢",
   "São Paulo": "圣保罗", Sydney: "悉尼", Singapore: "新加坡", "Hong Kong": "香港",
-  "Washington, D.C.": "华盛顿特区", "San Francisco": "旧金山", Denver: "丹佛", Houston: "休斯敦",
+  "西安市": "西安", "San Francisco": "旧金山", Denver: "丹佛", Houston: "休斯敦",
   Miami: "迈阿密", Atlanta: "亚特兰大", Chicago: "芝加哥", Caracas: "加拉加斯", Madrid: "马德里",
   Dakar: "达喀尔", Casablanca: "卡萨布兰卡", Monterrey: "蒙特雷", Vancouver: "温哥华", Toronto: "多伦多",
   Kyiv: "基辅", Dubai: "迪拜", Tashkent: "塔什干", Geneva: "日内瓦", Stockholm: "斯德哥尔摩",
@@ -66,7 +66,8 @@ export function earthLabel(language: EarthLabelLanguage, bundledCity = false): E
   const name: ExpressionSpecification = ["get", "name"];
   if (language === "local") return name;
   if (language === "en") return ["coalesce", ["get", "name:en"], ["get", "name_en"], name];
-  const fallback: ExpressionSpecification = bundledCity
-    ? ["get", ["to-string", name], ["literal", worldPlaceNamesZh]] : name;
-  return ["coalesce", ["get", "name:zh-Hans"], ["get", "name:zh"], ["get", "name_zh"], fallback, name];
+  // 中文模式只显示明确的中文名或内置城市译名；无译名时不显示，不退回外文原名。
+  const zh: ExpressionSpecification[] = [["get", "name:zh"], ["get", "name:zh-Hans"], ["get", "name_zh"]];
+  if (bundledCity) zh.push(["get", ["to-string", name], ["literal", worldPlaceNamesZh]]);
+  return ["coalesce", ...zh, ""];
 }

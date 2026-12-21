@@ -49,6 +49,22 @@ describe("Agent Shell route parsing", () => {
     expect(parseShellRoute(`/next/books/book-1?zone=outline&mode=practice&doc=${encodedDoc}`)).toEqual({ kind: "book", bookId: "book-1", zone: "outline" });
   });
 
+  it("个人拆书深链保留书种、含特殊字符的书名与章序，异常参数回退到书架", () => {
+    for (const kind of ["knowledge", "novel"] as const) {
+      const route = { kind: "dissect", dissectTarget: { slug: "山海 #1 & +", kind, ordinal: 2 } } as const;
+      expect(parseShellRoute(`${toShellPath(route)}#top`)).toEqual(route);
+    }
+    for (const query of [
+      "slug=书&kind=novel", "slug=%20&kind=novel&ordinal=2", "slug=书&kind=other&ordinal=2",
+      "slug=书&kind=novel&ordinal=2&ordinal=3", "slug=%E0%A4&kind=knowledge&ordinal=1",
+      ...["0", "-1", "1.5", "1e2", "9007199254740992"].map((n) => `slug=书&kind=novel&ordinal=${n}`),
+    ]) {
+      const fallback = parseShellRoute(`/next/dissect?${query}`);
+      expect(fallback).toEqual({ kind: "dissect", dissectTarget: null });
+      expect(toShellPath(fallback)).toBe("/next/dissect");
+    }
+  });
+
   it("书架可带「直接打开新建作品」的一次性请求，来回不丢", () => {
     expect(toShellPath({ kind: "books", create: true })).toBe("/next/books?create=1");
     expect(parseShellRoute("/next/books?create=1")).toEqual({ kind: "books", create: true });

@@ -4,6 +4,8 @@ import { AppError, ValidationError } from "@vivy1024/narrafork-runtime-bridge";
 import { updateBookConfig } from "../../../novel-plugin/src/engine/book-config/book-config-lock";
 import { createJingweiPremiseRepository } from "../../../novel-plugin/src/engine/jingwei/repositories/premise-repo";
 import { createBookRepository } from "../../../novel-plugin/src/engine/jingwei/repositories/book-repo";
+import { chapterSummaryKey } from "../../../novel-plugin/src/engine/jingwei/entry-identity";
+import { handleMemorySettleChapter } from "../../../novel-plugin/src/handlers/memory-settle-chapter";
 import { readChapterAnnotations, saveChapterAnnotations } from "../../../novel-plugin/src/engine/chapter-annotations/store";
 import { findLedgerEntryByTitle, upsertLedgerEntry, type LedgerWriteInput } from "../../../novel-plugin/src/handlers/jingwei-ledger-store";
 import { novelForkProductBookService, type ProductActor } from "./book-provision";
@@ -17,6 +19,11 @@ export const SAMPLE_CHAPTERS = [
   {
     number: 1,
     title: "停摆的雾钟",
+    summary: "修钟学徒林岚接下夜巡差事，老陈让他把铜哨挂在左腕。林岚关窗时伤了虎口，停摆十七年的雾钟突然敲响，遇难栏浮出他的名字，他请苏晚先别盖章。",
+    events: [
+      { eventType: "character_state_changed", subject: "林岚", predicate: "伤势", object: "虎口裂开", evidenceText: "他虎口裂开，血顺着钳柄滴进袖子。" },
+      { eventType: "timeline_advanced", subject: "雾钟", predicate: "重新敲响", object: "十一点四十七分", evidenceText: "旧钟的分针走了一格，指向十一点四十七分。隔了十七年的第一记钟声压下来" },
+    ],
     content: `# 第1章 停摆的雾钟
 
 　　林岚把耳朵贴上钟壳时，里面有人敲了三下。
@@ -119,6 +126,11 @@ export const SAMPLE_CHAPTERS = [
   {
     number: 2,
     title: "第三盏防风灯",
+    summary: "三人在栈桥遇见模仿搬盐人的蓑衣人。林岚遮灯逼退影子，苏晚取得刻着“更三”的铜牌，与钟底铜屑一同收好。海里传来两短一长的哨声，老陈警告林岚别答应。",
+    events: [
+      { eventType: "character_state_changed", subject: "苏晚", predicate: "取得", object: "更三铜牌", evidenceText: "苏晚蹲下，从袜子里挑出一片窄铜牌。牌上刻着“更三”" },
+      { eventType: "world_fact_introduced", subject: "更三铜牌", predicate: "背面刻有", object: "钟纹", evidenceText: "牌上刻着“更三”，背面压着一个小小的钟纹。" },
+    ],
     content: `# 第2章 第三盏防风灯
 
 　　“你还在这儿，不等于天亮也在。”
@@ -221,6 +233,11 @@ export const SAMPLE_CHAPTERS = [
   {
     number: 3,
     title: "守塔人的旧怀表",
+    summary: "回塔后苏晚说今夜没盖准归印。老陈承认十七年前交出第三盏灯，林岚发现怀表里的乳牙由黑线连着雾钟。他收起怀表，窗外浮出孩子的手，名册上又出现了陈长生的名字。",
+    events: [
+      { eventType: "world_fact_introduced", subject: "乳牙", predicate: "通过黑线牵动", object: "雾钟", evidenceText: "那是一颗孩子的乳牙，牙根上拴着几乎看不见的黑线。线从表轴里伸进去，林岚往外拉一点，楼上的雾钟就轻轻响一下。" },
+      { eventType: "character_state_changed", subject: "林岚", predicate: "保管", object: "老陈的旧怀表", evidenceText: "林岚扣紧背盖，把怀表放进自己衣袋" },
+    ],
     content: `# 第3章 守塔人的旧怀表
 
 　　回塔以后，老陈先给炉子添煤，煤铲撞了炉门两次，都没倒进去。
@@ -387,6 +404,31 @@ export function createSampleBookSeeder(deps: { books?: SampleBooks; storage?: ()
         const expectedHash = resource.metadata.chapterContentHash;
         if (typeof expectedHash !== "string") throw new Error("示例章节缺少版本基准，为避免覆盖新稿已停止写入，请重新打开示例作品。");
         await books.saveWorkspaceResource(operation.bookId, resource.id, chapter.content, actor, { expectedHash });
+      } else if (resource.content !== chapter.content) {
+        // 中断期间作者改过的章节不能套用示例原稿的事件或摘要。
+        continue;
+      }
+
+      // 固定原稿自带逐章标注，不调用模型；仍由正式结算核验证据、归约事实并登记正文指纹。
+      const db = storage();
+      const settled = await handleMemorySettleChapter({
+        bookId: operation.bookId, bookRoot: root, storage: db, chapterNumber: chapter.number, title: chapter.title,
+        llmExtractor: async ({ content }) => {
+          if (content !== chapter.content) throw new Error("示例原稿已变化，无法应用内置事件。");
+          return chapter.events.map((event) => ({ ...event, source: "settle", confidence: 1 }));
+        },
+      });
+      if (!settled.alreadySettled && (settled.settlement?.status !== "completed" || !settled.settlement.autoApplied)) {
+        throw new AppError(`示例第${chapter.number}章结算未完成，请重新打开示例作品重试。${settled.summary}`, 503, "SAMPLE_BOOK_SETTLEMENT_FAILED");
+      }
+      const title = `第${chapter.number}章`;
+      const entryKey = chapterSummaryKey(chapter.number);
+      if (!findLedgerEntryByTitle(db, operation.bookId, "chapter-summaries", title, entryKey)) {
+        upsertLedgerEntry(db, {
+          bookId: operation.bookId, category: "chapter-summaries", title, entryKey, contentMd: chapter.summary,
+          fields: { chapterNumber: chapter.number, title: chapter.title, summary: chapter.summary },
+          expectedVersion: 0, changedBy: "sample-book-seed", reason: "内置原创 MIT 示例",
+        });
       }
     }
     const bookRepository = createBookRepository(storage());

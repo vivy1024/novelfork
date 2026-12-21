@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { RuntimeBootstrap, RuntimeEntityCapabilities } from "./product-contract";
+import { mapRuntimeBootstrap, type RuntimeBootstrap, type RuntimeEntityCapabilities } from "./product-contract";
 import type { RuntimeNarratorRecord } from "./runtime-narrator-client";
 
 const runtimeMocks = vi.hoisted(() => ({
@@ -146,6 +146,15 @@ describe("Runtime shell-data adapter", () => {
       working: true,
       unread: true,
     }]);
+  });
+
+  it.each([false, true])("保留模型设置入口依据和本书发送能力：hasProvider=%s", (hasProvider) => {
+    const data = mapRuntimeBootstrapToShellData(mapRuntimeBootstrap({
+      narrators: [{ id: "n", title: "陪写", bookId: "b", capabilities: { read: true, send: false } }],
+      model: { hasProvider, setupRequired: true },
+    }));
+    expect(data.providerStatus).toMatchObject({ hasProvider, hasUsableModel: false });
+    expect(data.sessions[0]).toMatchObject({ id: "n", projectId: "b", canSend: false });
   });
 
   it("maps Runtime model readiness to a displayable provider status", () => {

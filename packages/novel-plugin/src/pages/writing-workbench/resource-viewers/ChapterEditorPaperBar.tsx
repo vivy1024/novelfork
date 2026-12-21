@@ -7,9 +7,16 @@ import { Button } from "@/components/ui/button";
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuGroup,
   DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem,
-  DropdownMenuSeparator, DropdownMenuTrigger,
+  DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { PaperMode } from "./ChapterEditor";
+
+const chapterReviews = [
+  { id: "gentle", label: "看看哪里能更好", hint: "只给最多三条改进建议" },
+  { id: "narrative", label: "叙事审计", hint: "只读正文，检查九项叙事风险" },
+  { id: "adversarial", label: "对抗审查", hint: "按本书工作流从多个视角找问题" },
+] as const;
+export type ChapterReviewMode = (typeof chapterReviews)[number]["id"];
 
 interface ChapterEditorPaperBarProps {
   canEdit: boolean;
@@ -26,7 +33,7 @@ interface ChapterEditorPaperBarProps {
   onFind: () => void;
   onToggleReading: () => void;
   onClean: () => void;
-  onReview?: () => void;
+  onReview?: (mode: ChapterReviewMode) => void;
   onToggleLens: () => void;
   onToggleHistory?: () => void;
   onPaperModeChange: (mode: PaperMode) => void;
@@ -170,9 +177,21 @@ export function ChapterEditorPaperBar(props: ChapterEditorPaperBarProps) {
                 <ScanSearch aria-hidden />词频透镜
                 {leaks && <span className="truncate text-2xs tabular-nums text-destructive">{leaks}</span>}
               </DropdownMenuCheckboxItem>
-              <DropdownMenuItem className="min-h-[32px]" data-testid="chapter-gentle-review-btn" disabled={!props.onReview} onSelect={props.onReview}>
-                <MessageSquareText aria-hidden />看看哪里能更好
-              </DropdownMenuItem>
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger className="min-h-8 data-disabled:opacity-50" disabled={!props.onReview}>
+                  <MessageSquareText aria-hidden />审查本章
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent collisionPadding={8} className="max-w-[calc(100vw-1rem)] motion-reduce:animate-none">
+                  <DropdownMenuGroup aria-label="审查方式">
+                    {chapterReviews.map(({ id, label, hint }) => (
+                      <DropdownMenuItem key={id} aria-label={label} className="min-h-8 flex-col items-start gap-0.5" disabled={!props.onReview} onSelect={() => props.onReview?.(id)}>
+                        {label}
+                        <span className="text-xs text-muted-foreground">{hint}</span>
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuGroup>
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
             <DropdownMenuGroup aria-label="稿纸外观">

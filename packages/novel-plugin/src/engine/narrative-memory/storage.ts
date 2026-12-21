@@ -4,6 +4,7 @@ import { z } from "zod";
 import { ORDINARY_MEMORY_SQL, WORLD_BELIEF_PREDICATE } from "./event-scope.js";
 import { ensureStoryTimeSchema } from "./story-time.js";
 import { ensureAuthorRejectionSchema } from "./author-rejections.js";
+import { ensureNarrativeRevisionInfrastructure } from "./projection-revision.js";
 
 import {
   NarrativeEventSchema,
@@ -788,6 +789,10 @@ export function ensureNarrativeMemorySchema(storage: StorageDatabase): void {
   ensureStoryTimeSchema(storage);
   // 作者否决记忆（同步自迁移 0045），见 author-rejections.ts。
   ensureAuthorRejectionSchema(storage);
+  // 投影缓存的写入侧版本戳：触发器必须与本保障器创建的表同源落地——
+  // 若懒到首次投影才补建，「表已建、触发器未建」窗口内的写入会对计数器不可见，
+  // 陈旧投影可能被缓存命中。core 迁移建的表在此也已存在，一次调用全部覆盖。
+  ensureNarrativeRevisionInfrastructure(storage);
 }
 
 /** 每个数据库连接只做一次存量谓词归一的 slot_key 重算。 */

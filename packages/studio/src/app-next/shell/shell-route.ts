@@ -1,3 +1,4 @@
+import type { DissectChapterTarget } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench";
 import { isRuntimePageSection, type RuntimePageSection } from "../runtime/runtime-page-sections";
 
 export const STUDIO_NEXT_BASE_PATH = "/next";
@@ -26,7 +27,8 @@ export type ShellRoute =
   | { readonly kind: "sessions"; readonly create?: boolean }
   | RuntimePageRoute
   | RoutinesPanelRoute
-  | { readonly kind: "dissect"; readonly dissectDocPath?: string }
+  /** 目标缺省时沿用书签，显式为 null 表示参数无效，只显示书架。 */
+  | { readonly kind: "dissect"; readonly dissectDocPath?: string; readonly dissectTarget?: DissectChapterTarget | null }
   | { readonly kind: "market" };
 
 /**
@@ -119,6 +121,7 @@ export interface ShellSessionItem {
   readonly status: "active" | "archived";
   readonly projectId?: string;
   readonly projectName?: string;
+  readonly canSend?: boolean;
   readonly agentId?: string;
   readonly lastModified?: string;
   readonly unread?: boolean;
@@ -237,8 +240,22 @@ export function parseShellRoute(href = globalThis.location?.pathname ?? STUDIO_N
   }
   if (section === "sessions") return { kind: "sessions", ...(id === "new" ? { create: true } : {}) };
   if (section === "dissect") {
-    const dissectDocPath = shellSearch(href).get("doc");
-    return { kind: "dissect", ...(dissectDocPath?.trim() ? { dissectDocPath } : {}) };
+    const params = shellSearch(href);
+    const dissectDocPath = params.get("doc");
+    if (dissectDocPath?.trim()) return { kind: "dissect", dissectDocPath };
+    const fields = ["slug", "kind", "ordinal"];
+    if (!fields.some((name) => params.has(name))) return { kind: "dissect" };
+    const slug = params.get("slug");
+    const kind = params.get("kind");
+    const rawOrdinal = params.get("ordinal") ?? "";
+    const ordinal = Number(rawOrdinal);
+    if (fields.every((name) => params.getAll(name).length === 1)
+      && slug?.trim() && !/[\\/\uFFFD]/u.test(slug)
+      && (kind === "novel" || kind === "knowledge")
+      && /^[1-9]\d*$/u.test(rawOrdinal) && Number.isSafeInteger(ordinal)) {
+      return { kind: "dissect", dissectTarget: { slug, kind, ordinal } };
+    }
+    return { kind: "dissect", dissectTarget: null };
   }
   if (section === "market") return { kind: "market" };
   return { kind: "home" };
@@ -279,8 +296,13 @@ export function toShellPath(route: ShellRoute): string {
     case "scheduled-tasks":
     case "learn":
       return `${STUDIO_NEXT_BASE_PATH}${route.path ?? `/${route.kind}`}`;
-    case "dissect":
-      return `${STUDIO_NEXT_BASE_PATH}/dissect${route.dissectDocPath?.trim() ? `?doc=${encodeSegment(route.dissectDocPath)}` : ""}`;
+    case "dissect": {
+      const base = `${STUDIO_NEXT_BASE_PATH}/dissect`;
+      if (route.dissectDocPath?.trim()) return `${base}?doc=${encodeSegment(route.dissectDocPath)}`;
+      if (!route.dissectTarget) return base;
+      const { slug, kind, ordinal } = route.dissectTarget;
+      return `${base}?slug=${encodeSegment(slug)}&kind=${kind}&ordinal=${ordinal}`;
+    }
     case "market":
       return `${STUDIO_NEXT_BASE_PATH}/market`;
     case "home":

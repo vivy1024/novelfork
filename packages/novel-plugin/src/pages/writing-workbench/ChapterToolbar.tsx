@@ -1,31 +1,18 @@
 /**
  * ChapterToolbar — 章节编辑器底部可展开工具栏
  *
- * 四个 Tab，各管一层不同的检查：
- * - 人味润色：本地 deslop 引擎确定性改写，0 LLM
- * - 叙事审计：交叙述者开零继承子代理，按九项风险卡查叙事结构
- * - 本章审稿：落盘 audit-issues 的定位原文 + auto_fixable 修订提案
- * - 全书发布检查：发布就绪的规则/连续性门禁
- *
- * 早期这里还有一个「节奏」Tab（ChapterHealthCard），只展示静态统计数字、
- * 没有可执行动作，已按作者反馈下线。
+ * 仅做本地规则润色、审稿记录定位和全书发布检查。
+ * 整章审查与局部修订从稿纸发起，使用编辑器的当前正文和选区。
  */
 import { useEffect, useState } from "react";
-import { ChevronUp, ChevronDown, Sparkles, Loader2, ShieldCheck, CheckCircle2, ScanSearch, ListChecks } from "lucide-react";
+import { ChevronUp, ChevronDown, Sparkles, Loader2, ShieldCheck, CheckCircle2, ListChecks } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { fetchJson } from "@/hooks/use-api";
-import { buildNarrativeRiskAuditMessage } from "./narrative-risk-audit-request";
 import { toCompliancePlatform } from "./compliance-platform";
-import {
-  buildAuditFixProposalMessage,
-  dispatchLocateInEditor,
-  isAutoFixableIssue,
-  locateAuditIssueQuote,
-  type AuditIssueLite,
-} from "./audit-issue-actions";
+import { dispatchLocateInEditor, locateAuditIssueQuote, type AuditIssueLite } from "./audit-issue-actions";
 
-type ToolbarTab = "humanize" | "narrative" | "adversarial" | "issues" | "audit";
+type ToolbarTab = "humanize" | "issues" | "audit";
 
 interface DeslopManualFlag {
   readonly rule: string;
@@ -163,11 +150,9 @@ export interface ChapterToolbarProps {
   content?: string;
   /** 作者确认后把去 AI 味结果写回编辑器。 */
   onApplyContent?: (content: string) => void;
-  /** 把需要语义判断的项转交叙述者。 */
-  onSendToNarrator?: (message: string) => Promise<void> | void;
 }
 
-export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, onApplyContent, onSendToNarrator }: ChapterToolbarProps) {
+export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, onApplyContent }: ChapterToolbarProps) {
   const [expanded, setExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<ToolbarTab>("humanize");
   const [auditing, setAuditing] = useState(false);
@@ -176,13 +161,6 @@ export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, o
   const [humanizing, setHumanizing] = useState(false);
   const [humanizeOutcome, setHumanizeOutcome] = useState<DeslopOutcome | null>(null);
   const [humanizeError, setHumanizeError] = useState<string | null>(null);
-  const [handedOff, setHandedOff] = useState(false);
-  const [narrativeRunning, setNarrativeRunning] = useState(false);
-  const [narrativeSent, setNarrativeSent] = useState(false);
-  const [narrativeError, setNarrativeError] = useState<string | null>(null);
-  const [adversarialRunning, setAdversarialRunning] = useState(false);
-  const [adversarialSent, setAdversarialSent] = useState(false);
-  const [adversarialError, setAdversarialError] = useState<string | null>(null);
   const [issues, setIssues] = useState<readonly AuditIssueLite[]>([]);
   const [issuesStale, setIssuesStale] = useState(false);
   const [issuesError, setIssuesError] = useState<string | null>(null);
@@ -195,11 +173,6 @@ export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, o
     setAuditError(null);
     setHumanizeOutcome(null);
     setHumanizeError(null);
-    setHandedOff(false);
-    setNarrativeSent(false);
-    setNarrativeError(null);
-    setAdversarialSent(false);
-    setAdversarialError(null);
     setIssueNote(null);
   }, [bookId, chapterNumber]);
 
@@ -227,36 +200,6 @@ export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, o
     return () => { cancelled = true; };
   }, [bookId, chapterNumber]);
 
-  /**
-   * 叙事审计交给叙述者执行：零继承子代理需要 Agent Loop 与 Provider，
-   * 产品 HTTP 层两者都没有，自己发起只会拿到空结果。
-   */
-  const handleRunNarrativeAudit = async () => {
-    const source = content ?? "";
-    setNarrativeError(null);
-    setNarrativeSent(false);
-    if (!source.trim()) {
-      setNarrativeError("当前章节没有正文，无法审计。");
-      return;
-    }
-    if (!onSendToNarrator) {
-      setNarrativeError("当前视图没有可用的叙述者，无法执行叙事审计。");
-      return;
-    }
-    setNarrativeRunning(true);
-    try {
-      await onSendToNarrator(buildNarrativeRiskAuditMessage({
-        content: source,
-        ...(chapterNumber !== undefined ? { chapterNumber } : {}),
-      }));
-      setNarrativeSent(true);
-    } catch (err) {
-      setNarrativeError(err instanceof Error ? err.message : "转交叙述者失败");
-    } finally {
-      setNarrativeRunning(false);
-    }
-  };
-
   const handleRunHumanize = async () => {
     const source = content ?? "";
     if (!source.trim()) {
@@ -266,7 +209,6 @@ export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, o
     setHumanizing(true);
     setHumanizeError(null);
     setHumanizeOutcome(null);
-    setHandedOff(false);
     try {
       const data = await fetchJson<{
         result?: {
@@ -294,49 +236,6 @@ export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, o
       setHumanizeError(err instanceof Error ? err.message : "人味润色失败");
     } finally {
       setHumanizing(false);
-    }
-  };
-
-  /** 把规则没动的语义项交给叙述者，附带原文与逐条指示。 */
-  const handOffManualFlags = async () => {
-    if (!humanizeOutcome || !onSendToNarrator) return;
-    const lines = [
-      `请处理第 ${chapterNumber ?? "当前"} 章正文里以下需要语义判断的 AI 味问题。本地规则已改掉确定性部分，这些必须结合上下文改：`,
-      "",
-      ...humanizeOutcome.manualFlags.map((flag) => `- 「${flag.excerpt}」：${flag.reason}。${flag.instruction}`),
-      "",
-      "改完把结果给我确认，不要直接覆盖正文。",
-    ];
-    try {
-      await onSendToNarrator(lines.join("\n"));
-      setHandedOff(true);
-    } catch (err) {
-      setHumanizeError(err instanceof Error ? err.message : "转交叙述者失败");
-    }
-  };
-
-  const handleRunAdversarialAudit = async () => {
-    const source = content ?? "";
-    setAdversarialError(null);
-    setAdversarialSent(false);
-    if (!source.trim()) {
-      setAdversarialError("当前章节没有正文，无法执行对抗审查。");
-      return;
-    }
-    if (!onSendToNarrator) {
-      setAdversarialError("当前视图没有可用的叙述者，无法唤起对抗审查。");
-      return;
-    }
-    setAdversarialRunning(true);
-    try {
-      await onSendToNarrator(
-        `请按当前作品创作工作流装配的审查工序，对第 ${chapterNumber ?? "当前"} 章正文进行多视角对抗式审查，严格输出问题清单：\n\n${source}`
-      );
-      setAdversarialSent(true);
-    } catch (err) {
-      setAdversarialError(err instanceof Error ? err.message : "唤起对抗审查失败");
-    } finally {
-      setAdversarialRunning(false);
     }
   };
 
@@ -388,24 +287,6 @@ export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, o
               <span className="text-2xs">人味润色</span>
             </Button>
             <Button
-              variant={activeTab === "narrative" ? "secondary" : "ghost"}
-              size="xs"
-              className="h-6 gap-1"
-              onClick={() => setActiveTab("narrative")}
-            >
-              <ScanSearch className="size-3" />
-              <span className="text-2xs">叙事审计</span>
-            </Button>
-            <Button
-              variant={activeTab === "adversarial" ? "secondary" : "ghost"}
-              size="xs"
-              className="h-6 gap-1"
-              onClick={() => setActiveTab("adversarial")}
-            >
-              <ShieldCheck className="size-3 text-primary" />
-              <span className="text-2xs font-medium">对抗审查</span>
-            </Button>
-            <Button
               variant={activeTab === "issues" ? "secondary" : "ghost"}
               size="xs"
               className="h-6 gap-1"
@@ -449,11 +330,6 @@ export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, o
                 </Button>
               </div>
               {humanizeError && <p role="alert" className="rounded border border-destructive/30 bg-destructive/5 p-2 text-destructive">{humanizeError}</p>}
-              {handedOff && (
-                <p className="rounded border border-border bg-muted/40 p-2 text-xs text-muted-foreground">
-                  已把语义项交给叙述者，在对话面板查看结果。
-                </p>
-              )}
               {humanizeOutcome && (
                 <div className="space-y-2">
                   <div className="rounded border border-border bg-muted/40 p-2.5 space-y-1.5">
@@ -494,117 +370,29 @@ export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, o
                           </div>
                         ))}
                       </div>
-                      {onSendToNarrator && (
-                        <Button size="xs" variant="outline" className="w-full" onClick={() => void handOffManualFlags()}>
-                          交叙述者处理
-                        </Button>
-                      )}
+                      <p className="text-xs text-muted-foreground">在稿纸选中片段后点「人味化」，可将语义项交给叙述者。</p>
                     </div>
                   )}
                 </div>
               )}
             </div>
           )}
-          {activeTab === "narrative" && (
-            <div className="space-y-2 py-1 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <p className="font-medium">叙事审计（九项风险卡）</p>
-                  <p className="text-xs text-muted-foreground">
-                    由不知道大纲与你意图的零继承子代理只读正文，查「用结论替代过程」与「叙事过满」。
-                  </p>
-                </div>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  className="gap-1"
-                  disabled={narrativeRunning || !content?.trim()}
-                  onClick={() => void handleRunNarrativeAudit()}
-                >
-                  {narrativeRunning ? <Loader2 className="size-3 animate-spin" /> : <ScanSearch className="size-3" />}
-                  {narrativeRunning ? "提交中..." : "交叙述者审计"}
-                </Button>
-              </div>
-              <div className="rounded border border-border/60 bg-muted/30 p-2 text-2xs leading-5 text-muted-foreground">
-                <p className="font-medium text-foreground">查的是结构，不是词汇</p>
-                <p>A 路：背景标签跳跃 / 情绪只命名不作用 / 人物共用作者脑 / 描写后加总结盖章</p>
-                <p>B 路：信息过快就位 / 细节出现即功能化 / 同一转变说两遍 / 结尾清单式结算 / 验线走廊</p>
-              </div>
-              {narrativeError && (
-                <p role="alert" className="rounded border border-destructive/30 bg-destructive/5 p-2 text-destructive">
-                  {narrativeError}
-                </p>
-              )}
-              {narrativeSent && (
-                <p className="rounded border border-border bg-muted/40 p-2 text-xs text-muted-foreground">
-                  已交给叙述者。它会开一个零继承子代理只读本章正文，结果在对话面板查看。
-                </p>
-              )}
-            </div>
-          )}
-          {activeTab === "adversarial" && (
-            <div className="space-y-2 py-1 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <p className="font-medium">多视角对抗式审查</p>
-                  <p className="text-xs text-muted-foreground">
-                    由主叙述者根据作品创作工作流装配的角色与规则，对本章进行并发审查。
-                  </p>
-                </div>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  className="gap-1 border-primary/30 bg-primary/5 text-primary hover:bg-primary/10"
-                  disabled={adversarialRunning || !content?.trim()}
-                  onClick={() => void handleRunAdversarialAudit()}
-                >
-                  {adversarialRunning ? <Loader2 className="size-3 animate-spin" /> : <ShieldCheck className="size-3" />}
-                  {adversarialRunning ? "派发中..." : "唤起工作流审查"}
-                </Button>
-              </div>
-              {adversarialError && (
-                <p role="alert" className="rounded border border-destructive/30 bg-destructive/5 p-2 text-destructive">
-                  {adversarialError}
-                </p>
-              )}
-              {adversarialSent && (
-                <p className="rounded border border-border bg-muted/40 p-2 text-xs text-muted-foreground">
-                  已唤起主叙述者执行对抗审查，请在主对话面板查看审查官会审结果。
-                </p>
-              )}
-              <div className="grid grid-cols-3 gap-2 text-2xs">
-                <div className="rounded border border-primary/20 bg-primary/5 p-2">
-                  <p className="font-medium text-primary">A. 连续性审查官</p>
-                  <p className="mt-0.5 text-muted-foreground">带工具查证前文，严查战力崩塌、时间线冲突与角色OOC</p>
-                </div>
-                <div className="rounded border border-info/20 bg-info/5 p-2">
-                  <p className="font-medium text-info">B. 叙事质量审查官</p>
-                  <p className="mt-0.5 text-muted-foreground">黄金三章节奏模型，查流水账、读者期待与配角工具人化</p>
-                </div>
-                <div className="rounded border border-success/20 bg-success/5 p-2">
-                  <p className="font-medium text-success">C. 文本风控审查官</p>
-                  <p className="mt-0.5 text-muted-foreground">专项过滤AI套词、句式段落等长、词汇疲劳与敏感词</p>
-                </div>
-              </div>
-            </div>
-          )}
           {activeTab === "issues" && (
             <div className="space-y-2 py-1 text-xs" data-testid="chapter-audit-issues">
               <div>
                 <p className="font-medium">本章审稿意见</p>
-                <p className="text-xs text-muted-foreground">定位原文高亮编辑器选区；可自动修的条目生成修订提案交给叙述者，不直接覆盖正文。</p>
+                <p className="text-xs text-muted-foreground">定位后可在稿纸上点击波浪线，查看建议或生成局部修订候选。</p>
               </div>
               {issuesStale ? <p className="text-xs text-warning">正文在审计后改过，意见可能过期。</p> : null}
               {issuesLoading ? <p className="text-xs text-muted-foreground">正在读取审稿记录…</p> : null}
               {issuesError ? <p role="alert" className="text-xs text-destructive">{issuesError}</p> : null}
               {issueNote ? <p className="text-xs text-muted-foreground">{issueNote}</p> : null}
               {!issuesLoading && issues.length === 0 && !issuesError ? (
-                <p className="text-xs text-muted-foreground">本章还没有落盘的审稿意见。先跑叙事审计或写章管线。</p>
+                <p className="text-xs text-muted-foreground">本章还没有保存的审稿意见。</p>
               ) : null}
               <ul className="space-y-1.5">
                 {issues.map((issue, index) => {
                   const locate = locateAuditIssueQuote(content ?? "", issue);
-                  const autoFixable = isAutoFixableIssue(issue, locate);
                   return (
                     <li
                       key={issue.issueId ?? `${issue.category}-${index}`}
@@ -632,31 +420,6 @@ export function ChapterToolbar({ bookId, chapterNumber, bookPlatform, content, o
                           }}
                         >
                           定位原文
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="outline"
-                          disabled={!autoFixable || !onSendToNarrator}
-                          data-testid="audit-issue-autofix"
-                          onClick={() => {
-                            if (!autoFixable || !locate.quote || !onSendToNarrator) {
-                              setIssueNote("这条不能自动修：无法定位，或属于结构类/info。");
-                              return;
-                            }
-                            void Promise.resolve(
-                              onSendToNarrator(buildAuditFixProposalMessage({
-                                chapterNumber,
-                                issue,
-                                quote: locate.quote,
-                              })),
-                            )
-                              .then(() => setIssueNote("已把定点修订提案交给叙述者，请在对话里确认。"))
-                              .catch((err) =>
-                                setIssueNote(err instanceof Error ? err.message : "发送修订提案失败")
-                              );
-                          }}
-                        >
-                          生成修订提案
                         </Button>
                       </div>
                     </li>

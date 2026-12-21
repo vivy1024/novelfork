@@ -30,6 +30,7 @@ export interface RuntimeShellSessionItem {
   readonly status: "active" | "archived";
   readonly projectId?: string;
   readonly projectName?: string;
+  readonly canSend?: boolean;
   readonly lastModified?: string;
   readonly unread?: boolean;
   readonly working?: boolean;
@@ -39,6 +40,7 @@ export interface RuntimeShellSessionItem {
 /** Minimal provider state needed by Shell consumers. */
 export interface RuntimeShellProviderStatus {
   readonly hasUsableModel: boolean;
+  readonly hasProvider?: boolean;
   readonly label: string;
   readonly [key: string]: unknown;
 }
@@ -120,6 +122,7 @@ export function mapRuntimeBootstrapToShellData(
       status: narrator.status === "archived" ? "archived" : "active",
       projectId: narrator.bookId,
       projectName: bookNames.get(narrator.bookId),
+      ...(narrator.capabilities.send !== undefined ? { canSend: narrator.capabilities.send } : {}),
       lastModified: narrator.updatedAt,
       ...(narrator.status === "working" ? { working: true } : {}),
     }));
@@ -137,6 +140,7 @@ export function mapRuntimeBootstrapToShellData(
     providerSummary: null,
     providerStatus: {
       hasUsableModel: !bootstrap.model.setupRequired,
+      ...(bootstrap.model.hasProvider !== undefined ? { hasProvider: bootstrap.model.hasProvider } : {}),
       label: modelLabel(bootstrap),
     },
     storageIntegrity: bootstrap.storageIntegrity ?? null,

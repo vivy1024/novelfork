@@ -10,11 +10,17 @@ import {
   annotationDocPath,
   annotationOrdinalOf,
   buildCompareCommand,
-  buildReadNextChapterCommand,
+  buildReadChapterCommand,
   parseAnnotationMarkdown,
   parseEvidenceMarkdown,
   readingBookInfo,
+  wrapQuoteForNarrator,
 } from "./dissect-reader/reading-model";
+
+it("长引文保留出处与完整原文，不在组装时截断或附带写作任务", () => {
+  const body = `${"长引文".repeat(2200)}结尾`;
+  expect(wrapQuoteForNarrator("书名", body)).toBe(`【拆书引用：书名】\n\n${body}`);
+});
 
 afterEach(() => {
   cleanup();
@@ -270,13 +276,17 @@ describe("拆书阅读模型", () => {
   });
 
   it("快捷指令是普通中文吩咐，不带工具黑话", () => {
-    const readNext = buildReadNextChapterCommand("参考书", 4);
+    const readNext = buildReadChapterCommand("参考书", 4, "章");
     expect(readNext).toContain("《参考书》第 4 章");
     expect(readNext).not.toContain("reading_window");
     expect(readNext).not.toContain("tool");
-    const compare = buildCompareCommand(["参考书", "另一本书"]);
-    expect(compare).toContain("《参考书》");
-    expect(compare).toContain("《另一本书》");
+    expect(buildReadChapterCommand("参考书", 2, "节")).toContain("《参考书》第 2 节");
+    const compare = buildCompareCommand([
+      { slug: "同名书", kind: "knowledge" },
+      { slug: "同名书", kind: "novel" },
+    ], "对白设计", 3);
+    expect(compare).toContain("对白设计");
+    expect(compare).toContain("知识书《同名书》第 3 节原文、小说《同名书》第 3 章原文");
   });
 });
 
@@ -315,8 +325,10 @@ it("无模型真实路由：分章预览、保存参考书、人工编辑逐章�
     const bookPath = "story/dissect-library/小说/夹具参考书";
     const base = "/api/books/fixture-book/dissect-library";
     const getDoc = (path: string) => fetchJson(`${base}/doc?path=${encodeURIComponent(path)}`);
-    expect((await screen.findAllByText(/她提起写着名字的灯。/)).length).toBeGreaterThan(0);
-    fireEvent.click(await screen.findByRole("button", { name: "编辑笔记" }));
+    // 上传表单中也有同一段原文，等待真实书桌和异步加载的章节笔记，不把表单误认作已入库。
+    const desk = await screen.findByTestId("b4-study-desk", {}, { timeout: 5000 });
+    expect((await within(desk).findAllByText(/她提起写着名字的灯。/)).length).toBeGreaterThan(0);
+    fireEvent.click(await within(desk).findByRole("button", { name: "编辑笔记" }, { timeout: 5000 }));
     const edit = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "拆书笔记 Markdown" });
     fireEvent.change(edit, { target: { value: "# 作者逐章笔记\n保留道具的来历。" } });
     expect(dirtyChange).toHaveBeenLastCalledWith("第 1 章笔记");
@@ -401,13 +413,15 @@ it("书架列出书名、作者与精读进度，点开后进入 B4 拆书与隔
 });
 
 it("书架支持按书名检索、研习台支持原文对照/仅看原文切换与逐段引用", async () => {
-  const sent: string[] = [];
+  const prefill = vi.fn();
+  const send = vi.fn();
   const fetchJson = client();
   render(
     <DissectLibraryPanel
       bookId="book"
       fetchJson={fetchJson}
-      onSendToNarrator={(msg) => sent.push(msg)}
+      onPrefillNarrator={prefill}
+      onSendToNarrator={send}
     />,
   );
 
@@ -427,15 +441,15 @@ it("书架支持按书名检索、研习台支持原文对照/仅看原文切换
   fireEvent.click(screen.getByRole("button", { name: /本章拆解笔记/ }));
   expect(await screen.findByText("扫描证据。")).toBeTruthy();
 
-  // 切到「仅看原文」时隐藏拆解卡片与练笔栏
+  // 对照和仅看原文两个入口都只预填出处与原文。
+  fireEvent.click(screen.getByRole("button", { name: "引用第 2 段原文" }));
+  expect(prefill).toHaveBeenCalledWith("【拆书引用：参考书 第1章第2段】\n\n第二段原文。");
   fireEvent.click(screen.getByRole("button", { name: "仅看原文" }));
   expect(screen.queryByText("扫描证据。")).toBeNull();
   expect(screen.getByText("第一段原文。")).toBeTruthy();
-
-  // 点击段落引用按钮送入叙述者
   fireEvent.click(screen.getByRole("button", { name: "引用第 1 段原文" }));
-  expect(sent).toHaveLength(1);
-  expect(sent[0]).toContain("第一段原文。");
+  expect(prefill).toHaveBeenLastCalledWith("【拆书引用：参考书 第1章第1段】\n\n第一段原文。");
+  expect(send).not.toHaveBeenCalled();
 });
 
 it("多书横评工作台按选书顺序精确传递 slugs、bookKinds、chapterOrdinal 与 focusDimension，并展示 samples 与 notePath", async () => {
@@ -699,10 +713,10 @@ it("精读批注逐段渲染：原文、批注三件套、承重星标与关键�
   expect(mark?.textContent).toBe("唐三站在村口");
 });
 
-it("段内「引用给叙述者」把该段批注切片送进叙述者", async () => {
+it("段内「引用给叙述者」只预填所选段的批注切片", async () => {
   const fetchJson = client();
   const discuss = vi.fn();
-  render(<DissectLibraryPanel bookId="book" fetchJson={fetchJson} onSendToNarrator={discuss} />);
+  render(<DissectLibraryPanel bookId="book" fetchJson={fetchJson} onPrefillNarrator={discuss} />);
 
   fireEvent.click(within(await screen.findByTestId("dissect-book-参考书")).getByRole("button", { name: "进入拆书研习" }));
   fireEvent.click(await screen.findByTestId("b4-docs-drawer-toggle"));
@@ -714,7 +728,8 @@ it("段内「引用给叙述者」把该段批注切片送进叙述者", async (
   const message = discuss.mock.calls[0]![0] as string;
   expect(message).toContain("[3-1]");
   expect(message).toContain("开场先立人物");
-  expect(message).toContain("不可照搬原书设定或原句");
+  expect(message).toMatch(/^【拆书引用：参考书 第3章段1】/);
+  expect(message).not.toContain("推进本书的大纲");
   // 只带本段，不带第 2 段原文
   expect(message).not.toContain("父亲递给他一把生锈的铁锤");
 });
@@ -754,7 +769,7 @@ it("证据档案以台账形式呈现，锚点可点跳回对应章段", async (
 it("架构报告 Markdown 阅读，并可整篇引用给叙述者", async () => {
   const fetchJson = client();
   const discuss = vi.fn();
-  render(<DissectLibraryPanel bookId="book" fetchJson={fetchJson} onSendToNarrator={discuss} />);
+  render(<DissectLibraryPanel bookId="book" fetchJson={fetchJson} onPrefillNarrator={discuss} />);
 
   fireEvent.click(within(await screen.findByTestId("dissect-book-参考书")).getByRole("button", { name: "进入拆书研习" }));
   fireEvent.click(await screen.findByTestId("b4-docs-drawer-toggle"));
@@ -803,9 +818,12 @@ it("个人库走独立接口，精读和横评统一先确认选书并透传真�
   const fetchJson = client();
   const analyze = vi.fn();
   const quote = vi.fn();
-  render(<DissectLibraryPanel bookId="account" personal fetchJson={fetchJson} onStudyAction={analyze} onSendToNarrator={quote} />);
+  render(<DissectLibraryPanel bookId="account" personal fetchJson={fetchJson} onStudyAction={analyze} onPrefillNarrator={quote} />);
   fireEvent.click(within(await screen.findByTestId("dissect-book-参考书")).getByRole("button", { name: "进入拆书研习" }));
   await screen.findByTestId("b4-study-desk");
+  expect(screen.queryByText("AI 精读在主页的拆书与练笔中进行")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "让 AI 精读本章" }));
+  expect(analyze).toHaveBeenLastCalledWith({ action: "read", slug: "参考书", bookKind: "novel", ordinal: 1 });
   fireEvent.click(screen.getByRole("button", { name: "让 AI 精读下一章" }));
   expect(analyze).toHaveBeenLastCalledWith({ action: "read", slug: "参考书", bookKind: "novel" });
 
@@ -823,35 +841,83 @@ it("个人库走独立接口，精读和横评统一先确认选书并透传真�
   expect(fetchJson.mock.calls.every(([url]) => url.startsWith("/api/novelfork/study/"))).toBe(true);
 });
 
+it("作品内的个人库从当前章跳到主页精读，不预填或发送给本书叙述者", async () => {
+  const navigate = vi.fn();
+  const narrator = vi.fn();
+  render(<DissectLibraryPanel bookId="book" personal fetchJson={client()} onOpenGlobalDissect={navigate}
+    onPrefillNarrator={narrator} onSendToNarrator={narrator} />);
+  fireEvent.click(within(await screen.findByTestId("dissect-book-参考书")).getByRole("button", { name: "进入拆书研习" }));
+  await screen.findByText("AI 精读在主页的拆书与练笔中进行");
+  expect(screen.queryByRole("button", { name: /让 AI 精读/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "下一章" }));
+  fireEvent.click(screen.getByRole("button", { name: "前往拆书与练笔" }));
+  expect(navigate).toHaveBeenCalledWith({ slug: "参考书", kind: "novel", ordinal: 2 });
+  expect(narrator).not.toHaveBeenCalled();
+});
+
 it("书内调阅个人资料只能显式引用，不用本书叙述者精读同名书", async () => {
   const quote = vi.fn();
-  render(<DissectLibraryPanel bookId="book" personal fetchJson={client()} onSendToNarrator={quote} openDocPath={REPORT_PATH} />);
+  render(<DissectLibraryPanel bookId="book" personal fetchJson={client()} onPrefillNarrator={quote} openDocPath={REPORT_PATH} />);
   await screen.findByText("真实证据");
   expect(screen.queryByRole("button", { name: "让 AI 精读下一章" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "引用给叙述者" }));
   expect(quote).toHaveBeenCalledWith(expect.stringContaining("真实证据"));
 });
-it("快捷指令按钮把预设中文指令送进叙述者，不直接调后端", async () => {
+
+it("单书无预填通道时隐藏引用和分析入口，仍可显式直发练笔看稿", async () => {
+  const send = vi.fn();
+  const baseFetch = client();
+  const fetchJson = async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/practice/sessions") && init?.method === "POST") return { sessionId: "inline-1" };
+    if (url.endsWith("/practice/sessions/inline-1")) {
+      return { id: "inline-1", prompt: { technique: "对白推进", prompt: "写一段对话。" }, drafts: {} };
+    }
+    return baseFetch(url, init);
+  };
+  render(<DissectLibraryPanel bookId="book" fetchJson={fetchJson} onSendToNarrator={send} />);
+  const book = await screen.findByTestId("dissect-book-参考书");
+  expect(screen.queryByRole("button", { name: "多书横评" })).toBeNull();
+  fireEvent.click(within(book).getByRole("button", { name: "进入拆书研习" }));
+  await screen.findByText("第二段原文。");
+  expect(screen.queryByRole("button", { name: /引用|精读|横评/ })).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByTestId("b4-practice-textarea"), { target: { value: "练笔正文。" } });
+  fireEvent.click(screen.getByRole("button", { name: "交给 AI 看稿" }));
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  expect(send).toHaveBeenCalledWith(expect.stringMatching(/inline-1[\s\S]*练笔正文。/));
+});
+
+it("单书精读与横评仅预填作者选择的书、维度和章序，不直发或写库", async () => {
   const fetchJson = client();
-  const discuss = vi.fn();
-  render(<DissectLibraryPanel bookId="book" fetchJson={fetchJson} onSendToNarrator={discuss} />);
+  const prefill = vi.fn();
+  const send = vi.fn();
+  render(<DissectLibraryPanel bookId="book" fetchJson={fetchJson} onPrefillNarrator={prefill} onSendToNarrator={send} />);
   fireEvent.click(within(await screen.findByTestId("dissect-book-参考书")).getByRole("button", { name: "进入拆书研习" }));
   await screen.findByTestId("b4-study-desk");
-  discuss.mockClear();
-  fetchJson.mockClear();
+  expect(screen.queryByRole("button", { name: "前往拆书与练笔" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "让 AI 精读本章" }));
+  expect(prefill).toHaveBeenLastCalledWith(expect.stringContaining("精读拆书库《参考书》第 1 章"));
+  fireEvent.click(screen.getByRole("button", { name: "让 AI 精读下一章" }));
+  expect(prefill).toHaveBeenLastCalledWith(expect.stringContaining("精读拆书库《参考书》第 4 章"));
 
-  fireEvent.click(screen.getAllByRole("button", { name: "让 AI 精读下一章" })[0]!);
-  expect(discuss).toHaveBeenCalledTimes(1);
-  const readCmd = discuss.mock.calls[0]![0] as string;
-  expect(readCmd).toContain("《参考书》第 4 章");
-  expect(readCmd).toContain("精读");
+  fireEvent.click(screen.getByRole("button", { name: "多书横评" }));
+  const board = within(await screen.findByTestId("dissect-compare-board"));
+  expect(prefill).toHaveBeenCalledTimes(2);
+  fireEvent.click(await board.findByRole("button", { name: "引用报告" }));
+  expect(prefill).toHaveBeenLastCalledWith("【拆书引用：参考书 · 开篇分析】\n\n# 开篇分析\n真实证据");
+  fireEvent.change(board.getByTestId("compare-dimension-select"), { target: { value: "hooks" } });
+  fireEvent.click(board.getByTestId("compare-run-ai-btn"));
+  expect(prefill).toHaveBeenLastCalledWith(expect.stringContaining("「悬念与钩子」横评拆书库里的小说《参考书》的拆书报告、小说《另一本书》的拆书报告"));
 
-  fireEvent.click(screen.getByRole("button", { name: "让 AI 横评" }));
-  const compareCmd = discuss.mock.calls[1]![0] as string;
-  expect(compareCmd).toContain("《参考书》");
-  expect(compareCmd).toContain("《另一本书》");
-
-  // 快捷指令绝不触碰拆书库写接口
+  fireEvent.click(board.getByRole("tab", { name: "同章原文对照" }));
+  fireEvent.change(board.getByTestId("compare-chapter-input"), { target: { value: "3" } });
+  fireEvent.blur(board.getByTestId("compare-chapter-input"));
+  fireEvent.change(board.getByTestId("compare-dimension-select"), { target: { value: "pacing" } });
+  fireEvent.click(board.getByTestId("compare-run-ai-btn"));
+  expect(prefill).toHaveBeenLastCalledWith(expect.stringContaining("「节奏控制」横评拆书库里的小说《参考书》第 3 章原文、小说《另一本书》第 3 章原文"));
+  fireEvent.click((await board.findAllByRole("button", { name: "引用此章" }))[0]!);
+  expect(prefill).toHaveBeenLastCalledWith(expect.stringMatching(/^【拆书引用：参考书（小说）第3章节选】[\s\S]*第一段原文。/));
+  expect(send).not.toHaveBeenCalled();
   expect(fetchJson.mock.calls.some(([, init]) => init?.method === "POST" || init?.method === "PUT")).toBe(false);
 });
 
@@ -1326,12 +1392,14 @@ it("B4 正式化核心闭环：技法卡片与原文对照、原文证据抽屉�
     return { content: "" };
   });
 
+  const prefill = vi.fn();
   const mount1 = render(
     <DissectLibraryPanel
       bookId="scope-b4"
       personal
       personalScopeId="scope-b4"
       fetchJson={fetchJson}
+      onPrefillNarrator={prefill}
     />,
   );
 
@@ -1342,10 +1410,18 @@ it("B4 正式化核心闭环：技法卡片与原文对照、原文证据抽屉�
   expect((await screen.findAllByText(/铁锤秘约/)).length).toBeGreaterThan(0);
 
   // 2. 点击技法卡「核验第2章原文」打开 B4 证据定位抽屉，验证高亮并按 Escape 关闭
+  fireEvent.click((await screen.findAllByRole("button", { name: /引用技法/ }))[0]!);
+  expect(prefill).toHaveBeenLastCalledWith(expect.stringMatching(/^【拆书引用：[\s\S]*迁移规则：/));
   const verifyBtns = await screen.findAllByRole("button", { name: /核验第2章原文/ });
   fireEvent.click(verifyBtns[0]!);
   const drawer = await screen.findByTestId("b4-evidence-drawer");
   expect(within(drawer).getByTestId("evidence-highlight").textContent!.length).toBeGreaterThan(4);
+  fireEvent.click(within(drawer).getByRole("button", { name: "引用第 2 段到对话输入框" }));
+  expect(prefill).toHaveBeenLastCalledWith("【拆书引用：《参考书》第2章第2段】\n\n“先别谈价钱。”老匠人按住铜牌，“你先说这东西是谁给你的。”");
+  // 引用后主动让出输入区域；再次核验仍可用 Esc 返回。
+  expect(screen.queryByTestId("b4-evidence-drawer")).toBeNull();
+  fireEvent.click(verifyBtns[0]!);
+  await screen.findByTestId("b4-evidence-drawer");
   fireEvent.keyDown(window, { key: "Escape" });
   expect(screen.queryByTestId("b4-evidence-drawer")).toBeNull();
 

@@ -54,6 +54,37 @@ const chapterRangeSchema = {
   additionalProperties: false,
 };
 
+/** 地图共享常量：尺度枚举、图种枚举、坐标对象、叠层对象（地图写法的完整说明见内置技能 nf-world-map）。 */
+const MAP_SCALE_TIERS = ["galaxy", "star-system", "planet", "continent", "region", "city", "site"] as const;
+const MAP_KINDS = ["star-map-3d", "planet-3d", "terrain-2d", "picture-2d", "sketch-2d"] as const;
+const MAP_POS_PROPERTIES = {
+  u: numberSchema("2D 横坐标（0–1，原点左上）。"),
+  v: numberSchema("2D 纵坐标（0–1，原点左上）。"),
+  lat: numberSchema("星球纬度（-85 到 85）。"),
+  lon: numberSchema("星球经度（-180 到 180）。"),
+  x: numberSchema("星图 X 坐标。"),
+  y: numberSchema("星图 Y 坐标。"),
+  z: numberSchema("星图 Z 坐标。"),
+};
+const mapPosSchema = (description: string): Record<string, unknown> => ({
+  type: "object",
+  description,
+  properties: MAP_POS_PROPERTIES,
+  additionalProperties: false,
+});
+const mapStackSchema = (description: string): Record<string, unknown> => ({
+  type: "object",
+  description,
+  properties: {
+    order: numberSchema("叠层序号（地表 0，地下负整数，秘境/洞天正整数）。"),
+    layerKind: enumSchema(["surface", "underground", "secret-realm", "cave-heaven", "pocket-space", "orbit", "custom"], "叠层类别。"),
+    label: stringSchema("叠层标签名（如「地表」「秘境」）。"),
+    sealed: booleanSchema("是否封锁秘境（true 时须登记 passage 通道进入）。"),
+  },
+  required: ["order", "layerKind", "label"],
+  additionalProperties: false,
+});
+
 /** 伏笔条目的可选结构化字段（可不填）。 */
 const foreshadowFieldProperties = {
   triggerCondition: stringSchema("伏笔触发条件（一句话）。"),
@@ -189,31 +220,32 @@ const openFieldsObjectSchema = (description: string): Record<string, unknown> =>
   additionalProperties: true,
 });
 
+/** 批量写入的单条经纬设定项：键名与顶层参数同义，description 从简（服务端完整校验）。 */
 const jingweiBatchEntrySchema = {
   type: "object",
-  description: "单条经纬设定项。",
+  description: "单条经纬设定项，字段含义同顶层同名参数。",
   properties: {
-    action: enumSchema(["create", "update", "delete", "retire"], "操作：create | update | delete | retire（默认 create/update）。"),
+    action: enumSchema(["create", "update", "delete", "retire"], "操作（默认 create/update）。"),
     title: stringSchema("条目标题。"),
-    contentMd: stringSchema("条目正文 Markdown。"),
-    summaryMd: stringSchema("短摘要（可选）。"),
-    category: stringSchema("经纬分类（如 characters / world-model / factions / power-system / rules / foreshadowing）。"),
+    contentMd: stringSchema("正文 Markdown。"),
+    summaryMd: stringSchema("短摘要。"),
+    category: stringSchema("经纬分类。"),
     layer: enumSchema(["canon", "dynamic", "reference"], "数据层（默认 dynamic）。"),
-    aliases: arraySchema("别名列表。", { type: "string" }),
-    tags: arraySchema("标签列表。", { type: "string" }),
+    aliases: arraySchema("别名。", { type: "string" }),
+    tags: arraySchema("标签。", { type: "string" }),
     visibility: enumSchema(["global", "tracked", "nested"], "可见性（默认 tracked）。"),
     relatedEntryIds: arraySchema("关联条目 ID。", { type: "string" }),
     entryId: stringSchema("条目 ID（update/delete/retire）。"),
-    entryKey: stringSchema("条目唯一键（可选）。"),
+    entryKey: stringSchema("条目唯一键。"),
     mode: enumSchema(["overwrite", "append"], "写入模式（默认 overwrite）。"),
-    confirmCanonEdit: booleanSchema("修改（含追加与覆盖正文）或退役 Canon 时必须为 true。"),
-    reason: stringSchema("变更原因（canon/rules/retire 必填；覆盖 canon 正文也必填）。"),
-    source: stringSchema("设定来源（canon/rules 时与 evidence 至少一项）。"),
+    confirmCanonEdit: booleanSchema("修改或退役 canon 时必须为 true。"),
+    reason: stringSchema("变更原因（canon/rules/retire 必填）。"),
+    source: stringSchema("设定来源。"),
     evidence: stringSchema("证据摘录。"),
     status: enumSchema(["draft", "confirmed", "needs-review"], "条目状态。"),
     sourceRefs: arraySchema("证据来源数组。", jingweiSourceRefSchema),
     fields: openFieldsObjectSchema("结构化字段对象（可选）。"),
-    fieldsJson: stringSchema("可选：fields 的 JSON 对象字符串形式。"),
+    fieldsJson: stringSchema("fields 的 JSON 字符串形式。"),
   },
   additionalProperties: false,
 };
@@ -402,7 +434,9 @@ const workflowStepCommonProperties = {
   onFailure: enumSchema(["stop", "skip", "retry"], "失败策略：stop | skip | retry。"),
   outcomes: arraySchema("分支结果键列表（可选，与 connect.outcome 配合）。", { type: "string" }),
   maxAutoReturns: numberSchema("审校不通过时沿打回线自动打回的最大轮数（0–5）。"),
-  strictAcceptance: booleanSchema("落盘工序严格验收，缺省开；false 只给建议。"),
+  strictAcceptance: booleanSchema("严格验收（落盘工序）：严重审计问题或触犯蓝图禁区时拒绝入库；不填跟随本书设置。"),
+  blockUnfulfilledBlueprint: booleanSchema("没写到也拦（落盘工序）：蓝图要求的内容没写到也拒绝入库；不填跟随本书设置。"),
+  volumeGoalReminder: booleanSchema("写前提示本卷目标：写前预检把当前卷目标放进召回包；不填跟随本书设置。"),
   artifactPort: stringSchema("产物端口类型（预留，可选）。"),
 };
 
@@ -590,7 +624,8 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
       page: numberSchema("分页页码（scope=category）。"),
       limit: numberSchema("每页条数（scope=category/search/history）。"),
       offset: numberSchema("分页偏移量（scope=search/history）。"),
-      spatialAction: enumSchema(["overview", "tree", "path", "location", "audit", "read_scope", "street_packs", "scene", "evidence", "changes"], "scope=spatial：overview 总览 | tree 图树 | path 寻路 | location 地点 | audit 作者体检 | read_scope 作者底图 | street_packs 作者离线包与下载进度 | scene 当前场景 | evidence 追溯依据 | changes 比较两章。后 3 项须传截止章与视角。"),
+      spatialAction: enumSchema(["overview", "tree", "path", "location", "audit", "read_scope", "street_packs", "historical_place", "scene", "evidence", "changes"], "scope=spatial：overview 总览 | tree 图树 | path 寻路 | location 地点 | audit 作者体检 | read_scope 作者底图 | street_packs 街道包 | historical_place 古地名查证（location + year） | scene 场景 | evidence 依据 | changes 比较两章。后 3 项须传截止章与视角。"),
+      year: numberSchema("historical_place：公历年，公元前用负数。"),
       observer: enumSchema(["author", "reader", "character"], "空间视角：作者真相、读者披露或指定角色所信。受限视角必须传 chapterNumber（章末）；写第 N 章先看 N−1 章。"),
       povCharacter: stringSchema("observer=character 时指定角色实体 ID，旧书可用唯一姓名或别名。"),
       compareChapter: numberSchema("spatialAction=changes 的起始章，必须早于 chapterNumber。"),
@@ -611,63 +646,63 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
     properties: {
       bookId: stringSchema("书籍 ID。"),
       action: enumSchema(
-        ["create", "update", "delete", "retire", "revert", "relate", "progress", "propose", "propose_storyline", "map", "download_streets"],
-        "操作：create/update/delete/retire/revert 静态设定 | relate 关系变化 | progress 动态字段演变 | propose 字段修改候选 | propose_storyline 剧情线归纳 | map 世界地图地点/路线/层级写入 | download_streets 按 streetArea 核名并下载本书局部街道参考包。",
+        ["create", "update", "delete", "retire", "revert", "relate", "progress", "propose", "propose_storyline", "map", "download_streets", "download_cbdb"],
+        "操作：create/update/delete/retire/revert 静态设定 | relate 关系变化 | progress 动态字段演变 | propose 修改候选 | propose_storyline 剧情线 | map 地图写入 | download_streets 局部街道 | download_cbdb 经作者确认下载古地名库（仅限非商用）。",
       ),
       streetArea: {
-        type: "object", description: "download_streets：只传公开地名，联网发送给 Photon。按街道附近或市中心裁取 Z15 区域，不是全城；禁止正文、人物、门牌、坐标及 URL。",
+        type: "object", description: "download_streets：只传公开地名（联网发 Photon）；禁止正文、人物、门牌、坐标及 URL。",
         properties: {
-          countryCode: stringSchema("国家或地区两位代码，如 CN、GB、JP。"),
-          city: stringSchema("当地正式城市名，如上海市、London。"),
-          street: stringSchema("可选，当地真实道路全名，如南京东路、Baker Street。留空仅下载市中心。"),
-          state: stringSchema("可选，省或州名，用于同名消歧。"),
-          district: stringSchema("街道所在区县，用于同名消歧。"),
+          countryCode: stringSchema("国家或地区两位代码，如 CN。"),
+          city: stringSchema("当地正式城市名。"),
+          street: stringSchema("可选，当地真实道路全名；留空仅下载市中心。"),
+          state: stringSchema("可选，省或州名（同名消歧）。"),
+          district: stringSchema("街道所在区县（同名消歧）。"),
         }, required: ["countryCode", "city"], additionalProperties: false,
       },
-      revisionId: stringSchema("revert：要回滚到的修订 ID（可从 jingwei.read scope=history 获取）。"),
+      revisionId: stringSchema("revert：回滚目标修订 ID（jingwei.read scope=history 可得）。"),
       title: stringSchema("条目标题（create/update/progress）。"),
       contentMd: stringSchema("条目正文 Markdown（create/update）。"),
       summaryMd: stringSchema("短摘要（可选）。"),
-      category: stringSchema("经纬分类（如 characters / world-model / factions / power-system / rules / foreshadowing）。"),
+      category: stringSchema("经纬分类（如 characters / world-model / factions / rules）。"),
       layer: enumSchema(["canon", "dynamic", "reference"], "数据层（默认 dynamic）。"),
       aliases: arraySchema("别名列表。", { type: "string" }),
       tags: arraySchema("标签列表。", { type: "string" }),
       visibility: enumSchema(["global", "tracked", "nested"], "可见性（默认 tracked）。"),
       relatedEntryIds: arraySchema("关联条目 ID。", { type: "string" }),
       fields: openFieldsObjectSchema("结构化字段（整体写入，可选）。"),
-      fieldsJson: stringSchema("可选：fields 的 JSON 对象字符串形式（与 fields 二选一）。"),
+      fieldsJson: stringSchema("fields 的 JSON 字符串形式（二选一）。"),
       entryId: stringSchema("条目 ID（delete/retire/progress/propose）。"),
       entryKey: stringSchema("条目唯一键（可选）。"),
       mode: enumSchema(["overwrite", "append"], "写入模式（默认 overwrite）。"),
-      confirmCanonEdit: booleanSchema("修改（含追加与覆盖正文）或退役 Canon 时必须为 true。"),
-      reason: stringSchema("变更原因（canon/rules/retire/relate/progress/propose 必填；覆盖 canon 正文也必填）。"),
-      source: stringSchema("设定来源（写入 canon/rules 时与 evidence 至少一项）。"),
+      confirmCanonEdit: booleanSchema("修改或退役 canon 时必须为 true。"),
+      reason: stringSchema("变更原因（canon/rules/retire/relate/progress/propose 必填）。"),
+      source: stringSchema("设定来源（canon/rules 时与 evidence 至少一项）。"),
       evidence: stringSchema("证据摘录。"),
       status: enumSchema(["draft", "confirmed", "needs-review"], "条目状态。"),
       stagingId: stringSchema("拆书暂存候选 ID。"),
-      stagingDecision: enumSchema(["promote", "reject"], "拆书候选处理：promote | reject。"),
+      stagingDecision: enumSchema(["promote", "reject"], "拆书候选处理。"),
       sourceRefs: arraySchema("证据来源数组。", jingweiSourceRefSchema),
       entries: arraySchema("批量写入多条设定（最多 20 条）。", jingweiBatchEntrySchema),
       // relate 专用
       sourceName: stringSchema("relate：关系主体名。"),
       targetName: stringSchema("relate：关系客体名。"),
       relationType: stringSchema("relate：关系类型（结盟/敌对/师徒等）。"),
-      description: stringSchema("relate/progress：现状或演变一句话描述。"),
-      chapterNumber: numberSchema("relate/progress：发生变化的章节号。"),
+      description: stringSchema("relate/progress：现状或演变一句话。"),
+      chapterNumber: numberSchema("relate/progress：变化章节号。"),
       // progress 专用
-      fieldKey: stringSchema("progress：推进的字段键（如 status / phase / targetRange）。"),
+      fieldKey: stringSchema("progress：字段键（如 status / phase / targetRange）。"),
       oldValue: stringSchema("progress：旧值（可选）。"),
       newValue: stringSchema("progress：新值。"),
       // propose 专用
-      fieldsPatch: openFieldsObjectSchema("propose：要改的字段补丁对象。"),
-      fieldsPatchJson: stringSchema("propose：fieldsPatch 的 JSON 对象字符串形式（与 fieldsPatch 二选一）。"),
+      fieldsPatch: openFieldsObjectSchema("propose：字段补丁对象。"),
+      fieldsPatchJson: stringSchema("propose：fieldsPatch 的 JSON 字符串形式（二选一）。"),
       // propose_storyline 专用
       name: stringSchema("propose_storyline：剧情线名称。"),
       kind: enumSchema(["main", "sub", "romance", "faction", "mystery", "character-arc", "other"], "propose_storyline：类别。"),
       goal: stringSchema("propose_storyline：一句话目标。"),
-      relatedEntryTitles: arraySchema("propose_storyline：强关联经纬条目标题。", { type: "string" }),
+      relatedEntryTitles: arraySchema("propose_storyline：强关联条目标题。", { type: "string" }),
       evidenceNote: stringSchema("propose_storyline：归纳依据。"),
-      // map 专用（分层世界地图写入，直接生效并落历史快照、可撤销）
+      // map 专用（分层世界地图写入，直接生效并落历史快照、可撤销；详细写法见 nf-world-map 技能）
       mapAction: enumSchema(
         [
           "upsert_location",
@@ -685,10 +720,10 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
           "batch",
           "undo_write",
         ],
-        "map：地图操作类型（写操作都要带 base_revision；batch 批量执行 ops，全成功或全失败 | undo_write 撤销一次 AI 写入，需 versionId | record_belief 按章记录有原句依据的通行情报或地点状态，需 belief | upsert_location 增改地点 | upsert_route 增改路线/航线/通道/跃迁 | set_parent 设上下级 | create_map 新建分层图 | wrap_root_map 在根图上方补一层 | place_location 落位或回托盘 | upsert_voyage 登记航程 | upsert_stage 增改舞台卡 | rebuild_layer 重建这一层 | propose_cartography_plan 签发 15 分钟制图令牌 | save_map_version 保存底图版本与不阻塞地名核验表）。",
+        "map：地图操作类型；写操作都要带 base_revision。增改地点/路线/层级/舞台卡/航程、落位或回托盘、record_belief 记有原句依据的情报、batch 批量全成功或全失败、undo_write 撤销一次写入。详细参数见 nf-world-map 技能。",
       ),
       belief: {
-        type: "object", description: "map(record_belief)：证据属于正文所在章；人物获悉与客观变化、读者披露分开记录。",
+        type: "object", description: "map(record_belief)：证据属正文所在章；人物获悉与客观变化、读者披露分开记录。",
         properties: {
           observer: { anyOf: [enumSchema(["objective", "reader"], "客观事件或读者披露"), {
             type: "object", properties: { characterId: stringSchema("本书角色实体 ID") }, required: ["characterId"], additionalProperties: false,
@@ -697,66 +732,42 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
             type: "object", properties: { routeId: stringSchema("路线 ID"), passable: booleanSchema("是否可通行") },
             required: ["routeId", "passable"], additionalProperties: false,
           }, {
-            type: "object", properties: { locationId: stringSchema("地点 ID"), state: stringSchema("本视角可知的状态，不夹带旁白和谜底。") },
+            type: "object", properties: { locationId: stringSchema("地点 ID"), state: stringSchema("本视角可知的状态。") },
             required: ["locationId", "state"], additionalProperties: false,
           }] },
-          chapterNumber: numberSchema("记录或获悉章"), occurredChapter: numberSchema("另有证据时记录实际发生章"),
+          chapterNumber: numberSchema("记录或获悉章"), occurredChapter: numberSchema("实际发生章（可选）"),
           evidenceText: stringSchema("本章正文原句。"), source: enumSchema(["witness", "letter", "hearsay", "narration", "inference"], "来源"),
-          action: enumSchema(["learn", "relay", "misbelief", "doubt", "correct", "retract"], "获悉、转述、误信、质疑、纠正或撤回"),
-          replacesEventId: stringSchema("被替代的同一观察者记录 ID"), sourceCharacterId: stringSchema("转述来源的角色实体 ID"),
+          action: enumSchema(["learn", "relay", "misbelief", "doubt", "correct", "retract"], "获悉/转述/误信/质疑/纠正/撤回"),
+          replacesEventId: stringSchema("被替代的同一观察者记录 ID"), sourceCharacterId: stringSchema("转述来源角色实体 ID"),
         },
         required: ["observer", "claim", "chapterNumber", "evidenceText", "source", "action"], additionalProperties: false,
       },
-      mapId: stringSchema("map：目标地图 ID（create_map/rebuild_layer/place_location/propose_cartography_plan/save_map_version 可用）。"),
-      scaleTier: enumSchema(["galaxy", "star-system", "planet", "continent", "region", "city", "site"], "map(create_map / wrap_root_map / rebuild_layer)：地图尺度。"),
-      mapKind: enumSchema(["star-map-3d", "planet-3d", "terrain-2d", "picture-2d", "sketch-2d"], "map(create_map / wrap_root_map / rebuild_layer)：地图图种（建图时与尺度绑定）。"),
-      aspectMode: enumSchema(["fit", "crop"], "map(rebuild_layer)：2D 重建画幅比例变化时的适配方式（fit 等比放入 | crop 裁切）。"),
-      pos: {
-        type: "object",
-        description: "map(place_location)：坐标；2D 图为 { u, v }（0–1），星球为 { lat, lon }，星图为 { x, y, z }。",
-        properties: {
-          u: numberSchema("2D 横坐标（0–1，原点左上）。"),
-          v: numberSchema("2D 纵坐标（0–1，原点左上）。"),
-          lat: numberSchema("星球纬度（-85 到 85）。"),
-          lon: numberSchema("星球经度（-180 到 180）。"),
-          x: numberSchema("星图 X 坐标（单位跟随图 unit）。"),
-          y: numberSchema("星图 Y 坐标。"),
-          z: numberSchema("星图 Z 坐标。"),
-        },
-        additionalProperties: false,
-      },
-      stack: {
-        type: "object",
-        description: "map(create_map)：同一地点的叠层配置（地表 0、地下负数、秘境正数）。",
-        properties: {
-          order: numberSchema("叠层序号（地表 0，地下负整数，秘境/洞天正整数）。"),
-          layerKind: enumSchema(["surface", "underground", "secret-realm", "cave-heaven", "pocket-space", "orbit", "custom"], "叠层类别。"),
-          label: stringSchema("叠层标签名（如「地表」「终南三号矿井」「秘境」）。"),
-          sealed: booleanSchema("是否封锁秘境（true 时必须经登记 passage 通道进入）。"),
-        },
-        required: ["order", "layerKind", "label"],
-        additionalProperties: false,
-      },
-      scopeLocationId: stringSchema("map(propose_cartography_plan / save_map_version)：兼容字段，填地图 ID、\"root\" 或父地点 ID（优先用 mapId）。"),
-      includeLocationIds: arraySchema("map(propose_cartography_plan / save_map_version)：纳入底图的本层地点 ID 白名单。", { type: "string" }),
+      mapId: stringSchema("map：目标地图 ID。"),
+      scaleTier: enumSchema(MAP_SCALE_TIERS, "map(create_map/wrap_root_map/rebuild_layer)：地图尺度。"),
+      mapKind: enumSchema(MAP_KINDS, "map(create_map/wrap_root_map/rebuild_layer)：图种（与尺度绑定）。"),
+      aspectMode: enumSchema(["fit", "crop"], "map(rebuild_layer)：2D 画幅适配（fit 等比 | crop 裁切）。"),
+      pos: mapPosSchema("map(place_location)：坐标；2D 用 {u,v}，星球用 {lat,lon}，星图用 {x,y,z}。"),
+      stack: mapStackSchema("map(create_map)：同地点叠层配置。"),
+      scopeLocationId: stringSchema("map(propose_cartography_plan/save_map_version)：兼容字段，填地图 ID、\"root\" 或父地点 ID（优先用 mapId）。"),
+      includeLocationIds: arraySchema("纳入底图的本层地点 ID 白名单。", { type: "string" }),
       style: stringSchema("map(propose_cartography_plan)：地图画风要求。"),
       label: stringSchema("map(save_map_version)：新底图版本标签。"),
       assetId: stringSchema("map(save_map_version)：已生成的媒体资产 ID。"),
-      activate: booleanSchema("map(save_map_version)：是否将该版本立即设为当前图底图（默认 true）。"),
+      activate: booleanSchema("map(save_map_version)：立即设为当前图底图（默认 true）。"),
       location: {
         type: "object",
-        description: "map(upsert_location)：地点参数（不带坐标，新增默认进待放置托盘，落位请调 place_location）。",
+        description: "map(upsert_location)：地点参数（不带坐标，新增默认进待放置托盘）。",
         properties: {
-          id: stringSchema("可选：指定已有地点 ID。"),
+          id: stringSchema("可选：已有地点 ID。"),
           name: stringSchema("地点名称（必填）。"),
           kind: enumSchema(["capital", "city", "sect", "dungeon", "wilderness", "landmark", "port", "custom"], "地点类型（默认 city）。"),
-          parent: { type: ["string", "null"], description: "上级地点名或 ID；传 null 解除父级。" },
+          parent: { type: ["string", "null"], description: "上级地点名或 ID；null 解除父级。" },
           summary: stringSchema("地点简介。"),
           tags: arraySchema("地点标签。", { type: "string" }),
           jingweiEntryId: stringSchema("关联的已有经纬条目 ID。"),
-          createJingweiEntry: booleanSchema("是否同时在经纬 locations 下创建一条 dynamic 设定条目并绑定。"),
-          isVehicle: booleanSchema("是否为会移动的地点（飞船、母舰、移动城市）。"),
-          attributes: openFieldsObjectSchema("可选数值属性映射（如场强数值，供专题着色用）。"),
+          createJingweiEntry: booleanSchema("同时创建一条 dynamic 经纬条目并绑定。"),
+          isVehicle: booleanSchema("是否为会移动的地点（飞船、移动城市）。"),
+          attributes: openFieldsObjectSchema("数值属性映射（供专题着色）。"),
         },
         required: ["name"],
         additionalProperties: false,
@@ -767,13 +778,13 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
         properties: {
           from: stringSchema("起点地点名或 ID。"),
           to: stringSchema("终点地点名或 ID。"),
-          terrain: enumSchema(["road", "mountain", "sea", "air", "portal", "secret", "blocked", "passage", "route-space", "jump"], "地形类型（默认 road；jump 跃迁必须给 travelHoursByMode）。"),
+          terrain: enumSchema(["road", "mountain", "sea", "air", "portal", "secret", "blocked", "passage", "route-space", "jump"], "地形类型（默认 road；jump 必须给 travelHoursByMode）。"),
           distance: numberSchema("距离（正数）。"),
-          distanceUnit: enumSchema(["km", "li", "day_walk", "AU", "ly"], "距离单位（默认跟随地图比例尺）。"),
-          travelHoursByMode: openFieldsObjectSchema("各出行方式显式耗时（小时，如 { ship: 1080 }；跃迁必填）。"),
+          distanceUnit: enumSchema(["km", "li", "day_walk", "AU", "ly"], "距离单位（默认跟随图比例尺）。"),
+          travelHoursByMode: openFieldsObjectSchema("各出行方式耗时（小时，如 { ship: 1080 }）。"),
           bidirectional: booleanSchema("是否双向通行（默认 true）。"),
-          validFromChapter: numberSchema("路线生效起始章（可选）。"),
-          validUntilChapter: numberSchema("路线失效截止章（可选）。"),
+          validFromChapter: numberSchema("生效起始章（可选）。"),
+          validUntilChapter: numberSchema("失效截止章（可选）。"),
           label: stringSchema("路线名称或说明（可选）。"),
         },
         required: ["from", "to", "distance"],
@@ -783,25 +794,14 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
         type: "object",
         description: "map(create_map)：新建地图节点参数。",
         properties: {
-          id: stringSchema("可选：指定地图 ID。"),
+          id: stringSchema("可选：地图 ID。"),
           name: stringSchema("地图名称（必填）。"),
-          scaleTier: enumSchema(["galaxy", "star-system", "planet", "continent", "region", "city", "site"], "地图尺度。"),
-          kind: enumSchema(["star-map-3d", "planet-3d", "terrain-2d", "picture-2d", "sketch-2d"], "图种（须满足尺度绑定）。"),
-          parentMapId: stringSchema("父图 ID（缺省挂在当前根图下）。"),
+          scaleTier: enumSchema(MAP_SCALE_TIERS, "地图尺度。"),
+          kind: enumSchema(MAP_KINDS, "图种（须满足尺度绑定）。"),
+          parentMapId: stringSchema("父图 ID（缺省挂在根图下）。"),
           representsLocationId: stringSchema("本图代表的地点 ID（钻入锚点）。"),
-          stack: {
-            type: "object",
-            description: "可选：同地点的叠层配置。",
-            properties: {
-              order: numberSchema("叠层序号（地表 0，地下负，秘境正）。"),
-              layerKind: enumSchema(["surface", "underground", "secret-realm", "cave-heaven", "pocket-space", "orbit", "custom"], "叠层类别。"),
-              label: stringSchema("叠层标签。"),
-              sealed: booleanSchema("是否封锁。"),
-            },
-            required: ["order", "layerKind", "label"],
-            additionalProperties: false,
-          },
-          frame: openFieldsObjectSchema("可选：坐标系参数（2D/planet/space）。"),
+          stack: mapStackSchema("可选：同地点叠层配置。"),
+          frame: openFieldsObjectSchema("坐标系参数（可选）。"),
         },
         required: ["name", "scaleTier", "kind"],
         additionalProperties: false,
@@ -812,10 +812,10 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
         properties: {
           id: stringSchema("可选：新根图 ID。"),
           name: stringSchema("新根图名称（必填）。"),
-          scaleTier: enumSchema(["galaxy", "star-system", "planet", "continent", "region", "city", "site"], "新根图尺度。"),
-          kind: enumSchema(["star-map-3d", "planet-3d", "terrain-2d", "picture-2d", "sketch-2d"], "新根图图种。"),
-          frame: openFieldsObjectSchema("可选：新根图坐标系参数。"),
-          oldRootRepresentsLocationId: stringSchema("原根图改挂后代表的地点 ID（如太阳系下的地球）。"),
+          scaleTier: enumSchema(MAP_SCALE_TIERS, "新根图尺度。"),
+          kind: enumSchema(MAP_KINDS, "新根图图种。"),
+          frame: openFieldsObjectSchema("新根图坐标系参数（可选）。"),
+          oldRootRepresentsLocationId: stringSchema("原根图改挂后代表的地点 ID。"),
         },
         required: ["name", "scaleTier", "kind"],
         additionalProperties: false,
@@ -826,20 +826,9 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
         properties: {
           location: stringSchema("目标地点名称或 ID。"),
           mapId: stringSchema("目标地图 ID 或名称（与 pos 成对；省略即回托盘）。"),
-          pos: {
-            type: "object",
-            description: "目标图坐标（{u,v} / {lat,lon} / {x,y,z}）。",
-            properties: {
-              u: numberSchema("2D u（0–1）。"),
-              v: numberSchema("2D v（0–1）。"),
-              lat: numberSchema("星球纬度。"),
-              lon: numberSchema("星球经度。"),
-              x: numberSchema("星图 X。"),
-              y: numberSchema("星图 Y。"),
-              z: numberSchema("星图 Z。"),
-            },
-            additionalProperties: false,
-          },
+          source: enumSchema(["cbdb", "web", "inferred"], "地理落位来源。"),
+          reference: stringSchema("cbdb 用候选原样 reference，web 用页面 URL，推断写依据。"),
+          pos: mapPosSchema("目标图坐标：平面 {u,v}、星球 {lat,lon}、星图 {x,y,z}。"),
           toTray: booleanSchema("true 时显式放回待放置托盘。"),
         },
         required: ["location"],
@@ -850,30 +839,30 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
         description: "map(upsert_voyage)：登记或更新航程记录。",
         properties: {
           id: stringSchema("可选：航程 ID。"),
-          name: stringSchema("航程名（如「启明号 地球→火星」）。"),
+          name: stringSchema("航程名。"),
           vesselLocationId: stringSchema("飞船/载具地点 ID（isVehicle=true）。"),
-          passengers: arraySchema("乘员角色名或经纬条目 ID。", { type: "string" }),
+          passengers: arraySchema("乘员角色名或条目 ID。", { type: "string" }),
           fromLocationId: stringSchema("出发地点 ID。"),
           toLocationId: stringSchema("目的地点 ID。"),
           departChapter: numberSchema("出发章号（正整数）。"),
           arriveChapter: numberSchema("到达章号（可选）。"),
           departStoryHours: numberSchema("出发剧情时间（小时，可选）。"),
-          durationHours: numberSchema("预计航程耗时（小时，可选）。"),
+          durationHours: numberSchema("预计耗时（小时，可选）。"),
         },
         required: ["fromLocationId", "toLocationId", "departChapter"],
         additionalProperties: false,
       },
       stage: {
         type: "object",
-        description: "map(upsert_stage)：登记或更新剧情舞台卡（支持换图升级总纲与莲花图字段）。",
+        description: "map(upsert_stage)：剧情舞台卡（换图升级总纲与莲花图字段）。",
         properties: {
           id: stringSchema("可选：舞台卡 ID。"),
           name: stringSchema("舞台卡名称（必填）。"),
-          status: enumSchema(["candidate", "confirmed"], "舞台卡状态（写前约束只认 confirmed，叙述者可直接设为 confirmed）。"),
+          status: enumSchema(["candidate", "confirmed"], "状态（写前约束只认 confirmed）。"),
           source: enumSchema(["author", "dissect", "outline"], "来源。"),
-          mapIds: arraySchema("关联地图 ID 列表（第一张为主图）。", { type: "string" }),
-          role: enumSchema(["main", "hub", "petal"], "莲花图角色：main 主线 | hub 花芯 | petal 花瓣。"),
-          hubStageId: stringSchema("花瓣舞台指回的花芯舞台 ID（role=petal 时必填）。"),
+          mapIds: arraySchema("关联地图 ID（第一张为主图）。", { type: "string" }),
+          role: enumSchema(["main", "hub", "petal"], "莲花图角色：主线 | 花芯 | 花瓣。"),
+          hubStageId: stringSchema("花瓣指回的花芯舞台 ID（role=petal 必填）。"),
           chapterRange: {
             type: "object",
             properties: {
@@ -883,7 +872,7 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
             required: ["from"],
             additionalProperties: false,
           },
-          protagonistStage: stringSchema("主角境界区间（如「胎息 → 练气三层」）。"),
+          protagonistStage: stringSchema("主角境界区间。"),
           powerRange: {
             type: "object",
             properties: {
@@ -895,45 +884,45 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
             additionalProperties: false,
           },
           upgradePath: stringSchema("本舞台核心升级路径。"),
-          resources: arraySchema("本舞台关键资源列表。", { type: "string" }),
-          coreEvents: arraySchema("本舞台核心事件列表。", { type: "string" }),
-          returnHook: stringSchema("换图时给主角留的回原图理由（莲花图回流钩子）。"),
+          resources: arraySchema("关键资源列表。", { type: "string" }),
+          coreEvents: arraySchema("核心事件列表。", { type: "string" }),
+          returnHook: stringSchema("换图时留的回原图理由（回流钩子）。"),
         },
         required: ["name", "chapterRange"],
         additionalProperties: false,
       },
       rebuild: {
         type: "object",
-        description: "map(rebuild_layer)：重建这一层（换图种/尺度，旧图进归档可一步撤销）。",
+        description: "map(rebuild_layer)：重建这一层（换图种/尺度，旧图进归档可撤销）。",
         properties: {
           mapId: stringSchema("要重建的地图 ID 或名称。"),
-          kind: enumSchema(["star-map-3d", "planet-3d", "terrain-2d", "picture-2d", "sketch-2d"], "新图种。"),
-          scaleTier: enumSchema(["galaxy", "star-system", "planet", "continent", "region", "city", "site"], "新尺度（可选）。"),
+          kind: enumSchema(MAP_KINDS, "新图种。"),
+          scaleTier: enumSchema(MAP_SCALE_TIERS, "新尺度（可选）。"),
           name: stringSchema("新图名称（可选）。"),
-          frame: openFieldsObjectSchema("新图坐标系参数（可选）。"),
-          aspectMode: enumSchema(["fit", "crop"], "2D 换画幅模式（fit | crop）。"),
+          frame: openFieldsObjectSchema("新坐标系参数（可选）。"),
+          aspectMode: enumSchema(["fit", "crop"], "2D 换画幅模式。"),
         },
         required: ["mapId", "kind"],
         additionalProperties: false,
       },
       child: stringSchema("map(set_parent)：子地点名或 ID。"),
-      parent: { type: ["string", "null"], description: "map(set_parent)：父地点名或 ID；传 null 解除归属。" },
-      base_revision: numberSchema("map：读取时拿到的地图修订号（jingwei.read scope=spatial 返回的 baseRevision，空地图为 0）；写操作必填。不一致时返回 stale（AI 或恢复改过）或 user_edited（作者手改过），需重读后再写。"),
+      parent: { type: ["string", "null"], description: "map(set_parent)：父地点名或 ID；null 解除归属。" },
+      base_revision: numberSchema("map：写操作必填，取 jingwei.read scope=spatial 返回的 baseRevision（空地图为 0）；不一致返回 stale 或 user_edited，需重读后再写。"),
       ops: arraySchema(
-        "map(batch)：操作列表（单批最多 200 条），每项 { op, alias?, ...与同名单步 mapAction 相同的参数 }。op 取 upsert_location | upsert_route | set_parent | create_map | wrap_root_map | place_location | upsert_voyage | upsert_stage | rebuild_layer；给某步起 alias 后，后续步骤可用 \"$alias\" 引用它新建的地点或地图。",
+        "map(batch)：操作列表（≤200 条），每项 { op, alias?, ...与同名单步相同的参数 }；alias 可用 \"$alias\" 被后续步骤引用。",
         {
           type: "object",
           properties: {
-            op: enumSchema(["upsert_location", "upsert_route", "set_parent", "create_map", "wrap_root_map", "place_location", "upsert_voyage", "upsert_stage", "rebuild_layer"], "这一步的操作类型。"),
-            alias: stringSchema("可选：本步新建/命中元素的批内别名（不含 $）。"),
+            op: enumSchema(["upsert_location", "upsert_route", "set_parent", "create_map", "wrap_root_map", "place_location", "upsert_voyage", "upsert_stage", "rebuild_layer"], "本步操作类型。"),
+            alias: stringSchema("可选：批内别名（不含 $）。"),
           },
           required: ["op"],
           additionalProperties: true,
         },
       ),
-      overridePinned: booleanSchema("map：覆盖作者固定（pinned）的坐标或路线；仅在作者明确同意后传 true。"),
+      overridePinned: booleanSchema("map：覆盖作者固定（pinned）坐标或路线；仅作者明确同意后传 true。"),
       versionId: stringSchema("map(undo_write)：要撤销的那次写入返回的 versionId。"),
-      expectedRevision: { type: ["string", "null"], description: "map：旧名，地图内容指纹（jingwei.read 返回的 revision）；只兼容一个版本，请改用 base_revision。" },
+      expectedRevision: { type: ["string", "null"], description: "map：废弃旧名，请改用 base_revision。" },
     },
     required: ["bookId"],
     additionalProperties: false,
@@ -1291,7 +1280,7 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
       // 刻意练笔工坊（practice_*）：出题、交稿、看稿校验——NO_GHOSTWRITING，正文永远作者写
       topic: stringSchema("practice_open：作者自选的练笔主题/情境（可空，空则纯按种子题轮换）。"),
       techniqueHint: stringSchema("practice_open：想练的技法提示（如「开篇钩子」「潜文本」）。"),
-      sessionId: stringSchema("practice_draft/practice_review/practice_session：练笔会话编号（practice_open 返回）。"),
+      practiceSessionId: stringSchema("practice_draft/practice_review/practice_session 必填：本书练笔编号，取 practice_open 返回的 practiceSessionId 或 practice_sessions 列表项的 id。"),
       practiceReview: {
         type: "object",
         description: "practice_review：双视角看稿结果，宿主做结构校验。editorView/authorView 各含 verdict/points/followUp，oneThingToChange 恰好一件。",
@@ -1515,13 +1504,123 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
  */
 const SCENE_SPEC_OMIT_MODEL_TOOLS: readonly string[] = ["chapter.preflight", "chapter.commit", "chapter.audit"];
 
-function toModelFacingSchema(name: string, schema: ToolInputSchema): ToolInputSchema {
-  if (!SCENE_SPEC_OMIT_MODEL_TOOLS.includes(name) || !schema.properties.sceneSpec) return schema;
-  const { sceneSpec: _omitted, ...restProperties } = schema.properties;
+/**
+ * 模型面 schema 的嵌套对象骨架化：只保留少量提示键 + additionalProperties: true，
+ * 完整枚举/字段结构由服务端 validationInputSchema 校验并返回中文错误。
+ * 详细写法文档在内置技能 nf-world-map（地图）与各写作技能里，按需加载。
+ */
+/** 递归剥离 description（模型面瘦身用；服务端完整 schema 不受影响）。 */
+function stripDescriptions(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(stripDescriptions);
+  if (node && typeof node === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (key === "description") continue;
+      out[key] = stripDescriptions(value);
+    }
+    return out;
+  }
+  return node;
+}
+
+function slimObject(schema: unknown, keepKeys: readonly string[]): Record<string, unknown> {
+  const node = schema as Record<string, unknown>;
+  const props = (node.properties ?? {}) as Record<string, unknown>;
+  const slimProps: Record<string, unknown> = {};
+  for (const key of keepKeys) {
+    if (props[key]) slimProps[key] = stripDescriptions(props[key]);
+  }
+  // 网关约束：object 必须有非空 properties，保底塞入一个提示键。
+  if (Object.keys(slimProps).length === 0) {
+    slimProps._ = { type: "string", description: "占位键：请按技能文档传完整字段。" };
+  }
   return {
-    ...schema,
-    properties: restProperties,
+    type: "object",
+    ...(typeof node.description === "string" ? { description: node.description } : {}),
+    properties: slimProps,
+    additionalProperties: true,
   };
+}
+
+/** jingwei.write 模型面瘦身：嵌套对象只留必填/核心键，省下的枚举与示例见 nf-world-map 技能与服务端校验报错。 */
+const JINGWEI_WRITE_MODEL_SLIMS: Readonly<Record<string, readonly string[]>> = {
+  streetArea: ["countryCode", "city", "street"],
+  belief: [],
+  location: ["name", "kind", "parent"],
+  route: ["from", "to", "distance", "terrain"],
+  map: ["name", "scaleTier", "kind"],
+  wrap: ["name", "scaleTier", "kind"],
+  place: ["location", "mapId", "pos"],
+  voyage: ["fromLocationId", "toLocationId", "departChapter"],
+  stage: ["name", "chapterRange"],
+  rebuild: ["mapId", "kind"],
+  pos: ["u", "v", "lat", "lon", "x", "y", "z"],
+  stack: ["order", "layerKind", "label"],
+  entries: [],
+};
+
+/**
+ * 模型面保留的顶层标量键：覆盖最常用的设定写入与地图协作参数。
+ * 低频/废弃兼容键（entryKey、stagingId/stagingDecision、fieldsJson/fieldsPatchJson、
+ * scopeLocationId、expectedRevision、summaryMd、relatedEntryIds、visibility 等）不发给模型——
+ * 服务端 validationInputSchema 仍完整接收，老会话与技能文档里的用法不受影响。
+ */
+const JINGWEI_WRITE_MODEL_SCALARS: readonly string[] = [
+  "bookId", "action", "streetArea", "revisionId", "title", "contentMd", "category", "layer",
+  "aliases", "tags", "fields", "entryId", "mode", "confirmCanonEdit", "reason", "source",
+  "evidence", "status", "entries",
+  "sourceName", "targetName", "relationType", "description", "chapterNumber",
+  "fieldKey", "oldValue", "newValue", "fieldsPatch",
+  "name", "kind", "goal", "relatedEntryTitles", "evidenceNote",
+  "mapAction", "belief", "mapId", "scaleTier", "mapKind", "aspectMode", "pos", "stack",
+  "includeLocationIds", "style", "label", "assetId", "activate",
+  "location", "route", "map", "wrap", "place", "voyage", "stage", "rebuild",
+  "child", "parent", "base_revision", "ops", "overridePinned", "versionId",
+];
+
+/** 低频键的 description 在模型面省略：键名本身已自解释，用法见技能文档与服务端报错。 */
+const JINGWEI_WRITE_MODEL_NO_DESC: readonly string[] = [
+  "revisionId", "aliases", "tags", "mode", "status", "source", "evidence",
+  "fieldKey", "oldValue", "newValue", "name", "kind", "goal", "relatedEntryTitles", "evidenceNote",
+  "mapId", "scaleTier", "mapKind", "aspectMode", "includeLocationIds", "style", "label",
+  "assetId", "activate", "child", "parent", "overridePinned", "versionId",
+];
+
+function slimJingweiWriteSchema(schema: ToolInputSchema): ToolInputSchema {
+  const properties: Record<string, unknown> = {};
+  for (const key of JINGWEI_WRITE_MODEL_SCALARS) {
+    const value = schema.properties[key];
+    if (!value) continue;
+    if (key === "entries") {
+      // 批量条目：键名与顶层同义，模型面省略逐字段展开，只保留数组与单条骨架。
+      const items = (value as Record<string, unknown>).items as Record<string, unknown>;
+      properties[key] = {
+        type: "array",
+        description: "批量写入多条设定（最多 20 条）；每条字段含义同顶层同名参数，完整校验在服务端。",
+        items: slimObject(items, ["action", "title", "contentMd", "category", "layer", "entryId", "reason"]),
+      };
+      continue;
+    }
+    const slimKeys = JINGWEI_WRITE_MODEL_SLIMS[key];
+    if (slimKeys) {
+      properties[key] = slimObject(value, slimKeys);
+      continue;
+    }
+    properties[key] = JINGWEI_WRITE_MODEL_NO_DESC.includes(key) ? stripDescriptions(value) : value;
+  }
+  return { ...schema, properties };
+}
+
+function toModelFacingSchema(name: string, schema: ToolInputSchema): ToolInputSchema {
+  let result = schema;
+  if (SCENE_SPEC_OMIT_MODEL_TOOLS.includes(name) && schema.properties.sceneSpec) {
+    const { sceneSpec: _omitted, ...restProperties } = schema.properties;
+    result = { ...schema, properties: restProperties };
+  }
+  if (name === "jingwei.write") {
+    result = slimJingweiWriteSchema(result);
+  }
+  return result;
 }
 
 /** 模型看到的 schema；与 NOVEL_TOOL_SCHEMAS（服务端校验用的完整 schema）不同的工具才另给一份。 */

@@ -14,7 +14,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { CircleCheck, ChevronDown, Loader2, MapPin, RotateCcw, ShieldAlert, TriangleAlert } from "lucide-react";
 
-import { toast } from "@/components/ui/toast";
 import { scanMetaLeaks } from "../../engine/compliance/prose-lenses";
 import {
   fetchPendingEvents,
@@ -36,16 +35,13 @@ import {
 } from "./continuity-check-client";
 import { EvidenceChainLookup } from "./EvidenceChainLookup";
 
-export const WORKBENCH_NARRATOR_PROMPT_EVENT = "novelfork:narrator-prompt";
-
 export interface LiteHealthAndFactsPanelProps {
   readonly bookId: string;
   readonly currentChapter?: number;
   /** 当前稿纸正文（穿帮词扫描用，零 Token 本地规则）。 */
   readonly content?: string;
   readonly onOpenChapter?: (chapterNumber: number, quote?: string) => void;
-  readonly onSendToNarrator?: (message: string) => Promise<void> | void;
-  readonly onRequestTargetedFix?: (issue: ContinuityIssueLite, prompt: string) => void;
+  readonly onPrefillNarrator?: (text: string) => void;
 }
 
 function buildTargetedFixPrompt(issue: ContinuityIssueLite): string {
@@ -85,8 +81,7 @@ export function LiteHealthAndFactsPanel({
   currentChapter,
   content,
   onOpenChapter,
-  onSendToNarrator,
-  onRequestTargetedFix,
+  onPrefillNarrator,
 }: LiteHealthAndFactsPanelProps) {
   const [check, setCheck] = useState<ContinuityCheckResultLite | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
@@ -255,22 +250,6 @@ export function LiteHealthAndFactsPanel({
   const errorTotal = stats.error;
   const completedBook = check?.completed === true;
 
-  const requestTargetedFix = async (issue: ContinuityIssueLite) => {
-    const prompt = buildTargetedFixPrompt(issue);
-    setActionError(null);
-    try {
-      const event = new CustomEvent(WORKBENCH_NARRATOR_PROMPT_EVENT, {
-        detail: { bookId, prompt, issue, source: "continuity-targeted-fix" },
-        cancelable: true,
-      });
-      const unhandled = window.dispatchEvent(event);
-      if (onRequestTargetedFix) onRequestTargetedFix(issue, prompt);
-      else if (unhandled) await onSendToNarrator?.(prompt);
-    } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : "修句请求发送失败");
-    }
-  };
-
   const renderQuote = (label: string, quote: NonNullable<ContinuityIssueLite["currentQuote"]>) => (
     <figure className="min-w-0 rounded bg-background/70 px-2 pb-2">
       <figcaption className="flex min-h-8 flex-wrap items-center gap-x-1 text-2xs text-muted-foreground">
@@ -351,13 +330,15 @@ export function LiteHealthAndFactsPanel({
           </div>
         ) : null}
         <div className="mt-1 flex flex-wrap gap-x-1 pl-5">
-          <button
-            type="button"
-            onClick={() => void requestTargetedFix(issue)}
-            className="inline-flex h-8 items-center rounded px-1.5 text-2xs font-medium text-primary transition-colors hover:bg-primary/10"
-          >
-            只修这几句
-          </button>
+          {onPrefillNarrator ? (
+            <button
+              type="button"
+              onClick={() => onPrefillNarrator(buildTargetedFixPrompt(issue))}
+              className="inline-flex h-8 items-center rounded px-1.5 text-2xs font-medium text-primary transition-colors duration-150 ease-out hover:bg-primary/10 motion-reduce:transition-none"
+            >
+              只修这几句
+            </button>
+          ) : null}
           <button
             type="button"
             aria-expanded={exempting}
@@ -527,26 +508,6 @@ export function LiteHealthAndFactsPanel({
               </ul>
             ) : null}
           </div>
-        ) : null}
-        {onSendToNarrator && sortedIssues.length > 0 ? (
-          <button
-            type="button"
-            data-testid="health-ask-narrator-fix"
-            onClick={async () => {
-              try {
-                await onSendToNarrator(
-                  `请审查并修复本书当前检出的连续性问题${typeof currentChapter === "number" ? `（重点看第 ${currentChapter} 章）` : ""}：` +
-                  sortedIssues.slice(0, 5).map((issue) => `【${issue.severity}】${issue.title}`).join("；") +
-                  "。逐条给出修复方案，涉及正文改动先给候选等我确认；确实刻意安排的条目告诉我豁免理由，由我决定豁免。",
-                );
-              } catch (error) {
-                toast(error instanceof Error ? error.message : "未能发送体检修复请求，请重试。", "error");
-              }
-            }}
-            className="mt-1.5 inline-flex h-8 items-center rounded px-2 text-2xs font-medium text-primary transition-colors hover:bg-primary/10"
-          >
-            发给 AI 逐条修
-          </button>
         ) : null}
       </div>
 

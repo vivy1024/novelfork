@@ -11,6 +11,7 @@ export default defineConfig({
       // 无法从自身目录向上解析到 Studio 的私有依赖，需显式指向。
       "@simplewebauthn/browser": resolve(__dirname, "node_modules/@simplewebauthn/browser"),
       "@vivy1024/narrafork-runtime-bridge/frontend/narrator-panel": resolve(__dirname, "../narrafork-runtime-private/frontend/components/narrator/EmbeddedNarratorDockHost.tsx"),
+      "@vivy1024/narrafork-runtime-bridge/frontend/composer-append": resolve(__dirname, "../narrafork-runtime-private/frontend/lib/composer-append-queue.ts"),
       "@vivy1024/narrafork-runtime-bridge/frontend/query-client": resolve(__dirname, "../narrafork-runtime-private/frontend/lib/query-client.ts"),
       "@vivy1024/narrafork-runtime-bridge/frontend/narrator-ws": resolve(__dirname, "../narrafork-runtime-private/frontend/lib/narrator-ws-manager.ts"),
       "@vivy1024/narrafork-runtime-bridge/frontend/provider-settings": resolve(__dirname, "../narrafork-runtime-private/frontend/components/providers/EmbeddedProviderSettingsHost.tsx"),

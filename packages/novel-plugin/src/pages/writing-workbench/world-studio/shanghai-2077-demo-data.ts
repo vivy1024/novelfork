@@ -1315,7 +1315,7 @@ export function createShanghai2077DemoSandbox(fallbackFetch: typeof fetch): Shan
         catalog: [
           {
             id: "demo-shanghai-pack-info",
-            name: "长三角细街离线包（演示说明项，内置包已含全球陆海轮廓与华盛顿细街样区）",
+            name: "长三角细街离线包（演示说明项，内置包已含全球陆海轮廓与西安细街样区）",
             region: "CN-SH",
             bytes: 0,
           },

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
@@ -956,6 +956,58 @@ describe("novel Runtime contribution", () => {
       expect(JSON.stringify({ generatedSystems, outputs })).not.toContain("apiKey");
     } finally {
       closeStorageDatabase();
+    }
+  });
+
+  it("练笔工具使用 practiceSessionId 交稿、看稿和回读，不接受宿主会话字段", async () => {
+    const book = await createBook("practice", "正文");
+    const ctx = context(book.projectRoot, { bookId: "practice", root: book.bookRoot });
+    const { definition, handler } = tool("book.import");
+    expect(definition.inputSchema).toMatchObject({ properties: { practiceSessionId: { type: "string" } } });
+    expectModelSchemaIsBounded(definition.inputSchema);
+    const opened = await handler({ action: "practice_open" }, ctx);
+    expect(opened).toMatchObject({ ok: true, data: { action: "practice_open", practiceSessionId: expect.stringMatching(/^p-/u) } });
+    expect(opened.data).not.toHaveProperty("sessionId");
+    const { practiceSessionId } = opened.data as { practiceSessionId: string };
+    const draft = "门闩动了。他把手收回袖子里。";
+    expect(await handler({ action: "practice_draft", sessionId: practiceSessionId, draft }, ctx))
+      .toMatchObject({ ok: false, error: "forged-host-field" });
+    expect(await handler({ action: "practice_draft", draft }, ctx))
+      .toMatchObject({ ok: false, error: "missing-session-id", data: { action: "practice_draft" } });
+    expect(await handler({ action: "practice_draft", practiceSessionId, draft }, ctx))
+      .toMatchObject({ ok: true, data: { action: "practice_draft", practiceSessionId, protocol: expect.stringContaining("practiceReview") } });
+    const practiceReview = {
+      editorView: { verdict: "开头有悬念。", points: ["第一句就有动静。"], followUp: "门外是谁？" },
+      authorView: { verdict: "动作有意味。", points: ["缩手透出紧张。"], followUp: "他在藏什么？" },
+      oneThingToChange: "让缩手的原因更明确。",
+    };
+    expect(await handler({ action: "practice_review", practiceSessionId, practiceReview }, ctx))
+      .toMatchObject({ ok: true, data: { action: "practice_review", practiceSessionId, review: practiceReview } });
+    expect(await handler({ action: "practice_session", practiceSessionId }, ctx))
+      .toMatchObject({ ok: true, data: { action: "practice_session", session: { id: practiceSessionId, draft1: draft, review: practiceReview } } });
+    expect(await handler({ action: "practice_sessions" }, ctx))
+      .toMatchObject({ ok: true, data: { action: "practice_sessions", sessions: [{ id: practiceSessionId }] } });
+  });
+
+  it("练笔工具只读写宿主绑定书籍内的记录，拒绝跨书编号与目录链接", async () => {
+    const a = await createBook("book-a", "甲书");
+    const b = await createBook("book-b", "乙书");
+    const ctxA = context(a.projectRoot, { bookId: "book-a", root: a.bookRoot });
+    const ctxB = context(b.projectRoot, { bookId: "book-b", root: b.bookRoot });
+    const { handler } = tool("book.import");
+    const opened = await handler({ action: "practice_open", draft: "仅甲书可见的练笔稿" }, ctxA);
+    const { practiceSessionId } = opened.data as { practiceSessionId: string };
+    for (const action of ["practice_session", "practice_draft", "practice_review"]) {
+      expect(await handler({ action, practiceSessionId: `../${practiceSessionId}` }, ctxB))
+        .toMatchObject({ ok: false, error: "invalid-session-id", data: { action } });
+      const result = await handler({ action, practiceSessionId, draft: "不应写入" }, ctxB);
+      expect(result).toMatchObject({ ok: false, error: "session-not-found", data: { action } });
+      expect(JSON.stringify(result)).not.toContain("仅甲书可见的练笔稿");
+    }
+    await symlink(join(a.bookRoot, "practice"), join(b.bookRoot, "practice"), "junction");
+    for (const action of ["practice_session", "practice_sessions", "practice_open"]) {
+      expect(await handler({ action, practiceSessionId }, ctxB))
+        .toMatchObject({ ok: false, error: "invalid-practice-directory", data: { action } });
     }
   });
 

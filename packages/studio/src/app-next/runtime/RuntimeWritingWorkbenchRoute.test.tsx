@@ -21,19 +21,25 @@ const mocks = vi.hoisted(() => ({
     openRequest?: { bookId: string; node: WorkbenchResourceNode; seq: number } | null;
     liveChapterStream?: LiveChapterStreamState | null;
     focusRequest?: { bookId: string; tab: string; seq: number } | null;
+    chatNoticeSlot?: ReactNode;
     chatSlot?: ReactNode;
+    onSwitchSession?: (id: string) => void;
     activeZone?: string;
     projectSettingsSlot?: ReactNode;
     bookSessions?: readonly { id: string; title: string; updatedAt?: string }[];
     activeSessionId?: string | null;
     onCreateSession?: () => void;
     onSendToNarrator?: (message: string) => Promise<void> | void;
+    onPrefillNarrator?: (text: string) => void;
     runtimeFetch?: (input: string, init?: RequestInit) => Promise<unknown>;
     onSave?: (node: WorkbenchResourceNode, content: string) => Promise<void>;
     selectionCandidate?: { requestId: string; chapterNumber: number } | null;
     onDismissSelectionCandidate?: () => void;
   }>,
 }));
+
+const append = vi.hoisted(() => vi.fn());
+vi.mock("@vivy1024/narrafork-runtime-bridge/frontend/composer-append", () => ({ requestComposerAppend: append }));
 
 vi.mock("@vivy1024/narrafork-runtime-bridge/frontend/narrator-ws", () => ({
   narratorWSManager: { addListener: mocks.addListener, removeListener: mocks.removeListener },
@@ -67,6 +73,7 @@ vi.mock("@vivy1024/novelfork-novel-plugin/pages/writing-workbench/ide", async ()
           catch (error) { setSendError(error instanceof Error ? error.message : String(error)); }
         }} />
         {sendError ? <span data-testid="mock-send-error" role="alert">{sendError}</span> : null}
+        {props.chatNoticeSlot}
         {props.chatSlot}
         {props.activeZone === "settings" ? props.projectSettingsSlot : null}
       </div>
@@ -103,6 +110,29 @@ afterEach(() => {
 });
 
 describe("RuntimeWritingWorkbenchRoute", () => {
+  it("仅向本书当前会话追加草稿，长引文按行拆分，不请求发送接口", async () => {
+    const client = {
+      getWorkspace: vi.fn(async () => ({ book: { id: narrator.bookId, title: "测试书" }, resources: [] })),
+      listNarrators: vi.fn(async () => [narrator]),
+    };
+    render(<RuntimeWritingWorkbenchRoute bookId="book-1" client={client as never}
+      onCanvasContextChange={vi.fn()} onNavigateToConversation={vi.fn()} />);
+    await screen.findByTestId("runtime-narrator-panel-mount-mock");
+    const prefill = mocks.workbenchProps.at(-1)!.onPrefillNarrator!;
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const excerpt = "引文".repeat(1900);
+      const end = "结尾".repeat(300);
+      act(() => prefill(`${excerpt}\n${end}`));
+      expect(append.mock.calls).toEqual([[narrator.id, excerpt], [narrator.id, end]]);
+      act(() => prefill("字".repeat(16001)));
+      expect(screen.getByTestId("workbench-open-notice").textContent).toContain("未填入对话");
+      expect(append).toHaveBeenCalledTimes(2);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
   it("项目设置只用已校验的当前书绑定，切书立即卸载，未绑定或错书不猜项目", async () => {
     const workspace = (id: string, runtimeProjectId: string | null) => ({
       book: { id, title: "测试书", runtimeProjectId }, resources: [],
@@ -973,6 +1003,44 @@ describe("RuntimeWritingWorkbenchRoute", () => {
     }
 
     afterEach(() => vi.unstubAllGlobals());
+
+    it("无可用模型时不等发送即常驻提醒，切换会话与外壳刷新后跟随当前书籍会话能力", async () => {
+      const client = {
+        getWorkspace: vi.fn(async () => workspace),
+        listNarrators: vi.fn(async () => [noModelNarrator, { ...historyNarrator, model: null }]),
+      };
+      const onConfigureModel = vi.fn();
+      const props = { bookId: book.id, client: client as never, onCanvasContextChange: vi.fn(), onNavigateToConversation: vi.fn(), onConfigureModel };
+      const { rerender } = render(<RuntimeWritingWorkbenchRoute {...props} />);
+      await screen.findByTestId("runtime-narrator-panel-mount-mock");
+      expect(screen.getByRole("status").textContent).toContain("当前对话没有可用模型");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "去设置模型" }));
+      expect(onConfigureModel).toHaveBeenCalledOnce();
+      expect(screen.getByRole("status")).toBeTruthy();
+      act(() => mocks.workbenchProps.at(-1)!.onSwitchSession!(historyNarrator.id));
+      rerender(<RuntimeWritingWorkbenchRoute {...props} modelSetupRequired />);
+      expect(screen.queryByRole("status")).toBeNull();
+      act(() => mocks.workbenchProps.at(-1)!.onSwitchSession!(narrator.id));
+      const update = { id: narrator.id, title: narrator.title, status: "active" as const, canSend: true };
+      rerender(<RuntimeWritingWorkbenchRoute {...props} shellSessions={[{ ...update, projectId: "other-book" }]} />);
+      expect(screen.getByRole("status")).toBeTruthy();
+      rerender(<RuntimeWritingWorkbenchRoute {...props} shellSessions={[{ ...update, projectId: book.id }]} />);
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(client.listNarrators).toHaveBeenCalledOnce();
+    });
+
+    it.each([{ sessions: [] }, { sessions: [{ ...narrator, capabilities: { read: true } }] }])("无会话或未声明发送能力，只有明确缺少默认模型才提醒：%j", async ({ sessions }) => {
+      const client = { getWorkspace: vi.fn(async () => workspace), listNarrators: vi.fn(async () => sessions) };
+      const props = { bookId: book.id, client: client as never, onCanvasContextChange: vi.fn(), onNavigateToConversation: vi.fn(), onConfigureModel: vi.fn() };
+      const { rerender } = render(<RuntimeWritingWorkbenchRoute {...props} />);
+      await screen.findByTestId("ide-workbench-mock");
+      expect(screen.queryByRole("status")).toBeNull();
+      rerender(<RuntimeWritingWorkbenchRoute {...props} modelSetupRequired />);
+      expect(screen.getByRole("button", { name: "去设置模型" })).toBeTruthy();
+      rerender(<RuntimeWritingWorkbenchRoute {...props} modelSetupRequired={false} />);
+      expect(screen.queryByRole("status")).toBeNull();
+    });
 
     it("服务端确认没有可用模型：不发消息，只在发起处提示一次", async () => {
       const fetchMock = stubFetch();

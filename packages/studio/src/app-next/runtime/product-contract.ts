@@ -137,6 +137,7 @@ export interface RuntimeCreateNarratorInput {
 
 export interface RuntimeModelStatus {
   readonly setupRequired: boolean;
+  readonly hasProvider?: boolean;
   readonly label?: string;
 }
 
@@ -638,6 +639,9 @@ export function mapRuntimeBootstrap(value: unknown): RuntimeBootstrap {
       setupRequired:
         asBoolean(modelContract?.setupRequired) ??
         asString(modelContract?.status) !== "ready",
+      ...(typeof modelContract?.hasProvider === "boolean"
+        ? { hasProvider: modelContract.hasProvider }
+        : {}),
       ...(asString(modelContract?.label)
         ? { label: asString(modelContract?.label) }
         : {}),

@@ -715,7 +715,7 @@ function pickStepFields(raw: Record<string, unknown>): PickResult {
   const known = new Set([
     "id", "type", "label", "kind", "enabled", "executionMode", "agentId", "agentRef", "modelOverride", "thinkingEffort", "tools", "skills",
     "knowledgeScope", "artifactPort", "customPrompt", "parallelSubagents", "requiresApproval", "approver", "onFailure", "outcomes", "maxAutoReturns",
-    "strictAcceptance",
+    "strictAcceptance", "blockUnfulfilledBlueprint", "volumeGoalReminder",
   ]);
   for (const [key, field] of Object.entries(raw)) {
     if (!known.has(key)) {
@@ -733,6 +733,8 @@ function pickStepFields(raw: Record<string, unknown>): PickResult {
       case "enabled":
       case "requiresApproval":
       case "strictAcceptance":
+      case "blockUnfulfilledBlueprint":
+      case "volumeGoalReminder":
         if (typeof field !== "boolean") return fail(`${key} 必须是布尔值`, `给 ${key} true 或 false`);
         value[key] = field;
         break;

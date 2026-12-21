@@ -39,7 +39,7 @@ beforeEach(async () => {
   library = new StreetLibrary(files);
   requests.length = 0;
   // 用随应用分发的真实归档模拟发布服务，只调整最高级别以匹配全球包协议。
-  bytes = await readFile(new URL("./offline-data/world-washington.pmtiles", import.meta.url));
+  bytes = await readFile(new URL("./offline-data/world-xian.pmtiles", import.meta.url));
   bytes[101] = 15;
   build = { key: "20260101.pmtiles", version: "4.15.2", size: bytes.length, b3sum: Buffer.from(blake3(bytes)).toString("hex") };
   vi.stubGlobal("fetch", vi.fn(serve));
@@ -149,7 +149,7 @@ it("同长度内容损坏经校验后停止提供瓦片，重开也不能绕过"
 });
 
 it("区域包超出工具上限时不下载瓦片，重启续传仍受限", async () => {
-  const region = { name: "测试街区", bounds: [-77.077, 38.835, -77.003, 38.943] as [number, number, number, number], maxZoom: 14 };
+  const region = { name: "测试街区", bounds: [108.91, 34.22, 108.97, 34.3] as [number, number, number, number], maxZoom: 14 };
   await library.act({ action: "check" });
   await library.act({ action: "install", key: build.key, region }, 1);
   const { job, installed } = await settled();

@@ -178,13 +178,14 @@ export function MapSettingsInspectorTab({
                   删除「{currentMap.name}」后，其子图将提级到上级地图，本图地点进入待放置托盘；旧图会留在归档回收站，可随时撤销。
                 </p>
                 <div className="flex items-center justify-end gap-1.5">
-                  <Button type="button" size="xs" variant="ghost" onClick={() => setConfirmDeleteMap(false)}>
+                  <Button type="button" size="xs" variant="ghost" className="min-h-8" onClick={() => setConfirmDeleteMap(false)}>
                     取消
                   </Button>
                   <Button
                     type="button"
                     size="xs"
                     variant="destructive"
+                    className="min-h-8"
                     disabled={deletingMap}
                     onClick={() => {
                       setConfirmDeleteMap(false);
@@ -224,7 +225,7 @@ export function MapSettingsInspectorTab({
             <ShieldCheck className="size-3.5 text-primary" />
             空间连续性体检
           </span>
-          <Button type="button" size="xs" variant="outline" disabled={continuityLoading} onClick={() => void onRunContinuityCheck()}>
+          <Button type="button" size="xs" variant="outline" className="min-h-8" disabled={continuityLoading} onClick={() => void onRunContinuityCheck()}>
             {continuityLoading ? "检查中…" : "开始体检"}
           </Button>
         </div>
@@ -261,7 +262,7 @@ export function MapSettingsInspectorTab({
             <History className="size-3.5 text-primary" />
             历史快照
           </span>
-          <Button type="button" size="xs" variant="ghost" disabled={historyLoading} onClick={() => void onLoadHistory()}>
+          <Button type="button" size="xs" variant="ghost" className="min-h-8" disabled={historyLoading} onClick={() => void onLoadHistory()}>
             {historyLoading ? "加载中…" : "刷新"}
           </Button>
         </div>
@@ -286,7 +287,7 @@ export function MapSettingsInspectorTab({
                         type="button"
                         size="xs"
                         variant="destructive"
-                        className="h-6 px-1.5 text-2xs"
+                        className="min-h-8 px-2 text-2xs"
                         onClick={() => {
                           setConfirmRestoreId(null);
                           void onRestoreHistory(item.id);
@@ -298,7 +299,7 @@ export function MapSettingsInspectorTab({
                         type="button"
                         size="xs"
                         variant="ghost"
-                        className="h-6 px-1 text-2xs"
+                        className="min-h-8 px-2 text-2xs"
                         onClick={() => setConfirmRestoreId(null)}
                       >
                         取消
@@ -309,7 +310,7 @@ export function MapSettingsInspectorTab({
                       type="button"
                       size="xs"
                       variant="outline"
-                      className="h-6 gap-1 px-1.5 text-2xs"
+                      className="min-h-8 gap-1 px-2 text-2xs"
                       onClick={() => setConfirmRestoreId(item.id)}
                     >
                       <RotateCcw className="size-3" />

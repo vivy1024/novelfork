@@ -105,14 +105,14 @@ const JINGWEI_WRITE_MAX_ENTRY_DEPTH = 4;
 /**
  * jingwei.write 按动作与层级判定风险：
  * - 常规写入/更新/revert/relate/progress/propose/propose_storyline/stagingDecision=reject → draft-write（自动保留 revision 历史，随时可回滚）
- * - delete / retire、保存地图版本、联网下载街道参考包 → confirmed-write
+ * - delete / retire、保存地图版本、联网下载街道参考包或古地名库 → confirmed-write
  * - 批量 entries[] 取各项最高风险
  */
 function resolveJingweiWriteRisk(input: Record<string, unknown> | undefined, depth = 0): NovelRuntimeToolRisk {
   if (depth > JINGWEI_WRITE_MAX_ENTRY_DEPTH) return "confirmed-write";
   const item = input && typeof input === "object" && !Array.isArray(input) ? input : {};
   const action = normalizedAction(item);
-  if (action === "download_streets") return "confirmed-write";
+  if (action === "download_streets" || action === "download_cbdb") return "confirmed-write";
   if (action === "relate" || action === "progress" || action === "propose" || action === "propose_storyline" || action === "revert") {
     return "draft-write";
   }
@@ -153,7 +153,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "chapter.preflight",
     description:
-      "写新章第一步：检查就绪条件，返回目标章节路径（targetChapterPath）与写前召回包（recall.text）。未预检时 chapter.commit 以 recall-required 拒存（30 分钟有效）。ok=false 立即停写并转述 blockers；needsUserConfirm=true 时先向作者确认本章目标或传 acceptFocusDefault=true；writingSkillConstraints 的 severity=error 条目提交时校验。",
+      "写新章第一步：检查就绪条件，返回目标章节路径（targetChapterPath）与召回包（recall.text）。未预检时 chapter.commit 以 recall-required 拒存（30 分钟有效）。ok=false 立即停写并转述 blockers；needsUserConfirm=true 先向作者确认或传 acceptFocusDefault=true；writingSkillConstraints 的 severity=error 提交时校验。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["chapter.preflight"]!),
     risk: "read",
     renderer: "write.preflight",
@@ -163,7 +163,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "chapter.blueprint",
     description:
-      "chapter.preflight 后（结合 jingwei.read/memory.read 备齐上下文）调用：校验并缓存写作蓝图，写正文前必调；仅当作者要求先审细纲或 writingState.requiresConfirmation=true 时用 EnterPlanMode+ExitPlanMode（inline_plan）呈批，否则直接写正文。userDirectives 须≥8 字。",
+      "chapter.preflight 后（结合 jingwei.read/memory.read 备齐上下文）调用：校验并缓存写作蓝图，写正文前必调；作者要求先审细纲或 writingState.requiresConfirmation=true 时用 EnterPlanMode+ExitPlanMode（inline_plan）呈批，否则直接写正文。userDirectives 须≥8 字。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["chapter.blueprint"]!),
     risk: "read",
     renderer: "scene.spec",
@@ -173,7 +173,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "chapter.commit",
     description:
-      "原生 Write/Edit 写章后调用：技能合规、确定性审计、蓝图兑现（见 blueprintFulfillment），入库并自动发起 memory.settle。mode=new（默认）复用本会话 chapter.preflight 召回与 chapter.blueprint 蓝图，不传 sceneSpec；mode=revision 改稿后重审、重结算。settlementError 表示正文已存，由你重试 memory.settle。拒存（context-not-ready/recall-outdated/blueprint-forbid-violated 等）按提示修好重交。",
+      "原生 Write/Edit 写章后调用：技能合规、确定性审计、蓝图兑现，入库并自动发起 memory.settle。mode=new（默认）复用本会话 chapter.preflight 召回与 chapter.blueprint 蓝图；mode=revision 改稿后重审重结。settlementError 表示正文已存，由你重试 memory.settle。拒存（context-not-ready/recall-outdated/blueprint-forbid-violated/blueprint-unfulfilled）按提示修好重交。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["chapter.commit"]!),
     risk: "confirmed-write",
     renderer: "pipeline.chapter-result",
@@ -192,7 +192,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "chapter.audit",
     description:
-      "章节质量与投稿自检（只读，不改正文）：\n- mode=quality（默认）：审计单章节奏、AI 味、伏笔到期、连续性、经纬设定一致与视角（不传 content 自动读已保存章节）。\n- mode=publish：投稿前敏感词、AI 味、完整性与平台适配风险自检。",
+      "章节质量审计与投稿前检查（只读，不改正文）：\n- mode=quality（默认）：审计单章节奏、AI 味、伏笔到期、连续性、经纬设定一致与视角（不传 content 自动读已保存章节）。写完自查质量、改稿后复核时用。\n- mode=publish：投稿/发布前敏感词、AI 味、完整性与平台适配风险自检。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["chapter.audit"]!),
     risk: "read",
     renderer: "chapter.audit",
@@ -202,7 +202,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "chapter.propose_selection",
     description:
-      "向写作台返回划词选区候选文本（不写文件）。requestId、from/to、sourceText 必须沿用作者划词指令原值，作者在编辑器确认后才应用。",
+      "划词改写/续写/润色：向写作台返回选区候选文本（不写文件）。作者选中一段文字要求续写、润色或改写时用；requestId、from/to、sourceText 必须沿用作者划词指令原值，作者在编辑器确认后才应用。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["chapter.propose_selection"]!),
     risk: "draft-write",
     renderer: "chapter.selection-candidate",
@@ -225,7 +225,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "jingwei.read",
     description:
-      "只读经纬静态设定（角色、世界观、势力、规则、物品等）；动态记忆用 memory.read。\nscope=brief 默认读核心包和目录，category 分类分页，search 搜关键词，scope=audit 查启用门禁。\nscope=spatial 查章末地图、路径、场景。写第 N 章传 chapterNumber=N−1；observer=reader 或 character（须传 povCharacter）仅看当时可知内容。scene 摘要，evidence 依据，changes 变动。street_packs 仅作者离线查本书街道包与下载进度。",
+      "只读经纬静态设定（角色、世界观、势力、规则、物品等）；动态记忆用 memory.read。\nscope=brief 默认读核心包和目录，category 分类分页，search 搜关键词，scope=audit 查启用门禁。\nscope=spatial 查章末地图、路径、场景。写第 N 章传 chapterNumber=N−1；observer=reader 或 character（须传 povCharacter）仅看当时可知。scene/evidence/changes 控摘要、依据与变动。仅作者：street_packs 查街道包；historical_place 按地名年份查古地名坐标。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["jingwei.read"]!),
     risk: "read",
     renderer: "jingwei.read",
@@ -235,7 +235,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "jingwei.write",
     description:
-      "经纬静态设定：create/update/delete/retire，批量用 entries[]。canon/rules 须传 reason + source/evidence；错误 canon 用 retire，不硬删。\naction=relate 记角色/势力关系变化，action=progress 推进动态字段并留演变台账；propose/propose_storyline 提字段修改候选/剧情线归纳草稿。\naction=map 改地点/路线/层级，不动作者锁定坐标与已绑地名。record_belief 据正文记角色获悉的说法，不改客观世界。\naction=download_streets 仅应作者要求且须确认。先用 jingwei.read 的 spatialAction=street_packs 查已有包；streetArea 传国家、真实城市、可选街道，经 Photon 核名下载局部 Protomaps 离线参考包（≤128 MiB），不写正史。",
+      "写入/修改/删除经纬静态设定（角色、世界观、势力、规则、物品等）：create/update/delete/retire，批量 entries[]。canon/rules 须传 reason + source/evidence；错误 canon 用 retire，不硬删。\naction=relate 记角色/势力关系变化，action=progress 推进动态字段并留演变台账；propose/propose_storyline 提修改候选/剧情线草稿。\naction=map 改地点/路线/层级，不动作者锁定坐标与已绑地名。record_belief 记角色获悉的说法，不改客观世界。\ndownload_cbdb 须确认非商用下载古地名库；download_streets 应作者要求下载局部街道参考包（先用 jingwei.read spatialAction=street_packs 查已有包），不写正史。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["jingwei.write"]!),
     risk: "draft-write",
     resolveRisk: (input) => resolveJingweiWriteRisk(input),
@@ -245,7 +245,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   }),
   sessionTool({
     name: "hooks.manage",
-    description: "伏笔管理（plant 埋设 | payoff 兑现 | check_due 查到期 | list 列出 | delete 删除）。伏笔之外的动态字段推进用 jingwei.write(action=progress)。",
+    description: "伏笔管理（plant 埋设 | payoff 兑现 | check_due 查到期 | list 列出 | delete 删除）：登记、追踪、回收剧情伏笔/悬念/铺垫/钩子。伏笔之外的动态字段推进用 jingwei.write(action=progress)。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["hooks.manage"]!),
     risk: "confirmed-write",
     resolveRisk: (input) => {
@@ -259,7 +259,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "outline.volume",
     description:
-      "卷级大纲与终局储备管理：action=get（默认，读卷纲）| suggest（按规则出草案不落盘）| set（落盘卷纲与底牌储备）。当前卷目标自动注入写前预检与蓝图。",
+      "卷级大纲、长线规划与终局储备管理：action=get（默认，读卷纲）| suggest（按规则出草案不落盘）| set（落盘卷纲与底牌储备）。规划整卷走向、分卷节奏、终局底牌时用。当前卷目标自动注入写前预检与蓝图。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["outline.volume"]!),
     risk: "confirmed-write",
     resolveRisk: (input) => {
@@ -285,7 +285,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "memory.search",
     description:
-      "叙事记忆与正文检索（只读）：\n- mode=facts（默认）：关键词搜索事实与事件\n- mode=text：按关键词搜章节正文旧细节（返回章号与命中片段，看上下文用原生 Read）\n- mode=list：按状态/章节范围盘点记忆清单。",
+      "叙事记忆与正文检索（只读）：\n- mode=facts（默认）：关键词搜索事实与事件\n- mode=text：按关键词搜章节正文旧细节（返回章号与命中片段，看上下文用原生Read）\n- mode=list：按状态/章节范围盘点记忆清单。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["memory.search"]!),
     risk: "read",
     renderer: "narrative-memory.admin",
@@ -294,7 +294,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   }),
   sessionTool({
     name: "memory.graph",
-    description: "动态叙事图谱（只读）：查看 relationship / timeline / character_arc / foreshadowing / conflict / event_chain / wave 视图。",
+    description: "动态叙事图谱可视化（只读）：查看人物关系网（relationship）、时间线（timeline）、角色弧线（character_arc）、伏笔网络（foreshadowing）、冲突（conflict）、事件链（event_chain）、情绪波（wave）视图。梳理人物关系纠缠、查时间线穿帮、看情感线起伏时用。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["memory.graph"]!),
     risk: "read",
     renderer: "narrative-memory.graph",
@@ -304,7 +304,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "memory.events",
     description:
-      "待确认事件：list/create/approve/reject/bulk_approve；undo_fact 撤销事实。config 系列读写、回滚记忆配置，config_update 必填 reason。仅可开关 waveEnabled、characterKernel.enabled；超预算只能精简必带资料。",
+      "叙事事件与记忆管理：list/create/approve/reject/bulk_approve 待确认事件队列；undo_fact 撤销错误事实。config 系列读写、回滚记忆配置，config_update 必填 reason。修正记忆错误、清理待办事件、调整记忆开关时用。仅可开关 waveEnabled、characterKernel.enabled；超预算只能精简必带资料。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["memory.events"]!),
     risk: "draft-write",
     resolveRisk: (input) => {
@@ -320,7 +320,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "memory.settle",
     description:
-      "章后结算从已存正文抽取事件，默认直接生效；新埋或回收伏笔仅作 suggestedForeshadows 建议。单章重试或改稿重结传 chapterNumber（可选 action=chapter）；补历史缺口传 fromChapter+toChapter（可选 action=range）。",
+      "章后结算从已存正文抽取事件，默认直接生效；新埋/回收伏笔仅作 suggestedForeshadows 建议。单章重试或改稿重结传 chapterNumber（action=chapter）；补历史缺口传 fromChapter+toChapter（action=range）。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["memory.settle"]!),
     risk: "confirmed-write",
     renderer: "narrative-memory.settle",
@@ -332,7 +332,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "character.inspect",
     description:
-      "角色：consistency 按章节范围查出场与语境；arc_status 查弧线停滞，arc_sync 按章同步 beats；voice_read 读声线约束，voice_draft 生成声线草稿（直接生效，不覆盖作者已改项）。",
+      "角色一致性核查与声线管理：consistency 按章节范围查角色出场与语境穿帮；arc_status 查角色弧线停滞，arc_sync 按章同步 beats；voice_read 读人物说话方式/声线约束，voice_draft 生成声线草稿（直接生效，不覆盖作者已改项）。角色塑造跑偏、说话不像本人时用。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["character.inspect"]!),
     risk: "read",
     resolveRisk: (input) => {
@@ -346,7 +346,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "style.manage",
     description:
-      "文风蒸馏：index 列参考文件/机械索引，preview 切章预估，start 后台分批抽规则（返回 jobId，可凭此续跑），status 查进度（可传 waitSeconds），cancel 取消，adopt 采纳作者点名的规则/范文，consolidate 精简规则，negative_override 置顶作者负反馈硬约束。",
+      "文风提取与文风管理：index 列参考文件/机械索引，preview 切章预估，start 后台分批抽规则（返回 jobId，可凭此续跑），status 查进度（可传 waitSeconds），cancel 取消，adopt 采纳作者点名的规则/范文，consolidate 精简规则，negative_override 置顶作者负反馈硬约束。学习某本书的遣词造句风格、统一全书画风时用。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["style.manage"]!),
     risk: "draft-write",
     resolveRisk: (input) => {
@@ -362,7 +362,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "mechanism.distill",
     description:
-      "中观拆书机制卡管理（extract | list | update | delete | recall）：剥离原著专名提炼可迁移剧情机制，仅供大纲与细纲规划参考，不混入正文文风。",
+      "拆书剧情机制卡管理（extract | list | update | delete | recall）：从参考作品剥离原著专名，提炼可迁移的爽点设计、桥段套路、剧情机制卡，仅供大纲与细纲构思参考，不混入正文文风。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["mechanism.distill"]!),
     risk: "confirmed-write",
     resolveRisk: (input) => {
@@ -378,7 +378,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "book.import",
     description:
-      "import_chapters 导入旧书（默认 autoSettle）；dissect 按写后续/同人/改编/AI漫剧抽经纬草稿（apply/settle）。\n精读：reading_begin 领方法卡→reading_window 读原文→lookup_paragraph/search_evidence 取证→reading_save 存批注；compare 零正文横评带 draft 熔断，safe_reference 脱敏素材卡。\n练笔：practice_open 只出题不写正文→practice_draft 存作者稿领双视角看稿协议→practice_review 交看稿（宿主校验双视角、各一追问、只改一件事，否则打回）；practice_sessions/practice_session 查历史/对照前后稿，practice_ime_dict 导输入法词库。",
+      "旧书导入与拆书精读练笔：import_chapters 导入旧书文本（默认 autoSettle）；dissect 拆爆款/参考书，按写后续/同人/改编/AI漫剧抽经纬草稿（apply/settle）。\n精读拆书：reading_begin 领方法卡→reading_window 读原文→lookup_paragraph/search_evidence 取证→reading_save 存批注；compare 零正文横评带 draft 熔断，safe_reference 脱敏素材卡。\n刻意练笔：practice_open 只出题→凭 practiceSessionId 走 practice_draft 存作者稿领协议→practice_review 双视角看稿、各一追问、只改一件事；practice_sessions/practice_session 查历史/对稿，practice_ime_dict 导输入法词库。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["book.import"]!),
     risk: "confirmed-write",
     resolveRisk: (input) => {
@@ -410,7 +410,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "market.radar",
     description:
-      "网文市场榜单与样章分析（与当前书无关，严禁写入经纬）：ranks（榜单清单）| scan（扫公开榜单存快照）| query（查历史快照与题材分析）| sample（采样番茄免费章节结构指标，不入库）。",
+      "网文市场扫榜与题材趋势分析（与当前书无关，严禁写入经纬）：ranks（起点/番茄等公开榜单清单）| scan（扫公开榜单存快照）| query（查历史快照、热门题材、风向趋势分析）| sample（采样番茄免费章节结构指标，不入库）。选题、看市场风向、研究爆款时用。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["market.radar"]!),
     risk: "read",
     renderer: "market.query",
@@ -420,7 +420,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "skills.manage",
     description:
-      "写作技能市场与合规：list（市场与本书已启用技能）| preview（技能正文）| enable/disable（本书启停）| recommend（按建书推荐）| check_compliance（校验正文合规项）。",
+      "写作技能市场与合规：list（市场与本书已启用技能）| preview（技能正文）| enable/disable（本书启停）| recommend（按建书推荐）| check_compliance（校验正文合规项）。找写作技巧模板、装/卸技能、检查正文是否违反已启用技能约束时用。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["skills.manage"]!),
     risk: "read",
     resolveRisk: (input) => {
@@ -435,7 +435,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "workflow.step",
     description:
-      "工作流执行与查询：current/list_runs/inspect_run/read_artifact（分页读完整产物）；submit/blocker/pause/resume/cancel/retry_step/jump_to/approve/reject。",
+      "工作流工序执行与查询：current/list_runs/inspect_run/read_artifact（分页读产物）；submit/blocker/pause/resume/cancel/retry_step/jump_to/approve/reject。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["workflow.step"]!),
     risk: "draft-write",
     resolveRisk: (input) => {
@@ -452,7 +452,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "workflow.manage",
     description:
-      "工作流与本书帮手（target=recipe|agent）：list/get/versions/diff/create/copy/edit/distill/rollback/label/set_head/set_default/start。",
+      "工作流方案与本书写作帮手管理（target=recipe|agent）：list/get/versions/diff/create/copy/edit/distill/rollback/label/set_head/set_default/start。定制写书流水线工序、创建/调整子代理帮手、启动工作流运行时用。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["workflow.manage"]!),
     risk: "draft-write",
     resolveRisk: (input) => {
@@ -467,7 +467,7 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   sessionTool({
     name: "media.manage",
     description:
-      "媒体资产：list_providers/list_assets；generate/bind_entity 须宿主确认。世界地图制图须先由 jingwei.write(action=map, mapAction=propose_cartography_plan) 签发一次性 planToken。严禁传入或声称已视觉核验像素。",
+      "媒体资产与 AI 生图/生视频：list_providers/list_assets；generate 生成小说封面、角色立绘、场景图、分镜，bind_entity 绑定到经纬实体，须宿主确认。世界地图制图须先由 jingwei.write(action=map, mapAction=propose_cartography_plan) 签发一次性 planToken。严禁传入或声称已视觉核验像素。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["media.manage"]!),
     risk: "confirmed-write",
     resolveRisk: (input) => {
@@ -481,8 +481,8 @@ export const NOVEL_RUNTIME_TOOL_CATALOG: readonly NovelRuntimeToolCatalogEntry[]
   }),
   sessionTool({
     name: "writing.method",
-    // 工具说明合计有预算（model-facing-text.test.ts），用法放在 action 参数说明里。
-    description: "写作法",
+    description:
+      "写作方法论与节奏管理：list 查可选写作法，get 查当前方法、分层问题、本章三问与节奏锚点，set 切换方法，pace 设快节奏/慢热等档位，suggest/inspire 按卡点和进度给写作方向与灵感（只建议不写入）。构思遇阻、想换写法、调节奏、找灵感时用。",
     inputSchema: toJsonObjectSchema(NOVEL_TOOL_SCHEMAS["writing.method"]!),
     risk: "draft-write",
     resolveRisk: (input) => (normalizedAction(input) === "set" || normalizedAction(input) === "pace" ? "draft-write" : "read"),

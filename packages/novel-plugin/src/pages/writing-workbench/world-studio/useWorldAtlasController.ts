@@ -535,7 +535,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
       locationName: loc.name,
       prevPlacement: loc.placement,
       prevParentLocationId: loc.parentLocationId,
-      nextPlacement: { mapId: currentMap.id, pos },
+      nextPlacement: { mapId: currentMap.id, pos, source: "author" },
       nextParentLocationId: currentMap.representsLocationId,
     }));
     setSelection({ kind: "location", id: loc.id });

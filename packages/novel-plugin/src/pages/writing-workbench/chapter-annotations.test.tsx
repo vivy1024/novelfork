@@ -8,6 +8,7 @@ import { Schema } from "@tiptap/pm/model";
 import {
   annotationScopeKey,
   buildAnnotationNarratorMessage,
+  buildBatchAnnotationNarratorMessage,
   clearLegacyChapterAnnotations,
   createAnnotation,
   loadLegacyChapterAnnotations,
@@ -184,11 +185,13 @@ function AnnotationHarness({
   initialAnnotations,
   content,
   onSend,
+  onBatch,
   onPersistSpy,
 }: {
   initialAnnotations: ChapterAnnotation[];
   content: string;
   onSend?: (message: string) => void;
+  onBatch?: (items: readonly ChapterAnnotation[]) => Promise<void> | void;
   onPersistSpy: (next: readonly ChapterAnnotation[]) => void;
 }) {
   const [annotations, setAnnotations] = useState(initialAnnotations);
@@ -210,6 +213,7 @@ function AnnotationHarness({
           setAnnotations([...next]);
         }}
         {...(onSend ? { onSendToNarrator: onSend } : {})}
+        {...(onBatch ? { onApplyAnnotations: onBatch } : {})}
       />
     </div>
   );
@@ -267,6 +271,8 @@ describe("ChapterAnnotationMargin 旁批面板", () => {
 
     fireEvent.click(screen.getByTestId("annotation-fab"));
     await screen.findByTestId("annotation-panel");
+    expect(screen.queryByTestId("batch-apply-annotations-btn")).toBeNull();
+    expect(screen.queryByTestId("annotation-rail-batch-btn")).toBeNull();
     fireEvent.click(screen.getByTestId(`annotation-send-${existing.id}`));
 
     expect(sent).toHaveLength(1);
@@ -290,13 +296,16 @@ describe("ChapterAnnotationMargin 旁批面板", () => {
       ]}
       content="他推开门。远处熄了灯。"
       onPersistSpy={persist}
-      onSend={send}
+      onBatch={send}
     />);
     fireEvent.click(screen.getByTestId("annotation-fab"));
     const batch = await screen.findByTestId("batch-apply-annotations-btn");
     expect(batch.textContent).toBe("按批注统一修改（2）");
     fireEvent.click(batch);
-    const prompt: string = send.mock.calls[0]?.[0];
+    expect(send).toHaveBeenCalledTimes(1);
+    const items: readonly ChapterAnnotation[] = send.mock.calls[0]![0];
+    expect(items.map((item) => item.id)).toEqual(["first", "later"]);
+    const prompt = buildBatchAnnotationNarratorMessage(3, items);
     expect(prompt).toContain("第 3 章");
     expect(prompt).toContain("【原句摘录】推开门\n   【修改批注】换个动作。");
     expect(prompt.indexOf("推开门")).toBeLessThan(prompt.indexOf("熄了灯"));
@@ -312,7 +321,7 @@ describe("ChapterAnnotationMargin 旁批面板", () => {
   it("派单失败时保留未处理状态，可重试", async () => {
     const persist = vi.fn();
     const send = vi.fn().mockRejectedValue(new Error("叙述者没连上"));
-    render(<AnnotationHarness initialAnnotations={[makeAnnotation()]} content="韩立走进药园。" onPersistSpy={persist} onSend={send} />);
+    render(<AnnotationHarness initialAnnotations={[makeAnnotation()]} content="韩立走进药园。" onPersistSpy={persist} onBatch={send} />);
     fireEvent.click(screen.getByTestId("annotation-fab"));
     fireEvent.click(await screen.findByTestId("batch-apply-annotations-btn"));
     await waitFor(() => expect(screen.getByTestId("annotation-sync-notice").textContent).toContain("叙述者没连上"));

@@ -15,6 +15,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { DiagnosticExplanation } from "../../handlers/diagnostic-explanation.js";
+import { earthToPlane } from "./geo-registration.js";
 import { checkKindAllowed, familyOfKind, familyOfPos } from "./map-kinds.js";
 import { resolveLocationForObject } from "./spatial-memory-sync.js";
 import { rebuildMapLayer, wrapRootMapAbove, type RebuildMapLayerOptions } from "./store.js";
@@ -95,6 +96,8 @@ export interface PlaceLocationInput {
   /** 目标图 id 或名称；缺省表示「放回托盘」。 */
   readonly mapId?: string;
   readonly pos?: Pos;
+  readonly source?: "cbdb" | "web" | "inferred";
+  readonly reference?: string;
   /** 显式放回托盘（与 mapId/pos 互斥）。 */
   readonly toTray?: boolean;
 }
@@ -749,7 +752,7 @@ export function applyMapWriteOps(
         continue;
       }
 
-      if (!place.mapId || !place.pos) {
+      if (!place.mapId || !place.pos || typeof place.pos !== "object") {
         rejected.push(rejection(location.name, "invalid-input", {
           whatHappened: "落位必须同时给出 mapId 与 pos（或显式 toTray=true 放回托盘）。",
           whyItMatters: "v2 里坐标只在所属那张图内有意义：只有坐标没有图，或只有图没有坐标，都不是有效落点。",
@@ -777,17 +780,31 @@ export function applyMapWriteOps(
         continue;
       }
 
-      if (familyOfPos(place.pos) !== familyOfKind(targetMap.kind)) {
+      const geographic = !!targetMap.geoRegistration || targetMap.frame.kind === "planet";
+      const source = place.source ?? (geographic ? "inferred" : undefined);
+      const reference = typeof place.reference === "string" ? place.reference.trim() : "";
+      if ((source !== undefined && !["cbdb", "web", "inferred"].includes(source)) || reference.length > 400
+        || (source === "web" && !/^https?:\/\/[^\s/]+/i.test(reference))
+        || (source === "cbdb" && (!reference || !("lat" in place.pos)))) {
         rejected.push(rejection(location.name, "invalid-pos", {
-          whatHappened: `坐标形状与图「${targetMap.name}」的图种不匹配：2D 图用 { u, v }（0–1），星球用 { lat, lon }，星图用 { x, y, z }。`,
+          whatHappened: "落位来源或依据无效。", whyItMatters: "作者需要区分已查证和推断坐标。",
+          suggestedAction: "资料库传原始经纬度及 reference，联网传页面 URL；推断用 inferred。",
+        }));
+        continue;
+      }
+      const pos = targetMap.geoRegistration && "lat" in place.pos
+        ? earthToPlane(targetMap.geoRegistration, [place.pos.lon, place.pos.lat]) : place.pos;
+      if (!pos || familyOfPos(pos) !== familyOfKind(targetMap.kind)) {
+        rejected.push(rejection(location.name, "invalid-pos", {
+          whatHappened: pos ? `坐标形状与图「${targetMap.name}」的图种不匹配：2D 图用 { u, v }（0–1），星球或地理配准图可用 { lat, lon }，星图用 { x, y, z }。` : `经纬度超出「${targetMap.name}」的配准范围。`,
           whyItMatters: "坐标只在所属那张图的坐标系里有意义，形状错了落点就没有任何解释力。",
           suggestedAction: `按 ${targetMap.kind} 的坐标系重传 pos。`,
         }));
         continue;
       }
 
-      setLocations(doc.locations.map((item) =>
-        (item.id === location.id ? { ...item, placement: { mapId: targetMap.id, pos: place.pos! } } : item)));
+      const placement = { mapId: targetMap.id, pos, ...(source ? { source } : {}), ...(reference && source ? { reference } : {}) };
+      setLocations(doc.locations.map((item) => item.id === location.id ? { ...item, placement } : item));
       touchedLocationIds.add(location.id);
       touchedMapIds.add(targetMap.id);
       applied.push(`已将「${location.name}」落位到「${targetMap.name}」`);

@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Crosshair, MapPin } from "lucide-react";
 import type { Map as MapLibreMap } from "maplibre-gl";
 
@@ -13,9 +13,12 @@ import {
   STREET_TILE_LIMIT, streetRegion, streetTileCount,
   type StreetAction, type StreetBounds, type StreetBuild, type StreetRegion, type StreetStatus,
 } from "../../../../engine/world-map/street-contract";
+import { CBDB_OFFICIAL_URL, CBDB_BYTES } from "../../../../engine/world-map/cbdb-release.js";
 import { streetPresets } from "./street-presets";
+import { useCbdbPack } from "./useStreetPacks";
 
 interface StreetPackProps {
+  path?: string;
   status?: StreetStatus;
   busy: boolean;
   error?: string;
@@ -65,18 +68,78 @@ function ConfirmAction({ label, note, disabled, onConfirm, download = false }: {
   );
 }
 
+function PackProgress({ downloaded, total, label }: { downloaded: number; total: number; label: string }) {
+  const percent = total > 0 ? Math.min(100, Math.floor(downloaded / total * 1000) / 10) : null;
+  if (percent === null) return <p>已下载 {bytes(downloaded)}</p>;
+  return <>
+    <Progress value={percent} aria-valuenow={percent} aria-label={label} className="motion-reduce:[&>*]:transition-none" />
+    <p className="flex flex-wrap justify-between gap-1"><span>{bytes(downloaded)} / {bytes(total)}</span>{percent}%</p>
+  </>;
+}
+
+const cbdbPhases = { missing: "未安装", downloading: "正在下载", verifying: "正在校验", ready: "已安装", failed: "安装失败" };
+
+const cbdbSources = { official: "Hugging Face 官方源", mirror: "hf-mirror.com 镜像", local: "本地文件" };
+
+function CbdbPack({ path }: { path: string }) {
+  const { cbdb, pending, error, refresh } = useCbdbPack(path);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [fileError, setFileError] = useState<string>();
+  const phase = cbdb?.status;
+  const canInstall = phase === "missing" || phase === "failed";
+  const explanation = cbdb?.explanation;
+  const phaseLabel = pending === "import" ? "正在导入并校验本地文件…" : pending ? "正在提交安装请求…"
+    : phase === "downloading" && cbdb?.source === "local" ? "正在导入"
+      : phase ? cbdbPhases[phase] : error ? "状态未知" : "正在读取本地状态…";
+  return (
+    <section aria-label="CBDB 古地名" className="flex flex-col gap-2">
+      <h4 className="text-sm font-medium">CBDB 古地名 · 仅限非商用，约{Math.round(CBDB_BYTES / 1e6)} MB</h4>
+      <p className="text-muted-foreground">优先从 Hugging Face 官方源下载整包，失败后自动尝试 hf-mirror.com 镜像，不发送地名。需 3 GiB 可用空间（含 2 GiB 预留），提取后约占 5.6 MiB。</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p role="status">{phaseLabel}{!pending && cbdb?.source && ` · ${cbdbSources[cbdb.source]}`}</p>
+        {canInstall && (
+          <Button type="button" variant="outline" disabled={!!pending} onClick={() => { setFileError(undefined); void refresh({ action: "install" }); }}>
+            {phase === "failed" ? "重试安装" : "安装"} CBDB 古地名
+          </Button>
+        )}
+      </div>
+      {cbdb?.status === "downloading" && <PackProgress downloaded={cbdb.bytes} total={cbdb.total}
+        label={cbdb.source === "local" ? "CBDB 导入进度" : "CBDB 下载进度"} />}
+      {!pending && explanation && <Alert><AlertDescription>
+        <p>{explanation.what}</p><p>{explanation.why}</p><p>{explanation.next}</p>
+      </AlertDescription></Alert>}
+      {!pending && error && <Alert><AlertDescription>{error}</AlertDescription></Alert>}
+      {canInstall && <>
+        <p className="text-muted-foreground">自动下载不成功？请用浏览器打开
+          <a className="text-primary underline underline-offset-2" href={CBDB_OFFICIAL_URL} target="_blank" rel="noopener noreferrer">官方下载链接</a>，
+          保存 latest.zip，无需解压，直接选择该 ZIP 文件导入。
+        </p>
+        <input ref={fileInput} type="file" hidden accept=".zip,application/zip" aria-label="选择 CBDB ZIP 文件" disabled={!!pending}
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (!file) return;
+            if (!/\.zip$/i.test(file.name) || file.size !== CBDB_BYTES) {
+              setFileError(`文件格式或大小不符。请选择完整的官方 latest.zip（${CBDB_BYTES.toLocaleString("zh-CN")} 字节），无需解压。`);
+              return;
+            }
+            setFileError(undefined);
+            void refresh(file);
+          }} />
+        <Button type="button" variant="outline" disabled={!!pending} onClick={() => fileInput.current?.click()}>从本地文件导入</Button>
+        {fileError && <Alert><AlertDescription>{fileError}</AlertDescription></Alert>}
+      </>}
+    </section>
+  );
+}
+
 function JobProgress({ job, busy, onAction }: Controls & { job: Job }) {
   const { phase, id, downloaded, bytes: total } = job;
-  const percent = total > 0 ? Math.min(100, Math.floor(downloaded / total * 1000) / 10) : null;
   return (
     <section aria-label="当前任务" className="flex flex-col gap-2 rounded-md bg-muted p-3">
       <h4 className="text-sm font-medium" role="status">{job.region?.name ?? "全球包"} · {phases[phase]}</h4>
       <p>{version(job.build)}{job.region && ` · Z${job.region.maxZoom}`}</p>
-      {percent !== null && <>
-        <Progress value={percent} aria-valuenow={percent} aria-label={phase === "verifying" ? "校验进度" : "下载进度"}
-          className="motion-reduce:[&>*]:transition-none" />
-        <p className="flex flex-wrap justify-between gap-1"><span>{bytes(downloaded)} / {bytes(total)}</span>{percent}%</p>
-      </>}
+      {total > 0 && <PackProgress downloaded={downloaded} total={total} label={phase === "verifying" ? "校验进度" : "下载进度"} />}
       {job.error && <Alert><AlertDescription>{job.error}</AlertDescription></Alert>}
       {phase === "verifying" ? <p>请等待校验结果。</p> : phase === "paused" || phase === "failed" ? (
         <div className="flex flex-wrap items-center gap-2">
@@ -184,7 +247,16 @@ function RegionPicker({ map, busy, onAction, status, hasSpace }: Controls & {
   );
 }
 
-export default function StreetPackPanel({ status, busy, error, onAction, map }: StreetPackProps) {
+export default function StreetPackPanel({ path, ...streets }: StreetPackProps) {
+  return (
+    <div data-slot="street-pack-panel" className="flex flex-col gap-3 text-xs leading-relaxed tabular-nums [overflow-wrap:anywhere]">
+      {path && <><CbdbPack key={path} path={path.replace(/\/streets$/, "/cbdb")} /><Separator /></>}
+      <StreetResources {...streets} />
+    </div>
+  );
+}
+
+function StreetResources({ status, busy, error, onAction, map }: StreetPackProps) {
   const failure = error && <Alert><AlertDescription>{error}</AlertDescription></Alert>;
   if (!status) return failure || <p role="status" className="text-xs">正在读取本地地图包…</p>;
   const { latest, job, locations, installed, location, reserve } = status;
@@ -202,7 +274,7 @@ export default function StreetPackPanel({ status, busy, error, onAction, map }: 
     </div>
   );
   return (
-    <div data-slot="street-pack-panel" className="flex flex-col gap-3 text-xs leading-relaxed tabular-nums [overflow-wrap:anywhere]">
+    <>
       <p className="text-muted-foreground">仅检查版本、安装、更新或续传时连接 Protomaps。区域包向官方请求文件分段，可能透露所选范围；不上传作品内容或搜索词。</p>
       {failure}
       {busy ? <p role="status">正在处理地图请求…</p> : status.message && <p role="status">{status.message}</p>}
@@ -252,6 +324,6 @@ export default function StreetPackPanel({ status, busy, error, onAction, map }: 
       </>}
       <RegionPicker map={map} status={status} busy={busy || !!job} onAction={onAction} hasSpace={space > 0} />
       {!job && !planet && globalAction && <><Separator />{globalAction}</>}
-    </div>
+    </>
   );
 }

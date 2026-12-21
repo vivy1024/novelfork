@@ -27,6 +27,7 @@ export interface CompletedDomainToolSyncEvent {
   readonly reloadWorkspace: boolean;
   /** 工具的 action 入参（可识别时），供细粒度筛选。 */
   readonly action?: string;
+  readonly practice?: WritingProgressDetail["practice"];
 }
 
 /**
@@ -160,16 +161,50 @@ export function normalizeNovelToolName(rawName: unknown): string | null {
   return trimmed;
 }
 
+interface CompletedToolOptions {
+  readonly input?: unknown;
+  readonly output?: unknown;
+  readonly status?: unknown;
+}
+
+function practiceResult({ input, output, status }: CompletedToolOptions): WritingProgressDetail["practice"] {
+  let parsed = output;
+  if (typeof output === "string") {
+    try { parsed = JSON.parse(output); } catch { parsed = null; }
+  }
+  const result = parsed as { ok?: boolean; summary?: string; data?: { action?: string; practiceSessionId?: string } } | null;
+  const params = input as { action?: string; practiceSessionId?: string } | undefined;
+  const action = result?.data?.action ?? params?.action;
+  const id = result?.data?.practiceSessionId ?? params?.practiceSessionId;
+  if ((action !== "practice_draft" && action !== "practice_review") || typeof id !== "string" || !id.trim()) return;
+  const failed = result?.ok === false || (status !== undefined && status !== "success");
+  const summary = typeof result?.summary === "string" ? result.summary : !parsed && typeof output === "string" ? output : "";
+  return {
+    action,
+    practiceSessionId: id.trim(),
+    ...(failed ? { error: summary.trim() || "叙述者未完成练笔操作，请查看对话后重试。" } : {}),
+  };
+}
+
 export function resolveCompletedDomainToolSync(
   toolName: unknown,
   toolUseId: unknown,
-  options?: { readonly input?: unknown },
+  options?: CompletedToolOptions,
 ): CompletedDomainToolSyncEvent | null {
   if (typeof toolUseId !== "string" || !toolUseId.trim()) return null;
   const canonical = normalizeNovelToolName(toolName);
   if (!canonical) return null;
   const entry = DOMAIN_WRITE_TOOL_SCOPES[canonical];
   if (!entry) return null;
+  if (canonical === "book.import" && options) {
+    const practice = practiceResult(options);
+    if (practice) {
+      return {
+        toolName: String(toolName), canonicalToolName: canonical, toolUseId,
+        scopes: ["practice"], reloadWorkspace: false, action: practice.action, practice,
+      };
+    }
+  }
   if (canonical === "memory.events") {
     const resolved = resolveMemoryEventsAction(options?.input);
     if (!resolved) return null;

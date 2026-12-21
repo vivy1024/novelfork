@@ -1,10 +1,11 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { Map as MapLibreMap } from "maplibre-gl";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   STREET_TILE_LIMIT, streetAction, streetRegion, streetTileCount,
   type StreetAction, type StreetFile, type StreetStatus,
 } from "../../../../engine/world-map/street-contract";
+import { CBDB_BYTES, CBDB_OFFICIAL_URL } from "../../../../engine/world-map/cbdb-release.js";
 import StreetPackPanel from "./StreetPackPanel";
 import { streetPresets } from "./street-presets";
 
@@ -33,7 +34,112 @@ async function select(label: string, option: string | RegExp) {
   fireEvent.click(await screen.findByRole("option", { name: option }));
 }
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+describe("离线地球 · CBDB 古地名", () => {
+  const path = "/api/books/book%201/world-map/streets";
+  const url = "/api/books/book%201/world-map/cbdb";
+  const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+
+  it("安装、失败解释和重试独立于街道包，校验结束前不接受重复安装", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ cbdb: { status: "missing", bytes: 0, total: 0 } }))
+      .mockResolvedValueOnce(Response.json({ cbdb: { status: "downloading", bytes: 1e6, total: 0 } }))
+      .mockResolvedValueOnce(Response.json({ cbdb: { status: "failed", bytes: 0, total: 0,
+        explanation: { what: "下载中断", why: "连接断开", next: "检查网络" } } }))
+      .mockResolvedValueOnce(Response.json({ cbdb: { status: "verifying", bytes: 10, total: 10 } }))
+      .mockResolvedValueOnce(Response.json({ cbdb: { status: "ready", bytes: 10, total: 10 } }));
+    vi.stubGlobal("fetch", fetch);
+    await act(async () => { render(<StreetPackPanel path={path} busy={false} onAction={vi.fn()} />); });
+    expect(screen.getByText(/CBDB 古地名 · 仅限非商用，约134 MB/)).toBeTruthy();
+    expect(fetch).toHaveBeenCalledWith(url, expect.objectContaining({ cache: "no-store" }));
+    await act(async () => { click("安装 CBDB 古地名"); });
+    const install = expect.objectContaining({ method: "POST", body: JSON.stringify({ action: "install" }) });
+    expect(fetch).toHaveBeenLastCalledWith(url, install);
+    expect(fetch.mock.calls[1][1].headers.get("Content-Type")).toBe("application/json");
+    expect(screen.getByText("已下载 1 MB")).toBeTruthy();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    await tick();
+    expect(screen.getByRole("alert").textContent).toContain("下载中断连接断开检查网络");
+    await act(async () => { click("重试安装 CBDB 古地名"); });
+    expect(fetch).toHaveBeenLastCalledWith(url, install);
+    expect(screen.getByText("正在校验")).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
+    await tick();
+    expect(screen.getByText("已安装")).toBeTruthy();
+  });
+
+  it("官方与镜像切换时显示来源，自动安装未完成时隐藏本地导入", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ cbdb: { status: "downloading", source: "official", bytes: 0, total: CBDB_BYTES } }))
+      .mockResolvedValueOnce(Response.json({ cbdb: { status: "downloading", source: "mirror", bytes: 2e6, total: CBDB_BYTES } }));
+    vi.stubGlobal("fetch", fetch);
+    await act(async () => { render(<StreetPackPanel path={path} busy={false} onAction={vi.fn()} />); });
+    expect(screen.getByText("正在下载 · Hugging Face 官方源")).toBeTruthy();
+    await tick();
+    expect(screen.getByText("正在下载 · hf-mirror.com 镜像")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "从本地文件导入" })).toBeNull();
+  });
+
+  it("选择 ZIP 之前提供固定版本直链，拦截不完整文件，直接提交原始 File，失败可重选并轮询至就绪", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let finish!: (response: Response) => void;
+    const upload = new Promise<Response>((resolve) => { finish = resolve; });
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ cbdb: { status: "missing", bytes: 0, total: 0 } }))
+      .mockReturnValueOnce(upload)
+      .mockResolvedValueOnce(Response.json({ cbdb: { status: "verifying", source: "local", bytes: CBDB_BYTES, total: CBDB_BYTES } }))
+      .mockResolvedValueOnce(Response.json({ cbdb: { status: "ready", source: "local", bytes: CBDB_BYTES, total: CBDB_BYTES } }));
+    vi.stubGlobal("fetch", fetch);
+    await act(async () => { render(<StreetPackPanel path={path} busy={false} onAction={vi.fn()} />); });
+    expect(screen.getByRole("link", { name: "官方下载链接" }).getAttribute("href")).toBe(CBDB_OFFICIAL_URL);
+    expect(screen.getByText(/保存 latest.zip，无需解压/)).toBeTruthy();
+    const input = screen.getByLabelText<HTMLInputElement>("选择 CBDB ZIP 文件");
+    const choose = vi.spyOn(input, "click");
+    click("从本地文件导入");
+    expect(choose).toHaveBeenCalledOnce();
+    const file = new File(["PK"], "latest.zip", { type: "application/octet-stream" });
+    const selectZip = () => fireEvent.change(input, { target: { files: [file] } });
+    selectZip();
+    expect(screen.getByRole("alert").textContent).toContain("134,170,695 字节");
+    expect(fetch).toHaveBeenCalledOnce();
+    // 只模拟文件大小；请求体必须是所选 File 本身，不构造 134 MB 缓冲区。
+    Object.defineProperty(file, "size", { value: CBDB_BYTES });
+    selectZip();
+    expect(button("从本地文件导入").disabled).toBe(true);
+    expect(button("安装 CBDB 古地名").disabled).toBe(true);
+    expect(screen.getByText("正在导入并校验本地文件…")).toBeTruthy();
+    await tick();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[1][0]).toBe(`${url}/import`);
+    const init = fetch.mock.calls[1][1];
+    expect(init.method).toBe("POST");
+    expect(init.headers.get("Content-Type")).toBe("application/zip");
+    expect(init.body).toBe(file);
+    await act(async () => { finish(Response.json({ cbdb: { status: "failed", source: "local", bytes: 0, total: CBDB_BYTES,
+      explanation: { what: "未能导入", why: "摘要不匹配", next: "请重新下载" } } })); });
+    expect(screen.getByRole("alert").textContent).toContain("未能导入摘要不匹配请重新下载");
+    await act(async () => { selectZip(); });
+    expect(screen.getByText("正在校验 · 本地文件")).toBeTruthy();
+    await tick();
+    expect(fetch).toHaveBeenLastCalledWith(url, expect.objectContaining({ cache: "no-store" }));
+    expect(screen.getByText("已安装 · 本地文件")).toBeTruthy();
+  });
+
+  it("面板内可发现叙述者发起的下载，关闭后停止轮询", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ cbdb: { status: "missing", bytes: 0, total: 0 } }))
+      .mockResolvedValueOnce(Response.json({ cbdb: { status: "downloading", bytes: 2e6, total: 8e6 } }));
+    vi.stubGlobal("fetch", fetch);
+    const { unmount } = render(<StreetPackPanel path={path} status={base} busy={false} onAction={vi.fn()} />);
+    await tick();
+    expect(screen.getByRole("progressbar", { name: "CBDB 下载进度" }).getAttribute("aria-valuenow")).toBe("25");
+    expect(button("检查版本").disabled).toBe(false);
+    expect(fetch.mock.calls.every(([request, init]) => request === url && !init.method)).toBe(true);
+    unmount();
+    await tick();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("离线地球 · 街道资源", () => {
   it("本地读取和搜索不联网，显式检查版本后才允许安装，保留已选区域", () => {

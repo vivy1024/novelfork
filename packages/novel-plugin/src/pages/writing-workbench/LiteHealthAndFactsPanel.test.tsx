@@ -22,7 +22,7 @@ vi.mock("@/hooks/use-api", () => ({
   },
 }));
 
-import { LiteHealthAndFactsPanel, WORKBENCH_NARRATOR_PROMPT_EVENT } from "./LiteHealthAndFactsPanel";
+import { LiteHealthAndFactsPanel } from "./LiteHealthAndFactsPanel";
 
 function makeIssue(overrides: Record<string, unknown>) {
   return {
@@ -85,43 +85,38 @@ describe("LiteHealthAndFactsPanel 连续性体检", () => {
     // 展开说明
     fireEvent.click(screen.getByTestId("continuity-expand-fp-err"));
     expect(screen.getByTestId("continuity-detail-fp-err").textContent).toContain("建议怎么做");
+    expect(screen.queryByRole("button", { name: "只修这几句" })).toBeNull();
   });
 
-  it("并排显示双原句、跳章，并只发定点修句提示", async () => {
+  it("并排显示双原句、跳章，并只预填定点修句提示", async () => {
     const issue = makeIssue({ priorQuote: { chapter: 2, text: "林霜把铜镜递给赵宁。" }, currentQuote: { chapter: 3, text: "林霜从袖中拿出铜镜。" } });
     apiMock.fetchJsonImpl = () => Promise.resolve(okCheck([issue]));
     const onOpenChapter = vi.fn();
-    const onRequestTargetedFix = vi.fn();
-    const eventListener = vi.fn();
-    window.addEventListener(WORKBENCH_NARRATOR_PROMPT_EVENT, eventListener);
-    try {
-      render(<LiteHealthAndFactsPanel bookId="book-1" onOpenChapter={onOpenChapter} onRequestTargetedFix={onRequestTargetedFix} />);
-      const compare = await screen.findByLabelText("连续性原句对照");
-      expect(compare.textContent).toContain("前文原句");
-      expect(compare.textContent).toContain("本章原句");
-      fireEvent.click(within(compare).getByRole("button", { name: "第 2 章" }));
-      fireEvent.click(within(compare).getByRole("button", { name: "第 3 章" }));
-      expect(onOpenChapter.mock.calls).toEqual([[2, issue.priorQuote!.text], [3, issue.currentQuote!.text]]);
-      fireEvent.click(screen.getByRole("button", { name: "只修这几句" }));
-      const prompt = onRequestTargetedFix.mock.calls[0]?.[1];
-      expect(onRequestTargetedFix).toHaveBeenCalledWith(issue, prompt);
-      expect(prompt).toContain("林霜把铜镜递给赵宁。");
-      expect(prompt).toContain("林霜从袖中拿出铜镜。");
-      expect(prompt).toContain("不要重写整章");
-      expect(eventListener.mock.calls[0]?.[0].detail).toMatchObject({ bookId: "book-1", prompt });
-      expect(screen.getByRole("button", { name: "有意安排（豁免）" })).toBeTruthy();
-    } finally {
-      window.removeEventListener(WORKBENCH_NARRATOR_PROMPT_EVENT, eventListener);
-    }
+    const onPrefillNarrator = vi.fn();
+    render(<LiteHealthAndFactsPanel bookId="book-1" onOpenChapter={onOpenChapter} onPrefillNarrator={onPrefillNarrator} />);
+    const compare = await screen.findByLabelText("连续性原句对照");
+    expect(compare.textContent).toContain("前文原句");
+    expect(compare.textContent).toContain("本章原句");
+    fireEvent.click(within(compare).getByRole("button", { name: "第 2 章" }));
+    fireEvent.click(within(compare).getByRole("button", { name: "第 3 章" }));
+    expect(onOpenChapter.mock.calls).toEqual([[2, issue.priorQuote!.text], [3, issue.currentQuote!.text]]);
+    expect(screen.queryByRole("button", { name: /逐条修/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "只修这几句" }));
+    expect(onPrefillNarrator).toHaveBeenCalledTimes(1);
+    const prompt = onPrefillNarrator.mock.calls[0]?.[0];
+    expect(prompt).toContain("林霜把铜镜递给赵宁。");
+    expect(prompt).toContain("林霜从袖中拿出铜镜。");
+    expect(prompt).toContain("不要重写整章");
+    expect(screen.getByRole("button", { name: "有意安排（豁免）" })).toBeTruthy();
   });
 
   it("没有可定位原句时不展示空证据或让叙述者盲改", async () => {
     apiMock.fetchJsonImpl = () => Promise.resolve(okCheck([makeIssue({})]));
-    const onSendToNarrator = vi.fn();
-    render(<LiteHealthAndFactsPanel bookId="book-1" onSendToNarrator={onSendToNarrator} />);
+    const onPrefillNarrator = vi.fn();
+    render(<LiteHealthAndFactsPanel bookId="book-1" onPrefillNarrator={onPrefillNarrator} />);
     fireEvent.click(await screen.findByRole("button", { name: "只修这几句" }));
     expect(screen.queryByLabelText("连续性原句对照")).toBeNull();
-    expect(onSendToNarrator.mock.calls[0]?.[0]).toContain("若无法确定具体句子，只说明情况，不要修改");
+    expect(onPrefillNarrator.mock.calls[0]?.[0]).toContain("若无法确定具体句子，只说明情况，不要修改");
   });
 
   it("豁免必须写原因才可确认，确认后移入已豁免列表", async () => {

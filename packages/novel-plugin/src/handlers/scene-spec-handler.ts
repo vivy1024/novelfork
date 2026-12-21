@@ -19,6 +19,7 @@ import {
 import { parseSceneGaps, type SceneGap } from "./scene-gaps.js";
 import { formatAuthorExplanation } from "./diagnostic-explanation.js";
 import { attachWritingBlueprint, requirePassedPreflight } from "./writing-session-record.js";
+import { findActiveWritingGateRun, resolveWritingGate, type BookWritingGateConfig } from "../engine/workflows/writing-gates.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -474,17 +475,38 @@ async function extractWordTarget(cockpitSnapshot?: Record<string, unknown>, book
   return 3000;
 }
 
-/** 本书是否开启严格验收：cockpitSnapshot.bookConfig > bookRoot/book.json；读不到按关闭。 */
-async function readStrictAcceptance(cockpitSnapshot?: Record<string, unknown>, bookRoot?: string): Promise<boolean> {
+/**
+ * 严格验收是否打开：进行中工作流的工序开关 > 本书设置（cockpitSnapshot.bookConfig > bookRoot/book.json）> 默认关。
+ * 与 chapter.commit 同一套解析（engine/workflows/writing-gates.ts）。
+ */
+async function readStrictAcceptance(
+  cockpitSnapshot: Record<string, unknown> | undefined,
+  bookRoot: string | undefined,
+  gateRun: { readonly sessionId?: string; readonly bookId: string },
+): Promise<boolean> {
+  let book: BookWritingGateConfig | null = null;
   const bookConfig = cockpitSnapshot?.bookConfig as { strictAcceptance?: unknown } | undefined;
-  if (typeof bookConfig?.strictAcceptance === "boolean") return bookConfig.strictAcceptance;
-  if (!bookRoot?.trim()) return false;
-  try {
-    const book = JSON.parse(await readFile(join(bookRoot, "book.json"), "utf8")) as { strictAcceptance?: unknown };
-    return book.strictAcceptance === true;
-  } catch {
-    return false;
+  if (typeof bookConfig?.strictAcceptance === "boolean") {
+    book = { strictAcceptance: bookConfig.strictAcceptance };
+  } else if (bookRoot?.trim()) {
+    try {
+      book = JSON.parse(await readFile(join(bookRoot, "book.json"), "utf8")) as BookWritingGateConfig;
+    } catch {
+      book = null;
+    }
   }
+  let run = null;
+  if (gateRun.sessionId?.trim()) {
+    try {
+      const { getStorageDatabase } = await import("@vivy1024/novelfork-core");
+      run = findActiveWritingGateRun(getStorageDatabase(), gateRun.sessionId, gateRun.bookId);
+    } catch {
+      run = null;
+    }
+  }
+  const resolved = resolveWritingGate("strictAcceptance", { book, run });
+  // 「工作流落盘默认严格」只管入库，不把蓝图密度字段变成必填（保持旧书在工作流里的蓝图校验不变）。
+  return resolved.source === "workflow-default" ? false : resolved.value;
 }
 
 // ─── Handler ─────────────────────────────────────────────────────────────────
@@ -575,7 +597,7 @@ ${formatAuthorExplanation(verdict.explanation)}`,
   }
 
   // 严格验收：密度字段为必填（普通模式在后面只提醒）。
-  if (await readStrictAcceptance(cockpitSnapshot, input.bookRoot)) {
+  if (await readStrictAcceptance(cockpitSnapshot, input.bookRoot, { bookId, ...(input.sessionId ? { sessionId: input.sessionId } : {}) })) {
     const gaps = findMissingDensityFields(sceneSpec);
     if (gaps.length > 0) {
       const explanation = explainMissingDensityFields(gaps, "strict");

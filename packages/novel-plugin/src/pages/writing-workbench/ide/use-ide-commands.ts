@@ -4,7 +4,6 @@
 import { useMemo } from "react";
 import type { PaletteCommand } from "./command-palette";
 import type { ViewId } from "./use-panel-manager";
-import { toWireToolName } from "../../../engine/workflows/run-brief";
 import { STORYLINE_SUB_TAB_LABELS, STORYLINE_SUB_TABS, type StorylineSubTab } from "./sidebar-tabs-model";
 
 export interface IdeCommandOptions {
@@ -15,13 +14,6 @@ export interface IdeCommandOptions {
   closeTab: () => void;
   closeAllTabs: () => void;
   openFile?: (name: string) => void;
-  /** 打开导入向导（拆书/续写旧书）。 */
-  openImportWizard?: () => void;
-  /**
-   * 把一条明确请求交给当前叙述者执行（工具链与权限确认仍在 Runtime 侧）。
-   * 命令面板的写作类命令通过它触发，前端不自行执行写工具。
-   */
-  sendToNarrator?: (message: string) => void;
   /** 切到「大纲与脉络」并落在指定画布页签（伏笔中心 / 编年史时间线 / 章后事实…）。 */
   openStorylineTab?: (tab: StorylineSubTab) => void;
 }
@@ -136,36 +128,6 @@ export function useIdeCommands(options: IdeCommandOptions): PaletteCommand[] {
         label: "打开: 全书健康",
         category: "工具",
         execute: () => options.switchView("resources"),
-      },
-      {
-        id: "chapter.preflight",
-        label: "写章预检（就绪度检查）",
-        category: "写作",
-        execute: () => options.sendToNarrator?.(
-          `请用 ${toWireToolName("chapter.preflight")} 检查下一章的写章就绪度，把红绿灯结论和缺什么养料直接讲给我。`,
-        ),
-      },
-      {
-        id: "write.import",
-        label: "导入旧书 / 拆书",
-        category: "写作",
-        execute: () => options.openImportWizard?.(),
-      },
-      {
-        id: "outline.volume",
-        label: "卷纲：查看或生成草案",
-        category: "写作",
-        execute: () => options.sendToNarrator?.(
-          `请用 ${toWireToolName("outline.volume")}(action=get) 读取当前卷纲；如果还没有，就用 action=suggest 生成草案给我确认。`,
-        ),
-      },
-      {
-        id: "chapter.audit.publish",
-        label: "投稿风险自检",
-        category: "写作",
-        execute: () => options.sendToNarrator?.(
-          `请用 ${toWireToolName("chapter.audit")}（mode=publish）对最近章节做投稿风险自检，展示规则来源、敏感词与 AI 味线索的正文证据，并给出人工复核建议。`,
-        ),
       },
       {
         id: "help.shortcuts",

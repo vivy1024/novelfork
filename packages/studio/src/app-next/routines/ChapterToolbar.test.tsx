@@ -1,18 +1,15 @@
 // @vitest-environment jsdom
-import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { ChapterToolbar } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench";
 
 describe("ChapterToolbar (Studio DOM Integration)", () => {
   beforeEach(() => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
-        ok: true,
-        headers: new Headers({ "content-type": "application/json" }),
-        json: async () => ({ issues: [] }),
-      })
-    );
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(
+      url.includes("/filter/deslop")
+        ? { result: { edits: [], manualFlags: [{ rule: "tone", excerpt: "不自然的转折", reason: "过渡生硬" }] } }
+        : { issues: [{ issueId: "issue-1", category: "AI套词", severity: "warning", description: "「不自然的转折」用词生硬" }] },
+    )));
   });
 
   afterEach(() => {
@@ -20,117 +17,30 @@ describe("ChapterToolbar (Studio DOM Integration)", () => {
     vi.unstubAllGlobals();
   });
 
-  it("支持展开收起与切换 Tab", async () => {
-    render(
-      <ChapterToolbar
-        bookId="book-1"
-        chapterNumber={1}
-        content="主角陈平安拔剑向前。"
-      />
-    );
-
-    const toggleBtn = screen.getByRole("button", { name: /章节体检/ });
-    fireEvent.click(toggleBtn);
-
+  it("章节体检仅保留本地润色、已保存的审稿意见与发布检查", async () => {
+    render(<ChapterToolbar bookId="book-1" chapterNumber={1} content="正文中有不自然的转折。" />);
+    const toggle = screen.getByRole("button", { name: "章节体检" });
+    fireEvent.click(toggle);
     expect(screen.getByText("人味润色")).toBeTruthy();
-    expect(screen.getByText("叙事审计")).toBeTruthy();
-    expect(screen.getByText("对抗审查")).toBeTruthy();
-    expect(screen.getByText("本章审稿")).toBeTruthy();
-    expect(screen.getByText("发布检查")).toBeTruthy();
+    expect(screen.queryByText(/叙事审计|对抗审查|审查本章/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "扫描本章" }));
+    expect(await screen.findByText(/过渡生硬/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /交叙述者/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "发布检查" }));
+    expect(screen.getByText("全书发布检查")).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.queryByText("发布检查")).toBeNull();
   });
 
-  it("切换章节或作品时自动清理前一章分析与错误状态，避免串章串书", async () => {
-    const { rerender } = render(
-      <ChapterToolbar
-        bookId="book-1"
-        chapterNumber={1}
-        content="第一章内容"
-      />
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /章节体检/ }));
-    fireEvent.click(screen.getByRole("button", { name: "叙事审计" }));
-    fireEvent.click(screen.getByRole("button", { name: "交叙述者审计" }));
-
-    expect(await screen.findByText("当前视图没有可用的叙述者，无法执行叙事审计。")).toBeTruthy();
-
-    rerender(
-      <ChapterToolbar
-        bookId="book-1"
-        chapterNumber={2}
-        content="第二章内容"
-      />
-    );
-
-    expect(screen.queryByText("当前视图没有可用的叙述者，无法执行叙事审计。")).toBeNull();
-  });
-
-  it("对抗审查唤起时正确调用 onSendToNarrator，并处理异步错误反馈", async () => {
-    const onSend = vi.fn().mockRejectedValue(new Error("网络中断或叙述者不可用"));
-
-    render(
-      <ChapterToolbar
-        bookId="book-1"
-        chapterNumber={3}
-        content="第三章正文内容..."
-        onSendToNarrator={onSend}
-      />
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /章节体检/ }));
-    fireEvent.click(screen.getByRole("button", { name: "对抗审查" }));
-
-    const runBtn = screen.getByRole("button", { name: "唤起工作流审查" });
-    fireEvent.click(runBtn);
-
-    expect(await screen.findByText("网络中断或叙述者不可用")).toBeTruthy();
-    expect(onSend).toHaveBeenCalledWith(expect.stringContaining("第三章正文内容"));
-  });
-
-  it("审稿意见生成修订提案时若 onSendToNarrator 抛错能正确捕获并提示", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
-        ok: true,
-        headers: new Headers({ "content-type": "application/json" }),
-        json: async () => ({
-          issues: [
-            {
-              issueId: "issue-1",
-              category: "AI套词",
-              severity: "warning",
-              description: "出现了不自然的转折句式",
-              suggestion: "删除不必要转折",
-              quote: "不自然的转折",
-            },
-          ],
-        }),
-      })
-    );
-
-    const onSend = vi.fn().mockRejectedValue(new Error("叙述者忙碌中"));
-
-    render(
-      <ChapterToolbar
-        bookId="book-1"
-        chapterNumber={1}
-        content="正文中有不自然的转折句式出现。"
-        onSendToNarrator={onSend}
-      />
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /章节体检/ }));
+  it("审稿记录只提供原文定位，切换章节清除旧定位提示", async () => {
+    const props = { bookId: "book-1", content: "正文中有不自然的转折句式出现。" };
+    const { rerender } = render(<ChapterToolbar {...props} chapterNumber={1} />);
+    fireEvent.click(screen.getByRole("button", { name: "章节体检" }));
     fireEvent.click(screen.getByRole("button", { name: /本章审稿/ }));
-
-    await waitFor(() => {
-      expect(screen.getByText("出现了不自然的转折句式")).toBeTruthy();
-    });
-
-    const autofixBtn = screen.getByTestId("audit-issue-autofix");
-    fireEvent.click(autofixBtn);
-
-    await waitFor(() => {
-      expect(screen.getByText("叙述者忙碌中")).toBeTruthy();
-    });
+    fireEvent.click(await screen.findByRole("button", { name: "定位原文" }));
+    expect(screen.getByText("已定位：不自然的转折")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "生成修订提案" })).toBeNull();
+    rerender(<ChapterToolbar {...props} chapterNumber={2} />);
+    expect(screen.queryByText(/已定位：/)).toBeNull();
   });
 });

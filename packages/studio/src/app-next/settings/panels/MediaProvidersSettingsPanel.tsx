@@ -404,9 +404,11 @@ export function MediaProvidersSettingsPanel({ client = defaultClient }: MediaPro
                     </Badge>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                    <span>{item.protocol}</span>
+                    <span>{PROTOCOL_OPTIONS.find((opt) => opt.value === item.protocol)?.label ?? item.protocol}</span>
                     {item.model ? <span>· {item.model}</span> : null}
-                    <span>· {item.capabilities.join(" / ")}</span>
+                    <span>
+                      · {item.capabilities.map((cap) => ALL_CAPABILITIES.find((opt) => opt.id === cap)?.label ?? cap).join(" / ")}
+                    </span>
                   </div>
                 </button>
               );

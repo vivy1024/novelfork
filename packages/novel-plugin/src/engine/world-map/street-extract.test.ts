@@ -8,8 +8,8 @@ import { streetTileCount, type StreetBounds } from "./street-contract.js";
 import { planStreetExtract } from "./street-extract.js";
 import { MAX_STREET_RANGE, StreetError } from "./street-source.js";
 
-const washington = new Uint8Array(readFileSync(new URL("./offline-data/world-washington.pmtiles", import.meta.url)));
-const city: StreetBounds = [-77.119759, 38.791645, -76.909393, 38.995845];
+const xian = new Uint8Array(readFileSync(new URL("./offline-data/world-xian.pmtiles", import.meta.url)));
+const city: StreetBounds = [108.84, 34.18, 109.04, 34.34];
 const world: StreetBounds = [-180, -85.051128, 180, 85.051128];
 const signal = new AbortController().signal;
 
@@ -64,32 +64,33 @@ const repeated = (n: number, value: number) => Array<number>(n).fill(value);
 
 describe("Protomaps 区域裁包", () => {
   it("裁切内置真实 MVT：保留压缩、图层、署名和选区内原瓦片，排除低级别和范围外瓦片", async () => {
-    const { source, calls } = memory(washington);
-    const bounds: StreetBounds = [-77.077, 38.835, -77.003, 38.943];
+    const { source, calls } = memory(xian);
+    const bounds: StreetBounds = [108.91, 34.22, 108.97, 34.3];
     const plan = await planStreetExtract(source, bounds, 14, signal);
-    const tileStart = bytesToHeader(washington.buffer).tileDataOffset;
+    const tileStart = bytesToHeader(xian.buffer).tileDataOffset;
     expect(calls.every(([offset, length]) => offset + length <= tileStart)).toBe(true);
     const output = await collect(plan.chunks(0));
     expect(output.byteLength).toBe(plan.bytes);
     const pm = new PMTiles(memory(output).source);
-    const original = new PMTiles(memory(washington).source);
+    const original = new PMTiles(memory(xian).source);
     const header = await pm.getHeader();
     expect(header).toMatchObject({ specVersion: 3, tileType: TileType.Mvt, tileCompression: Compression.Gzip,
       minZoom: 7, maxZoom: 14, minLon: bounds[0], minLat: bounds[1], maxLon: bounds[2], maxLat: bounds[3] });
     expect(await pm.getMetadata()).toEqual(await original.getMetadata());
     expect(calls.filter(([offset]) => offset >= tileStart).length).toBeLessThan(header.numTileContents);
-    for (const [z, x, y] of [[7, 36, 48], [12, 1171, 1566], [14, 4685, 6267]]) {
+    for (const [z, x, y] of [[7, 102, 51], [12, 3287, 1632], [14, 13150, 6530]]) {
       const tile = await original.getZxy(z, x, y);
       expect(tile?.data.byteLength).toBeGreaterThan(0);
       expect((await pm.getZxy(z, x, y))?.data).toEqual(tile!.data);
     }
-    expect(await pm.getZxy(6, 18, 24)).toBeUndefined();
-    expect(await original.getZxy(14, 4690, 6267)).toBeDefined();
-    expect(await pm.getZxy(14, 4690, 6267)).toBeUndefined();
+    expect(await original.getZxy(6, 51, 25)).toBeDefined();
+    expect(await pm.getZxy(6, 51, 25)).toBeUndefined();
+    expect(await original.getZxy(14, 13153, 6530)).toBeDefined();
+    expect(await pm.getZxy(14, 13153, 6530)).toBeUndefined();
   });
 
   it("重建计划的 SHA-256 一致；从头、索引中间、瓦片中间、末尾续传都不回读旧块", async () => {
-    const { source, calls } = memory(washington);
+    const { source, calls } = memory(xian);
     const initial = await planStreetExtract(source, city, 14, signal);
     calls.length = 0;
     const all = await collect(initial.chunks(0));
@@ -176,7 +177,7 @@ describe("Protomaps 区域裁包", () => {
   });
 
   it("百万瓦片、非法范围和错误精度在联网前拒绝；取消后不再读瓦片", async () => {
-    const { source, calls } = memory(washington);
+    const { source, calls } = memory(xian);
     await expect(planStreetExtract(source, world, 15, signal)).rejects.toThrow("降低精度或缩小范围");
     await expect(planStreetExtract(source, [179, -1, -179, 1], 10, signal)).rejects.toThrow(StreetError);
     for (const z of [6, 7.5, 16]) await expect(planStreetExtract(source, city, z, signal)).rejects.toThrow(StreetError);

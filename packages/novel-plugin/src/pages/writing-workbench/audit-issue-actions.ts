@@ -88,22 +88,12 @@ export function isAutoFixableIssue(issue: AuditIssueLite, locate: LocateQuoteRes
   return true;
 }
 
-export function buildAuditFixProposalMessage(input: {
-  readonly chapterNumber?: number;
-  readonly issue: AuditIssueLite;
-  readonly quote: string;
-}): string {
-  const chapter = input.chapterNumber ? `第 ${input.chapterNumber} 章` : "本章";
+export function buildAuditFixTask(issue: AuditIssueLite): string {
   return [
-    `请为${chapter}生成定点修订提案，先不要直接覆盖正文。`,
-    `问题：[${input.issue.severity ?? "warning"}] ${input.issue.category ?? "审稿"} — ${input.issue.description ?? ""}`,
-    input.issue.suggestion ? `建议：${input.issue.suggestion}` : "",
-    "",
-    "定位原文：",
-    input.quote,
-    "",
-    "请用 pipeline.revise / reviser spot-fix，只改问题句及其前后各一句，改完把提案给我确认。",
-  ].filter((line) => line !== undefined).join("\n");
+    "请按以下审稿意见生成定点修订提案，只改选中原文，不要带上前后句。",
+    `问题：[${issue.severity ?? "warning"}] ${issue.category ?? "审稿"} — ${issue.description ?? ""}`,
+    issue.suggestion ? `建议：${issue.suggestion}` : "",
+  ].filter(Boolean).join("\n");
 }
 
 export const LOCATE_IN_EDITOR_EVENT = "novelfork:locate-in-editor";

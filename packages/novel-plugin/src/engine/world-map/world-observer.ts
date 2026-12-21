@@ -107,7 +107,8 @@ export async function restrictWorldProjection(source: WorldProjectionResult, boo
     if (!visible.has(id)) continue;
     const placed = revealed(id) && placement && allowedMaps.has(placement.mapId);
     map.locations.push({ id, name, kind,
-      ...(placed ? { placement } : {}),
+      // 落位依据可能含作者推断或联网资料，只披露已知坐标。
+      ...(placed && placement ? { placement: { mapId: placement.mapId, pos: placement.pos } } : {}),
       ...(placed && parentLocationId && revealed(parentLocationId) ? { parentLocationId } : {}),
     });
   }

@@ -104,10 +104,14 @@ export interface NovelWorkflowStep {
   /** 审校工序：不通过时沿打回线自动打回的最大轮数（0–5），缺省 MAX_AUDIT_AUTO_RETURNS。 */
   readonly maxAutoReturns?: number;
   /**
-   * 落盘工序（工具含 chapter.commit）的严格验收：缺省即打开——触犯蓝图禁区或仍有严重审计问题时不入库。
-   * 显式 false 才退回普通入库（只给建议）。对不落盘的工序无效。
+   * 严格验收（落盘工序上配置）：触犯蓝图禁区或仍有严重审计问题时不入库；false 只给建议。
+   * 缺省跟随本书设置（本书也没设过时，工作流落盘按旧行为严格处理）。见 writing-gates.ts。
    */
   readonly strictAcceptance?: boolean;
+  /** 没写到也拦（落盘工序上配置）：蓝图要求的内容没写到也不入库。缺省跟随本书设置（默认关）。 */
+  readonly blockUnfulfilledBlueprint?: boolean;
+  /** 写前提示「本卷目标」：写前预检把当前卷目标放进召回包。缺省跟随本书设置（默认关）。 */
+  readonly volumeGoalReminder?: boolean;
 }
 
 /** 工作流方案：图结构（节点 + 连线 + 草稿 / 发布状态）。 */

@@ -9,6 +9,7 @@ export {
   type CompareSelectionSnapshot,
   type DissectBookIdentity,
   type DissectBookKind,
+  type DissectChapterTarget,
   type DissectOpenTargetRequest,
   type DissectReadingContext,
   type StudyAction,
@@ -64,5 +65,5 @@ export {
   type WorkbenchDeepLinkTarget,
 } from "./deep-link";
 
-export { PracticeWorkshopPanel, practiceDraftStorageKey, practiceStageLabel, buildReviewRequestMessage, buildPromptRequestMessage } from "./practice/PracticeWorkshopPanel";
+export { PracticeWorkshopPanel, practiceDraftStorageKey, practiceStageLabel, buildReviewRequestMessage } from "./practice/PracticeWorkshopPanel";
 export type { PracticeWorkshopPanelProps, PracticeSessionDetail, PracticeSessionSummaryItem, PracticeReviewPayload } from "./practice/PracticeWorkshopPanel";

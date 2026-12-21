@@ -239,6 +239,26 @@ describe("useChapterLiveStream", () => {
     expect(onDomainToolCompleted).toHaveBeenCalledTimes(1);
   });
 
+  it("练笔过长截断仍能按开始帧定位；失败保留摘要，不广播稿件或触发整书重载", () => {
+    addListener.mockReturnValue({ _id: 1 });
+    subscribe.mockReturnValue({ _id: 2 });
+    const onDomainToolCompleted = vi.fn();
+    renderHook((props) => useChapterLiveStream(props), {
+      initialProps: { ...scope, onChapterWriteCompleted: vi.fn(), onDomainToolCompleted },
+    });
+    const receive = addListener.mock.calls[0]![1];
+    const tool = { narratorId: scope.narratorId, toolName: "book_import", toolUseId: "p1" };
+    const draft = { action: "practice_draft", practiceSessionId: "session-a" };
+    act(() => receive({ ...tool, type: "tool_started", input: { ...draft, draft: "稿件" } }));
+    act(() => receive({ ...tool, type: "tool_completed", status: "success", output: '{"ok":true,"data":…' }));
+    expect(onDomainToolCompleted.mock.calls[0]![0]).toMatchObject({ scopes: ["practice"], reloadWorkspace: false, practice: draft });
+    const review = { ...draft, action: "practice_review" };
+    act(() => receive({ ...tool, toolUseId: "p2", type: "tool_completed", status: "fail",
+      output: JSON.stringify({ ok: false, summary: "请补充追问", data: review }) }));
+    expect(onDomainToolCompleted.mock.calls[1]![0].practice).toEqual({ ...review, error: "请补充追问" });
+    expect(JSON.stringify(onDomainToolCompleted.mock.calls)).not.toContain("稿件");
+  });
+
   it("memory.events 按 tool_started 携带的 input.action 细分派发；只读动作不打扰", () => {
     addListener.mockReturnValue({ _id: 1 });
     subscribe.mockReturnValue({ _id: 2 });

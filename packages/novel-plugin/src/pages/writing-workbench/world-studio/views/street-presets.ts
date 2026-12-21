@@ -25,7 +25,7 @@ export const streetPresets = [
   city("柏林中心", 13.4, 52.52, "berlin"), city("罗马中心", 12.49, 41.9, "rome"),
   city("莫斯科中心", 37.62, 55.75, "moscow"), city("伊斯坦布尔中心", 28.98, 41.01, "istanbul"),
   city("纽约中心", -73.99, 40.75, "new york nyc"), city("洛杉矶中心", -118.25, 34.05, "los angeles"),
-  city("旧金山中心", -122.42, 37.77, "san francisco"), city("华盛顿特区", -77.04, 38.9, "washington dc"),
+  city("旧金山中心", -122.42, 37.77, "san francisco"),
   city("多伦多中心", -79.38, 43.65, "toronto"), city("墨西哥城中心", -99.13, 19.43, "mexico city"),
   city("圣保罗中心", -46.63, -23.55, "sao paulo"), city("里约热内卢中心", -43.2, -22.91, "rio de janeiro"),
   city("开罗中心", 31.24, 30.05, "cairo"), city("内罗毕中心", 36.82, -1.29, "nairobi"),

@@ -75,7 +75,7 @@ async function renderPanel(foreshadows: readonly DebtLike[]) {
       throw new Error(`unexpected fetch: ${url}`);
     }),
   );
-  render(<ForeshadowCenterPanel bookId="book-1" currentChapter={20} />);
+  render(<ForeshadowCenterPanel bookId="book-1" currentChapter={20} onPrefillNarrator={vi.fn()} />);
   await waitFor(() => expect(screen.getByTestId("foreshadow-center")).toBeTruthy(), { timeout: 3000 });
 }
 
@@ -89,6 +89,11 @@ afterEach(() => {
 });
 
 describe("ForeshadowCenterPanel 统计口径", () => {
+  it("没有伏笔时仅引导去右侧对话，不提供梳理按钮", async () => {
+    await renderPanel([]);
+    expect(await screen.findByText(/可以在右侧对话里让叙述者梳理伏笔/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /梳理伏笔/ })).toBeNull();
+  });
   it("「已逾期」只数 urgency=overdue，临近回收（watch）单独计数不混入超期", async () => {
     await renderPanel([
       debt("overdue-1", "overdue"),
@@ -231,7 +236,7 @@ describe("ForeshadowCenterPanel 统计口径", () => {
     const onOpenChapter = vi.fn();
     const onOpenEntityDetail = vi.fn();
     const onOpenWorldMap = vi.fn();
-    const onSendToNarrator = vi.fn(async () => undefined);
+    const onPrefillNarrator = vi.fn();
 
     const loreEntries = [
       {
@@ -272,7 +277,7 @@ describe("ForeshadowCenterPanel 统计口径", () => {
         onOpenChapter={onOpenChapter}
         onOpenEntityDetail={onOpenEntityDetail}
         onOpenWorldMap={onOpenWorldMap}
-        onSendToNarrator={onSendToNarrator}
+        onPrefillNarrator={onPrefillNarrator}
       />,
     );
 
@@ -300,10 +305,11 @@ describe("ForeshadowCenterPanel 统计口径", () => {
     expect(onOpenWorldMap).toHaveBeenCalledWith("loc-bridge");
     expect(screen.queryByTestId("foreshadow-locate-map-loc-unplaced")).toBeNull();
 
-    // 用户显式触发叙述者商量，只带必要上下文且要求不自动改回收状态
+    // 仅预填构思请求，不改回收状态，也不提示已发送。
     fireEvent.click(screen.getByTestId("foreshadow-ask-narrator-hook-bridge"));
-    await waitFor(() => expect(onSendToNarrator).toHaveBeenCalledTimes(1));
-    expect(onSendToNarrator).toHaveBeenCalledWith(expect.stringContaining("不要自动修改伏笔回收状态"));
+    expect(onPrefillNarrator).toHaveBeenCalledTimes(1);
+    expect(onPrefillNarrator).toHaveBeenCalledWith(expect.stringContaining("不要自动修改伏笔回收状态"));
+    expect(screen.queryByText(/已把伏笔构思请求/)).toBeNull();
   });
 });
 

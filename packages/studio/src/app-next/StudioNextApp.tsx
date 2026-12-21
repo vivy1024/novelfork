@@ -204,6 +204,7 @@ function providerSummaryRecord(
 
 type ProviderRuntimeStatusView = {
   readonly hasUsableModel?: boolean;
+  readonly hasProvider?: boolean;
   /** 模型状态说明；未就绪时是服务端给出的具体原因。 */
   readonly label?: string;
   readonly defaultProvider?: string;
@@ -536,7 +537,8 @@ function RouteMountPoint({
           </Suspense>
         </LazyErrorBoundary>
       );
-    case "book":
+    case "book": {
+      const modelStatus = loading || error ? null : providerRuntimeStatus(providerStatus);
       return (
         <LazyErrorBoundary fallbackLabel="写作工作台">
           <Suspense fallback={<LazyFallback />}>
@@ -554,22 +556,32 @@ function RouteMountPoint({
               }}
               onCanvasContextChange={onCanvasContextChange}
               onNavigateToConversation={onNavigateToConversation}
+              modelSetupRequired={modelStatus?.hasUsableModel === false}
+              shellSessions={sessions}
+              onConfigureModel={() => onNavigate({
+                kind: "settings",
+                path: modelStatus?.hasProvider === false ? "/settings/providers" : "/settings/models",
+              })}
               onChanged={reloadRuntimeShell}
               client={runtimeClient}
               onOpenWorkflows={() => {
                 onSelectBook(route.bookId);
                 onNavigate({ kind: "book", bookId: route.bookId, zone: "workflow" });
               }}
+              onOpenGlobalDissect={(dissectTarget) => onNavigate({ kind: "dissect", dissectTarget })}
               onBackToShelf={() => onNavigate({ kind: "books" })}
             />
           </Suspense>
         </LazyErrorBoundary>
       );
+    }
     case "dissect":
       return (
         <LazyErrorBoundary fallbackLabel="拆书与练笔">
           <Suspense fallback={<LazyFallback />}>
             <GlobalDissectPageLazy
+              key={toShellPath(route)}
+              initialTarget={route.dissectTarget}
               books={books}
               client={runtimeClient}
               dissectDocPath={route.dissectDocPath}

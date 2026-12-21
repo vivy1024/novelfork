@@ -8,7 +8,6 @@ import {
 } from "@vivy1024/novelfork-core/utils/length-metrics";
 
 import { Button } from "@/components/ui/button";
-import { toast } from "@/components/ui/toast";
 import { Badge } from "@/components/ui/badge";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Save, FileText, AlertCircle, BookOpen, Loader2, GitCompare } from "lucide-react";
@@ -44,7 +43,6 @@ import { VariantsPanel } from "./VariantsPanel";
 import { AuthorShareBadge } from "./AuthorShareBadge";
 import type { CanvasContext, OpenResourceTab, WorkspaceResourceRef, WorkspaceResourceViewKind } from "@/shared/agent-native-workspace";
 import { type WorkbenchResourceKind, type WorkbenchResourceNode } from "./useWorkbenchResources";
-import { toWireToolName } from "../../engine/workflows/run-brief";
 import { RESOURCE_TYPE_TONE, toneIconClass } from "./category-tones";
 import { buildTabCompleteRequestBody } from "./tab-complete-request";
 
@@ -149,11 +147,6 @@ function resolveChapterWordTarget(node: WorkbenchResourceNode, nodes: readonly W
     ?? asFinitePositiveNumber(book?.chapterWordCount);
 }
 
-async function sendNarratorRequest(send: (message: string) => Promise<void> | void, message: string) {
-  try { await send(message); }
-  catch (error) { toast(error instanceof Error ? error.message : "未能把请求发给叙述者，请重试。", "error"); }
-}
-
 function ChapterStatusBar({
   chapterNumber,
   showChapterNumber = true,
@@ -162,7 +155,6 @@ function ChapterStatusBar({
   language,
   stage,
   onOpenMemoryTab,
-  onSendToNarrator,
   bookId,
   revision,
 }: {
@@ -173,7 +165,6 @@ function ChapterStatusBar({
   language: LengthLanguage;
   stage?: ChapterStageStatus;
   onOpenMemoryTab?: () => void;
-  onSendToNarrator?: (message: string) => Promise<void> | void;
   bookId?: string;
   revision?: string | number;
 }) {
@@ -197,18 +188,6 @@ function ChapterStatusBar({
           <Badge variant="outline" className={`h-4 px-1.5 text-2xs ${stageBadge.className}`} data-testid="chapter-stage-badge">
             {stageBadge.label}
           </Badge>
-        ) : null}
-        {stage === "uncommitted" && typeof chapterNumber === "number" && onSendToNarrator ? (
-          <button
-            type="button"
-            className="min-h-8 rounded px-1 font-medium text-primary hover:underline focus-visible:ring-2"
-            data-testid="chapter-stage-commit-btn"
-            onClick={() => {
-              sendNarratorRequest(onSendToNarrator, `第 ${chapterNumber} 章正文已写入磁盘但尚未正式入库，请调用 ${toWireToolName("chapter.commit")} 完成审计校验、正式入库与章后记忆结算。`);
-            }}
-          >
-            提交入库
-          </button>
         ) : null}
         {(stage === "unsettled" || stage === "stale") && onOpenMemoryTab ? (
           <button
@@ -263,7 +242,7 @@ export function resolveCurrentChapter(nodes: readonly WorkbenchResourceNode[] | 
   return undefined;
 }
 
-function ToolPanelView({ toolPanel, bookId, bookPlatform, repositoryPath, currentChapter, onJumpToChapter, onOpenJingweiEntry, onSendToNarrator }: { toolPanel: ToolPanelId; bookId: string; bookPlatform?: string; repositoryPath?: string; currentChapter?: number; onJumpToChapter?: (chapterNumber: number) => void; onOpenJingweiEntry?: (entryId: string) => boolean; onSendToNarrator?: (message: string) => Promise<void> | void }) {
+function ToolPanelView({ toolPanel, bookId, bookPlatform, repositoryPath, currentChapter, onJumpToChapter, onOpenJingweiEntry, onPrefillNarrator }: { toolPanel: ToolPanelId; bookId: string; bookPlatform?: string; repositoryPath?: string; currentChapter?: number; onJumpToChapter?: (chapterNumber: number) => void; onOpenJingweiEntry?: (entryId: string) => boolean; onPrefillNarrator?: (text: string) => void }) {
   switch (toolPanel) {
     // 工作流不是工具面板：它的唯一入口是写作侧栏的「工作流：按工序写这一章」（写作 › 工作流）。
     case "quality":
@@ -274,6 +253,7 @@ function ToolPanelView({ toolPanel, bookId, bookPlatform, repositoryPath, curren
             currentChapter={currentChapter}
             onJumpToChapter={onJumpToChapter}
             onOpenJingweiEntry={onOpenJingweiEntry}
+            onPrefillNarrator={onPrefillNarrator}
           />
         </Suspense>
       );
@@ -289,6 +269,7 @@ function ToolPanelView({ toolPanel, bookId, bookPlatform, repositoryPath, curren
             currentChapter={currentChapter}
             onJumpToChapter={onJumpToChapter}
             onOpenJingweiEntry={onOpenJingweiEntry}
+            onPrefillNarrator={onPrefillNarrator}
           />
         </Suspense>
       );
@@ -352,6 +333,7 @@ export interface WorkbenchCanvasProps {
    * 产品 HTTP 适配层没有 Provider，这类动作必须由 Runtime 的叙述者执行。
    */
   onSendToNarrator?: (message: string) => Promise<void> | void;
+  onPrefillNarrator?: (text: string) => void;
   /** 当前打开的本书叙述者会话 id（供「写作 › 工作流」启动工作流）。 */
   narratorId?: string;
   /** 叙述者结果卡送回的待审阅选区候选；仅在 chapterNumber 与当前章节一致时显示。 */
@@ -374,7 +356,7 @@ export interface WorkbenchCanvasProps {
   onCreateFirstChapter?: () => void;
 }
 
-export function WorkbenchCanvas({ node, nodes = [], loreEntries, bookId, repositoryPath, runtimeFetch, onSave, draftOwnerId, draftPane, onChapterSnapshot, onRetryDetail, mutationPaused = false, onCanvasContextChange = () => undefined, onGuideComplete, chapterActions, jingweiActions, toolbarSlotRef, isActive = true, onJumpToChapter, onOpenWriteView, onOpenJingweiEntry, onOpenEntityDetail, onOpenEntityDrawer, onPromoteOutline, onSendToNarrator, onOpenResourceNode, narratorId, selectionCandidate, onDismissSelectionCandidate, liveChapterStream, chapterStageSummary, onOpenWorkflowStudio, onLocateEntryOnWorldMap, worldMapFocusEntryId, loreTreesPreferredKind, studioCleanChrome = false, onCreateFirstChapter }: WorkbenchCanvasProps) {
+export function WorkbenchCanvas({ node, nodes = [], loreEntries, bookId, repositoryPath, runtimeFetch, onSave, draftOwnerId, draftPane, onChapterSnapshot, onRetryDetail, mutationPaused = false, onCanvasContextChange = () => undefined, onGuideComplete, chapterActions, jingweiActions, toolbarSlotRef, isActive = true, onJumpToChapter, onOpenWriteView, onOpenJingweiEntry, onOpenEntityDetail, onOpenEntityDrawer, onPromoteOutline, onSendToNarrator, onPrefillNarrator, onOpenResourceNode, narratorId, selectionCandidate, onDismissSelectionCandidate, liveChapterStream, chapterStageSummary, onOpenWorkflowStudio, onLocateEntryOnWorldMap, worldMapFocusEntryId, loreTreesPreferredKind, studioCleanChrome = false, onCreateFirstChapter }: WorkbenchCanvasProps) {
   const chapterStream = node?.kind === "chapter" && liveChapterStream?.chapterNumber === node.metadata?.chapterNumber ? liveChapterStream : null;
   const isLiveWrite = chapterStream?.toolName === "Write";
   // 执笔和章节目录变更期间，不允许编辑器再加入自动保存队列。
@@ -537,7 +519,7 @@ export function WorkbenchCanvas({ node, nodes = [], loreEntries, bookId, reposit
           onJumpToChapter={onJumpToChapter}
           studioCleanChrome={studioCleanChrome}
           onCreateFirstChapter={onCreateFirstChapter}
-          onSendToNarrator={onSendToNarrator}
+          onPrefillNarrator={onPrefillNarrator}
         />
       );
     }
@@ -571,7 +553,7 @@ export function WorkbenchCanvas({ node, nodes = [], loreEntries, bookId, reposit
               currentChapter={resolveCurrentChapter(nodes)}
               onJumpToChapter={onJumpToChapter}
               onOpenJingweiEntry={onOpenJingweiEntry}
-              onSendToNarrator={onSendToNarrator}
+              onPrefillNarrator={onPrefillNarrator}
             />
           </div>
         </div>
@@ -704,7 +686,6 @@ export function WorkbenchCanvas({ node, nodes = [], loreEntries, bookId, reposit
           targetWords={resolveChapterWordTarget(node, nodes)}
           language={resolveBookLanguage(nodes)}
           stage={typeof node.metadata?.chapterNumber === "number" ? chapterStageSummary?.[node.metadata.chapterNumber] : undefined}
-          onSendToNarrator={onSendToNarrator}
           bookId={bookId}
           revision={typeof node.metadata?.updatedAt === "string" ? node.metadata.updatedAt : typeof node.metadata?.version === "number" ? node.metadata.version : undefined}
         />
@@ -805,16 +786,13 @@ export function WorkbenchCanvas({ node, nodes = [], loreEntries, bookId, reposit
         </Sheet>
       )}
 
-      {/* T4b 改章 stale 横幅：dirty 时防抖比对指纹，提示重结算；没有叙述者通道时不装作能重结算 */}
+      {/* 正文改动后防抖比对指纹，提示直接重结算。 */}
       {isChapterWorkflowNode(node) && bookId && dirty && typeof node.metadata?.chapterNumber === "number" && content.trim() && (
         <Suspense fallback={null}>
           <ChapterSettlementBanner
             bookId={bookId}
             chapterNumber={node.metadata.chapterNumber}
             content={content}
-            {...(onSendToNarrator
-              ? { onAskResettle: () => { sendNarratorRequest(onSendToNarrator, `请对第 ${node.metadata?.chapterNumber} 章重新执行 ${toWireToolName("memory.settle")}（action=chapter，force=true），正文已修改需要刷新叙事记忆。`); } }
-              : {})}
           />
         </Suspense>
       )}
@@ -827,7 +805,6 @@ export function WorkbenchCanvas({ node, nodes = [], loreEntries, bookId, reposit
           content={content}
           bookPlatform={resolveBookPlatform(nodes)}
           onApplyContent={setContent}
-          onSendToNarrator={onSendToNarrator}
         />
       )}
     </div>
@@ -848,7 +825,7 @@ function DefaultCockpitViewWithGuide({
   onJumpToChapter,
   studioCleanChrome = false,
   onCreateFirstChapter,
-  onSendToNarrator,
+  onPrefillNarrator,
 }: {
   bookId: string;
   bookTitle: string;
@@ -859,7 +836,7 @@ function DefaultCockpitViewWithGuide({
   onJumpToChapter?: (chapterNumber: number, quote?: string) => void;
   studioCleanChrome?: boolean;
   onCreateFirstChapter?: () => void;
-  onSendToNarrator?: (message: string) => Promise<void> | void;
+  onPrefillNarrator?: (text: string) => void;
 }) {
   // 判据与写作侧栏的起书引导卡共用（new-book-guide-state），两处不会各说各话。
   const hasChapters = containsChapterNode(nodes);
@@ -878,7 +855,7 @@ function DefaultCockpitViewWithGuide({
   }
 
   if (!studioCleanChrome) {
-    return <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} {...(onSendToNarrator ? { onSendToNarrator } : {})} />;
+    return <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} {...(onPrefillNarrator ? { onPrefillNarrator } : {})} />;
   }
 
   return (
@@ -918,26 +895,12 @@ function DefaultCockpitViewWithGuide({
             >
               {expandGuide ? "收起创作十问向导" : "填写创作十问 & 扫榜选材（可选）"}
             </Button>
-            {onSendToNarrator ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  sendNarratorRequest(onSendToNarrator,
-                    `我刚创建新书《${bookTitle}》，请先结合本书设定帮我推演黄金三章开篇冲突、核心卖点与第 1 章镜头蓝图。`,
-                  );
-                }}
-              >
-                让右侧叙述者构思黄金三章
-              </Button>
-            ) : null}
           </div>
         </div>
 
         {expandGuide ? (
           <div className="rounded-lg border border-border bg-card p-4 shadow-xs">
-            <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} {...(onSendToNarrator ? { onSendToNarrator } : {})} />
+            <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} {...(onPrefillNarrator ? { onPrefillNarrator } : {})} />
           </div>
         ) : null}
       </div>

@@ -19,12 +19,17 @@ vi.mock("./runtime/useRuntimeShellData", () => ({
 }));
 
 vi.mock("./runtime/RuntimeWritingWorkbenchRoute", () => ({
-  RuntimeWritingWorkbenchRoute: ({ bookId, activeZone, dissectMode, dissectDocPath }: {
+  RuntimeWritingWorkbenchRoute: ({ bookId, activeZone, dissectMode, dissectDocPath, modelSetupRequired, onConfigureModel }: {
     bookId: string;
     activeZone?: string;
     dissectMode?: string;
     dissectDocPath?: string;
-  }) => <div data-testid="workbench-route">{[bookId, activeZone, dissectMode, dissectDocPath].filter(Boolean).join(" | ")}</div>,
+    modelSetupRequired?: boolean;
+    onConfigureModel?: () => void;
+  }) => <div data-testid="workbench-route">
+    {[bookId, activeZone, dissectMode, dissectDocPath].filter(Boolean).join(" | ")}
+    {modelSetupRequired ? <button type="button" onClick={onConfigureModel}>去设置模型</button> : null}
+  </div>,
 }));
 
 import { StudioNextApp } from "./StudioNextApp";
@@ -76,6 +81,26 @@ function renderProductionRoute(initialPath: string, books: { id: string; title: 
 const twoBooks = [{ id: "book-1", title: "第一部" }, { id: "book-2", title: "第二部" }];
 const reportPath = "story/dissect-library/小说/样书/报告 #1.md";
 
+describe("StudioNextApp 工作台的模型设置入口", () => {
+  it.each([
+    { hasProvider: false, path: "/next/settings/providers" },
+    { hasProvider: true, path: "/next/settings/models" },
+  ])("按照服务商状态进入 $path", async ({ hasProvider, path }) => {
+    useRuntimeShellDataMock.mockReturnValue({ ...useRuntimeShellDataMock(), providerStatus: { hasUsableModel: false, hasProvider } });
+    const history = renderProductionRoute("/next/books/book-1", twoBooks);
+    const workbench = await screen.findByTestId("workbench-route");
+    fireEvent.click(within(workbench).getByRole("button", { name: "去设置模型" }));
+    await waitFor(() => expect(history.location.pathname).toBe(path));
+  });
+
+  it("连接中的空状态不能当成模型未配置", async () => {
+    useRuntimeShellDataMock.mockReturnValue({ ...useRuntimeShellDataMock(), providerStatus: { hasUsableModel: false }, loading: true });
+    renderProductionRoute("/next/books/book-1", twoBooks);
+    const workbench = await screen.findByTestId("workbench-route");
+    expect(within(workbench).queryByRole("button", { name: "去设置模型" })).toBeNull();
+  });
+});
+
 describe("StudioNextApp 拆书入口（生产路由树）", () => {
   beforeEach(() => {
     fetchMock.mockImplementation(async (path: string) => {
@@ -84,6 +109,43 @@ describe("StudioNextApp 拆书入口（生产路由树）", () => {
       if (path.endsWith("/sessions")) return Response.json({ sessions: [] });
       return Response.json({});
     });
+  });
+
+  it.each(["2", "0", "7"])("个人库深链优先于旧书签，章序 %s 无效或越界时停在书架", async (ordinal) => {
+    localStorage.setItem("novelfork:b4-active-reading:personal:private-user-1", JSON.stringify({
+      slug: "山海", kind: "novel", ordinal: 1, activeInDesk: true,
+    }));
+    const chapters: string[] = [];
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url === "/api/novelfork/study") return Response.json({ scopeId: "private-user-1" });
+      if (url.endsWith("/tree")) return Response.json({
+        tree: {
+          path: "story/dissect-library", title: "拆书库", kind: "directory",
+          children: ["小说", "知识书"].map((title) => ({
+            path: `story/dissect-library/${title}`, title, kind: "directory",
+            children: [{
+              path: `story/dissect-library/${title}/山海`, title: "山海", kind: "directory", children: [],
+              meta: { bookTitle: "山海", bookKind: title === "小说" ? "novel" : "knowledge", totalChapters: 3, analyzedRanges: [] },
+            }],
+          })),
+        },
+        referenceFiles: [],
+      });
+      if (url.includes("/chapters/")) {
+        chapters.push(decodeURIComponent(url));
+        return Response.json({ slug: "山海", bookKind: "knowledge", chapterNumber: 2, paragraphs: ["知识书第二节原文"] });
+      }
+      return Response.json({});
+    });
+    renderProductionRoute(`/next/dissect?slug=${encodeURIComponent("山海")}&kind=knowledge&ordinal=${ordinal}`, twoBooks);
+    const page = await screen.findByTestId("global-dissect-page", {}, { timeout: 8000 });
+    if (ordinal === "2") {
+      await within(page).findByRole("button", { name: "让 AI 精读本节" });
+      expect(chapters).toEqual(["/api/novelfork/study/dissect-library/books/山海/chapters/2?kind=knowledge"]);
+    } else {
+      await within(page).findAllByRole("button", { name: "进入拆书研习" });
+      expect(chapters).toEqual([]);
+    }
   });
 
   it("空书架直接导入参考书、切换个人练笔，不创建或借用作品", async () => {

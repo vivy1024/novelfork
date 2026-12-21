@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Phaser 4 架空世界地图 · 压测小样</title>
+		<link rel="stylesheet" href="./src/style.css" />
+	</head>
+	<body>
+		<div id="stage"></div>
+		<div id="loading">正在生成世界与地形…</div>
+		<aside id="hud" aria-live="off"></aside>
+		<div id="info" hidden></div>
+		<nav id="bar">
+			<button id="play" class="primary" type="button">播放轨迹</button>
+			<span id="chapter" class="num">第 1 / 30 章</span>
+			<span class="sep"></span>
+			<button id="fit" type="button">回到全图</button>
+			<span class="sep"></span>
+			<span class="label">数据量</span>
+			<a data-scale="1" href="?scale=1">5000 地点</a>
+			<a data-scale="2" href="?scale=2">10000 地点</a>
+		</nav>
+		<script type="module" src="./src/main.ts"></script>
+	</body>
+</html>

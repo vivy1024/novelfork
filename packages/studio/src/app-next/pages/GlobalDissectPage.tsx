@@ -11,6 +11,7 @@ import {
   type CompareRunState,
   type DissectBookIdentity,
   type DissectBookKind,
+  type DissectChapterTarget,
   type DissectOpenTargetRequest,
   type DissectReadingContext,
 } from "@vivy1024/novelfork-novel-plugin/pages/writing-workbench";
@@ -23,6 +24,7 @@ export interface GlobalDissectPageProps {
   readonly books: readonly ShellBookItem[];
   readonly client: RuntimeProductClient;
   readonly dissectDocPath?: string;
+  readonly initialTarget?: DissectChapterTarget | null;
   readonly onOpenBook: (bookId: string, mode: "dissect" | "practice") => void;
   readonly onOpenSettings?: () => void;
 }
@@ -34,6 +36,7 @@ export function GlobalDissectPage({
   books,
   client,
   dissectDocPath,
+  initialTarget,
   onOpenBook,
   onOpenSettings,
 }: GlobalDissectPageProps) {
@@ -52,7 +55,9 @@ export function GlobalDissectPage({
 
   // 研究助手或横评成果中直接打开个人拆书笔记 / 按「书种 + 书名 + 章/节」精确回跳
   const [personalOpenDoc, setPersonalOpenDoc] = useState<{ readonly path: string; readonly seq: number } | null>(null);
-  const [personalOpenTarget, setPersonalOpenTarget] = useState<DissectOpenTargetRequest | null>(null);
+  const [personalOpenTarget, setPersonalOpenTarget] = useState<DissectOpenTargetRequest | null>(
+    () => initialTarget ? { ...initialTarget, seq: 1 } : null,
+  );
 
   // 从拆书阅读 / 技法报告 / 多书横评带上下文（书名 + 书种 + 技法意图）切入定向练笔
   const [practiceContext, setPracticeContext] = useState<{
@@ -322,10 +327,11 @@ export function GlobalDissectPage({
               onOpenSettings={onOpenSettings}
               openDocPath={oldBook ? dissectDocPath : personalOpenDoc?.path}
               openDocSeq={personalOpenDoc?.seq}
+              skipBookmarkRestore={showPersonal && initialTarget === null}
               openTargetRequest={showPersonal ? personalOpenTarget : null}
               onStudyAction={showPersonal ? (req) => assistant.current?.analyze(req) : undefined}
               onCancelStudyAction={showPersonal ? () => assistant.current?.cancelActive() : undefined}
-              onSendToNarrator={showPersonal ? (excerpt) => assistant.current?.open(excerpt) : undefined}
+              onPrefillNarrator={showPersonal ? (excerpt) => assistant.current?.open(excerpt) : undefined}
             />
           )}
         </div>

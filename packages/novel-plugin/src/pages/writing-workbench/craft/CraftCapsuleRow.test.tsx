@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * 规律胶囊行测试：
  * 1. 默认只露一行标题，点开就地展开「为什么 + 自查三问」；
- * 2. 「和叙述者讨论」把胶囊提问指令 + 当前输入送进叙述者（只追问不代写）；
+ * 2. 「和叙述者讨论」把胶囊提问指令 + 当前输入预填到对话框（只追问不代写）；
  * 3. 没有该阶段胶囊或没有 bookId 时整块不渲染。
  */
 
@@ -54,18 +54,18 @@ describe("CraftCapsuleRow 单行胶囊", () => {
     expect(screen.getByText(/问三？/)).toBeTruthy();
   });
 
-  it("「和叙述者讨论」把提问指令与当前输入一起送进叙述者", async () => {
+  it("「和叙述者讨论」把提问指令与当前输入一起预填到对话框", async () => {
     const { fireEvent, render, screen } = await import("@testing-library/react");
     const { CraftCapsuleRow } = await import("./CraftCapsuleRow");
 
-    const onSendToNarrator = vi.fn();
+    const onPrefillNarrator = vi.fn();
     render(
-      <CraftCapsuleRow capsule={capsuleFixture} currentContent="账房发现欠条能改命数" onSendToNarrator={onSendToNarrator} />,
+      <CraftCapsuleRow capsule={capsuleFixture} currentContent="账房发现欠条能改命数" onPrefillNarrator={onPrefillNarrator} />,
     );
 
     fireEvent.click(screen.getByTestId("craft-capsule-ask-core-one-sentence"));
-    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
-    const message = String(onSendToNarrator.mock.calls[0]?.[0] ?? "");
+    expect(onPrefillNarrator).toHaveBeenCalledTimes(1);
+    const message = String(onPrefillNarrator.mock.calls[0]?.[0] ?? "");
     expect(message).toContain("只追问");
     expect(message).toContain("让作者用一句话说出这本书讲什么");
     expect(message).toContain("账房发现欠条能改命数");

@@ -312,18 +312,26 @@ export function parseEvidenceMarkdown(markdown: string): ParsedEvidence {
 
 // ─── 快捷指令与引用文本 ─────────────────────────────────────────────────────
 
-/** 「让 AI 精读下一章」的预设指令（普通中文吩咐，不含工具黑话）。 */
-export function buildReadNextChapterCommand(bookTitle: string, ordinal: number): string {
-  return `请精读拆书库《${bookTitle}》第 ${ordinal} 章：逐段写下批注——这段发生了什么、写法上为什么这样处理、读者此刻在想什么，标出承重段和关键句，最后给这一章的总评，并存进拆书库的精读批注。`;
+/** 精读本章或下一章的预填文本。 */
+export function buildReadChapterCommand(bookTitle: string, ordinal: number, unit: "章" | "节"): string {
+  return `请精读拆书库《${bookTitle}》第 ${ordinal} ${unit}：逐段写下批注——这段发生了什么、写法上为什么这样处理、读者此刻在想什么，标出承重段和关键句，最后给这一${unit}的总评，并存进拆书库的精读批注。`;
 }
 
-/** 「让 AI 横评」的预设指令。 */
-export function buildCompareCommand(bookTitles: readonly string[]): string {
-  const listed = bookTitles.slice(0, 4).map((title) => `《${title}》`).join("、");
-  return `请横评拆书库里这几本书：${listed}。对照它们的精读批注与章节数据，比较节奏安排、钩子使用和写法取舍的差别，告诉我哪些手法值得迁移到本书。注意只学写法结构，不搬原文句子和设定。`;
+/** 按作者选书顺序、书种和对照范围生成横评草稿。 */
+export function buildCompareCommand(
+  books: readonly Pick<ReadingBookInfo, "slug" | "kind">[],
+  dimension: string,
+  chapterOrdinal?: number,
+): string {
+  const listed = books.map(({ slug, kind }) => {
+    const knowledge = kind === "knowledge";
+    const scope = chapterOrdinal ? `第 ${chapterOrdinal} ${knowledge ? "节" : "章"}原文` : "的拆书报告";
+    return `${knowledge ? "知识书" : "小说"}《${slug}》${scope}`;
+  }).join("、");
+  return `请围绕「${dimension}」横评拆书库里的${listed}，比较写法取舍，告诉我哪些手法值得迁移到本书。注意只学写法结构，不搬原文句子和设定。`;
 }
 
-/** 「引用给叙述者」的统一包装：参考资料必须带防照抄护栏。 */
+/** 引用只带出处与材料，不替作者指定任务。 */
 export function wrapQuoteForNarrator(label: string, body: string): string {
-  return `请结合拆书资料《${label}》，协助我推进本书的大纲、细纲与技法迁移。注意：以下仅作结构与写法参考，不可照搬原书设定或原句：\n\n${body.slice(0, 6000)}`;
+  return `【拆书引用：${label}】\n\n${body}`;
 }

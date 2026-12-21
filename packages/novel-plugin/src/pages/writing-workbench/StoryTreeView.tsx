@@ -28,7 +28,6 @@ import {
   FolderTree,
   Layers,
   Search,
-  Sparkles,
   X,
 } from "lucide-react";
 
@@ -55,8 +54,6 @@ export interface StoryTreeViewProps extends BuildStoryTreeInput {
   readonly onOpenEntry?: (entryId: string, label: string) => void;
   /** 选中节点变化 → 宿主可联动关系网高亮。 */
   readonly onSelectNode?: (node: StoryTreeNode | null) => void;
-  /** 缺口提示里的「补这块」动作交给叙述者。 */
-  readonly onSendToNarrator?: (message: string) => Promise<void> | void;
   readonly className?: string;
 }
 
@@ -213,17 +210,9 @@ function NodeInspector({ node }: { node: StoryTreeNode | null }) {
 }
 
 /** 缺口提示：诚实显示哪些叙事维度完全没有内容，而不是假装分类齐全。 */
-function GapNotice({
-  tree,
-  onSendToNarrator,
-}: {
-  tree: StoryTree;
-  onSendToNarrator?: (message: string) => Promise<void> | void;
-}) {
+function GapNotice({ tree }: { tree: StoryTree }) {
   if (tree.emptyFeatures.length === 0) return null;
   const labels = tree.emptyFeatures.map((item) => item.label).join(" / ");
-  const prompt = `经纬里这些叙事维度还没有任何条目：${labels}。`
-    + `请基于已有正文补齐（视角/文风这类可以从已写章节里归纳作者习惯），写入经纬对应类目（直接生效，拿不准的先用 AskUserQuestion 问我）。`;
   return (
     <div
       className="flex flex-wrap items-center gap-2 rounded-md border border-dashed px-2 py-1.5"
@@ -231,19 +220,8 @@ function GapNotice({
     >
       <CircleSlash className="size-3 shrink-0 text-muted-foreground" />
       <span className="text-2xs text-muted-foreground">
-        还没有内容的维度：{labels}
+        还没有内容的维度：{labels}。可在经纬中补充条目。
       </span>
-      {onSendToNarrator ? (
-        <Button
-          size="xs"
-          variant="ghost"
-          className="ml-auto h-6 gap-1 px-1.5 text-2xs"
-          data-testid="story-tree-fill-gap"
-          onClick={() => void onSendToNarrator(prompt)}
-        >
-          <Sparkles className="size-3" /> 让叙述者补
-        </Button>
-      ) : null}
     </div>
   );
 }
@@ -252,7 +230,6 @@ export function StoryTreeView({
   mode = "full",
   onOpenEntry,
   onSelectNode,
-  onSendToNarrator,
   className,
   ...treeInput
 }: StoryTreeViewProps) {
@@ -419,7 +396,7 @@ export function StoryTreeView({
         </div>
       ) : null}
 
-      <GapNotice tree={tree} {...(onSendToNarrator ? { onSendToNarrator } : {})} />
+      <GapNotice tree={tree} />
     </div>
   );
 }

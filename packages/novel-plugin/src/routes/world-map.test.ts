@@ -208,6 +208,21 @@ describe("按地图对象回看证据", () => {
   });
 });
 
+describe("古地名包隔离", () => {
+  it("仅作者可访问；拒绝外部地址与其他书籍", async () => {
+    const server = app();
+    const path = "/api/books/book-1/world-map/cbdb";
+    expect((await server.request(path.replace("book-1", "missing"))).status).toBe(404);
+    expect((await server.request(`${path}?observer=reader`)).status).toBe(400);
+    expect((await server.request(`${path}?pov=x`, json({ action: "install" }))).status).toBe(400);
+    expect((await server.request(path, json({ action: "install", url: "https://invalid.example/" }))).status).toBe(400);
+    expect((await server.request(`${path}/import`, json({ path: "latest.zip" }))).status).toBe(400);
+    const upload = { method: "POST", headers: { "content-type": "application/zip", "content-length": "3" }, body: "bad" };
+    expect((await server.request(`${path}/import?observer=reader`, upload)).status).toBe(400);
+    expect((await server.request(`${path}/import`, upload)).status).toBe(400);
+  });
+});
+
 describe("街道包隔离", () => {
   it("不接受路径、外部来源、越权视角或任意书籍；未检查版本不能下载", async () => {
     const server = app();
@@ -513,6 +528,7 @@ describe("世界地图路由：统一空间查询", () => {
     const server = app();
     const map = makeMap();
     map.locations[0]!.summary = "暗室藏着玉玺";
+    map.locations[0]!.placement = { mapId: map.rootMapId, pos: { u: 0.5, v: 0.4 }, source: "inferred", reference: "作者私记：据后文推断" };
     map.locations[1]!.disclosure = { revealedFromChapter: 1 };
     map.characterPins.push(
       { id: "here", characterName: "许穗", chapterNumber: 1, locationId: "loc-a", source: "author", note: "私记" },

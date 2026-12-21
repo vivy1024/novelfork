@@ -120,18 +120,14 @@ describe("StoryTreeView 故事树", () => {
     expect(screen.getByTestId("story-tree-row-entry:c2").textContent).toContain("2 关系");
   });
 
-  it("诚实显示没有内容的叙事维度，并可交给叙述者补", () => {
-    const onSendToNarrator = vi.fn();
-    render(<StoryTreeView entries={entries} onSendToNarrator={onSendToNarrator} />);
+  it("列出没有内容的叙事维度，引导作者在经纬中补充", () => {
+    render(<StoryTreeView entries={entries} />);
 
     const gaps = screen.getByTestId("story-tree-gaps");
-    // 视角与文风整层缺失
     expect(gaps.textContent).toContain("视角");
     expect(gaps.textContent).toContain("文风");
-
-    fireEvent.click(screen.getByTestId("story-tree-fill-gap"));
-    expect(onSendToNarrator).toHaveBeenCalledTimes(1);
-    expect(String(onSendToNarrator.mock.calls[0]![0])).toContain("视角");
+    expect(gaps.textContent).toContain("经纬");
+    expect(gaps.querySelector("button")).toBeNull();
   });
 
   it("compact 模式（工具卡内）不并排详情栏", () => {

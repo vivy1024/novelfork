@@ -1120,6 +1120,54 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     expect((screen.getByTestId("wizard-kind-star-map-3d") as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("核实推断坐标与确认地点互不干扰，修改后仅替换落点并清空旧依据", async () => {
+    const atlas = buildSampleAtlas();
+    const location = atlas.locations[0];
+    location.provenance = { source: "ai", status: "needs-review" };
+    location.placement = { ...location.placement!, source: "inferred", reference: "在城东三里" };
+    setupMockApi(atlas);
+    render(<WorldMapStudio bookId="book-1" />);
+    fireEvent.click(await screen.findByTestId("rf-node-loc-fanchuan"));
+    expect(screen.getByText("坐标来源：推断")).toBeTruthy();
+    expect(screen.getByText(/推断坐标，尚未核实/)).toBeTruthy();
+    expect(screen.getByText("坐标依据：在城东三里")).toBeTruthy();
+    const confirm = screen.getByRole<HTMLButtonElement>("button", { name: "确认坐标" });
+    const u = screen.getByLabelText("横向 U");
+    for (const value of ["", "1.5"]) {
+      fireEvent.change(u, { target: { value } });
+      expect(confirm.disabled).toBe(true);
+    }
+    fireEvent.change(u, { target: { value: "0.3" } });
+    expect(screen.getByText("坐标来源：推断")).toBeTruthy();
+    fireEvent.click(confirm);
+    expect(screen.getByText("坐标来源：作者")).toBeTruthy();
+    expect(screen.queryByText(/在城东三里/)).toBeNull();
+    expect(screen.getByRole("button", { name: "确认地点" })).toBeTruthy();
+    fireEvent.click(screen.getByTestId("world-map-save-btn"));
+    const request = mockFetchJson.mock.calls.find(([url, init]) => url.endsWith("/world-map") && init?.method === "PUT");
+    const saved = JSON.parse(request?.[1].body).map as WorldAtlasDocument;
+    expect(saved.locations[0]).toEqual({ ...location, placement: { mapId: atlas.rootMapId, pos: { u: 0.3, v: 0.6 }, source: "author" } });
+  });
+
+  it("资料库和联网依据随选中地点切换，确认原位不改变数值", async () => {
+    const atlas = buildSampleAtlas();
+    atlas.locations[0].placement = { ...atlas.locations[0].placement!, source: "cbdb", reference: "条目 101" };
+    atlas.locations[1].placement = { ...atlas.locations[1].placement!, source: "web", reference: "地方志" };
+    setupMockApi(atlas);
+    render(<WorldMapStudio bookId="book-1" />);
+    fireEvent.click(await screen.findByTestId("rf-node-loc-fanchuan"));
+    expect(screen.getByText("坐标来源：资料库")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("横向 U"), { target: { value: "0.8" } });
+    fireEvent.click(screen.getByTestId("rf-node-loc-xijing"));
+    expect(screen.getByText("坐标来源：联网")).toBeTruthy();
+    expect(screen.queryByText(/条目 101/)).toBeNull();
+    expect(screen.getByText("坐标依据：地方志")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "确认坐标" }));
+    expect(screen.getByText("坐标来源：作者")).toBeTruthy();
+    expect(screen.getByLabelText<HTMLInputElement>("横向 U").value).toBe("0.3");
+    expect(screen.getByLabelText<HTMLInputElement>("纵向 V").value).toBe("0.35");
+  });
+
   it("阶段3：托盘展示章后新地点原句与忽略动作，选中地点可按章回看原句并一键跳回该章定位", async () => {
     const base = buildSampleAtlas();
     const withChapterTray: WorldAtlasDocument = {
@@ -1202,17 +1250,20 @@ describe("useMapCommandHistory 命令栈单元测试", () => {
     const moveCmd = createMoveLocationCommand({
       locationId: "loc-1",
       locationName: "地点-1",
-      mapId: "map-root",
-      fromPos: { u: 0.5, v: 0.5 },
+      fromPlacement: { mapId: "map-root", pos: { u: 0.5, v: 0.5 }, source: "cbdb", reference: "条目 101" },
       toPos: { u: 0.8, v: 0.2 },
     });
     doc = moveCmd.redo(doc);
     history = pushCommandToHistory(history, moveCmd);
-    expect(doc.locations.find((l) => l.id === "loc-1")?.placement?.pos).toEqual({ u: 0.8, v: 0.2 });
+    expect(doc.locations.find((l) => l.id === "loc-1")?.placement).toEqual({
+      mapId: "map-root", pos: { u: 0.8, v: 0.2 }, source: "author",
+    });
     expect(history.future.length).toBe(0);
 
     const undoneMove = undoCommandInHistory(history, doc);
-    expect(undoneMove.doc.locations.find((l) => l.id === "loc-1")?.placement?.pos).toEqual({ u: 0.5, v: 0.5 });
+    expect(undoneMove.doc.locations.find((l) => l.id === "loc-1")?.placement).toEqual({
+      mapId: "map-root", pos: { u: 0.5, v: 0.5 }, source: "cbdb", reference: "条目 101",
+    });
   });
 });
 

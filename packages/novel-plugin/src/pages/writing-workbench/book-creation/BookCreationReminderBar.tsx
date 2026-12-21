@@ -6,16 +6,13 @@
  *
  * 交互：
  * - 默认一行摘要（「主角改过了，卷纲节拍可能需要跟着核对」），点开就地展开清单；
- * - 每项两个动作：「标记已对齐」直接清提醒；「让叙述者帮我核对」把一句
- *   只追问不改稿的指令送进叙述者；
- * - 绝不自动调 AI 改作者手稿。
+ * - 作者核对后可逐项标记已对齐，清除提醒。
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { ChevronDown, MessageCircleQuestion, TriangleAlert } from "lucide-react";
+import { ChevronDown, TriangleAlert } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { toast } from "@/components/ui/toast";
 import {
   BOOK_CREATION_CHANGED_EVENT,
   fetchBookCreationState,
@@ -27,19 +24,9 @@ import {
 export interface BookCreationReminderBarProps {
   readonly bookId?: string;
   readonly fetchImpl?: BookCreationFetchImpl;
-  readonly onSendToNarrator?: (message: string) => Promise<void> | void;
 }
 
-function buildCheckMessage(reminder: BookCreationReminderLite, stepLabels: Readonly<Record<string, string>>): string {
-  const upstreamLabels = reminder.upstreamSteps.map((step) => stepLabels[step] ?? step).join("、");
-  return [
-    `「${upstreamLabels}」最近改过，${reminder.summary}`,
-    `请对照最新改动，帮我核对「${reminder.stepLabel}」里哪些内容可能需要跟着调整。`,
-    "只指出不一致之处并向我提问，不要替我改稿，更不要直接改设定或正文。",
-  ].join("\n");
-}
-
-export function BookCreationReminderBar({ bookId, fetchImpl, onSendToNarrator }: BookCreationReminderBarProps) {
+export function BookCreationReminderBar({ bookId, fetchImpl }: BookCreationReminderBarProps) {
   const [reminders, setReminders] = useState<readonly BookCreationReminderLite[]>([]);
   const [stepLabels, setStepLabels] = useState<Readonly<Record<string, string>>>({});
   const [expanded, setExpanded] = useState(false);
@@ -122,20 +109,6 @@ export function BookCreationReminderBar({ bookId, fetchImpl, onSendToNarrator }:
                   >
                     {busy ? "处理中…" : "我已核对，标记已对齐"}
                   </button>
-                  {onSendToNarrator ? (
-                    <button
-                      type="button"
-                      data-testid={`reminder-ask-${reminder.step}`}
-                      onClick={async () => {
-                        try { await onSendToNarrator(buildCheckMessage(reminder, stepLabels)); }
-                        catch (error) { toast(error instanceof Error ? error.message : "未能发送核对请求，请重试。", "error"); }
-                      }}
-                      className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 text-2xs text-primary transition-colors duration-150 ease-out hover:bg-primary/10 motion-reduce:transition-none"
-                    >
-                      <MessageCircleQuestion className="size-3" strokeWidth={1.8} />
-                      让叙述者帮我核对
-                    </button>
-                  ) : null}
                 </div>
               </li>
             );

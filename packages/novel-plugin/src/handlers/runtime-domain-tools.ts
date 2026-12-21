@@ -25,6 +25,7 @@ import {
 } from "./jingwei-ledger-store.js";
 import { recordLedgerConflict } from "../engine/jingwei/ledger-conflict-store.js";
 import { handleChapterAuditV2 } from "./chapter-audit-v2.js";
+import { parseCustomSensitiveWords } from "../engine/agents/sensitive-words.js";
 import { handleChapterRead } from "./chapter-read.js";
 import { createWritingResourceService } from "../engine/writing-resource/service.js";
 import { writeFileAtomic } from "../engine/writing-resource/atomic-write.js";
@@ -47,8 +48,7 @@ import {
 } from "./chapter-writing-state.js";
 import { executeWorkflowRunTool } from "./workflow-run-tools.js";
 import { getApprovedProse, getApprovedSceneSpec } from "../engine/workflows/run-service.js";
-import { getActiveWorkflowRunForNarrator, type WorkflowRunRecord } from "../engine/workflows/run-store.js";
-import { writesChapter } from "../engine/workflows/run-state-machine.js";
+import { getActiveWorkflowRunForNarrator } from "../engine/workflows/run-store.js";
 import { executeStyleDistillationTool } from "./style-distill-tools.js";
 import { handleWorldMapWrite, type WorldMapWriteInput } from "./world-map-write-handler.js";
 import { downloadStreetArea } from "../engine/world-map/street-lookup.js";
@@ -242,8 +242,10 @@ async function chapterAudit(
   // 字数目标 fallback：调用者显式 wordTarget > book.json chapterWordCount > 审计默认值。
   // 之前不读书配置，导致 book.json=2000 的书也会被硬编码 3000 误报字数不足。
   let bookWordTarget: number | undefined;
+  let customSensitiveWords: readonly string[] = [];
   try {
-    const bookJson = JSON.parse(await readFile(join(binding.root, "book.json"), "utf8")) as { chapterWordCount?: unknown };
+    const bookJson = JSON.parse(await readFile(join(binding.root, "book.json"), "utf8")) as { chapterWordCount?: unknown; customSensitiveWords?: unknown };
+    if (typeof bookJson.customSensitiveWords === "string") customSensitiveWords = parseCustomSensitiveWords(bookJson.customSensitiveWords);
     if (
       typeof bookJson.chapterWordCount === "number"
       && Number.isSafeInteger(bookJson.chapterWordCount)
@@ -289,6 +291,7 @@ async function chapterAudit(
     ...(typeof effectiveWordTarget === "number" ? { wordTarget: effectiveWordTarget } : {}),
     ...(Array.isArray(input.checks) ? { checks: stringArray(input.checks) } : {}),
     ...(registerGuardrail ? { registerGuardrail } : {}),
+    ...(customSensitiveWords.length > 0 ? { customSensitiveWords } : {}),
   });
   const softViolations = [...audit.softViolations];
   let structureScores: unknown = [];
@@ -666,20 +669,16 @@ async function bookImportReading(
     if (practiceActions.has(action)) {
       // 刻意练笔工坊：出题/交稿/看稿校验/练笔历史/输入法词库导出。
       // NO_GHOSTWRITING——宿主只出题与校验，正文永远作者写。
-      const practice = await import("./practice.js");
-      const deps = {
-        bookRoot: binding.root,
-        bookId: binding.bookId,
-        ...(action === "practice_ime_dict" ? { storage: getStorageDatabase() } : {}),
-      };
-      switch (action) {
-        case "practice_open": return practice.handlePracticeOpen(deps, input);
-        case "practice_draft": return practice.handlePracticeDraft(deps, input);
-        case "practice_review": return practice.handlePracticeReview(deps, input);
-        case "practice_sessions": return practice.handlePracticeSessions(deps);
-        case "practice_session": return practice.handlePracticeSession(deps, input);
-        case "practice_ime_dict": return practice.handlePracticeImeDict(deps, input);
-        default: return null;
+      try {
+        const practice = await import("./practice.js");
+        const deps = {
+          bookRoot: binding.root,
+          bookId: binding.bookId,
+          ...(action === "practice_ime_dict" ? { storage: getStorageDatabase() } : {}),
+        };
+        return await practice.handlePracticeTool(action, deps, input);
+      } catch {
+        return { ok: false, error: "practice-failed", summary: "练笔操作失败，请检查本书存储是否可用后重试。", data: { action } };
       }
     }
     const handlers = await import("./dissect-reading.js");
@@ -1085,7 +1084,7 @@ function resolveWorkflowRunCandidates(
   input: Readonly<Record<string, unknown>>,
   binding: TrustedRuntimeBookBinding,
   context: ToolExecutionContext,
-): { ok: true; input: Readonly<Record<string, unknown>>; strictAcceptance: boolean } | { ok: false; result: RuntimeToolResult } {
+): { ok: true; input: Readonly<Record<string, unknown>> } | { ok: false; result: RuntimeToolResult } {
   const narratorId = context.sessionId?.trim();
   const storage = narratorId ? getStorageDatabase() : null;
   const run = storage && narratorId ? getActiveWorkflowRunForNarrator(storage, narratorId) : null;
@@ -1102,20 +1101,11 @@ function resolveWorkflowRunCandidates(
     return { ok: false, result: fail("scene-spec-required", "本运行没有作者已确认的镜头蓝图，不能落盘。等作者在「写作 › 工作流」确认蓝图后再调用。") };
   }
   const { fromWorkflowRun: _from, ...rest } = input;
-  return { ok: true, input: { ...rest, sceneSpec, content: prose.content }, strictAcceptance: workflowCommitStrictAcceptance(run) };
+  return { ok: true, input: { ...rest, sceneSpec, content: prose.content } };
 }
 
-/**
- * 工作流落盘的严格验收：取本运行进行中的落盘工序（工具含 chapter.commit）的 strictAcceptance，缺省即打开；
- * 找不到进行中的落盘工序时也按严格处理（工作流入库默认严格）。
- */
-export function workflowCommitStrictAcceptance(run: Pick<WorkflowRunRecord, "recipe" | "state">): boolean {
-  const writing = run.state.steps.filter((step) => writesChapter(step));
-  const active = writing.find((step) => step.status === "running") ?? writing[0];
-  if (!active) return true;
-  const node = run.recipe.nodes.find((candidate) => candidate.id === active.stepId);
-  return !(node && node.type === "step" && node.strictAcceptance === false);
-}
+/** 旧导出：工作流落盘严格验收已收敛到 engine/workflows/writing-gates.ts（工序开关 > 本书设置），入库服务自行解析。 */
+export { workflowCommitStrictAcceptance } from "../engine/workflows/writing-gates.js";
 
 /**
  * 从磁盘解析章节正文：支持模型传入相对路径 filePath（如 chapters/卷01/0003_标题.md），
@@ -1227,12 +1217,10 @@ async function chapterCommit(
   context: ToolExecutionContext,
 ): Promise<RuntimeToolResult> {
   const fromWorkflowRun = input.fromWorkflowRun === true;
-  let workflowStrictAcceptance: boolean | undefined;
   if (fromWorkflowRun) {
     const resolved = resolveWorkflowRunCandidates(input, binding, context);
     if (!resolved.ok) return resolved.result;
     input = resolved.input;
-    workflowStrictAcceptance = resolved.strictAcceptance;
   }
 
   const explicitMode = input.mode === "revision" ? "revision" : input.mode === "new" ? "new" : undefined;
@@ -1340,8 +1328,7 @@ async function chapterCommit(
       ...(inferredTitle ? { title: inferredTitle } : {}),
       ...(context.loadedSkills ? { loadedSkills: context.loadedSkills } : {}),
       ...(typeof input.requireFactCheckPass === "boolean" ? { requireFactCheckPass: input.requireFactCheckPass } : {}),
-      // 严格验收不经模型入参：工作流落盘取工序设置（缺省开），其余取本书设置。
-      ...(workflowStrictAcceptance !== undefined ? { strictAcceptance: workflowStrictAcceptance } : {}),
+      // 严格验收 / 没写到也拦不经模型入参：入库服务按「本运行工序开关 > 本书设置」自行解析（writing-gates.ts）。
       ...(saveHash ? { expectedHash: saveHash } : {}),
       ...(fromWorkflowRun ? { fromWorkflowRun: true } : {}),
     },
@@ -1398,6 +1385,7 @@ async function chapterCommit(
     commitGates: result.commitGates,
     ...(result.blueprintFulfillment ? { blueprintFulfillment: result.blueprintFulfillment } : {}),
     strictAcceptance: result.strictAcceptance,
+    blockUnfulfilledBlueprint: result.blockUnfulfilledBlueprint,
     pipelineStages: result.pipelineStages,
     artifact: result.artifact,
     ...(settlementFailed ? { code: "settlement-pending", needsSettlementRetry: true } : {}),
@@ -1461,6 +1449,13 @@ export async function executeRuntimeDomainTool(
       });
     case "jingwei_write": {
       const action = typeof input.action === "string" ? input.action.trim().toLowerCase() : "";
+      if (action === "download_cbdb") {
+        const { cbdbLibrary } = await import("../engine/world-map/cbdb-library.js");
+        const cbdb = await cbdbLibrary().install();
+        return ok(cbdb.status === "ready" ? "CBDB 古地名库已安装，无需重复下载。"
+          : "已启动 CBDB 古地名库安装（仅限非商用）。可在地图资源查看进度，完成后重查 historical_place。",
+        { renderer: "generic", cbdb });
+      }
       if (action === "download_streets") {
         try {
           const area = await downloadStreetArea(binding.root, input.streetArea);

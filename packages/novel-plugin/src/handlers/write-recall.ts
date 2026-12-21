@@ -6,6 +6,10 @@
 import { loadRuntimeStateSnapshot } from "@vivy1024/novelfork-core";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
 import type { Logger } from "@vivy1024/novelfork-core";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { formatCustomSensitiveWordsForInjection, parseCustomSensitiveWords } from "../engine/agents/sensitive-words.js";
 
 import { buildNarrativeContext } from "../engine/narrative-memory/build-narrative-context.js";
 import { loadNarrativeMemoryConfig, type NarrativeMemoryConfig } from "../engine/narrative-memory/config.js";
@@ -64,6 +68,23 @@ function sceneSpecEntities(sceneSpec: SceneSpec): string[] {
   return sceneSpec.scenes.flatMap((scene) => [...(scene.characters ?? []), scene.location, ...(scene.hooks_used ?? []), ...(scene.hooks_planted ?? [])]);
 }
 
+/**
+ * 读本书禁用词（本书设置 › 写作参数 › 敏感词）：按行去空白、忽略空行与重复，
+ * 渲染成一段写前提示。读不出配置不阻断写作（无清单口径），写前读不出 book.json
+ * 本身已由 write.preflight 的 book-config-unreadable 独立阻断兜底。
+ */
+async function loadBookBannedWordsRule(bookRoot: string): Promise<string | undefined> {
+  try {
+    const raw = await readFile(join(bookRoot, "book.json"), "utf8");
+    const parsed = JSON.parse(raw) as { customSensitiveWords?: unknown };
+    if (typeof parsed.customSensitiveWords !== "string") return undefined;
+    const words = parseCustomSensitiveWords(parsed.customSensitiveWords);
+    return words.length > 0 ? formatCustomSensitiveWordsForInjection(words) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function buildWriteChapterRecall(input: WriteChapterRecallInput): Promise<NarrativeContextPackage> {
   const { storage, bookId, bookRoot, sceneSpec, logger } = input;
   const prefix = input.logPrefix ?? "[write.recall]";
@@ -117,6 +138,8 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
   const currentFocusText = writingLayers?.bookDesign?.currentFocus?.trim() || "";
   const authorIntentText = writingLayers?.bookDesign?.authorIntent?.trim() || "";
 
+  // 本书禁用词走 compliance 通道（hard 卡，不可丢弃）：写前让 AI 避开，commit 审计再兜一次。
+  const bannedWordsRule = await loadBookBannedWordsRule(bookRoot);
   // 语义召回不做本书开关：loadEmbeddingConfig 拿到可用配置就自动用，没配就不用。
   const embeddingConfig = await loadEmbeddingConfig(storage).catch(() => null);
   return buildNarrativeContext({
@@ -134,6 +157,7 @@ export async function buildWriteChapterRecall(input: WriteChapterRecallInput): P
     semanticConfig: { enabled: Boolean(embeddingConfig) },
     ...(embeddingConfig ? { semanticProvider: createSiliconFlowEmbeddingProvider(embeddingConfig) } : {}),
     ...(customConstraintsText ? { bookRulesText: customConstraintsText } : {}),
+    ...(bannedWordsRule ? { complianceRules: [bannedWordsRule] } : {}),
     ...(writingLayers?.styleGuideText ? { styleGuideText: writingLayers.styleGuideText } : {}),
     ...(writingLayers?.stylePreset ? { stylePreset: writingLayers.stylePreset } : {}),
     ...(input.pinnedSampleIds?.length ? { pinnedSampleIds: input.pinnedSampleIds } : {}),

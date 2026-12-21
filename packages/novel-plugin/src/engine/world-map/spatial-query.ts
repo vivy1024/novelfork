@@ -454,6 +454,158 @@ function buildRouteGraph(map: WorldMapDocument, options: RouteQueryOptions, allo
 
 type RouteGraph = ReturnType<typeof buildRouteGraph>;
 
+// ---------------------------------------------------------------------------
+// 路由图缓存（内容指纹 + 全部影响构建的输入）
+// ---------------------------------------------------------------------------
+//
+// 构图结果只取决于文档内容与查询参数（mode / asOfChapter / explicitRoutesOnly / allowBlocked）。
+// 缓存键 = 文档内容指纹 × 参数；指纹覆盖构图实际读取的每一个语义字段，
+// 因此「文档修改即失效」对整体替换与原地修改（既有测试的用法）都成立，无需调用方配合。
+// 指纹扫描是 O(E+L+M) 的整数哈希，远轻于构图本身（含逐边耗时折算与排序）；
+// 缓存全局 LRU 封顶，绝不返回可变的共享结构（adjacency 在构建后只读使用，构建者不再触碰）。
+
+const ROUTE_GRAPH_CACHE_CAPACITY = 32;
+
+const routeGraphCache: Map<string, RouteGraph> = new Map();
+
+/** 轻量整数哈希混合：指纹只区分「变了/没变」，不需要加密强度，但碰撞会导致跳过构图且结果照旧——只接受语义无碰撞域内使用。 */
+function fingerprintMix(hash: number, text: string): number {
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (hash ^ text.charCodeAt(i)) >>> 0;
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  hash = (hash ^ 0x9e3779b9) >>> 0;
+  hash = Math.imul(hash, 16777619) >>> 0;
+  return hash >>> 0;
+}
+
+/**
+ * 构图读取的文档内容指纹。任何被构图逻辑消费的字段变化都会改变指纹：
+ * - edges：端点、地形、bidirectional、距离与单位、分方式耗时、生效窗、封锁原因；
+ * - locations：id、父子关系、落点图（层级虚拟边 / 叠层虚拟边依赖）；
+ * - maps：stack（order/sealed）、parentMapId、representsLocationId（叠层分组）；
+ * - scale：单位与全部出行速度（耗时折算）。
+ */
+export function routeGraphFingerprint(map: WorldMapDocument): string {
+  let hash = 2166136261 >>> 0;
+  for (const edge of map.edges) {
+    hash = fingerprintMix(hash, `e${edge.id}${edge.fromLocationId}→${edge.toLocationId}${edge.bidirectional ? 1 : 0}${edge.terrain}${edge.distance}${edge.distanceUnit ?? ""}${edge.validFromChapter ?? ""}${edge.validUntilChapter ?? ""}${edge.blockedReason ?? ""}${edge.hazardLevel ?? ""}`);
+    const hours = edge.travelHoursByMode;
+    if (hours) hash = fingerprintMix(hash, `h${hours.walk ?? ""},${hours.ride ?? ""},${hours.flight ?? ""},${hours.boat ?? ""},${hours.ship ?? ""}`);
+  }
+  for (const loc of map.locations) {
+    hash = fingerprintMix(hash, `l${loc.id}${loc.parentLocationId ?? ""}${loc.placement?.mapId ?? ""}`);
+  }
+  for (const node of map.maps) {
+    hash = fingerprintMix(hash, `m${node.id}${node.parentMapId ?? ""}${node.representsLocationId ?? ""}${node.stack ? `s${node.stack.order}${node.stack.sealed ? 1 : 0}` : ""}`);
+  }
+  const scale = map.scale;
+  hash = fingerprintMix(hash, `c${scale.unit}${scale.travelSpeeds.walk},${scale.travelSpeeds.ride},${scale.travelSpeeds.flight},${scale.travelSpeeds.boat},${scale.travelSpeeds.ship ?? ""}`);
+  return hash.toString(36);
+}
+
+function routeGraphCacheKey(map: WorldMapDocument, options: RouteQueryOptions, allowBlocked: boolean): string {
+  return JSON.stringify([
+    routeGraphFingerprint(map),
+    options.mode ?? "walk",
+    options.asOfChapter ?? null,
+    options.explicitRoutesOnly === true,
+    allowBlocked,
+  ]);
+}
+
+function cachedRouteGraph(map: WorldMapDocument, options: RouteQueryOptions, allowBlocked = false): RouteGraph {
+  const key = routeGraphCacheKey(map, options, allowBlocked);
+  const hit = routeGraphCache.get(key);
+  if (hit) {
+    // LRU：命中后重新置顶。
+    routeGraphCache.delete(key);
+    routeGraphCache.set(key, hit);
+    return hit;
+  }
+  const graph = buildRouteGraph(map, options, allowBlocked);
+  routeGraphCache.set(key, graph);
+  if (routeGraphCache.size > ROUTE_GRAPH_CACHE_CAPACITY) {
+    const oldest = routeGraphCache.keys().next().value;
+    if (oldest !== undefined) routeGraphCache.delete(oldest);
+  }
+  return graph;
+}
+
+/** 测试钩子：当前缓存中的构图条目数（用于断言命中/失效，不影响行为）。 */
+export function inspectRouteGraphCacheSize(): number {
+  return routeGraphCache.size;
+}
+
+/** 测试钩子：清空路由图缓存。 */
+export function clearRouteGraphCache(): void {
+  routeGraphCache.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 二叉最小堆（Dijkstra 开放集）
+// ---------------------------------------------------------------------------
+//
+// 与旧的「每轮整体 sort + shift」完全等价的确定性语义：
+// 排序键 = (cost 升序, nodeId 字典序)。同一 (cost, nodeId) 二元组不会重复入队
+// （同节点仅在更优代价时重新入队），因此不存在需要打破的完全平局——
+// 弹出顺序与逐轮全排序逐一 shift 的顺序严格一致。
+
+interface HeapItem {
+  readonly nodeId: string;
+  readonly cost: number;
+}
+
+function heapItemBefore(a: HeapItem, b: HeapItem): boolean {
+  if (a.cost !== b.cost) return a.cost - b.cost < 0;
+  return a.nodeId.localeCompare(b.nodeId) < 0;
+}
+
+function binaryMinHeap() {
+  const items: HeapItem[] = [];
+  const swap = (i: number, j: number) => {
+    const tmp = items[i]!;
+    items[i] = items[j]!;
+    items[j] = tmp;
+  };
+  return {
+    get size() {
+      return items.length;
+    },
+    push(item: HeapItem) {
+      items.push(item);
+      let cursor = items.length - 1;
+      while (cursor > 0) {
+        const parent = (cursor - 1) >> 1;
+        if (!heapItemBefore(items[cursor]!, items[parent]!)) break;
+        swap(cursor, parent);
+        cursor = parent;
+      }
+    },
+    /** 弹出最小项；空堆返回 undefined。 */
+    pop(): HeapItem | undefined {
+      const first = items[0];
+      if (first === undefined) return undefined;
+      const last = items.pop()!;
+      if (items.length > 0) {
+        items[0] = last;
+        let cursor = 0;
+        for (;;) {
+          const left = cursor * 2 + 1;
+          const right = left + 1;
+          let smallest = cursor;
+          if (left < items.length && heapItemBefore(items[left]!, items[smallest]!)) smallest = left;
+          if (right < items.length && heapItemBefore(items[right]!, items[smallest]!)) smallest = right;
+          if (smallest === cursor) break;
+          swap(cursor, smallest);
+          cursor = smallest;
+        }
+      }
+      return first;
+    },
+  };
+}
+
 /**
  * Dijkstra 最短路径。确定性细节：
  * - 邻接表按 edge.id 排序展开，距离相同按节点 id 字典序打破平局，保证结果稳定可复现；
@@ -465,7 +617,7 @@ export function findShortestPath(
   map: WorldMapDocument,
   input: FindShortestPathInput,
 ): ShortestPathResult {
-  return shortestPathOnGraph(map, input, buildRouteGraph(map, input, input.allowBlocked));
+  return shortestPathOnGraph(map, input, cachedRouteGraph(map, input, input.allowBlocked));
 }
 
 function shortestPathOnGraph(
@@ -506,12 +658,13 @@ function shortestPathOnGraph(
 
   const dist = new Map<string, number>([[input.fromLocationId, 0]]);
   const prev = new Map<string, { nodeId: string; edge: WorldRouteEdge; hours: number }>();
-  const queue: Array<{ nodeId: string; cost: number }> = [{ nodeId: input.fromLocationId, cost: 0 }];
+  // 二叉最小堆开放集：与逐轮全排序的弹出顺序严格一致（cost 升序、nodeId 字典序破平局）。
+  const queue = binaryMinHeap();
+  queue.push({ nodeId: input.fromLocationId, cost: 0 });
   const settled = new Set<string>();
 
-  while (queue.length > 0) {
-    queue.sort((a, b) => a.cost - b.cost || a.nodeId.localeCompare(b.nodeId));
-    const current = queue.shift()!;
+  while (queue.size > 0) {
+    const current = queue.pop()!;
     if (settled.has(current.nodeId)) continue;
     settled.add(current.nodeId);
     if (current.nodeId === input.toLocationId) break;
@@ -806,7 +959,7 @@ export function queryRegionAndFactionContext(
   locationId: string,
   options: RouteQueryOptions = {},
 ): LocationContextResult | null {
-  return locationContextOnGraph(map, locationId, buildRouteGraph(map, options));
+  return locationContextOnGraph(map, locationId, cachedRouteGraph(map, options));
 }
 
 function locationContextOnGraph(
@@ -1103,7 +1256,7 @@ export function detectSpatialContinuityIssues(
       const atArrival = input.routesAt?.(next.chapterNumber) ?? map;
       const query = { fromLocationId: prev.locationId, toLocationId: next.locationId, mode, asOfChapter: next.chapterNumber };
       const path = fixedNetwork
-        ? shortestPathOnGraph(map, query, graph ??= buildRouteGraph(map, query))
+        ? shortestPathOnGraph(map, query, graph ??= cachedRouteGraph(map, query))
         : findShortestPath(atArrival, query);
 
       const hasBothTimes = typeof prev.storyTimeHours === "number" && typeof next.storyTimeHours === "number";
@@ -1353,7 +1506,7 @@ export function buildSpatialBriefForChapter(
   const uniqueLocationIds = [...new Set(input.locationIds)].filter((id) => map.locations.some((loc) => loc.id === id));
   if (uniqueLocationIds.length === 0) return "";
 
-  const graph = buildRouteGraph(map, input);
+  const graph = cachedRouteGraph(map, input);
   const latestPins: CharacterLocationPin[] = [];
   if (input.characterNames?.length && input.asOfChapter !== undefined) {
     const byCharacter = pinsByCharacterAt(map, input.asOfChapter, new Set(input.characterNames));

@@ -14,6 +14,7 @@ export type WritingProgressScope =
   | "memory"
   | "style"
   | "dissect"
+  | "practice"
   | "mechanism"
   | "prep"
   | "workflow"
@@ -27,6 +28,12 @@ export interface WritingProgressDetail {
   readonly scopes?: readonly WritingProgressScope[];
   /** 触发刷新的叙述者工具名（规范名或线上名，可选）。 */
   readonly toolName?: string;
+  /** 仅转发定位交稿所需的信息，稿件与看稿正文由受控详情路由读取。 */
+  readonly practice?: {
+    readonly action: "practice_draft" | "practice_review";
+    readonly practiceSessionId: string;
+    readonly error?: string;
+  };
 }
 
 export function dispatchWritingProgress(detail: WritingProgressDetail): void {

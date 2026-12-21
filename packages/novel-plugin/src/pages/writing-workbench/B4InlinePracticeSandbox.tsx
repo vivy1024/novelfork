@@ -12,7 +12,9 @@ import {
   Send,
   Trash2,
 } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { useBookPracticeReview } from "./practice/use-book-practice-review";
 import { Button } from "@/components/ui/button";
 import type { DissectBookKind } from "../../engine/dissect-library/dissect-library";
 import { evaluateRealPracticeDraft, getSafeWebStorage } from "./b4-study-model";
@@ -96,7 +98,9 @@ export function B4InlinePracticeSandbox({
 
   const [sessions, setSessions] = useState<readonly PracticeSessionSummaryItem[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<PracticeSessionDetail | null>(null);
+  const [loadedDetail, setDetail] = useState<PracticeSessionDetail | null>(null);
+  const detail = loadedDetail?.id === activeSessionId ? loadedDetail : null;
+  const detailRequest = useRef(0);
   const [draft, setDraft] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [submitting, setSubmitting] = useState<"drafts" | "feedback" | null>(null);
@@ -181,6 +185,7 @@ export function B4InlinePracticeSandbox({
 
   const loadSessionDetail = useCallback(
     async (sessionId: string) => {
+      const seq = ++detailRequest.current;
       const raw = (await fetchJson(
         `${practiceBase}/practice/sessions/${encodeURIComponent(sessionId)}`,
       )) as { session?: PracticeSessionDetail } | PracticeSessionDetail;
@@ -188,7 +193,7 @@ export function B4InlinePracticeSandbox({
         raw && typeof raw === "object" && "session" in raw && raw.session
           ? raw.session
           : (raw as PracticeSessionDetail);
-      setDetail(unwrapped);
+      if (seq === detailRequest.current && unwrapped?.id === sessionId) setDetail(unwrapped);
       return unwrapped;
     },
     [fetchJson, practiceBase],
@@ -318,7 +323,16 @@ export function B4InlinePracticeSandbox({
   const draftLocked = Boolean(
     activeSessionId && detail && (round === 1 ? firstDraft.trim() : secondDraft.trim()),
   );
-  const reviewedSecond = personal && detail?.reviewRound === 2;
+  const reviewedSecond = detail?.reviewRound === 2;
+  const bookReview = useBookPracticeReview(personal ? undefined : bookId, activeSessionId, detail, async () => {
+    if (!activeSessionId) return;
+    try {
+      await Promise.all([loadSessions(), loadSessionDetail(activeSessionId)]);
+      setActionError(null);
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : "未能刷新看稿，请稍后重试。");
+    }
+  });
 
   // 切换会话或切换候选种子时恢复草稿
   useEffect(() => {
@@ -432,16 +446,11 @@ export function B4InlinePracticeSandbox({
       }
 
       if (!personal) {
-        if (action === "feedback" && onSendToNarrator) {
-          await onSendToNarrator(buildReviewRequestMessage(currentId, draft));
-        } else {
-          await fetchJson(`${practiceBase}/practice/sessions/${encodeURIComponent(currentId)}/drafts`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ draft }),
-          });
-        }
-        await Promise.all([loadSessions(), loadSessionDetail(currentId)]);
+        if (action !== "feedback" || !onSendToNarrator) return;
+        const saved = draftLocked || bookReview.saved;
+        const message = buildReviewRequestMessage(currentId, draft, saved);
+        await bookReview.send(currentId, round, saved, () => onSendToNarrator(message));
+        if (!activeSessionId) await loadSessions();
         return;
       }
 
@@ -539,12 +548,15 @@ export function B4InlinePracticeSandbox({
     && !submitting
     && !busy
     && Boolean(activeSessionId || activeSeed)
-    && (personal ? !reviewedSecond : Boolean(onSendToNarrator) && !draftLocked);
+    && (!activeSessionId || Boolean(detail))
+    && !bookReview.pending
+    && !reviewedSecond
+    && (personal || (Boolean(onSendToNarrator) && (!draftLocked || Boolean(bookReview.error))));
   const canCompare = Boolean(detail?.drafts?.draft1 && detail?.drafts?.draft2);
   const review = detail?.review ?? null;
 
   return (
-    <div className="space-y-4" data-testid="b4-inline-practice-sandbox">
+    <div className="flex min-w-0 flex-col gap-4 [container-type:inline-size] [overflow-wrap:anywhere]" data-testid="b4-inline-practice-sandbox">
       {/* 主卡：隔离练笔沙盒 */}
       <section
         aria-label="隔离练笔沙盒"
@@ -604,7 +616,7 @@ export function B4InlinePracticeSandbox({
                     variant="ghost"
                     size="sm"
                     onClick={() => void deleteCurrentSession()}
-                    disabled={busy || Boolean(submitting)}
+                    disabled={busy || Boolean(submitting) || bookReview.pending}
                     aria-label="删除当前练笔记录"
                     title="删除当前练笔记录"
                     className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive"
@@ -801,6 +813,7 @@ export function B4InlinePracticeSandbox({
           </div>
         ) : null}
 
+        {bookReview.error ? <Alert className="mt-2 whitespace-pre-wrap text-destructive">{bookReview.error}</Alert> : null}
         {actionError ? (
           <p
             role="alert"
@@ -820,7 +833,7 @@ export function B4InlinePracticeSandbox({
           id="b4-formal-practice-editor"
           data-testid="b4-practice-textarea"
           value={draft}
-          readOnly={draftLocked}
+          readOnly={draftLocked || bookReview.pending || bookReview.saved || (!personal && Boolean(submitting))}
           onChange={(e) => handleDraftChange(e.currentTarget.value)}
           rows={reviewedSecond || (showCompare && canCompare) ? 4 : 6}
           style={{ backgroundColor: "var(--nf-paper, var(--card))" }}
@@ -840,7 +853,7 @@ export function B4InlinePracticeSandbox({
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <span className="text-2xs text-muted-foreground">
-            参考书《{referenceBookTitle}》原文处于只读锁定状态，本区练笔仅存入个人练笔台账。
+            参考书《{referenceBookTitle}》原文只读，练笔仅存入{personal ? "个人" : "本书"}练笔台账。
           </span>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -876,11 +889,10 @@ export function B4InlinePracticeSandbox({
               >
                 <Send className="size-3.5" />
                 <span>
-                  {submitting === "feedback"
+                  {submitting === "feedback" || bookReview.pending
                     ? "AI 正在双视角看稿…"
-                    : round === 2
-                      ? "提交第二稿请 AI 复评"
-                      : "交给 AI 看稿"}
+                    : bookReview.error ? "重试看稿"
+                    : round === 2 ? "提交第二稿请 AI 复评" : "交给 AI 看稿"}
                 </span>
               </Button>
             ) : null}
@@ -905,7 +917,7 @@ export function B4InlinePracticeSandbox({
         {showCompare && canCompare ? (
           <div
             data-testid="b4-drafts-compare-grid"
-            className="mt-4 grid grid-cols-1 gap-3 border-t border-border pt-4 md:grid-cols-2"
+            className="mt-4 grid grid-cols-1 gap-3 border-t border-border pt-4 [@container_(min-width:42rem)]:grid-cols-2"
           >
             <section
               aria-label="初稿"
@@ -962,7 +974,7 @@ export function B4InlinePracticeSandbox({
             ) : null}
           </div>
 
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 [@container_(min-width:42rem)]:grid-cols-2">
             <article
               aria-label="网文责编视角"
               data-testid="b4-review-editor-view"

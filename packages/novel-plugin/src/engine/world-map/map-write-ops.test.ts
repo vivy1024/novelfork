@@ -167,6 +167,20 @@ describe("place_location（v2 落位入口校验）", () => {
     expect(tray.map.locations.find((l) => l.id === "loc_author")?.placement).toBeUndefined();
   });
 
+  it("已配准底图投影经纬度、标注推断并拒绝伪造作者来源", () => {
+    const doc = mapWithLocations();
+    doc.maps[0].geoRegistration = { west: 100, east: 120, north: 50, south: 10, source: "test@1", crs: "WGS84", projection: "web-mercator" };
+    const place = { location: "长安", mapId: DEFAULT_ROOT_MAP_ID, pos: { lat: 34, lon: 110 } };
+    const result = applyMapWriteOps(doc, [{ kind: "place_location", place }], { reason: "试标" });
+    expect(result.map.locations[0].placement).toMatchObject({ source: "inferred", pos: { u: 0.5 } });
+    const reference = "https://example.org/历史资料";
+    const web = applyMapWriteOps(doc, [{ kind: "place_location", place: { ...place, source: "web", reference } }], { reason: "核实" });
+    expect(web.map.locations[0].placement).toMatchObject({ source: "web", reference });
+    for (const bad of [{ source: "author" }, { source: "web" }, { pos: { lat: 0, lon: 0 } }]) {
+      expect(applyMapWriteOps(doc, [{ kind: "place_location", place: { ...place, ...bad } as typeof place }], { reason: "检查" }).rejected[0]?.code).toBe("invalid-pos");
+    }
+  });
+
   it("set_parent 换父后原落点失配自动回托盘", () => {
     // 先把青云城东落到子图，再把它的父级改到长安：原落点失效回托盘。
     const doc = mapWithLocations();

@@ -98,6 +98,12 @@ function seedRow(table: string, bookId: string, overrides: Record<string, unknow
 						: `seed-${table}-${column.name}-${crypto.randomUUID()}`;
 	}
 	const names = Object.keys(values);
+	// narrative_fact 等被投影触发器跟踪的表先行造数时，触发器已经按书建出
+	// narrative_revision（book_id 是主键）。再插同一 book_id 必撞主键；
+	// 这行已存在即满足「有数据待删」的造数目的，跳过即可。
+	if (table === "narrative_revision" && countRows("narrative_revision", "book_id = ?", values.book_id) > 0) {
+		return values;
+	}
 	storage().sqlite
 		.prepare(`INSERT INTO "${table}" (${names.map((name) => `"${name}"`).join(", ")}) VALUES (${names.map(() => "?").join(", ")})`)
 		.run(...(names.map((name) => values[name]) as never[]));

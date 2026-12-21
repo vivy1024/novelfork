@@ -9,7 +9,7 @@ import OfflineEarthView from "./OfflineEarthView";
 import { earthStyle, localArchiveSource, manifest, sampleRegistration } from "./offline-earth-map";
 import { earthStory } from "./offline-earth-story";
 
-const archive = readFileSync(resolve(__dirname, "../../../../engine/world-map/offline-data/world-washington.pmtiles"));
+const archive = readFileSync(resolve(__dirname, "../../../../engine/world-map/offline-data/world-xian.pmtiles"));
 function scene() {
   const doc = createEmptyWorldMap();
   doc.locations = ["南岸", "客栈"].map((name, i) => ({
@@ -24,7 +24,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 describe("离线地球", () => {
   it.each([200, 206])("HTTP %i 能从真实本地包读出全球与样区，整包只取一次", async (status) => {
     const fetch = vi.fn(async (url: URL, request: RequestInit) => {
-      expect(url.pathname).toMatch(/world-washington.*\.pmtiles$/);
+      expect(url.pathname).toMatch(/world-xian.*\.pmtiles$/);
       expect(request.mode).toBe("same-origin");
       expect(request.redirect).toBe("error");
       const value = new Headers(request.headers).get("Range")!;
@@ -64,13 +64,58 @@ describe("离线地球", () => {
     const zh = fields();
     expect(zh.cities).toEqual(zh["city-name"]);
     expect(JSON.stringify(zh.cities)).toContain('"Beijing":"北京"');
-    expect(JSON.stringify(zh.cities)).toContain('"Washington, D.C.":"华盛顿特区"');
+    expect(JSON.stringify(zh.cities)).toContain('"西安市":"西安"');
+    expect(manifest.city.name).toBe("西安市");
     expect(JSON.stringify(zh["osm-15-roads-names"])).toContain("name:zh-Hans");
     expect(JSON.stringify(zh["osm-15-places-names"])).not.toContain("Beijing");
     expect(JSON.stringify(fields("en").cities)).toContain("name:en");
     expect(fields("local").cities).toEqual(["get", "name"]);
     expect(zh["pin-name"]).toEqual(["get", "name"]);
   });
+  it("中文模式的内置与外源地标、道路无中文名时隐藏，不回退 Antique Market 等原名", () => {
+    const { doc, currentMap } = scene();
+    const style = earthStyle("base", "modern", getComputedStyle(document.documentElement), earthStory(doc, currentMap, null).data,
+      [{ tiles: ["nfstreets1://15/{z}/{x}/{y}"], maxzoom: 15 }]);
+    for (const id of ["landmark", "street-name", "osm-15-places-names", "osm-15-roads-names"]) {
+      const layer = style.layers.find(item => item.id === id);
+      expect(layer?.type === "symbol" && layer.layout?.["text-field"]).toEqual(
+        ["coalesce", ["get", "name:zh"], ["get", "name:zh-Hans"], ["get", "name_zh"], ""],
+      );
+    }
+  });
+
+  it.each(["modern", "historical", "parallel", "future"] as const)("%s 内置及按需底图不渲染国界、行政或争议线", mode => {
+    const { doc, currentMap } = scene();
+    const style = earthStyle("base", mode, getComputedStyle(document.documentElement), earthStory(doc, currentMap, null).data,
+      [{ tiles: ["nfstreets1://15/{z}/{x}/{y}"], maxzoom: 15 }]);
+    const allowed = ["land", "islet", "place", "water", "road", "landmark", "earth", "buildings", "roads", "places"];
+    for (const layer of style.layers) {
+      if (!("source-layer" in layer)) continue;
+      expect(allowed).toContain(layer["source-layer"]);
+      if (layer.type === "line") expect(["land", "road", "roads"]).toContain(layer["source-layer"]);
+      if (layer["source-layer"] === "roads" && layer.type === "symbol") expect(layer.filter).toEqual(["==", "$type", "LineString"]);
+      if (layer["source-layer"] === "places" && layer.type === "symbol") {
+        expect(layer.filter).toEqual(["in", "kind", "locality", "neighbourhood", "macrohood", "microhood"]);
+      }
+    }
+  });
+
+  it("中文全域与南海视角保留七个高优先级岛名点，不连线、不被碰撞剔除", () => {
+    const { doc, currentMap } = scene();
+    const style = (language: "zh-CN" | "en" | "local") => earthStyle("base", "modern", getComputedStyle(document.documentElement),
+      earthStory(doc, currentMap, null).data, [], false, language);
+    const zh = style("zh-CN");
+    const source = zh.sources.islandNames;
+    if (source.type !== "geojson" || typeof source.data !== "object" || source.data.type !== "FeatureCollection") throw new Error("岛名点源缺失");
+    expect(source.data.features.map(f => f.properties?.name)).toEqual(["东沙群岛", "西沙群岛", "中沙群岛", "南沙群岛", "黄岩岛", "海南岛", "台湾岛"]);
+    for (const feature of source.data.features) expect(feature.geometry.type).toBe("Point");
+    const layers = zh.layers.filter(layer => "source" in layer && layer.source === "islandNames");
+    expect(layers).toEqual([expect.objectContaining({ type: "symbol", minzoom: 2, maxzoom: 8,
+      layout: expect.objectContaining({ "text-allow-overlap": true, "text-ignore-placement": false, "symbol-sort-key": -1 }) })]);
+    expect(style("en").sources).not.toHaveProperty("islandNames");
+    expect(style("local").sources).not.toHaveProperty("islandNames");
+  });
+
   it("历史不挂载现代城市数据、地名或街道；平行模式弱化地名但保留作品封锁", () => {
     const { doc, currentMap } = scene();
     currentMap.geoRegistration = { ...sampleRegistration, west: 170, east: -170 };
@@ -82,7 +127,7 @@ describe("离线地球", () => {
     const layers = (mode: Parameters<typeof earthStyle>[1]) => earthStyle("nfearth://tiles/{z}/{x}/{y}", mode, theme, story.data);
     const historical = layers("historical");
     expect(historical.sources).not.toHaveProperty("city");
-    expect(historical.layers.filter((layer) => "source" in layer && layer.source === "world").map((layer) => layer.id)).toEqual(["land", "shore"]);
+    expect(historical.layers.filter((layer) => "source" in layer && layer.source === "world").map((layer) => layer.id)).toEqual(["land", "shore", "islets"]);
     expect(layers("parallel").layers.map((layer) => layer.id)).toContain("blocked");
     expect(layers("parallel").layers.map((layer) => layer.id)).not.toContain("street-name");
     expect(layers("modern").layers.map((layer) => layer.id)).toContain("street-name");
@@ -118,7 +163,7 @@ describe("离线地球", () => {
     click(/客栈/);
     expect(props.onSelectLocation).toHaveBeenCalledWith("1");
     click(/地理配准/);
-    click(/按华盛顿样区配准/);
+    click(/按西安样区配准/);
     expect(props.onRegister).toHaveBeenCalledWith(sampleRegistration);
     click(/地理配准/);
     for (const [field, value] of Object.entries({ 西界经度: "170", 东界经度: "-170", 南界纬度: "10", 北界纬度: "90" })) {

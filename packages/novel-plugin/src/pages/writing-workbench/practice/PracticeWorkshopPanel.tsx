@@ -29,7 +29,9 @@ import {
   SlidersHorizontal,
   Trash2,
 } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { useBookPracticeReview } from "./use-book-practice-review";
 import { Button } from "@/components/ui/button";
 import { fetchJson as defaultFetch } from "@/hooks/use-api";
 import { getSafeWebStorage } from "../b4-study-model";
@@ -172,25 +174,19 @@ export function practiceStageLabel(summary: { hasDraft1: boolean; hasReview: boo
 }
 
 /** 「交给 AI 看稿」发给叙述者的话：明说会话编号与动作，叙述者按它调 practice_draft。 */
-export function buildReviewRequestMessage(sessionId: string, draft: string): string {
+export function buildReviewRequestMessage(practiceSessionId: string, draft: string, saved = false): string {
   return [
     "请帮我看这篇练笔稿（严格按双视角看稿协议，不要替我改写）：",
-    `1. 用 book.import 的 practice_draft 交稿，sessionId 是 ${sessionId}，draft 全文如下；`,
-    "2. 按返回的看稿协议看稿；",
-    `3. 把看稿结果用 practice_review 交回（同一个 sessionId ${sessionId}），不合格按打回修正到合格为止；`,
+    saved
+      ? `1. 稿件已经入库，不要重复交稿。用 book.import 的 practice_session 读取题目和最新稿，practiceSessionId 是 ${practiceSessionId}；`
+      : `1. 用 book.import 的 practice_draft 交稿，practiceSessionId 是 ${practiceSessionId}，draft 全文如下；`,
+    saved ? "2. 按双视角看稿协议点评已存的最新稿，两视角各带一个追问，下一稿只改一件事；" : "2. 按返回的看稿协议看稿；",
+    `3. 用 book.import 的 practice_review 交回看稿结果，结构化看稿写入 practiceReview（同一个 practiceSessionId ${practiceSessionId}），不合格按打回修正到合格为止；`,
     "4. 最后用三两句话把「责编怎么说、作者视角怎么说、下一稿只改哪一件事」讲给我听。",
     "",
     "—— 练笔稿全文 ——",
     draft,
   ].join("\n");
-}
-
-/** 「出一道题」发给叙述者的话：不带主题时纯轮换。 */
-export function buildPromptRequestMessage(topic: string): string {
-  const trimmed = topic.trim();
-  return trimmed
-    ? `给我出一道练笔题（用 book.import 的 practice_open，topic 是「${trimmed}」）。只出题，别替我写。`
-    : "给我出一道练笔题（用 book.import 的 practice_open）。只出题，别替我写。";
 }
 
 function formatTime(iso: string): string {
@@ -580,10 +576,11 @@ function PracticeWorkshop({
   }
 
   // 个人交稿与看稿可分开进行。已交稿只锁定正文，仍可用原稿重试看稿。
-  const reviewedSecond = personal && detail?.reviewRound === 2;
-  const canReview = personal ? !reviewedSecond : Boolean(onSendToNarrator) && !draftLocked;
+  const bookReview = useBookPracticeReview(personal ? undefined : bookId, activeId, detail, refresh);
+  const reviewedSecond = detail?.reviewRound === 2;
+  const canReview = personal ? !reviewedSecond : Boolean(onSendToNarrator) && !reviewedSecond && (!draftLocked || Boolean(bookReview.error));
   const unchangedRevision = personal && round === 2 && !draftLocked && draft.trim() === firstDraft.trim();
-  const canSubmit = Boolean(activeId && detail && draft.trim() && !unchangedRevision && !submitting && !busy);
+  const canSubmit = Boolean(activeId && detail && draft.trim() && !unchangedRevision && !submitting && !busy && !bookReview.pending);
 
   async function submitDraft(action: "drafts" | "feedback") {
     if (!activeId || !canSubmit || (action === "feedback" ? !canReview : !personal || draftLocked)) return;
@@ -591,7 +588,8 @@ function PracticeWorkshop({
     setError(null);
     try {
       if (!personal) {
-        await onSendToNarrator?.(buildReviewRequestMessage(activeId, draft));
+        const saved = draftLocked || bookReview.saved;
+        await bookReview.send(activeId, round, saved, () => onSendToNarrator?.(buildReviewRequestMessage(activeId, draft, saved)));
         return;
       }
       await fetchJson(`${base}/practice/sessions/${encodeURIComponent(activeId)}/${action}`, {
@@ -1047,7 +1045,7 @@ function PracticeWorkshop({
                       type="button"
                       aria-label={`删除练笔 ${item.technique}`}
                       title="删除这条练笔记录"
-                      disabled={busy || personalPending}
+                      disabled={busy || personalPending || (activeId === item.id && bookReview.pending)}
                       onClick={() => void deleteSession(item.id)}
                       data-testid={`practice-delete-${item.id}`}
                       className="mt-1 flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-destructive/10 hover:text-destructive motion-reduce:transition-none [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:focus-visible:opacity-100 [@media(hover:hover)]:group-hover:opacity-100"
@@ -1390,9 +1388,9 @@ function PracticeWorkshop({
           )
         ) : (
           <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">
-            <div className={`mx-auto grid gap-5 ${review ? "max-w-6xl grid-cols-1 xl:grid-cols-12" : "max-w-3xl grid-cols-1"}`}>
+            <div className={`mx-auto grid gap-5 ${review ? "max-w-6xl grid-cols-1 [@container_(min-width:60rem)]:grid-cols-12" : "max-w-3xl grid-cols-1"}`}>
               {/* 左列：题目卡 + 稿面写作区 + 前后稿对照 */}
-              <div className={`space-y-4 ${review ? "xl:col-span-7" : ""}`}>
+              <div className={`flex min-w-0 flex-col gap-4 [container-type:inline-size] ${review ? "[@container_(min-width:60rem)]:col-span-7" : ""}`}>
                 {/* 题目卡 */}
                 <div className="rounded-xl border border-border bg-card p-4 sm:p-5" data-testid="practice-prompt-card">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1467,11 +1465,13 @@ function PracticeWorkshop({
                     placeholder="在这里落笔。三五百字即可——把注意力放在题目要求的单一技法上。"
                     value={draft}
                     disabled={draftLocked}
-                    readOnly={personalPending}
+                    readOnly={personalPending || bookReview.pending || bookReview.saved}
                     onChange={(event) => changeDraft(event.target.value)}
                     data-testid="practice-draft-editor"
                   />
-                  {personal && !draftLocked ? (
+                  {bookReview.error ? (
+                    <Alert className="mt-2 whitespace-pre-wrap text-destructive">{bookReview.error}</Alert>
+                  ) : personal && !draftLocked ? (
                     <p className="mt-1.5 text-2xs text-muted-foreground">
                       {unchangedRevision ? "先在初稿基础上修改，再提交第二稿。" : "提交后不可覆盖。只提交不调用 AI；点击「交给 AI 看稿」会同时提交并请求双视角点评。"}
                     </p>
@@ -1509,7 +1509,7 @@ function PracticeWorkshop({
                         data-testid="practice-send-review"
                       >
                         <Send className="size-3.5" />
-                        {personalPending && submitting === "feedback" ? "AI 正在看稿…" : "交给 AI 看稿"}
+                        {bookReview.pending || submitting === "feedback" ? "AI 正在看稿…" : bookReview.error ? "重试看稿" : "交给 AI 看稿"}
                       </Button>
                     ) : null}
                     {canCompare ? (
@@ -1551,7 +1551,7 @@ function PracticeWorkshop({
 
               {/* 右列：焦点行动卡 + 双视角点评栏 */}
               {review ? (
-                <div className="flex flex-col gap-3.5 xl:col-span-5" data-testid="practice-review">
+                <div className="flex min-w-0 flex-col gap-3.5 [container-type:inline-size] [@container_(min-width:60rem)]:col-span-5" data-testid="practice-review">
                   {personal ? (
                     <div className="flex items-center justify-between">
                       <h3 className="text-xs font-semibold text-foreground">{reviewedSecond ? "第二稿看稿意见" : "初稿看稿意见"}</h3>
@@ -1568,7 +1568,7 @@ function PracticeWorkshop({
                     ) : null}
                   </div>
 
-                  <div className="grid gap-3 [@container_(min-width:34rem)]:grid-cols-2 xl:grid-cols-1">
+                  <div className="grid grid-cols-1 gap-3 [@container_(min-width:42rem)]:grid-cols-2">
                     <section className="rounded-xl border border-border bg-card p-4" aria-label="网文责编视角" data-testid="review-editor-view">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Eye className="size-4 shrink-0 text-primary" strokeWidth={1.65} />

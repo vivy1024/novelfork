@@ -989,7 +989,7 @@ export function DissectCompareBoard({
               </div>
 
               {!outcomeCollapsed ? (
-                <div className="max-h-72 space-y-3 overflow-y-auto pr-1">
+                <div className="flex max-h-[min(36dvh,24rem)] flex-col gap-3 overflow-y-auto pr-1">
                   {compareRunState.outcome.comparison?.samples.length ? (
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3" data-testid="compare-outcome-samples">
                       {compareRunState.outcome.comparison.samples.map((sample, idx) => {
@@ -1072,7 +1072,7 @@ export function DissectCompareBoard({
                     </div>
                   ) : null}
 
-                  <div className="rounded-lg border border-border bg-background p-3.5">
+                  <div className="order-first shrink-0 rounded-lg border border-border bg-background p-3.5">
                     <DissectMarkdown content={compareRunState.outcome.reply} />
                   </div>
                 </div>

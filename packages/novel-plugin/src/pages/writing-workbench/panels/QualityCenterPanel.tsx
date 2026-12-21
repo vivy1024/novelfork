@@ -12,8 +12,8 @@ export interface QualityCenterPanelProps {
   readonly onJumpToChapter?: (chapterNumber: number, quote?: string) => void;
   /** 一致性体检条目点击跳经纬卡。 */
   readonly onOpenJingweiEntry?: (entryId: string) => boolean;
-  /** 发送针对性修复指令到右侧叙述者。 */
-  readonly onSendToNarrator?: (prompt: string) => void | Promise<void>;
+  /** 在右侧对话框预填修句指令，由作者确认发送。 */
+  readonly onPrefillNarrator?: (text: string) => void;
 }
 
 export function QualityCenterPanel({
@@ -22,7 +22,7 @@ export function QualityCenterPanel({
   chapterContent,
   onJumpToChapter,
   onOpenJingweiEntry,
-  onSendToNarrator,
+  onPrefillNarrator,
 }: QualityCenterPanelProps) {
   return (
     <section aria-label="事实核对" className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-3" data-testid="quality-center-panel">
@@ -31,7 +31,7 @@ export function QualityCenterPanel({
         {...(currentChapter !== undefined ? { currentChapter } : {})}
         {...(chapterContent !== undefined ? { content: chapterContent } : {})}
         {...(onJumpToChapter ? { onOpenChapter: onJumpToChapter } : {})}
-        {...(onSendToNarrator ? { onSendToNarrator } : {})}
+        {...(onPrefillNarrator ? { onPrefillNarrator } : {})}
       />
       <NarrativeConsistencyPanel
         bookId={bookId}

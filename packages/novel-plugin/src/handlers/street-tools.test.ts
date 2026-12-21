@@ -45,6 +45,49 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+it("古地名首次查证提示非商用下载、读操作不联网，下载须确认，失败允许重试", async () => {
+  const params = { spatialAction: "historical_place", location: "长安", year: 1000 };
+  const action = "download_cbdb";
+  expect(getNovelToolPermissionPolicy("jingwei.write")?.resolveRisk?.({ action, entries: [{ action: "create" }] })).toBe("confirmed-write");
+  expect(JSON.stringify(tool("jingwei.read").definition.inputSchema)).toContain(params.spatialAction);
+  expect(JSON.stringify(tool("jingwei.write").definition.inputSchema)).toContain(action);
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 503 })));
+  expect(await read(params)).toMatchObject({ ok: true, summary: expect.stringContaining("非商用"), data: { historicalPlace: { cbdb: { status: "missing" } } } });
+  expect(await read({ ...params, observer: "reader", chapterNumber: 1 })).toMatchObject({ ok: false });
+  expect(await read({ ...params, year: 0 })).toMatchObject({ ok: false });
+  expect(fetch).not.toHaveBeenCalled();
+  for (let i = 1; i <= 2; i++) {
+    expect(await write({ action })).toMatchObject({ ok: true, data: { cbdb: { status: "downloading" } } });
+    await vi.waitFor(async () => expect(await read(params)).toMatchObject({ data: { historicalPlace: { cbdb: { status: "failed" } } } }));
+    expect(fetch).toHaveBeenCalledTimes(i * 2);
+    expect(await read(params)).toMatchObject({ summary: expect.stringContaining("从本地文件导入") });
+  }
+});
+
+it("正式工具按年份查离线古地名，拒绝篡改坐标，原样引用可批量落到星球", async () => {
+  const packs = join(root, "maps", "packs");
+  await mkdir(packs, { recursive: true });
+  await writeFile(join(packs, "cbdb-places-v1.json"), JSON.stringify({ version: "cbdb_20250101", parents: [], places: [{
+    id: 1, name: "長安", aliases: null, first: 900, last: 1100, code: 21, type: "Xian", lon: 110, lat: 35,
+  }] }));
+  vi.stubGlobal("fetch", vi.fn());
+  const params = { spatialAction: "historical_place", location: "长安", year: 1000 };
+  const found = await read(params);
+  const candidate = { pos: { lon: 110, lat: 35 }, source: "cbdb", reference: "cbdb_20250101:1:1000" };
+  expect(found).toMatchObject({ ok: true, data: { historicalPlace: { candidates: [candidate] } } });
+  expect(await read({ ...params, year: 300 })).toMatchObject({ summary: expect.stringContaining("推断"), data: { historicalPlace: { candidates: [] } } });
+  const batch = (lat: number) => write({ action: "map", mapAction: "batch", base_revision: 0, reason: "查证落位", ops: [
+    { op: "wrap_root_map", alias: "earth", wrap: { name: "地球", scaleTier: "planet", kind: "planet-3d" } },
+    { op: "upsert_location", alias: "site", location: { name: "长安" } },
+    { op: "place_location", place: { location: "$site", mapId: "$earth", ...candidate, pos: { lon: 110, lat } } },
+  ] });
+  expect(await batch(34)).toMatchObject({ ok: false, summary: expect.stringContaining("CBDB") });
+  expect((await loadWorldMap(bookRoot)).revision).toBeNull();
+  expect(await batch(35)).toMatchObject({ ok: true });
+  expect((await loadWorldMap(bookRoot)).map.locations.find((l) => l.name === "长安")?.placement).toMatchObject(candidate);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 const road = { type: "street", countrycode: "CN", state: "上海市", city: "黄浦区", name: "南京东路", osm_key: "highway", osm_value: "pedestrian", osm_type: "W", osm_id: 1196714602 };
 function point(properties: Record<string, unknown>, x = 121.48039) {
   return { properties, geometry: { type: "Point", coordinates: [x, 31.239564] } };

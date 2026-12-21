@@ -49,6 +49,7 @@ export const BookConfigSchema = z.object({
   updatedAt: z.string().datetime(),
   parentBookId: z.string().optional(),
   fanficMode: FanficModeSchema.optional(),
+  /** 已停用：前后端均无入口与读取，仅保留以兼容旧 book.json。 */
   arcTrackingMode: z.enum(["off", "rule", "llm"]).optional(),
   customSensitiveWords: z.string().optional(),
   /** 题材复杂度（决定经纬初始展开规模） */
@@ -81,9 +82,14 @@ export const BookConfigSchema = z.object({
   pacingPreset: z.enum(["brisk", "standard", "slow-burn"]).optional(),
   /**
    * 严格验收（默认关）：新章入库时正文触犯蓝图禁区拒绝保存，其余严重审计问题也拒存（等价于 requireFactCheckPass）；
-   * 蓝图里的 microBeats / infoPayloads / valueTurn 变为必填。作者在「本书设置 › 写作参数」开关；工作流落盘工序默认按严格处理。
+   * 蓝图里的 microBeats / infoPayloads / valueTurn 变为必填。作者在「本书设置 › 写作参数」开关。
+   * 这是本书默认值：进行中的工作流里，工序上的同名开关可覆盖它（novel-plugin engine/workflows/writing-gates.ts）。
    */
   strictAcceptance: z.boolean().optional(),
+  /** 没写到也拦（默认关）：蓝图要求的内容没写到也拒绝入库。本书默认值，工作流工序可覆盖。 */
+  blockUnfulfilledBlueprint: z.boolean().optional(),
+  /** 写前提示本卷目标（默认关）：写前预检把当前卷目标与本章位置放进召回包最前面。本书默认值，工作流工序可覆盖。 */
+  volumeGoalReminder: z.boolean().optional(),
 });
 
 export type BookConfig = z.infer<typeof BookConfigSchema>;
