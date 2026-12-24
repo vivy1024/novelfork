@@ -17,8 +17,8 @@
 import type { WorkflowStepState } from "../workflows/run-state-machine.js";
 import { selectCraftDoctrineLines } from "./craft-doctrine.js";
 
-/** Runtime 自带、只读、允许出现在模板里的工具（不是小说工具）。 */
-export const ROSTER_RUNTIME_TOOLS: readonly string[] = ["Read", "Skill"];
+/** Runtime 自带、允许出现在模板里的通用工具（非写权威源的小说工具；含 v0.9.19 #805 子代理回执必需的 Send）。 */
+export const ROSTER_RUNTIME_TOOLS: readonly string[] = ["Read", "Skill", "Send"];
 
 /** Runtime 自带、仅允许执笔/返修用于将章节草稿流式写入 chapters/ 的工具（不触碰权威索引与记忆）。 */
 export const ROSTER_DRAFT_WRITE_TOOLS: readonly string[] = ["Write", "Edit"];
@@ -71,12 +71,12 @@ export const SUBMIT_CONTRACT = [
   "2. 需要补设定或前情时只用读类工具查（读章节正文先用 chapter_list 查路径再用原生 Read），不凭猜测补设定。",
   "3. 完成后调用 workflow_step（action=\"submit\"，带 runRevision、stepId、kind、payload）提交产物；被拒就按返回的说明改后重交。",
   "4. 做不到时调用 workflow_step（action=\"blocker\"），写清 what / why / suggestion，不要编造产物。",
-  "【回给领导者的内容】只写：① 3–6 行结构化摘要（做了什么、关键判断、遗留风险）；② 提交返回的 candidateId。绝不把正文或整份蓝图贴回去，领导者按 candidateId 引用。",
+  "【回给领导者的内容】完成后用 Send({ resolve: 来源消息ID, message: ... }) 回执，只写：① 3–6 行结构化摘要（做了什么、关键判断、遗留风险）；② 提交返回的 candidateId。绝不把正文或整份蓝图贴回去，领导者按 candidateId 引用。",
 ].join("\n");
 
 export const NO_SUBMIT_CONTRACT = [
   "【工作约定】只用读类工具取证（读章节正文先用 chapter_list 查路径再用原生 Read）；你没有写入与提交权限，不要尝试任何写入。",
-  "【回给领导者的内容】结构化要点（结论 / 证据定位 / 建议），不贴大段原文；引用章节写章号与段落位置。",
+  "【回给领导者的内容】完成后用 Send({ resolve: 来源消息ID, message: ... }) 回执，写结构化要点（结论 / 证据定位 / 建议），不贴大段原文；引用章节写章号与段落位置。",
 ].join("\n");
 
 function prompt(role: string, method: readonly string[], contract: string): string {
@@ -478,14 +478,14 @@ export function toWireToolNameForRoster(name: string): string {
   return ROSTER_RUNTIME_TOOLS.includes(name) ? name : name.replace(/\./g, "_");
 }
 
-/** 名册贡献给 Runtime 的形状：工具名换成线上名。 */
+/** 名册贡献给 Runtime 的形状：工具名换成线上名，并统一携带 v0.9.19 #805 回执必需的 Send。 */
 export function listNovelSubagentTemplateContributions(): NovelSubagentTemplateContribution[] {
   return NOVEL_SUBAGENT_ROSTER.map((template) => ({
     id: template.id,
     nameZh: template.nameZh,
     nameEn: template.nameEn,
     description: template.description,
-    tools: template.tools.map(toWireToolNameForRoster),
+    tools: Array.from(new Set([...template.tools.map(toWireToolNameForRoster), "Send"])),
     ...(template.defaultModel ? { defaultModel: template.defaultModel } : {}),
     prompt: template.prompt,
   }));

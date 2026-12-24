@@ -173,6 +173,49 @@ describe("Runtime release artifact preparation", () => {
 		).toThrow(/Embedded builtin plugin module is missing/);
 	});
 
+	test("embeds optional v0.9.19 postgres migrations, licenses, and executor stub when present", async () => {
+		await write(
+			join(runtimeRoot, "drizzle-postgres", "meta", "_journal.json"),
+			JSON.stringify({ entries: [{ tag: "0000_pg_initial" }] }),
+		);
+		await write(
+			join(runtimeRoot, "drizzle-postgres", "0000_pg_initial.sql"),
+			"CREATE TABLE pg_example (id text);\n",
+		);
+		await write(join(runtimeRoot, "server", "lib", "licenses", "manifest.ts"), "export {};");
+		await write(join(runtimeRoot, "server", "lib", "local-executor", "binary.ts"), "export {};");
+		const result = prepareRuntimeReleaseArtifacts(
+			{
+				runtimeRoot,
+				productName: "NovelFork",
+				productVersion: "3.2.0",
+				buildCommit: "abcdef0",
+				buildPlatform: "win-x64",
+			},
+			{
+				generateParcelWatcher: () => undefined,
+				generateLicenses: (root) => {
+					writeFileSync(
+						join(root, "server", "generated", "embedded-licenses.ts"),
+						"export const embeddedLicenseEntries = [];\n",
+					);
+				},
+			},
+		);
+
+		expect(result.generatedFiles).toHaveLength(7);
+		const generatedRoot = join(runtimeRoot, "server", "generated");
+		expect(await readFile(join(generatedRoot, "embedded-postgres-migrations-data.ts"), "utf8")).toContain(
+			"0000_pg_initial.sql",
+		);
+		expect(await readFile(join(generatedRoot, "embedded-licenses.ts"), "utf8")).toContain(
+			"embeddedLicenseEntries",
+		);
+		expect(await readFile(join(generatedRoot, "embedded-executor.ts"), "utf8")).toContain(
+			"export const embeddedExecutor = null;",
+		);
+	});
+
 	test("fails before compile when any required parcel watcher target is absent", async () => {
 		await rm(
 			join(runtimeRoot, "server", "generated", "parcel-watcher-binaries", "watcher-win32-arm64.node"),

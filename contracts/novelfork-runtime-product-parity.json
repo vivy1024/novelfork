@@ -650,12 +650,10 @@
         "studio": [
           "packages/studio/src/app-next/runtime/RuntimePageMount.tsx",
           "packages/studio/src/app-next/runtime/RuntimePageMount.test.tsx",
-          "packages/studio/src/app-next/runtime/runtime-page-sections.ts",
-          "packages/studio/src/app-next/runtime-admin/knowledge.ts",
-          "packages/studio/src/app-next/runtime-admin/knowledge.test.ts"
+          "packages/studio/src/app-next/runtime/runtime-page-sections.ts"
         ]
       },
-      "notes": "Studio 的知识库入口嵌入 Runtime 原页（浏览、我的知识库、审核、访问控制、条目页），子路径与 Studio 地址同步；Studio 复制品已删除。用户知识库 ACL 对话框仍用 runtime-admin/knowledge 客户端。"
+      "notes": "Studio 的知识库入口嵌入 Runtime 原页（浏览、我的知识库、审核、访问控制、条目页），子路径与 Studio 地址同步；Studio 复制品已删除。"
     },
     {
       "id": "scheduled.deferred",

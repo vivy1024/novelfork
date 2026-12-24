@@ -83,13 +83,13 @@ function executionLine(
     const builtin = templates.length > 0
       ? `执行方式（首选）：委派内置子代理——Agent(subagent_type="${templates[0]}"${recipeStep?.modelOverride ? `, model="${recipeStep.modelOverride}"` : ""})` +
         `${templates.length > 1 ? `（按打回意见返修时可改派 subagent_type="${templates[1]}"）` : ""}。` +
-        `prompt 里只写本工序目标、stepId="${step.stepId}" 与需要它参考的候选 id，不要粘贴正文或蓝图原文（子代理用 workflow_step action="current" 自己取）。` +
-        "子代理会直接用 workflow_step（action=\"submit\"）提交本工序产物，交还你的是摘要与 candidateId；你不要再提交一遍，也不要把正文转贴给作者。" +
+        `用 task 写清本工序目标、stepId="${step.stepId}" 与需要它参考的候选 id，不要粘贴正文或蓝图原文（子代理用 workflow_step action="current" 自己取）。` +
+        "Agent 会启动独立子代理会话并立即返回会话标识；结束本回合等待它通过 Send 回执完成。子代理会直接用 workflow_step（action=\"submit\"）提交本工序产物，交还你的是摘要与 candidateId；你不要再提交一遍，也不要把正文转贴给作者。" +
         "内置子代理不可用（没有 Agent 工具或模板未加载）时按下面的次选办法。\n"
       : "";
     const model = recipeStep?.modelOverride ? `，model=${recipeStep.modelOverride}` : "";
     const parallel = recipeStep?.parallelSubagents?.length
-      ? `；并行子代理：${recipeStep.parallelSubagents.map((agent) => agent.name).join("、")}（团队里各自 team_dispatch，或各自 task(run_in_background=true)，汇总后一次提交）`
+      ? `；并行子代理：${recipeStep.parallelSubagents.map((agent) => agent.name).join("、")}（团队模式各自 team_dispatch 后由你汇总一次提交；内置子代理模式并发调用各自 Agent(subagent_type=..., task="...")，由子代理各自提交、你收齐 Send 回执后确认即可）`
       : "";
     // 一本书一个团队：插件按 teamId 存团队配置，不指定就会都落到默认团队里串成一锅。
     const teamId = run.bookId ? workflowTeamIdForBook(run.bookId) : "";
@@ -103,7 +103,7 @@ function executionLine(
       `${teamLine}` +
       `② team_dispatch 把本工序目标派给标题前缀「工作流工人·」的对应工人（角色 ${step.agentId ?? "writer"}${model}）；` +
       `③ team_report / team_status 收集结果。` +
-      `没有团队工具时回退：用 task(subagent_type="general") 派 Runtime 通用子代理并把工序目标写进 prompt；` +
+      `没有团队工具时回退：用 Agent(subagent_type="general", task="...") 派独立子代理会话并等待它的 Send 回执；` +
       `注意这是能力降级——通用子代理没有该角色的专门技能与工人绑定（团队里的「工作流工人·」叙述者才带书级工具），请优先在画布一键启用 narrator-team 后重试。` +
       `若既无团队工具也无可用子代理，调用 workflow_step（action="blocker"）。${parallel}`
     );
@@ -195,7 +195,7 @@ export function buildDelegatedStepBrief(
     if (step.note) lines.push(`上一次的意见：${step.note.what}；${step.note.why}；建议：${step.note.action}`);
   }
   lines.push("上游材料（蓝图、上一版正文、各道审校的意见、大纲与市场分析）在本工具结果的 upstream 字段里，按需取用；上游没有正文时先用 chapter_list 查路径再用原生 Read 读已保存的本章。");
-  lines.push("交还领导者时只写摘要与 candidateId，不贴正文。");
+  lines.push("交还领导者时用 Send 回执（resolve 来源消息）只写摘要与 candidateId，不贴正文。");
   return lines.join("\n");
 }
 

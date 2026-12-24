@@ -120,7 +120,7 @@ describe("isolated Runtime build", () => {
 		try {
 			await writeFile(
 				manifestPath,
-				JSON.stringify({ dependencies: { zod: "^4.3.6", retained: "^1.0.0" } }),
+				JSON.stringify({ dependencies: { zod: "^4.6.7", retained: "^1.0.0" } }),
 			);
 
 			ensureSandboxRuntimeDependencies(root);
@@ -131,7 +131,7 @@ describe("isolated Runtime build", () => {
 			expect(manifest.dependencies).toEqual({
 				jose: "^6.1.3",
 				retained: "^1.0.0",
-				zod: "4.3.6",
+				zod: "^4.6.7",
 			});
 		} finally {
 			await rm(root, { recursive: true, force: true });
@@ -157,7 +157,7 @@ describe("isolated Runtime build", () => {
 				dependencies: Record<string, string>;
 				overrides?: Record<string, string>;
 			};
-			expect(manifest.dependencies).toEqual({ retained: "^1.0.0", zod: "4.3.6" });
+			expect(manifest.dependencies).toEqual({ retained: "^1.0.0", zod: "4.6.7" });
 			expect(manifest.overrides).toBeUndefined();
 		} finally {
 			await rm(root, { recursive: true, force: true });

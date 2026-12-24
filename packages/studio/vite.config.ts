@@ -1,9 +1,9 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 // import tailwindcss from "@tailwindcss/vite"; // Disabled due to build errors
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Plugin, PluginOption } from "vite";
 import { productBuildDefines } from "./product-build-identity";
 
@@ -91,6 +91,69 @@ function runtimeShikiAssets(): Plugin {
 }
 
 /**
+ * 开发态转发 `/drawio/*` 到 Runtime 解压出来的内置 draw.io 编辑器静态资源（`frontend/public/drawio`）。
+ * 生产构建由 `scripts/build-product-frontend.ts` 完整拷入 `dist/frontend/drawio/`，再由 Runtime 服务与内嵌。
+ */
+function runtimeDrawioAssets(): Plugin {
+  const drawioRoot = resolve(runtimePaths.frontendRoot, "public", "drawio");
+  const mimeTypes: Readonly<Record<string, string>> = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".xml": "application/xml; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".wasm": "application/wasm",
+  };
+  return {
+    name: "novelfork-runtime-drawio-assets",
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+        if (pathname !== "/drawio" && !pathname.startsWith("/drawio/")) return next();
+        let rel = pathname === "/drawio" || pathname === "/drawio/" ? "index.html" : pathname.slice("/drawio/".length);
+        try {
+          rel = decodeURIComponent(rel);
+        } catch {
+          res.statusCode = 400;
+          res.end("Bad Request");
+          return;
+        }
+        if (rel.includes("\0") || rel.includes("\\") || isAbsolute(rel) || /^[a-zA-Z]:/.test(rel) || rel.split("/").includes("..")) {
+          res.statusCode = 400;
+          res.end("Bad Request");
+          return;
+        }
+        const target = resolve(drawioRoot, rel);
+        const relFromRoot = relative(drawioRoot, target);
+        if (!relFromRoot || isAbsolute(relFromRoot) || relFromRoot.startsWith("..") || relFromRoot.startsWith(sep) || !existsSync(target) || !statSync(target).isFile()) {
+          res.statusCode = 404;
+          res.end("Not found");
+          return;
+        }
+        const ext = extname(target).toLowerCase();
+        res.statusCode = 200;
+        res.setHeader("Content-Type", mimeTypes[ext] ?? "application/octet-stream");
+        res.setHeader("Cache-Control", "no-cache");
+        res.end(readFileSync(target));
+      });
+    },
+  };
+}
+
+/**
  * Runtime 的 @tiptap/react@3 被下面的 optimizeDeps.exclude 排除（两套 Tiptap 大版本并存），按原生 ESM
  * 加载；它具名导入的 `use-sync-external-store/shim/*.js` 却是 CommonJS，不经预构建浏览器拿不到具名导出，
  * 写作台一打开就报错。Studio 自身解析不到这个包，所以先用精确 alias 指到 Runtime 依赖里的那份，再列进
@@ -115,6 +178,7 @@ export default defineConfig({
   plugins: [
     runtimeRouteTreePlugin(),
     runtimeShikiAssets(),
+    runtimeDrawioAssets(),
     react(),
     // tailwindcss(), // Disabled - using PostCSS instead
     // PWA disabled — local exe does not need offline caching, and Service Worker

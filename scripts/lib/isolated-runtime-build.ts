@@ -15,7 +15,7 @@ import { builtinModules } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-export const REQUIRED_RUNTIME_BUN_VERSION = "1.4.3";
+export const REQUIRED_RUNTIME_BUN_VERSION = "1.4.5";
 export const MINIMUM_ISOLATED_RUNTIME_FREE_BYTES = 10 * 1024 ** 3;
 
 function formatGiB(bytes: number): string {
@@ -169,7 +169,7 @@ const SANDBOX_ROOT_DEPENDENCIES: Readonly<Record<string, string>> = {
 	// away from the Runtime baseline. Keep this a direct root dependency instead
 	// of a global override so third-party Zod 3 dependency trees retain their own
 	// compatible resolution.
-	zod: "4.3.6",
+	zod: "4.6.7",
 };
 
 export function configureSandboxRootDependencies(workspaceRoot: string): void {
@@ -232,10 +232,10 @@ const SANDBOX_RUNTIME_DEPENDENCIES: Readonly<Record<string, string>> = {
 };
 
 const SANDBOX_RUNTIME_DEPENDENCY_PINS: Readonly<Record<string, string>> = {
-	// Keep the Runtime's direct dependency on the same product baseline when its
-	// disposable lockfile is rebuilt. The compiled-executable linker workaround is
-	// handled separately by the flat Zod prebundle below.
-	zod: "4.3.6",
+	// Keep the Runtime's direct dependency on its frozen lockfile baseline when
+	// its disposable lockfile is rebuilt. The compiled-executable linker
+	// workaround is handled separately by the flat Zod prebundle below.
+	zod: "^4.6.7",
 };
 
 type RuntimeUpstreamIdentity = {
@@ -402,19 +402,27 @@ function toBunFilePath(path: string): string {
 // `server/`); the contract test compares the two so an upstream addition fails loudly.
 export const RUNTIME_WORKER_ENTRIES = [
 	"server/lib/db-worker/worker-entry.ts",
+	"server/lib/db-worker/recall-pg-projection-worker.ts",
 	"server/lib/fs-scan-worker/fs-scan-worker-entry.ts",
 	"server/lib/browser/memory-snapshot-worker.ts",
 	"server/lib/browser/memory-profile-worker.ts",
 	"server/lib/share-preview-worker.ts",
+	"server/lib/attachment-digest-worker.ts",
 	"server/lib/request-recorder-worker.ts",
 	"server/lib/startup-status/worker.ts",
 	"server/lib/agent/request-json-worker.ts",
+	"server/lib/agent/structural/worker-entry.ts",
 	"server/lib/agent/image-generation-response-worker.ts",
+	"server/lib/document-preview/worker.ts",
+	"server/lib/modeltrace/worker.ts",
+	"server/lib/model-options-worker.ts",
 	"server/services/editor-document-worker.ts",
 	"server/services/editor-document-stream-worker.ts",
 	"server/services/outline/edit-text-worker.ts",
 	"server/services/git-untracked-line-worker.ts",
+	"server/services/git-status-page-worker.ts",
 	"server/services/git-current-baseline-worker.ts",
+	"server/services/git-staging-worker.ts",
 	"server/services/agent-runtime/model-history-worker.ts",
 	"server/services/narrator-prefix-snapshots-worker.ts",
 	"server/services/revert-transaction-manifest-worker.ts",
@@ -449,7 +457,7 @@ function isZodRuntimeImport(path: string): boolean {
 
 /**
  * Redirect public Zod entrypoints to the flat ESM bundle created inside the
- * isolated workspace. This bypasses Bun 1.3.13's compiled-executable linker
+ * isolated workspace. This bypasses Bun's compiled-executable linker
  * path through Zod's core re-export chain.
  */
 export function resolvePrebundledZodImport(
@@ -478,7 +486,7 @@ async function prebundleZodForCompiledRuntime(workspaceRoot: string): Promise<st
 		sourcemap: "none",
 	});
 	if (!result.success || result.outputs.length !== 1) {
-		throw new Error(`Failed to prebundle Zod 4.3.6 for isolated Runtime compilation: ${prebundlePath}`);
+		throw new Error(`Failed to prebundle Zod 4.6.7 for isolated Runtime compilation: ${prebundlePath}`);
 	}
 	await Bun.write(prebundlePath, result.outputs[0]);
 	if (!existsSync(prebundlePath) || statSync(prebundlePath).size === 0) {
@@ -500,7 +508,7 @@ function isBareDependencySpecifier(path: string): boolean {
 /**
  * Resolves third-party imports through the isolated Runtime installation rather
  * than the product source tree. Returning the physical, slash-normalized file
- * path keeps Bun 1.3.13 away from Windows workspace-link resolution.
+ * path keeps Bun away from Windows workspace-link resolution.
  */
 export function resolveIsolatedRuntimeDependencyImport(
 	isolatedWorkspaceRoot: string,

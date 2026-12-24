@@ -75,7 +75,7 @@ describe("resolveSubagentTemplate：本书工坊定制 → Runtime 模板投影"
 		expect(template!.id).toBe("book-critic");
 		expect(template!.nameZh).toBe("毒舌审校");
 		expect(template!.defaultModel).toBe("test-model");
-		expect(template!.tools).toEqual(["Read", "chapter_list"]);
+		expect(template!.tools).toEqual(["Read", "chapter_list", "Send"]);
 		expect(template!.prompt).toContain("workflow_step");
 		expect(template!.prompt).toContain("每条意见带原句定位");
 	});

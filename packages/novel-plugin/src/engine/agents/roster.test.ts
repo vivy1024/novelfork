@@ -90,7 +90,9 @@ describe("内置子代理名册", () => {
     expect(writer.tools).toContain("chapter_list");
     expect(writer.tools).toContain("workflow_step");
     expect(writer.tools).toContain("Skill");
+    expect(writer.tools).toContain("Send");
     for (const template of contributions) {
+      expect(template.tools, `${template.id} 必须携带 Send 回执工具（v0.9.19 #805）`).toContain("Send");
       for (const tool of template.tools) expect(tool, template.id).toMatch(WIRE_NAME);
     }
   });
@@ -213,7 +215,7 @@ describe("buildBookCustomSubagentTemplate：本书定制帮手投影为 Runtime 
     expect(template.nameZh).toBe("毒舌审校");
     expect(template.nameEn).toBe("毒舌审校");
     expect(template.defaultModel).toBe("4sapi-2:deepseek-v4.1-flash");
-    expect(template.tools).toEqual(["Read", "chapter_list", "workflow_step", "my_skill_x"]);
+    expect(template.tools).toEqual(["Read", "chapter_list", "workflow_step", "my_skill_x", "Send"]);
     expect(template.prompt).toContain("你说话要尖一点");
     expect(template.prompt).toContain("workflow_step");
     expect(template.prompt).toContain("candidateId");

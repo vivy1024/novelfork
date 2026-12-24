@@ -608,7 +608,9 @@ export function buildSubagentTemplateFromDefinition(
   options: { readonly allowDraftWrite?: boolean } = {},
 ): NovelSubagentTemplateContribution {
   const allowDraftWrite = options.allowDraftWrite ?? false;
-  const tools = filterSubagentTools(body.tools, { allowDraftWrite, fallbackToDefault: true }).map(toWireToolName);
+  const filtered = filterSubagentTools(body.tools, { allowDraftWrite, fallbackToDefault: true }).map(toWireToolName);
+  // v0.9.19 #805 废除了 Await 与自动转发最终回复；所有投影模板必须携带 Send 才能交回回执。
+  const tools = Array.from(new Set([...filtered, "Send"]));
   const trimmed = body.prompt.trim();
   const hasContract = trimmed.includes("【工作约定】");
   const prompt = trimmed
