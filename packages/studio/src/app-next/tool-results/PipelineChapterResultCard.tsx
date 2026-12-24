@@ -334,8 +334,11 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
   const payload = asRecord(getToolResultData(context.result)) ?? wrapper;
   if (!payload) return null;
 
-  const failed = wrapper?.ok === false || payload.ok === false;
-  const failureCode = getString(payload.code) || (failed ? getString(wrapper?.error) || getString(payload.error) : "");
+  const toolFailed = wrapper?.ok === false || payload.ok === false;
+  const failureCode = getString(payload.code) || (toolFailed ? getString(wrapper?.error) || getString(payload.error) : "");
+  // 章后结算在正文入库之后执行。旧会话可能只留错误码和摘要。
+  const retrySettlement = failureCode === "settlement-pending" && payload.saved !== false;
+  const failed = toolFailed && !retrySettlement;
   const failureMessage = failed
     ? getString(payload.error) || getString(payload.summary) || getString(wrapper?.summary) || getString(wrapper?.error)
     : "";
@@ -347,6 +350,7 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
   const wordCount = getNumber(payload.wordCount);
   const auditResult = asRecord(payload.auditResult);
   const auditPassed = payload.auditPassed === true || auditResult?.passed === true;
+  const showAudit = !failed && (!retrySettlement || typeof payload.auditPassed === "boolean" || typeof auditResult?.passed === "boolean");
   const auditCounts = readAuditCounts(payload.auditIssueCategories);
   const needsHumanReview = payload.needsHumanReview === true;
   const settlement = asRecord(payload.narrativeSettlement);
@@ -357,7 +361,7 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
   const skillWarnings = readSkillWarnings(publishWarnings);
   const otherPublishWarnings = publishWarnings.filter((warning) => !skillWarnings.includes(warning));
   const publishStatus = getString(publishHint?.status);
-  const settlementError = getString(payload.settlementError);
+  const settlementError = getString(payload.settlementError) || (retrySettlement ? getString(payload.summary) || getString(wrapper?.summary) : "");
   const contextSources = readContextSources(payload.contextSources);
   const stages = readStages(payload.pipelineStages);
   const commitGates = readCommitGates(payload.commitGates);
@@ -369,7 +373,7 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
     ? `第${chapterNumber}章${title ? ` ${title}` : ""}`
     : failed
       ? "章节入库未完成"
-      : title || "章节结果";
+      : title || (retrySettlement ? "正文已保存，章后结算未完成" : "章节结果");
   const bookId = getString(asRecord(artifact?.resourceRef)?.bookId)
     || getString(asRecord(artifact?.metadata)?.bookId)
     || getString(payload.bookId);
@@ -401,7 +405,7 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
           </Alert>
         )}
 
-        {!failed && (
+        {showAudit && (
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant={auditPassed ? "secondary" : "destructive"}>
               {auditPassed ? <CheckCircle2 data-icon="inline-start" /> : <XCircle data-icon="inline-start" />}
@@ -547,23 +551,23 @@ export const PipelineChapterResultCard: ToolResultRenderer = (context: ToolResul
             <AlertTitle>需要人工干预</AlertTitle>
             <AlertDescription className="flex flex-col gap-1">
               <p>审计仍有可修订问题。正文已保存，但不要直接发布。</p>
-              <NextStep>打开画布复核正文，按审计分类修订后再提交这一章。</NextStep>
+              <NextStep>{retrySettlement ? "请先复核审计意见。重试结算不需要重交正文。" : "打开画布复核正文，按审计分类修订后再提交这一章。"}</NextStep>
             </AlertDescription>
           </Alert>
         )}
 
-        {settlementError && (
+        {(settlementError || retrySettlement) && (
           <Alert className="border-destructive/40 bg-destructive/5" data-testid="pipeline-settlement-retry">
             <XCircle className="size-4 text-destructive" />
             <AlertTitle className="text-destructive">章后记忆没跟上</AlertTitle>
             <AlertDescription className="flex flex-col gap-1">
-              <p className="whitespace-pre-wrap">{settlementError}</p>
+              {settlementError && <p className="whitespace-pre-wrap">{settlementError}</p>}
               <NextStep>正文已保存。让叙述者再结算这一章；如果前后几章也空着，就按范围补结算。</NextStep>
             </AlertDescription>
           </Alert>
         )}
 
-        {!failed && !auditPassed && !needsHumanReview && (
+        {showAudit && !auditPassed && !needsHumanReview && (
           <p className="text-xs text-muted-foreground">审计未通过；请查看分类并在画布中复核正文后再继续发布。</p>
         )}
       </CardContent>

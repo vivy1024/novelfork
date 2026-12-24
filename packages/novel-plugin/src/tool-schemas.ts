@@ -1620,6 +1620,23 @@ function toModelFacingSchema(name: string, schema: ToolInputSchema): ToolInputSc
   if (name === "jingwei.write") {
     result = slimJingweiWriteSchema(result);
   }
+  if (name === "workflow.step") {
+    // payload 里的 sceneSpec/deduction 完整结构与 chapter.blueprint 同源（那边展开过一次）；
+    // 模型面省略 sceneSpec 并把 deduction 骨架化，服务端完整校验不变。
+    const payload = result.properties.payload as Record<string, unknown> | undefined;
+    if (payload) {
+      const props = { ...(payload.properties as Record<string, unknown>) };
+      delete props.sceneSpec;
+      if (props.deduction) props.deduction = slimObject(props.deduction, ["premiseRef", "survivorPick"]);
+      result = {
+        ...result,
+        properties: {
+          ...result.properties,
+          payload: { ...payload, properties: props },
+        },
+      };
+    }
+  }
   return result;
 }
 

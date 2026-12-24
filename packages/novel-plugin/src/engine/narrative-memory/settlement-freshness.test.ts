@@ -127,6 +127,29 @@ describe("readBookSettlementFreshness after a file revert (T-20)", () => {
     expect(freshness.staleChapters).toEqual([]);
   });
 
+  it("目录补登记不能把拒绝入库的草稿标为已入库；正式保存或已有结算记录时按实际状态显示", async () => {
+    const file = await writeChapterFile(4, "天明", settledAndUnchanged);
+    const entry = {
+      number: 4, title: "天明", fileName: file.replace(/^chapters[\\/]/u, ""),
+      wordCount: 15, updatedAt: "2026-09-30T00:00:00.000Z",
+    };
+    const registered = { ...entry, diskRegistrationOnly: true as const };
+    await writeChapterIndex(bookRoot, [registered]);
+    const draft = await readBookSettlementFreshness(storage, "book-1", bookRoot);
+    expect(draft.chapters).toMatchObject([{ chapterNumber: 4, status: "uncommitted" }]);
+    expect(draft.uncommittedChapters).toEqual([4]);
+    expect(draft.unsettledChapters).toEqual([]);
+
+    await writeChapterIndex(bookRoot, [entry]);
+    const saved = await readBookSettlementFreshness(storage, "book-1", bookRoot);
+    expect(saved.uncommittedChapters).toEqual([]);
+    expect(saved.unsettledChapters).toEqual([4]);
+
+    recordSettlement(4, settledAndUnchanged);
+    await writeChapterIndex(bookRoot, [registered]);
+    expect((await readBookSettlementFreshness(storage, "book-1", bookRoot)).chapters[0]?.status).toBe("fresh");
+  });
+
   it("reports disk chapter files absent from index.json as uncommitted", async () => {
     // 原生 Write 刚写下第 6 章正文但还没调 chapter.commit 入 index.json：应识别为 uncommitted（草稿未入库）。
     await writeChapterFile(6, "夜探密室", "他推开石门，寒风迎面扑来。");

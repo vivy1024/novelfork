@@ -17,7 +17,7 @@ import { Crosshair, Globe2, Grid3X3, MapPin, RotateCcw } from "lucide-react";
 
 import { useAuthorizedMediaUrl } from "@/hooks/use-api";
 import type { MapMotionProfile } from "../map-motion";
-import type { AtlasSelection } from "../views/Plane2DView";
+import type { AtlasSelection } from "../atlas-view-contracts";
 import type { MapNode, WorldAtlasDocument, WorldProjectionResult } from "../world-map-client-types";
 import { planCameraFlight, useCameraFlight, easeInOutCubic } from "./camera-flight";
 import {

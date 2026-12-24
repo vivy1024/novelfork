@@ -11,7 +11,7 @@
 import type { LengthCountingMode, StorageDatabase } from "@vivy1024/novelfork-core";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { chapterTitleFromContent, chapterWordCount, listChapterFiles, readChapterIndex, type ChapterFileEntry } from "../writing-resource/chapter-layout.js";
+import { chapterTitleFromContent, chapterWordCount, isDiskRegistrationOnly, listChapterFiles, readChapterIndex, type ChapterFileEntry } from "../writing-resource/chapter-layout.js";
 import { chapterContentFingerprint, readSettlementVersions } from "./settlement-idempotency.js";
 
 export type ChapterSettlementFreshnessStatus = "fresh" | "stale" | "unsettled" | "uncommitted" | "unknown";
@@ -31,7 +31,7 @@ export interface BookSettlementFreshness {
   /** 台账尚在，但正文或索引缺失；与已证实改稿的 stale 分开显示，召回时同样不能采信。 */
   readonly unverifiableChapters?: readonly number[];
   readonly unsettledChapters: readonly number[];
-  /** 磁盘已有章节文件但尚未经 chapter.commit 登记进 chapters/index.json 的章号。 */
+  /** 正文在磁盘上但未正式入库，包括目录扫描补登记的草稿。 */
   readonly uncommittedChapters: readonly number[];
 }
 
@@ -173,7 +173,8 @@ export async function readBookSettlementFreshness(
       title: entry.title,
       ...(entry.updatedAt ? { updatedAt: entry.updatedAt } : {}),
     };
-    if (!settled) return { ...base, status: "unsettled" };
+    // 目录扫描也会生成索引记录，不能仅凭索引存在就判定已入库。
+    if (!settled) return { ...base, status: isDiskRegistrationOnly(entry) ? "uncommitted" : "unsettled" };
     const file = diskFileByNumber.get(entry.number);
     const summary = file && summaries.get(file.relativePath);
     // 正文读不到（缺失或损坏）：如实标「未知」，不冒充新鲜或过期。

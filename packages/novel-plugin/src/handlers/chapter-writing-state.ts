@@ -148,7 +148,7 @@ function resolveSettlementState(
   };
 }
 
-function isFormallyIndexed(entry: ChapterIndexRecord | null | undefined, settledAt: string | null): boolean {
+export function isFormallyIndexed(entry: object | null | undefined, settledAt: string | null): boolean {
   // 直接结算过的磁盘手稿也算已有成稿，不因索引来源而开放新章覆盖。
   return settledAt !== null || (entry != null && !isDiskRegistrationOnly(entry));
 }

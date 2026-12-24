@@ -6,6 +6,8 @@
  */
 
 import type { CanvasHighlightKind, CanvasHighlightMap } from "../../canvas-kit";
+import type { AtlasSelection } from "../atlas-view-contracts";
+import { collectRegionLabels, type AtlasRegionLabel } from "./atlas-region-labels";
 import {
   LOCATION_KIND_META,
   type DisclosureState,
@@ -24,7 +26,7 @@ export type AtlasTier = 0 | 1 | 2 | 3;
 
 export const ATLAS_TIER_NAMES = ["都城", "城", "镇", "村"] as const;
 
-/** 与 `TerrainView.tsx` 中 `DASHED_TERRAINS` 保持一致的虚线地形口径。 */
+/** 以虚线表示的路线地形。 */
 export const DASHED_TERRAINS: ReadonlySet<WorldRouteTerrain> = new Set([
   "sea",
   "air",
@@ -35,16 +37,14 @@ export const DASHED_TERRAINS: ReadonlySet<WorldRouteTerrain> = new Set([
   "jump",
 ]);
 
-export type AtlasSelection =
-  | { readonly kind: "location"; readonly id: string }
-  | { readonly kind: "edge"; readonly id: string }
-  | null;
+export type { AtlasSelection } from "../atlas-view-contracts";
 
 export interface AtlasSceneInput {
   readonly doc: WorldAtlasDocument;
   readonly currentMap: MapNode;
   readonly projection: WorldProjectionResult | null;
   readonly perspectiveMode: "author" | "pov";
+  readonly asOfChapter?: number | null;
   readonly selection?: AtlasSelection;
   readonly hoveredId?: string | null;
   readonly changeHighlights?: CanvasHighlightMap;
@@ -118,6 +118,9 @@ export interface AtlasSceneLabel {
 export interface AtlasSceneTrackPoint {
   readonly locationId: string;
   readonly chapterNumber: number;
+  readonly staleSinceChapter?: number;
+  /** 中间一站不在本图或不可见，禁止跨缺口连线。 */
+  readonly startsSegment?: boolean;
   readonly u: number;
   readonly v: number;
 }
@@ -133,6 +136,8 @@ export interface AtlasSceneModel {
   readonly locations: readonly AtlasSceneLocation[];
   readonly routes: readonly AtlasSceneRoute[];
   readonly regions: readonly AtlasSceneRegion[];
+  /** 地形图地理区域名；与势力范围多边形不同。 */
+  readonly regionLabels: readonly AtlasRegionLabel[];
   readonly labels: readonly AtlasSceneLabel[];
   readonly tracks: readonly AtlasSceneTrack[];
 }
@@ -239,8 +244,8 @@ export function buildAtlasSceneModel(input: AtlasSceneInput): AtlasSceneModel {
     highlightedEdgeIds,
   } = input;
 
-  // 若传入本章投影则优先使用投影过滤后的地图快照，确保视角裁剪（author/pov）生效。
-  const effectiveMap = projection?.map ?? doc;
+  // 图形只能取调用方按视角、有效章区间裁过的切片；投影只补足披露和足迹。
+  const effectiveMap = doc;
   const disclosureByLocationId =
     perspectiveMode === "pov" && projection?.disclosure?.pov
       ? projection.disclosure.pov.byLocation
@@ -250,12 +255,15 @@ export function buildAtlasSceneModel(input: AtlasSceneInput): AtlasSceneModel {
   );
 
   const placedAll = resolvePlacedLocations(effectiveMap.locations, currentMap.id);
+  const permitted = perspectiveMode === "pov" ? resolvePlacedLocations(projection?.map.locations ?? [], currentMap.id) : undefined;
   const placedMap = new Map<string, { readonly loc: WorldLocationNode; readonly pos: Pos2D }>();
   for (const [id, entry] of placedAll.entries()) {
-    if (perspectiveMode === "pov" && disclosureByLocationId[id]?.state === "hidden") {
+    const disclosure = disclosureByLocationId[id];
+    if (perspectiveMode === "pov" && (disclosure?.retired || (disclosure?.state !== "revealed" && disclosure?.state !== "rumored"))) {
       continue;
     }
-    placedMap.set(id, entry);
+    if (permitted && !permitted.has(id)) continue;
+    placedMap.set(id, permitted?.get(id) ?? entry);
   }
   const childMapIndex = buildChildMapIndex(doc.maps);
 
@@ -266,7 +274,10 @@ export function buildAtlasSceneModel(input: AtlasSceneInput): AtlasSceneModel {
   }
 
   const routes: AtlasSceneRoute[] = [];
-  for (const edge of effectiveMap.edges) {
+  const disclosedEdges = perspectiveMode === "pov" ? new Map(projection?.map.edges.map((edge) => [edge.id, edge])) : undefined;
+  for (const sliceEdge of effectiveMap.edges) {
+    const edge = disclosedEdges ? disclosedEdges.get(sliceEdge.id) : sliceEdge;
+    if (!edge) continue;
     const from = placedMap.get(edge.fromLocationId);
     const to = placedMap.get(edge.toLocationId);
     if (!from || !to) continue;
@@ -300,10 +311,11 @@ export function buildAtlasSceneModel(input: AtlasSceneInput): AtlasSceneModel {
   const labels: AtlasSceneLabel[] = [];
   for (const { loc, pos } of placedMap.values()) {
     const tier = deriveLocationTier(loc.kind);
-    const childMaps = childMapIndex.get(loc.id) ?? [];
+    const childMaps = (childMapIndex.get(loc.id) ?? []).filter((child) => {
+      const state = childExplorationById.get(child.id);
+      return child.parentMapId === currentMap.id && (perspectiveMode === "author" || state === "partial" || state === "explored");
+    });
     const primaryChild = childMaps[0];
-    const primaryExploration = primaryChild ? childExplorationById.get(primaryChild.id) : undefined;
-    const showChildFrame = Boolean(primaryChild && (perspectiveMode !== "pov" || primaryExploration !== "hidden"));
     const selected = selection?.kind === "location" && selection.id === loc.id;
     const hovered = hoveredId === loc.id;
     const highlight = changeHighlights?.get(loc.id);
@@ -322,8 +334,8 @@ export function buildAtlasSceneModel(input: AtlasSceneInput): AtlasSceneModel {
       v: pos.v,
       regionId: loc.regionId,
       factionId: loc.factionId,
-      childMapId: showChildFrame ? primaryChild?.id : undefined,
-      childMapCount: showChildFrame ? childMaps.length : 0,
+      childMapId: primaryChild?.id,
+      childMapCount: childMaps.length,
       selected,
       hovered,
       highlight,
@@ -351,8 +363,10 @@ export function buildAtlasSceneModel(input: AtlasSceneInput): AtlasSceneModel {
   }
 
   const regions: AtlasSceneRegion[] = [];
-  for (const zone of effectiveMap.zones) {
-    if (zone.mapId !== currentMap.id) continue;
+  const disclosedZones = perspectiveMode === "pov" ? new Map(projection?.map.zones.map((zone) => [zone.id, zone])) : undefined;
+  for (const sliceZone of effectiveMap.zones) {
+    const zone = disclosedZones ? disclosedZones.get(sliceZone.id) : sliceZone;
+    if (!zone || zone.mapId !== currentMap.id) continue;
     if (zone.points.length < 3) continue;
     regions.push({
       id: zone.id,
@@ -363,27 +377,40 @@ export function buildAtlasSceneModel(input: AtlasSceneInput): AtlasSceneModel {
     });
   }
 
-  // 角色轨迹：按角色分组并按章节升序排列，仅保留落在本张图上的点。
-  const tracksByChar = new Map<string, AtlasSceneTrackPoint[]>();
-  const sourcePins = effectiveMap.characterPins ?? [];
-  for (const pin of sourcePins) {
-    const target = placedMap.get(pin.locationId);
-    if (!target) continue;
-    const point: AtlasSceneTrackPoint = {
-      locationId: pin.locationId,
-      chapterNumber: pin.chapterNumber,
-      u: target.pos.u,
-      v: target.pos.v,
-    };
-    const list = tracksByChar.get(pin.characterName);
-    if (list) list.push(point);
-    else tracksByChar.set(pin.characterName, [point]);
-  }
-
+  const limit = Math.min(input.asOfChapter ?? Infinity, projection?.asOfChapter ?? projection?.maxChapter ?? Infinity);
   const tracks: AtlasSceneTrack[] = [];
-  for (const [characterName, points] of tracksByChar.entries()) {
-    points.sort((a, b) => a.chapterNumber - b.chapterNumber || a.locationId.localeCompare(b.locationId));
-    tracks.push({ characterName, points });
+  if (projection) {
+    // 已合并手标和叙事记忆；知晓地点不等于知晓他人行踪，仅在本章可见坐标处落笔。
+    for (const [characterName, track] of Object.entries(projection.characterTracks ?? {})) {
+      if (perspectiveMode === "pov" && characterName !== projection.disclosure?.pov?.character) continue;
+      const points: AtlasSceneTrackPoint[] = [];
+      let gap = false;
+      for (const pin of [...track].sort((a, b) => a.chapterNumber - b.chapterNumber)) {
+        if (pin.chapterNumber > limit) break;
+        const target = placedMap.get(pin.locationId);
+        if (!target || pin.mapId !== currentMap.id || !isPos2D(pin.pos) || pin.characterName !== characterName
+          || (perspectiveMode === "pov" && disclosureByLocationId[pin.locationId]?.state !== "revealed")) {
+          gap = true;
+          continue;
+        }
+        points.push({ ...target.pos, locationId: pin.locationId, chapterNumber: pin.chapterNumber,
+          ...(gap && points.length ? { startsSegment: true } : {}),
+          ...(pin.staleSinceChapter !== undefined && pin.staleSinceChapter <= limit ? { staleSinceChapter: pin.staleSinceChapter } : {}) });
+        gap = false;
+      }
+      if (points.length) tracks.push({ characterName, points });
+    }
+  } else if (perspectiveMode === "author") {
+    // 纯作者草稿尚无投影时，只读当前切片已有的手标。
+    const grouped = new Map<string, AtlasSceneTrackPoint[]>();
+    for (const pin of effectiveMap.characterPins ?? []) {
+      const target = placedMap.get(pin.locationId);
+      if (!target || pin.chapterNumber > limit) continue;
+      const points = grouped.get(pin.characterName) ?? [];
+      points.push({ ...target.pos, locationId: pin.locationId, chapterNumber: pin.chapterNumber });
+      grouped.set(pin.characterName, points);
+    }
+    for (const [characterName, points] of grouped) tracks.push({ characterName, points: points.sort((a, b) => a.chapterNumber - b.chapterNumber) });
   }
 
   return {
@@ -392,6 +419,9 @@ export function buildAtlasSceneModel(input: AtlasSceneInput): AtlasSceneModel {
     locations,
     routes,
     regions,
+    regionLabels: currentMap.kind === "terrain-2d" ? collectRegionLabels(
+      locations, doc.regions, perspectiveMode === "pov" ? projection?.map.regions ?? [] : undefined,
+    ) : [],
     labels,
     tracks,
   };

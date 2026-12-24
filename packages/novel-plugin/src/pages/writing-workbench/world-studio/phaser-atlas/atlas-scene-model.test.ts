@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { MapNode, WorldAtlasDocument, WorldProjectionResult } from "../world-map-client-types";
+import { projectionFog, projectionTrackLabels } from "./atlas-projection-overlay";
 import {
   buildAtlasSceneModel,
   DASHED_TERRAINS,
@@ -93,9 +94,17 @@ const baseDoc: WorldAtlasDocument = {
   annotations: {},
 };
 
+function visit(characterName: string, locationId: string, chapterNumber: number, staleSinceChapter?: number) {
+  return { characterName, locationId, locationName: "仅作服务端显示", chapterNumber, staleSinceChapter, mapId: mapRoot.id,
+    pos: { u: 0.2, v: 0.3 }, source: "narrative-memory" as const, evidenceText: "不应进入画布" };
+}
+
 function makeProjection(overrides: Partial<WorldProjectionResult> = {}): WorldProjectionResult {
   return {
     map: baseDoc,
+    maxChapter: 9,
+    asOfChapter: 6,
+    characterTracks: { 林惊羽: [visit("林惊羽", "loc-sect", 4, 5), visit("林惊羽", "loc-cap", 1), visit("林惊羽", "loc-secret", 2)] },
     byMapId: {
       "map-root": {
         mapId: "map-root",
@@ -105,17 +114,17 @@ function makeProjection(overrides: Partial<WorldProjectionResult> = {}): WorldPr
     },
     disclosure: {
       reader: {
-        "loc-cap": { state: "known" },
+        "loc-cap": { state: "revealed" },
         "loc-city": { state: "rumored" },
-        "loc-sect": { state: "known" },
+        "loc-sect": { state: "revealed" },
         "loc-secret": { state: "hidden" },
       },
       pov: {
         character: "林惊羽",
         byLocation: {
-          "loc-cap": { state: "known" },
+          "loc-cap": { state: "revealed" },
           "loc-city": { state: "rumored" },
-          "loc-sect": { state: "known" },
+          "loc-sect": { state: "revealed" },
           "loc-secret": { state: "hidden" },
         },
       },
@@ -125,6 +134,24 @@ function makeProjection(overrides: Partial<WorldProjectionResult> = {}): WorldPr
 }
 
 describe("atlas-scene-model", () => {
+  it("地形区域标签只取本图切片与披露的交集，已裁掉、同域未知地点和别图地点都不影响名称与几何", () => {
+    const doc: WorldAtlasDocument = { ...baseDoc,
+      regions: [{ id: "r", name: "作者私名" }, { id: "foreign", name: "别图名", bounds: { x: 0, y: 0, width: 1, height: 1 } }],
+      locations: [...baseDoc.locations.map(l => ({ ...l, regionId: "r" })),
+        { id: "away", name: "别图", kind: "city", regionId: "foreign", placement: { mapId: "map-child", pos: { u: 0.1, v: 0.2 } } }],
+    };
+    const projected = { ...doc, regions: [{ id: "r", name: "中原大地" }, { id: "future", name: "尚未出现" }],
+      locations: [...doc.locations, { ...doc.locations[0]!, id: "later", regionId: "future" }] };
+    const args = { currentMap: mapRoot, projection: makeProjection({ map: projected }), perspectiveMode: "pov" as const,
+      doc: { ...doc, locations: doc.locations.filter(l => l.id !== "loc-sect") } };
+    const regions = buildAtlasSceneModel(args).regionLabels;
+    expect(regions).toHaveLength(1);
+    expect(regions[0]).toMatchObject({ id: "region:r", text: "中原大地", u: 0.4, v: 0.35 });
+    expect(regions[0]!.spanU).toBeCloseTo(0.4);
+    expect(buildAtlasSceneModel({ ...args, projection: null }).regionLabels).toEqual([]);
+    expect(buildAtlasSceneModel({ ...args, currentMap: { ...mapRoot, kind: "sketch-2d" } }).regionLabels).toEqual([]);
+  });
+
   it("按 kind 推导缩放等级与真实中文显示名，虚线地形沿用 DASHED_TERRAINS 口径", () => {
     expect(deriveLocationTier("capital")).toBe(0);
     expect(deriveLocationTier("city")).toBe(1);
@@ -173,12 +200,50 @@ describe("atlas-scene-model", () => {
     expect(model.locations.map((l) => l.id)).not.toContain("loc-secret");
     expect(model.labels.map((l) => l.id)).not.toContain("loc-secret");
     expect(model.routes.map((r) => r.id)).not.toContain("e-secret");
-    expect(model.tracks[0]?.points.map((p) => p.locationId)).toEqual(["loc-cap", "loc-city"]);
+    expect(model.tracks[0]?.points.map((p) => p.locationId)).toEqual(["loc-cap", "loc-sect"]);
+    expect(model.tracks[0]?.points.at(-1)).toMatchObject({ startsSegment: true, staleSinceChapter: 5 });
+    expect(projectionTrackLabels(model.tracks, 0)[0]?.text).toBe("林惊羽 · 第4章 · 上次确认");
+    expect(JSON.stringify(model)).not.toContain("不应进入画布");
 
-    expect(model.locations.find((l) => l.id === "loc-cap")?.disclosureState).toBe("known");
+    expect(model.locations.find((l) => l.id === "loc-cap")?.disclosureState).toBe("revealed");
     expect(model.locations.find((l) => l.id === "loc-city")?.disclosureState).toBe("rumored");
     expect(model.locations.find((l) => l.id === "loc-cap")?.childMapId).toBeUndefined();
     expect(model.locations.find((l) => l.id === "loc-cap")?.childMapCount).toBe(0);
+  });
+
+  it("读者与投影缺失的受限视角不读取任何手标或角色轨迹；无落位不穿雾", () => {
+    const source = makeProjection();
+    const projection = { ...source, disclosure: { reader: source.disclosure.reader },
+      map: { ...baseDoc, locations: baseDoc.locations.map((loc) => loc.id === "loc-city" ? { ...loc, placement: undefined } : loc) } };
+    const args = { doc: baseDoc, currentMap: mapRoot, perspectiveMode: "pov" as const };
+    const reader = buildAtlasSceneModel({ ...args, projection });
+    expect(reader.tracks).toEqual([]);
+    expect(projectionFog(reader)).toEqual([{ u: 0.2, v: 0.3, radius: 185, rumored: false }, { u: 0.8, v: 0.7, radius: 145, rumored: false }]);
+    const empty = buildAtlasSceneModel({ ...args, projection: null });
+    expect([empty.regions, empty.locations, empty.routes, empty.tracks, projectionFog(empty)]).toEqual([[], [], [], [], []]);
+  });
+
+  it("仅展示角色自己的已披露足迹；传闻圈不披露谁去过", () => {
+    const projection = makeProjection({ characterTracks: {
+      林惊羽: [visit("林惊羽", "loc-cap", 1), visit("林惊羽", "loc-city", 2), visit("林惊羽", "loc-sect", 5, 5)],
+      他人: [visit("他人", "loc-cap", 3)],
+    } });
+    const model = buildAtlasSceneModel({ projection, doc: baseDoc, currentMap: mapRoot, perspectiveMode: "pov" });
+    expect(model.tracks.map((track) => track.characterName)).toEqual(["林惊羽"]);
+    expect(model.tracks[0]?.points.map((p) => p.locationId)).toEqual(["loc-cap", "loc-sect"]);
+    expect(projectionTrackLabels(model.tracks, 0)[0]?.text).toContain("手标待复核");
+    expect(projectionFog(model)).toContainEqual({ u: 0.6, v: 0.4, radius: 145, rumored: true });
+  });
+
+  it("作者从本章投影读取记忆足迹，不补回已被切片移除的地点、路线或未来失效标记", () => {
+    const doc = { ...baseDoc, locations: baseDoc.locations.filter((loc) => loc.id !== "loc-secret"), edges: [], characterPins: [] };
+    const args = { doc, currentMap: mapRoot, perspectiveMode: "author" as const, projection: makeProjection() };
+    const model = buildAtlasSceneModel({ ...args, asOfChapter: 4 });
+    expect(model.routes).toEqual([]);
+    expect(projectionFog(model)).toBeNull();
+    expect(model.tracks[0]?.points.map((p) => p.chapterNumber)).toEqual([1, 4]);
+    expect(model.tracks[0]?.points.at(-1)?.staleSinceChapter).toBeUndefined();
+    expect(buildAtlasSceneModel({ ...args, asOfChapter: 1 }).tracks[0]?.points).toHaveLength(1);
   });
 
   it("正确计算选中、悬停、高亮与 dimmed 状态", () => {

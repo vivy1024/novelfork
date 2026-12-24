@@ -47,8 +47,7 @@ import { MAP_MOTION_CSS_VARS, MAP_MOTION_REDUCED_CSS_VARS } from "./map-motion";
 import { PlacementTray } from "./PlacementTray";
 import { RebuildLayerDrawer } from "./RebuildLayerDrawer";
 import { useWorldAtlasController } from "./useWorldAtlasController";
-import { Plane2DView } from "./views/Plane2DView";
-import { TerrainView } from "./views/TerrainView";
+import { PhaserAtlasView } from "./views/PhaserAtlasView";
 import { WorldAtlasInspector } from "./WorldAtlasInspector";
 import { WorldMapScaleSwitcher } from "./WorldMapScaleSwitcher";
 import { WorldMapTree } from "./WorldMapTree";
@@ -151,6 +150,8 @@ export function WorldAtlasShell({
   }, [ctrl.setSelection, ctrl.setInspectorTab, ctrl.setInspectorOpen]);
   // 画布沿用迷雾模式；读者与角色各自只拿服务端已裁剪的地点和披露表。
   const canvasMode = readOnly ? "pov" : "author";
+  const isPlanarMap = isPlane2D || currentMap.kind === "terrain-2d";
+  const [canvasAttempt, setCanvasAttempt] = useState(0);
 
   const highlightedEdgeIds = useMemo(() => {
     const ids = new Set<string>();
@@ -469,7 +470,7 @@ export function WorldAtlasShell({
       data-active-map-kind={currentMap.kind}
       onKeyDownCapture={(event) => {
         if (event.key !== "Escape" || event.defaultPrevented) return;
-        if (ctrl.wizardOpen || ctrl.rebuildOpen || ctrl.versionsOpen || ctrl.activeTool !== "select") return;
+        if (ctrl.wizardOpen || ctrl.rebuildOpen || ctrl.versionsOpen) return;
         if (event.target instanceof HTMLElement) {
           const tag = event.target.tagName;
           if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target.isContentEditable) return;
@@ -972,66 +973,41 @@ export function WorldAtlasShell({
                 )}
               </Suspense>
             </AtlasViewBoundary>
-          ) : isPlane2D ? (
-            <Plane2DView
-              bookId={bookId}
-              doc={doc}
-              currentMap={currentMap}
-              projection={projection}
-              perspectiveMode={canvasMode}
-              activeTool={ctrl.activeTool}
-              onToolChange={ctrl.setActiveTool}
-              selection={ctrl.selection}
-              onSelectionChange={handleSelectionChange}
-              highlightedEdgeIds={highlightedEdgeIds}
-              justPlacedLocationId={ctrl.justPlacedLocationId}
-              changeHighlights={canvasHighlights}
-              motion={motion}
-              transitionMode={ctrl.transitionMode}
-              canUndo={history.canUndo}
-              canRedo={history.canRedo}
-              undoLabel={history.undoLabel}
-              redoLabel={history.redoLabel}
-              onUndo={() => {
-                const cmd = history.undo();
-                if (cmd) ctrl.showNotice(`已撤销：${cmd.label}`);
-              }}
-              onRedo={() => {
-                const cmd = history.redo();
-                if (cmd) ctrl.showNotice(`已重做：${cmd.label}`);
-              }}
-              onExecuteCommand={history.execute}
-              onDropTrayLocation={ctrl.placeLocationOnCurrentMap}
-              onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
-              onMeasureBetweenLocations={ctrl.handleMeasureBetweenLocations}
-              measureState={ctrl.measureState}
-              onSetMeasureState={ctrl.setMeasureState}
-              onUploadBasemapFile={ctrl.handleUploadBasemapFile}
-              onOpenVersionsDrawer={() => ctrl.setVersionsOpen(true)}
-              uploadingBasemap={ctrl.uploadingBasemap}
-              bottomRightSlot={placementTraySlot}
-            />
-          ) : currentMap.kind === "terrain-2d" ? (
-            <TerrainView
-              doc={doc}
-              currentMap={currentMap}
-              projection={projection}
-              perspectiveMode={canvasMode}
-              selection={ctrl.selection}
-              onSelectionChange={handleSelectionChange}
-              highlightedEdgeIds={highlightedEdgeIds}
-              motion={motion}
-              onDropTrayLocation={ctrl.placeLocationOnCurrentMap}
-              onPlaceLocationAt={ctrl.placeLocationOnCurrentMap}
-              onUpdateLocationPos={readOnly ? undefined : ctrl.placeLocationOnCurrentMap}
-              onSaveTerrainParams={ctrl.saveTerrainParams}
-              onActivateVersion={(ver) => ctrl.handleActivateVersion(currentMap.id, ver)}
-              onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
-              onMeasureBetweenLocations={ctrl.handleMeasureBetweenLocations}
-              measureState={ctrl.measureState}
-              onSetMeasureState={ctrl.setMeasureState}
-              bottomRightSlot={placementTraySlot}
-            />
+          ) : isPlanarMap ? (
+            <AtlasViewBoundary key={`${identity}:${currentMap.id}:${canvasAttempt}`} onRetry={() => setCanvasAttempt((n) => n + 1)}>
+                <PhaserAtlasView
+                  bookId={bookId}
+                  doc={doc}
+                  currentMap={currentMap}
+                  projection={projection}
+                  perspectiveMode={canvasMode}
+                  asOfChapter={asOfChapter}
+                  selection={ctrl.selection}
+                  onSelectionChange={handleSelectionChange}
+                  highlightedEdgeIds={highlightedEdgeIds}
+                  changeHighlights={canvasHighlights}
+                  motion={motion}
+                  onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
+                  mapActions={readOnly ? undefined : {
+                    measureState: ctrl.measureState, onSetMeasureState: ctrl.setMeasureState,
+                    onMeasureBetweenLocations: ctrl.handleMeasureBetweenLocations,
+                    onOpenVersionsDrawer: () => ctrl.setVersionsOpen(true),
+                    onUploadBasemapFile: ctrl.handleUploadBasemapFile, uploadingBasemap: ctrl.uploadingBasemap,
+                  }}
+                  editing={readOnly ? undefined : {
+                    onActivateVersion: (ver) => ctrl.handleActivateVersion(currentMap.id, ver),
+                    doc: draft,
+                    onPlaceLocation: ctrl.placeLocationOnCurrentMap,
+                    onExecuteCommand: history.execute,
+                    onSaveTerrainParams: ctrl.saveTerrainParams,
+                    canUndo: history.canUndo,
+                    canRedo: history.canRedo,
+                    onUndo: () => { const cmd = history.undo(); if (cmd) ctrl.showNotice(`已撤销：${cmd.label}`); },
+                    onRedo: () => { const cmd = history.redo(); if (cmd) ctrl.showNotice(`已重做：${cmd.label}`); },
+                  }}
+                  bottomRightSlot={placementTraySlot}
+                />
+            </AtlasViewBoundary>
           ) : currentMap.kind === "planet-3d" ? (
             <Suspense
               fallback={

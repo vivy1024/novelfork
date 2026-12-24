@@ -5,7 +5,6 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useReactFlow } from "@xyflow/react";
 
 import { ApiRequestError, fetchJson } from "@/hooks/use-api";
 import {
@@ -23,8 +22,7 @@ import {
 } from "../canvas-kit";
 import { diffWorldMapDocuments } from "../../../engine/world-map/map-diff";
 import type { CreateLocalMapInput, MapCreateWizardPreset, WrapRootSubmitInput } from "./MapCreateWizard";
-import { resolveToolByShortcutKey, type MapCanvasTool } from "./MapDrawingToolbar";
-import { buildViewportTransitionOptions, useMapMotion } from "./map-motion";
+import { useMapMotion } from "./map-motion";
 import type { RebuildLayerSubmitInput } from "./RebuildLayerDrawer";
 import {
   createAddLocationCommand,
@@ -37,9 +35,7 @@ import {
 import { edgeVisibleAt } from "../../../engine/world-map/spatial-query";
 import { TERRAIN_TEMPLATE_LABELS, type TerrainGenerationParams } from "../../../engine/world-map/terrain";
 import type { SpacePlacementPayload } from "./space/FallbackSpaceView";
-import type { AtlasSelection } from "./views/Plane2DView";
-import type { MeasureOverlayState } from "./views/Plane2DOverlays";
-import type { TerrainSaveVersionOptions } from "./views/TerrainView";
+import type { AtlasSelection, MeasureOverlayState, TerrainSaveVersionOptions } from "./atlas-view-contracts";
 import type { InspectorTabKey } from "./WorldAtlasInspector";
 import {
   buildMapBreadcrumbPath,
@@ -99,7 +95,6 @@ function makeClientId(prefix: string): string {
 }
 
 export function useWorldAtlasController(bookId: string, focusEntryId?: string | null, focusEntrySeq?: number) {
-  const reactFlow = useReactFlow();
   const motion = useMapMotion();
 
   const [doc, setDoc] = useState<WorldAtlasDocument>(createClientEmptyWorldMap);
@@ -123,7 +118,6 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
   const [transitionMode, setTransitionMode] = useState<"none" | "drill" | "back" | "stack">("none");
   const [sidebarPrefs, setSidebarPrefs] = useState<AtlasSidebarPreferences>(() => loadAtlasSidebarPreferences(bookId));
   const [inspectorTab, setInspectorTab] = useState<InspectorTabKey>("location");
-  const [activeTool, setActiveTool] = useState<MapCanvasTool>("select");
   const [selection, setSelection] = useState<AtlasSelection>(null);
   const [justPlacedLocationId, setJustPlacedLocationId] = useState<string | null>(null);
 
@@ -511,7 +505,6 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     const name = mode === "pov" && !povCharacter.trim()
       ? projection?.characterPositions.find((point) => point.chapterNumber <= (chapter ?? 0) && !point.staleSinceChapter)?.characterName ?? ""
       : povCharacter;
-    setActiveTool("select");
     setInspectorTab("location");
     setNotice(null);
     setPovCharacter(name);
@@ -1000,7 +993,7 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
       if (event.defaultPrevented) return;
       const inSeparator = event.target instanceof HTMLElement && Boolean(event.target.closest('[role="separator"]'));
       if (wizardOpen || rebuildOpen || versionsOpen || inSeparator || isEditableEventTarget(event.target)) return;
-      if (perspectiveMode !== "author" && (event.ctrlKey || event.metaKey || resolveToolByShortcutKey(event.key))) return;
+      if (perspectiveMode !== "author" && (event.ctrlKey || event.metaKey)) return;
 
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const lower = event.key.toLowerCase();
@@ -1019,15 +1012,6 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
         return;
       }
 
-      if (!event.altKey && !event.metaKey && !event.ctrlKey && event.key.length === 1) {
-        const mapped = resolveToolByShortcutKey(event.key);
-        if (mapped) {
-          event.preventDefault();
-          setActiveTool(mapped);
-          return;
-        }
-      }
-
       if (event.key === "Enter" && selection?.kind === "location") {
         const child = viewDoc.maps.find((m) => m.parentMapId === currentMap.id && m.representsLocationId === selection.id);
         if (child) {
@@ -1038,10 +1022,6 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
       }
 
       if (event.key === "Backspace" || event.key === "Escape") {
-        if (activeTool !== "select") {
-          setActiveTool("select");
-          return;
-        }
         if (currentMap.parentMapId) {
           event.preventDefault();
           navigateToMap(currentMap.parentMapId, "back");
@@ -1049,39 +1029,16 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
         return;
       }
 
-      const inTree = event.target instanceof HTMLElement && Boolean(event.target.closest('[data-testid="world-map-tree"]'));
-      if (inTree || !isPlane2D) return;
-
-      if (event.key === "+" || event.key === "=") {
-        event.preventDefault();
-        if (typeof reactFlow.zoomIn === "function") void reactFlow.zoomIn(buildViewportTransitionOptions(motion, "fit"));
-      } else if (event.key === "-") {
-        event.preventDefault();
-        if (typeof reactFlow.zoomOut === "function") void reactFlow.zoomOut(buildViewportTransitionOptions(motion, "fit"));
-      } else if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) {
-        if (typeof reactFlow.getViewport === "function" && typeof reactFlow.setViewport === "function") {
-          event.preventDefault();
-          const vp = reactFlow.getViewport();
-          const step = 64;
-          const dx = event.key === "ArrowLeft" ? step : event.key === "ArrowRight" ? -step : 0;
-          const dy = event.key === "ArrowUp" ? step : event.key === "ArrowDown" ? -step : 0;
-          void reactFlow.setViewport({ x: vp.x + dx, y: vp.y + dy, zoom: vp.zoom }, { duration: motion.reduced ? 0 : 140 });
-        }
-      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    activeTool,
     currentMap.id,
     currentMap.parentMapId,
     viewDoc.maps,
     perspectiveMode,
     history,
-    isPlane2D,
-    motion,
     navigateToMap,
-    reactFlow,
     rebuildOpen,
     selection,
     showNotice,
@@ -1122,8 +1079,6 @@ export function useWorldAtlasController(bookId: string, focusEntryId?: string | 
     commitInspectorWidth,
     inspectorTab,
     setInspectorTab,
-    activeTool,
-    setActiveTool,
     selection,
     setSelection,
     justPlacedLocationId,

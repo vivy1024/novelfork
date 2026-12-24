@@ -15,7 +15,7 @@ import { BUNDLED_WRITING_SKILLS } from "./engine/writing-skills/bundled-skills.g
 import { NOVEL_RUNTIME_TOOL_CATALOG } from "./handlers/tool-registry.js";
 import { getNovelToolRoutine } from "./handlers/tool-routines.js";
 import { NOVEL_RUNTIME_SYSTEM_PROMPT } from "./runtime-contribution.js";
-import { NOVEL_TOOL_SCHEMAS } from "./tool-schemas.js";
+import { getModelFacingToolSchema, NOVEL_TOOL_SCHEMAS } from "./tool-schemas.js";
 
 /**
  * 25 工具重构后工具说明预算 3681；memory.events 新增叙事记忆配置自调动作后调至 3760。
@@ -114,6 +114,24 @@ describe("面向模型的文本门禁", () => {
     expect(oversized).toEqual([]);
     const preflight = readyTools.find((tool) => tool.name === "chapter.preflight");
     expect(preflight?.description.length ?? 0).toBeLessThanOrEqual(MAX_PREFLIGHT_DESCRIPTION_CHARS);
+  });
+
+  it("常驻工具的模型面 schema 体积不超预算（jingwei.write 曾占 7.7k token）", () => {
+    // 预算按序列化 JSON 字符数（CJK 每字约 0.6 token，2× 字符数 ≈ token 上限的保守口径）。
+    // jingwei.write 目标 ≤3k token：当前 8.4k 字符 ≈ 2.7k token，预算 9k 字符防回弹；
+    // workflow.step 瘦身后 2.5k 字符，预算 4k；其余 resident 单工具不超 8k 字符。
+    const budgets: Record<string, number> = { "jingwei.write": 9000, "workflow.step": 4000 };
+    for (const tool of readyTools) {
+      if (getNovelToolRoutine(tool.name)?.defaultMode !== "resident") continue;
+      const schema = getModelFacingToolSchema(tool.name) ?? NOVEL_TOOL_SCHEMAS[tool.name as keyof typeof NOVEL_TOOL_SCHEMAS];
+      const chars = JSON.stringify(schema).length;
+      const budget = budgets[tool.name] ?? 8000;
+      expect(chars, `${tool.name} 模型面 schema ${chars} 字符，超预算 ${budget}`).toBeLessThanOrEqual(budget);
+    }
+    // 瘦身后的模型面 schema 与服务端完整 schema 分离：jingwei.write 必须存在 validationInputSchema 级落差。
+    const slim = getModelFacingToolSchema("jingwei.write");
+    const full = NOVEL_TOOL_SCHEMAS["jingwei.write"];
+    expect(JSON.stringify(slim).length).toBeLessThan(JSON.stringify(full).length / 2);
   });
 
   it("分支推演只留对话候选，选定之前不改正式作品", () => {

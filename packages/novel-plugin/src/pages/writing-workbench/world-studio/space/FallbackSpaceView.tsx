@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle } from "lucide-react";
 
-import type { AtlasSelection } from "../views/Plane2DView";
+import type { AtlasSelection } from "../atlas-view-contracts";
 import { estimateVoyageProgress, splitVoyagePathAtProgress } from "../ChapterScrubber";
 import { TRAY_LOCATION_DRAG_MIME } from "../PlacementTray";
 import {

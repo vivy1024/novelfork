@@ -26,7 +26,7 @@ export function AtlasViewMenu({ view, onChange, allowEarth, playbackHint, rehear
       <DropdownMenuContent align="end">
         <DropdownMenuLabel>查看方式</DropdownMenuLabel>
         <DropdownMenuGroup>
-          <DropdownMenuItem className="min-h-8" onSelect={() => onChange("map")}><MapIcon />原地图</DropdownMenuItem>
+          <DropdownMenuItem className="min-h-8" onSelect={() => onChange("map")}><MapIcon />世界地图</DropdownMenuItem>
           {allowEarth && <DropdownMenuItem className="min-h-8" onSelect={() => onChange("earth")}><Earth />离线地球</DropdownMenuItem>}
           <DropdownMenuItem className="min-h-8" disabled={!!playbackHint} onSelect={() => onChange("playback")}>
             <Play />二维回放{playbackHint && <span className="text-xs">· {playbackHint}</span>}
@@ -41,14 +41,14 @@ export function AtlasViewMenu({ view, onChange, allowEarth, playbackHint, rehear
 }
 
 /** 可选图形模块加载失败不应卸下地图编辑器的草稿和命令栈。 */
-export class AtlasViewBoundary extends Component<{ children: ReactNode; onExit: () => void }, { failed: boolean }> {
+export class AtlasViewBoundary extends Component<{ children: ReactNode } & ({ onExit: () => void; onRetry?: never } | { onRetry: () => void; onExit?: never }), { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
   render() {
     return this.state.failed ? (
       <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-3 p-4 text-sm">
-        此视图加载失败。原地图和未保存的改动仍在，请返回地图后重试。
-        <Button type="button" variant="outline" onClick={this.props.onExit}>返回地图</Button>
+        画布加载失败，未保存的地图改动仍在。
+        <Button type="button" variant="outline" onClick={this.props.onRetry ?? this.props.onExit}>{this.props.onRetry ? "重新加载画布" : "返回地图"}</Button>
       </div>
     ) : this.props.children;
   }

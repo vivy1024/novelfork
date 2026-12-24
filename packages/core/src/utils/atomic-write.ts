@@ -36,7 +36,7 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
 }
 
 /**
- * 原子写文本文件：先写同目录临时文件、fsync 落盘后再 rename 覆盖目标。
+ * 原子写文本或二进制文件：先写同目录临时文件、fsync 落盘后再 rename 覆盖目标。
  *
  * 章节正文与章节索引都靠它保证「要么旧版、要么新版」：
  * 进程在写入中途崩溃或 rename 失败时，目标文件保持旧内容，不留下半截正文 / 半截索引。
@@ -48,14 +48,14 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
  * 临时文件以 `.tmp` 结尾且带随机前缀：章节扫描（listChapterFiles）、
  * 档案导出（book-archive/registry.ts）与卷目录迁移都会跳过它，不会被当成新章节。
  */
-export async function writeFileAtomic(path: string, content: string): Promise<void> {
+export async function writeFileAtomic(path: string, content: string | Uint8Array): Promise<void> {
   const dir = dirname(path);
   await mkdir(dir, { recursive: true });
   const temporary = join(dir, `.${randomUUID()}.tmp`);
   try {
     const handle = await open(temporary, "w");
     try {
-      await handle.writeFile(content, "utf8");
+      await handle.writeFile(content); // 字符串默认 UTF-8，二进制按原字节写入。
       await handle.sync();
     } finally {
       await handle.close();

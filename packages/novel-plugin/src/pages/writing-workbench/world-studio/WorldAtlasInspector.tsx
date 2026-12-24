@@ -31,7 +31,7 @@ import { MapSettingsInspectorTab } from "./MapSettingsInspectorTab";
 import { StageInspectorTab } from "./StageInspectorTab";
 import { WorldEvidenceSection } from "./WorldEvidenceSection";
 import { ATLAS_INSPECTOR_WIDTH } from "./atlas-layout";
-import type { AtlasSelection } from "./views/Plane2DView";
+import type { AtlasSelection } from "./atlas-view-contracts";
 import {
   formatDistanceValue,
   formatDurationHours,

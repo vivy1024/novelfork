@@ -138,6 +138,14 @@ describe("product body limit policy (T-11)", () => {
 		expect(resolveProductBodyLimit("/api/books/b1/world-map/cbdb/import/other")).toBe(PRODUCT_BODY_LIMIT_BYTES);
 	});
 
+	test("古地名包过大时提示重新取官方原包，不让作者拆包", async () => {
+		const response = await buildApp().request("/api/books/b1/world-map/cbdb/import", {
+			method: "POST", headers: { "Content-Length": "134170696" }, body: "PK",
+		});
+		expect(response.status).toBe(413);
+		expect((await response.json()).explanation.suggestedAction).toContain("latest.zip");
+	});
+
 	test("仅封面图片上传放宽，版本更新和媒体生成仍用默认上限", () => {
 		expect(resolveProductBodyLimit("/api/books/b1/cover/upload")).toBe(IMAGE_UPLOAD_BODY_LIMIT_BYTES);
 		expect(resolveProductBodyLimit("/api/books/b1/cover")).toBe(PRODUCT_BODY_LIMIT_BYTES);

@@ -1,6 +1,9 @@
 import { Hono } from "hono";
 import { getStorageDatabase, type ChapterMeta } from "@vivy1024/novelfork-core";
 import type { StorageDatabase } from "@vivy1024/novelfork-core/storage";
+import { readSettlementVersions } from "../engine/narrative-memory/settlement-idempotency.js";
+import { isDiskRegistrationOnly } from "../engine/writing-resource/chapter-layout.js";
+import { isFormallyIndexed } from "../handlers/chapter-writing-state.js";
 
 interface OverviewStats {
   volumeProgress: { current: number; total: number; percent: number };
@@ -27,10 +30,10 @@ interface CountRow {
 
 export interface OverviewRouterDeps {
   /**
-   * 章数与字数的权威源是章节索引（`chapters/index.json`）：写作台保存、领域工具与章节文件对账都维护它，
-   * 字数按书籍计数方式。不从经纬「章摘要」数——那要等章后结算才有，写了正文还没结算时会显示 0。
+   * 字数累计索引里的全部正文（含草稿）；正式进度排除仅由文件对账登记且从未结算的章。
+   * 不从经纬「章摘要」计数：正式保存的章节无需等结算才计入进度。
    */
-  readonly loadChapterIndex: (bookId: string) => Promise<ReadonlyArray<Pick<ChapterMeta, "wordCount">>>;
+  readonly loadChapterIndex: (bookId: string) => Promise<ReadonlyArray<Pick<ChapterMeta, "number" | "wordCount">>>;
   /** 缺省用进程内的存储库。 */
   readonly storage?: StorageDatabase;
 }
@@ -110,7 +113,9 @@ export function createOverviewRouter(deps: OverviewRouterDeps): Hono {
 
     // 4. Chapter count + word count：章节索引
     const chapters = await deps.loadChapterIndex(bookId);
-    const chapterCount = chapters.length;
+    const settlements = chapters.some(isDiskRegistrationOnly) ? readSettlementVersions(storage, bookId) : undefined;
+    const chapterCount = chapters.filter((chapter) =>
+      isFormallyIndexed(chapter, settlements?.get(chapter.number)?.settledAt ?? null)).length;
     const totalWords = chapters.reduce((total, chapter) => total + (chapter.wordCount ?? 0), 0);
 
     // 5. Volume progress from outline

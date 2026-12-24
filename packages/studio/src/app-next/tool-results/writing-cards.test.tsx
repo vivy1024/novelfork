@@ -387,6 +387,27 @@ describe("chapter.commit 结果卡", () => {
     expect(screen.getByText(/再结算这一章/)).toBeTruthy();
   });
 
+  it.each([
+    { saved: true, code: "settlement-pending", chapterNumber: 4, settlementError: "结算超时", needsHumanReview: true },
+    {},
+  ])("结算未完成不等于入库失败，完整或精简回包都只提示重试结算：%j", (data) => {
+    render(<>{renderToolResult({
+      toolName: "chapter.commit",
+      result: {
+        renderer: "pipeline.chapter-result", ok: false, error: "settlement-pending",
+        summary: "第4章入库完成，章后结算未完成。", data,
+      },
+    })}</>);
+    const card = screen.getByTestId("tool-result-pipeline");
+    expect(card.textContent).toContain("正文已保存");
+    expect(card.textContent).toContain("再结算这一章");
+    expect(card.textContent).not.toMatch(/未能保存|入库未完成|重新提交|再提交这一章|settlement-pending/);
+    expect(screen.queryByTestId("pipeline-failure")).toBeNull();
+    expect(screen.getByTestId("pipeline-settlement-retry")).toBeTruthy();
+    if (data.saved) expect(screen.getByTestId("pipeline-human-review")).toBeTruthy();
+    else expect(card.textContent).not.toContain("审计未通过");
+  });
+
   it("失败结果展示错误信息和对应恢复建议，不假装已保存", () => {
     render(<>{renderToolResult({
       toolName: "chapter.commit",

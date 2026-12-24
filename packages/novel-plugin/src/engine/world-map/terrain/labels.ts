@@ -58,6 +58,13 @@ export function estimateTextWidth(text: string, fontSize: number, letterSpacingE
   return Math.max(fontSize, em * fontSize);
 }
 
+/** SVG textPath 与 Phaser 字形共用的圆弧半径、矢高。 */
+export function regionArcGeometry(chord: number): { radius: number; sagitta: number } {
+  const half = chord / 2;
+  const sagitta = chord * 0.12;
+  return { radius: (half * half + sagitta * sagitta) / (2 * sagitta), sagitta };
+}
+
 /**
  * 区域名缓弧线：以锚点为中心的上凸圆弧（弦长 = 文本宽度，矢高 = 弦长 × 0.12），
  * 从左到右书写，<textPath startOffset="50%" text-anchor="middle"> 直接居中。
@@ -65,9 +72,7 @@ export function estimateTextWidth(text: string, fontSize: number, letterSpacingE
 export function buildRegionArcPath(cx: number, cy: number, chord: number): string {
   const r2 = (v: number) => Math.round(v * 100) / 100;
   const half = chord / 2;
-  const sagitta = chord * 0.12;
-  // 由弦长与矢高求圆半径：R = (half² + s²) / (2s)
-  const radius = (half * half + sagitta * sagitta) / (2 * sagitta);
+  const { radius, sagitta } = regionArcGeometry(chord);
   const x0 = cx - half;
   const x1 = cx + half;
   // 弧两端点比锚点低 sagitta/2，使视觉重心落在锚点上

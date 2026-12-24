@@ -644,6 +644,8 @@ describe("book cover media-assets adapter routes (A2)", () => {
           number: num,
           title: `第${num}章`,
           fileName: `${vol}/${String(num).padStart(4, "0")}_第${num}章.md`,
+          // 创作统计同时计入未标记的旧章节与扫描登记的未入库草稿。
+          ...(num === 12 ? { diskRegistrationOnly: true as const } : {}),
           wordCount: 3000,
           updatedAt: "2026-12-01T00:00:00.000Z",
         };

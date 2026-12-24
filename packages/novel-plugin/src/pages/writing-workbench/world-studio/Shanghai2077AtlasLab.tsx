@@ -3,7 +3,7 @@
  *
  * 严格遵循设计边界：
  * - 仅由独立验收页 `packages/studio/atlas-lab.html` 挂载，不替换正式工作台，不改正式导航；
- * - 复用正式产品组件：`Plane2DView`、`OfflineEarthView`（MapLibre + PMTiles）、`WorldPlaybackView`（Phaser 2D 回放画布）、
+ * - 复用正式产品组件：`PhaserAtlasView`、`OfflineEarthView`（MapLibre + PMTiles）、`WorldPlaybackView`（Phaser 2D 回放画布）、
  *   `WorldRehearsalView`（Phaser `RehearsalStage` 纸纹舞台 + 双分支试演）、`WorldMapTree`、`WorldAtlasInspector`、
  *   `ChapterScrubber`、`AtlasResizeHandle`、`PlacementTray`、`MapCreateWizard`；
  * - 明确标注隔离演示样书数据（`demo-shanghai-2077`），不冒充真实作品记忆库；
@@ -12,7 +12,6 @@
  */
 
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { ReactFlowProvider } from "@xyflow/react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -66,13 +65,15 @@ import {
 } from "./Shanghai2077LabPanels";
 import { createEarthYearCommand, createGeoRegistrationCommand } from "./useMapCommandHistory";
 import { useWorldAtlasController } from "./useWorldAtlasController";
-import { Plane2DView } from "./views/Plane2DView";
-import { TerrainView } from "./views/TerrainView";
+import { PhaserAtlasView } from "./views/PhaserAtlasView";
 import { WorldAtlasInspector } from "./WorldAtlasInspector";
 import { WorldMapTree } from "./WorldMapTree";
+import { WorldMapVersionsDrawer } from "./WorldMapVersionsDrawer";
 import { type Pos } from "./world-map-client-types";
 
 const LazyEarthView = lazy(() => import("./views/OfflineEarthView"));
+const LazyPlanet3DView = lazy(() => import("./space/Planet3DView").then(({ Planet3DView }) => ({ default: Planet3DView })));
+const LazyStarMap3DView = lazy(() => import("./space/StarMap3DView").then(({ StarMap3DView }) => ({ default: StarMap3DView })));
 const LazyPlaybackView = lazy(() => import("./views/WorldPlaybackView"));
 const LazyRehearsalView = lazy(() => import("./views/WorldRehearsalView"));
 
@@ -110,14 +111,6 @@ function readSearchConfig(): {
   };
 }
 
-export function Shanghai2077AtlasLab(props: Shanghai2077AtlasLabProps) {
-  return (
-    <ReactFlowProvider key={DEMO_SHANGHAI_BOOK_ID}>
-      <Shanghai2077AtlasLabInner {...props} />
-    </ReactFlowProvider>
-  );
-}
-
 const STAGE_ITEMS: ReadonlyArray<{
   readonly key: PrototypeStageState;
   readonly label: string;
@@ -132,7 +125,7 @@ const STAGE_ITEMS: ReadonlyArray<{
 
 const DEFAULT_DOCK_WIDTH = 312;
 
-function Shanghai2077AtlasLabInner({
+export function Shanghai2077AtlasLab({
   onResetDemoSandbox,
   initialLayout,
   initialState,
@@ -171,6 +164,9 @@ function Shanghai2077AtlasLabInner({
     initialState ?? urlCfg.state ?? "browse",
   );
   const [earthActive, setEarthActive] = useState<boolean>(Boolean(urlCfg.earth));
+  const [canvasAttempt, setCanvasAttempt] = useState(0);
+  const is2DMap = isPlane2D || currentMap.kind === "terrain-2d";
+  const showingMapTools = !earthActive && (stageState === "browse" || stageState === "edit") && is2DMap;
   const earthCamera = useRef<{ mapId: string; center: [number, number]; zoom: number } | null>(null);
   const [hudOpen, setHudOpen] = useState<boolean>(initialHudOpen ?? Boolean(urlCfg.hud));
 
@@ -577,7 +573,7 @@ function Shanghai2077AtlasLabInner({
       );
     }
 
-    if (isPlane2D) {
+    if (is2DMap) {
       const showEditChrome = stageState === "edit" && !readOnly;
       const traySlot = showEditChrome ? (
         <PlacementTray
@@ -598,68 +594,79 @@ function Shanghai2077AtlasLabInner({
         />
       ) : null;
 
-      return (
-        <Plane2DView
+      const onUndo = () => {
+        const cmd = history.undo();
+        if (cmd) ctrl.showNotice(`已撤销：${cmd.label}`);
+      };
+      const onRedo = () => {
+        const cmd = history.redo();
+        if (cmd) ctrl.showNotice(`已重做：${cmd.label}`);
+      };
+      const canvas = (
+        <PhaserAtlasView
           bookId={DEMO_SHANGHAI_BOOK_ID}
           doc={doc}
           currentMap={currentMap}
           projection={projection}
           perspectiveMode={canvasMode}
-          activeTool={showEditChrome ? ctrl.activeTool : "select"}
-          onToolChange={ctrl.setActiveTool}
+          asOfChapter={asOfChapter}
           selection={ctrl.selection}
           onSelectionChange={handleCanvasSelectionChange}
           highlightedEdgeIds={highlightedEdgeIds}
-          justPlacedLocationId={ctrl.justPlacedLocationId}
           motion={motion}
-          transitionMode={ctrl.transitionMode}
-          canUndo={history.canUndo}
-          canRedo={history.canRedo}
-          undoLabel={history.undoLabel}
-          redoLabel={history.redoLabel}
-          onUndo={() => {
-            const cmd = history.undo();
-            if (cmd) ctrl.showNotice(`已撤销：${cmd.label}`);
-          }}
-          onRedo={() => {
-            const cmd = history.redo();
-            if (cmd) ctrl.showNotice(`已重做：${cmd.label}`);
-          }}
-          onExecuteCommand={history.execute}
-          onDropTrayLocation={ctrl.placeLocationOnCurrentMap}
           onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
-          onMeasureBetweenLocations={ctrl.handleMeasureBetweenLocations}
-          measureState={ctrl.measureState}
-          onSetMeasureState={ctrl.setMeasureState}
-          onUploadBasemapFile={ctrl.handleUploadBasemapFile}
-          onOpenVersionsDrawer={() => ctrl.setVersionsOpen(true)}
-          uploadingBasemap={ctrl.uploadingBasemap}
+          mapActions={{
+            onMeasureBetweenLocations: ctrl.handleMeasureBetweenLocations,
+            onSetMeasureState: ctrl.setMeasureState,
+            measureState: ctrl.measureState,
+            ...(showEditChrome ? {
+              onUploadBasemapFile: ctrl.handleUploadBasemapFile,
+              uploadingBasemap: ctrl.uploadingBasemap,
+              onOpenVersionsDrawer: () => ctrl.setVersionsOpen(true),
+            } : {}),
+          }}
+          editing={showEditChrome ? {
+            doc: draft,
+            onPlaceLocation: ctrl.placeLocationOnCurrentMap,
+            onExecuteCommand: history.execute,
+            onSaveTerrainParams: ctrl.saveTerrainParams,
+            onActivateVersion: (version) => ctrl.handleActivateVersion(currentMap.id, version),
+            canUndo: history.canUndo,
+            canRedo: history.canRedo,
+            onUndo,
+            onRedo,
+          } : undefined}
           bottomRightSlot={traySlot}
-          hideEditingChrome={!showEditChrome}
         />
+      );
+      return (
+        <AtlasViewBoundary key={`${currentMap.id}:${canvasAttempt}`} onRetry={() => setCanvasAttempt((n) => n + 1)}>
+          {canvas}
+        </AtlasViewBoundary>
       );
     }
 
+    const SpaceView = currentMap.kind === "planet-3d" ? LazyPlanet3DView : LazyStarMap3DView;
     return (
-      <TerrainView
-        doc={doc}
-        currentMap={currentMap}
-        projection={projection}
-        perspectiveMode={canvasMode}
-        selection={ctrl.selection}
-        onSelectionChange={handleCanvasSelectionChange}
-        highlightedEdgeIds={highlightedEdgeIds}
-        motion={motion}
-        onDropTrayLocation={ctrl.placeLocationOnCurrentMap}
-        onPlaceLocationAt={ctrl.placeLocationOnCurrentMap}
-        onUpdateLocationPos={readOnly ? undefined : ctrl.placeLocationOnCurrentMap}
-        onSaveTerrainParams={ctrl.saveTerrainParams}
-        onActivateVersion={(ver) => ctrl.handleActivateVersion(currentMap.id, ver)}
-        onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
-        onMeasureBetweenLocations={ctrl.handleMeasureBetweenLocations}
-        measureState={ctrl.measureState}
-        onSetMeasureState={ctrl.setMeasureState}
-      />
+      <AtlasViewBoundary key={`${currentMap.id}:${canvasAttempt}`} onRetry={() => setCanvasAttempt((n) => n + 1)}>
+        <Suspense fallback={<div role="status" className="m-auto text-xs text-muted-foreground">正在加载三维地图…</div>}>
+          <SpaceView
+            bookId={DEMO_SHANGHAI_BOOK_ID}
+            doc={doc}
+            currentMap={currentMap}
+            projection={projection}
+            perspectiveMode={canvasMode}
+            selection={ctrl.selection}
+            onSelectionChange={handleCanvasSelectionChange}
+            highlightedEdgeIds={highlightedEdgeIds}
+            motion={motion}
+            onPlaceLocation={(id, placement) => {
+              if (stageState === "edit" && !readOnly) ctrl.placeLocationFromSpace(id, placement);
+            }}
+            onDrillIntoMap={(targetId) => ctrl.navigateToMap(targetId, "drill")}
+          />
+        </Suspense>
+      </AtlasViewBoundary>
     );
   };
 
@@ -1000,11 +1007,11 @@ function Shanghai2077AtlasLabInner({
            * 版式甲：全幅世界 ＋ 按需浮层（Full-Bleed World + On-Demand Overlays）
            * 地图占满 100% 工作区，面包屑、四状态、时间轴与目录/证据全部轻量化按需浮出
            * ===================================================================== */
-          <div className="relative flex min-h-0 flex-1 overflow-hidden">
-            {/* 100% 全幅地图承载层 */}
+          <div className={`relative min-h-0 flex-1 overflow-hidden ${showingMapTools ? "grid grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_minmax(0,1fr)] max-lg:grid-cols-1 max-lg:grid-rows-[auto_auto_minmax(0,1fr)]" : "flex"}`}>
+            {/* Phaser 工具使用画布左上角，实验控件另占顶部一行，窄屏自动换行。 */}
             <div
               ref={canvasHostRef}
-              className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+              className={`relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${showingMapTools ? "col-span-full row-start-2 max-lg:row-start-3" : ""}`}
               data-testid="atlas-lab-canvas-host"
             >
               {renderCoreCanvas()}
@@ -1013,7 +1020,7 @@ function Shanghai2077AtlasLabInner({
             {/* 左上悬浮：目录呼出 + 层级面包屑胶囊（回放/试演/地球有自有返回条时自动退让） */}
             {!earthActive && stageState !== "playback" && stageState !== "rehearsal" ? (
               <div
-                className="pointer-events-auto absolute top-3 left-3 z-20 flex max-w-[min(38vw,520px)] max-lg:max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-full bg-card/90 px-2 py-1 shadow-md backdrop-blur-md"
+                className={`pointer-events-auto z-20 flex max-w-[min(38vw,520px)] max-lg:max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-full bg-card/90 px-2 py-1 shadow-md backdrop-blur-md ${showingMapTools ? "col-start-1 row-start-1 m-1 w-fit" : "absolute top-3 left-3"}`}
                 data-testid="floating-top-left-hud"
               >
                 <Button
@@ -1034,8 +1041,8 @@ function Shanghai2077AtlasLabInner({
 
             {/* 右上悬浮：四状态切换 + 1步离线地球 + 证据浮卡开关 + 返回稿纸 */}
             <div
-              className={`pointer-events-auto absolute right-3 z-20 flex flex-wrap items-center justify-end gap-1.5 ${
-                earthActive ? "bottom-12" : "top-3 max-lg:left-3 max-lg:mt-12"
+              className={`pointer-events-auto z-20 flex flex-wrap items-center justify-end gap-1.5 ${
+                showingMapTools ? "col-start-2 row-start-1 p-1 max-lg:col-start-1 max-lg:row-start-2" : earthActive ? "absolute right-3 bottom-12" : "absolute right-3 top-3 max-lg:left-3 max-lg:mt-12"
               }`}
               data-testid="floating-top-right-hud"
             >
@@ -1380,6 +1387,20 @@ function Shanghai2077AtlasLabInner({
         ) : null}
       </div>
 
+      {stageState === "edit" && !readOnly && ctrl.versionsOpen ? (
+        <WorldMapVersionsDrawer
+          open
+          onOpenChange={ctrl.setVersionsOpen}
+          bookId={DEMO_SHANGHAI_BOOK_ID}
+          scopeKey={currentMap.id}
+          scopeName={currentMap.name}
+          scopeLocations={doc.locations.filter((loc) => loc.placement?.mapId === currentMap.id)}
+          layer={{ activeVersionId: currentMap.activeVersionId, versions: currentMap.versions }}
+          onActivateVersion={ctrl.handleActivateVersion}
+          onUpdateRecognition={ctrl.handleUpdateRecognition}
+          onAddGeneratedVersion={ctrl.handleAddGeneratedVersion}
+        />
+      ) : null}
       {!readOnly ? (
         <MapCreateWizard
           open={ctrl.wizardOpen}

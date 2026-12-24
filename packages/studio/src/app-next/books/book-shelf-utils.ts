@@ -115,7 +115,10 @@ export function buildBookProgressItems(
   const items: string[] = [];
 
   if (progress?.volume && progress.volume.trim()) {
-    items.push(progress.volume.trim());
+    // 当前接口汇总章节索引；兼容带具体章号/标题的旧进度，不把阅读位置当作总量。
+    const volume = progress.volume.trim();
+    const hasChapterPosition = (progress.chapterNumber ?? 0) > 0 || Boolean(progress.chapterTitle?.trim());
+    items.push(hasChapterPosition ? volume : `创作统计（含草稿）：${volume}`);
   }
 
   if (typeof progress?.chapterNumber === "number" && progress.chapterNumber > 0) {

@@ -112,7 +112,10 @@ function chapterFileTitle(resource: RuntimeWorkspaceResource, name: string): str
   const match = name.match(/^(\d{1,9})[_-](.+)\.md$/u);
   if (!match) return resource.title || name;
   const number = Number(match[1]);
-  return `第${number}章 ${resource.title || match[2].replaceAll("_", " ")}`;
+  const title = resource.title?.trim() || match[2].replaceAll("_", " ");
+  const prefix = /^第\s*(\d+)\s*章\s*/u.exec(title);
+  const bareTitle = prefix && Number(prefix[1]) === number ? title.slice(prefix[0].length) : title;
+  return `第${number}章 ${bareTitle}`.trimEnd();
 }
 
 /** Build the Explorer from the same path-shaped tree used by the IDE file view. */

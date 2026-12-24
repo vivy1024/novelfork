@@ -5,6 +5,8 @@ import { PMTiles } from "pmtiles";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEmptyWorldMap } from "../../../../engine/world-map/types";
 import type { WorldProjectionResult } from "../world-map-client-types";
+import { STANDARD_MAP_RELEASE } from "../../../../engine/world-map/standard-map-release";
+import StandardChinaMap from "./StandardChinaMap";
 import OfflineEarthView from "./OfflineEarthView";
 import { earthStyle, localArchiveSource, manifest, sampleRegistration } from "./offline-earth-map";
 import { earthStory } from "./offline-earth-story";
@@ -20,6 +22,52 @@ function scene() {
 }
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+describe("独立中国标准地图", () => {
+  it("未下载只查本机；手动安装后独立展示原图、审图号和来源，切回时释放图片", async () => {
+    const path = "/api/books/book%20id/world-map/standard-map";
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array(STANDARD_MAP_RELEASE.bytes), { headers: { "content-type": "image/jpeg" } }));
+    const revoke = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = () => "blob:standard";
+      static revokeObjectURL = revoke;
+    });
+    const onClose = vi.fn();
+    const { container, unmount } = render(<StandardChinaMap bookId="book id" onClose={onClose} />);
+    const download = await screen.findByRole("button", { name: /下载标准地图/ });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(path, expect.objectContaining({ method: "GET" }));
+    fireEvent.click(download);
+    const image = await screen.findByRole("img", { name: /GS（2019）1818号/ });
+    expect(fetch).toHaveBeenLastCalledWith(path, expect.objectContaining({ method: "POST" }));
+    expect(screen.getByText("审图号：GS（2019）1818号")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "中国政府网" }).getAttribute("href")).toBe(STANDARD_MAP_RELEASE.url);
+    expect(container.querySelector("canvas")).toBeNull();
+    expect(image.getAttribute("src")).toBe("blob:standard");
+    Object.defineProperties(image, { clientWidth: { value: 400 }, clientHeight: { value: 490 } });
+    fireEvent.click(screen.getByRole("button", { name: "南海诸岛" }));
+    expect(screen.getByText("3 倍")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "适应全图" }));
+    expect(screen.getByText("1 倍")).toBeTruthy();
+    expect(screen.getByRole("img")).toBe(image);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "返回矢量地图" }));
+    expect(onClose).toHaveBeenCalledOnce();
+    unmount();
+    expect(revoke).toHaveBeenCalledWith("blob:standard");
+  });
+
+  it("拒绝 HTML 或错误版本，显示常驻错误而不联网重试", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response("<html>"));
+    vi.stubGlobal("fetch", fetch);
+    render(<StandardChinaMap bookId="a" onClose={vi.fn()} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("不匹配");
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+});
 
 describe("离线地球", () => {
   it.each([200, 206])("HTTP %i 能从真实本地包读出全球与样区，整包只取一次", async (status) => {

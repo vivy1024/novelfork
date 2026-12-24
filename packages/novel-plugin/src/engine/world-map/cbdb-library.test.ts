@@ -41,24 +41,31 @@ async function fixture() {
   } finally { db.close(); }
   const data = await readFile(path);
   const sha256 = createHash("sha256").update(data).digest("hex");
-  return (digest = sha256) => writeZip([
+  const zip = writeZip([
     { path: filename, data },
-    { path: "cbdb_20250101.json", data: new TextEncoder().encode(JSON.stringify({ sqlite_filename: filename, sha256: digest })) },
+    { path: "cbdb_20250101.json", data: new TextEncoder().encode(JSON.stringify({ sqlite_filename: filename, sha256 })) },
   ]);
+  Object.assign(release, { bytes: zip.length, zipCrc: crc32(zip), zipSha256: createHash("sha256").update(zip).digest("hex"),
+    sqliteBytes: data.length, sqliteSha256: sha256 });
+  return zip;
 }
 
 it("固定源、单飞下载，摘要失败不发布，能重试且重启离线可查", async () => {
   const zip = await fixture();
   const library = new CbdbLibrary(join(dir, "packs"));
-  let body = zip("0".repeat(64));
+  const body = new Uint8Array(zip);
+  body[4] ^= 1;
   const network = vi.fn(async () => new Response(body, { headers: { "content-length": String(body.length) } }));
   vi.stubGlobal("fetch", network);
   expect((await library.status()).status).toBe("missing");
   await Promise.all([library.install(), library.install()]);
   await vi.waitFor(async () => expect((await library.status()).status).toBe("failed"));
   expect(await readdir(join(dir, "packs"))).toEqual([]);
-  expect(network).toHaveBeenCalledExactlyOnceWith("https://huggingface.co/datasets/cbdb/cbdb-sqlite/resolve/main/latest.zip", expect.anything());
-  body = zip();
+  expect(network).toHaveBeenCalledTimes(2);
+  expect(network).toHaveBeenNthCalledWith(1, CBDB_OFFICIAL_URL, expect.anything());
+  expect(network).toHaveBeenNthCalledWith(2, CBDB_MIRROR_URL, expect.anything());
+  expect((await library.status()).explanation?.next).toContain("从本地文件导入");
+  body.set(zip);
   await library.install();
   await vi.waitFor(async () => expect(await library.status()).toMatchObject({ status: "ready", bytes: body.length, total: body.length }));
   expect(await readdir(join(dir, "packs"))).toEqual(["cbdb-places-v1.json"]);
@@ -77,5 +84,39 @@ it("固定源、单飞下载，摘要失败不发布，能重试且重启离线�
   expect(await offline.matches("cbdb_20250101:1:900", { lon: 112, lat: 35 })).toBe(false);
   expect(await offline.matches("cbdb_20250101:1:900:extra", { lon: 110, lat: 32 })).toBe(false);
   await offline.install();
-  expect(network).toHaveBeenCalledTimes(2);
+  expect(network).toHaveBeenCalledTimes(3);
+});
+
+it("官方不可达后用镜像，忽略镜像提供的长度与摘要，只以固定指纹为准", async () => {
+  const body = await fixture();
+  const library = new CbdbLibrary(join(dir, "packs"));
+  const network = vi.fn().mockRejectedValueOnce(new Error("连接超时")).mockResolvedValueOnce(new Response(body, {
+    headers: { "content-length": "1", etag: "untrusted" },
+  }));
+  vi.stubGlobal("fetch", network);
+  await library.install();
+  await vi.waitFor(async () => expect(await library.status()).toMatchObject({ status: "ready", source: "mirror", bytes: body.length }));
+  expect(network.mock.calls.map(([url]) => url)).toEqual([CBDB_OFFICIAL_URL, CBDB_MIRROR_URL]);
+  expect((await library.query("临安", 900)).candidates).toHaveLength(3);
+});
+
+it("本地导入不联网，校验失败不发布，重选原包可安装并离线复用", async () => {
+  const body = await fixture();
+  const library = new CbdbLibrary(join(dir, "packs"));
+  vi.stubGlobal("fetch", vi.fn());
+  for (const bad of [body.slice(0, -1), new Uint8Array(body.length + 1)]) {
+    expect(await library.importZip(new Response(bad).body!)).toMatchObject({ status: "failed", source: "local" });
+  }
+  for (const key of ["zipCrc", "zipSha256", "sqliteSha256"] as const) {
+    const pin = { ...release };
+    Object.assign(release, { [key]: key === "zipCrc" ? 1 : "0".repeat(64) });
+    await library.importZip(new Response(body).body!);
+    await vi.waitFor(async () => expect(await library.status()).toMatchObject({ status: "failed" }));
+    expect(await readdir(join(dir, "packs"))).toEqual([]);
+    Object.assign(release, pin);
+  }
+  expect(await library.importZip(new Response(body).body!)).toMatchObject({ status: "verifying", source: "local" });
+  await vi.waitFor(async () => expect((await library.status()).status).toBe("ready"));
+  expect((await new CbdbLibrary(join(dir, "packs")).query("临安", 900)).candidates).toHaveLength(3);
+  expect(fetch).not.toHaveBeenCalled();
 });

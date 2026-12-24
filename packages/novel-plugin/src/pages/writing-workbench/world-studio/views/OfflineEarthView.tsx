@@ -15,6 +15,7 @@ import type { MapNode, WorldMapDocument, WorldProjectionResult } from "../world-
 import { earthStyle, frameBounds, manifest, openOfflineTiles, sampleCamera, sampleRegistration, type EarthMode } from "./offline-earth-map";
 import { earthStory } from "./offline-earth-story";
 import { openStreetTiles } from "./offline-streets";
+import StandardChinaMap from "./StandardChinaMap";
 import StreetPackPanel from "./StreetPackPanel";
 import { useStreetPacks } from "./useStreetPacks";
 import type { EarthLabelLanguage } from "./earth-place-names";
@@ -189,6 +190,16 @@ function useEarthMap(mode: EarthMode, story: ReturnType<typeof earthStory>, { cu
 }
 
 export default function OfflineEarthView(props: OfflineEarthProps) {
+  const [standard, setStandard] = useState(false);
+  const camera = useRef(props.initialCamera);
+  if (standard && props.bookId) return <StandardChinaMap key={props.bookId} bookId={props.bookId} onClose={() => setStandard(false)} />;
+  return <VectorEarthView {...props} initialCamera={camera.current} onCameraChange={next => {
+    camera.current = next;
+    props.onCameraChange?.(next);
+  }} onStandard={() => setStandard(true)} />;
+}
+
+function VectorEarthView(props: OfflineEarthProps & { onStandard: () => void }) {
   const { currentMap, doc, projection, onExit, onSelectLocation, onRegister } = props;
   const packs = useStreetPacks(props.bookId);
   const installed = packs.files;
@@ -241,6 +252,9 @@ export default function OfflineEarthView(props: OfflineEarthProps) {
             <Globe2 data-icon="inline-start" />全球
           </Button>
           <Button variant="ghost" disabled={!map} onClick={() => map?.fitBounds([73, 3, 136, 54], { padding: 24, duration: 0 })}>中国全域</Button>
+        </>}
+        {props.bookId && <Button variant="outline" onClick={props.onStandard}>标准地图</Button>}
+        {!error && <>
           <Button variant="ghost" disabled={!map} onClick={() => map?.jumpTo(sampleCamera)}>西安样区</Button>
           {registration && <Button variant="ghost" disabled={!map} onClick={() => map && fitRegistration(map, registration)}>本图范围</Button>}
           {mode !== "historical" && <label className="inline-flex min-h-8 items-center gap-1 text-xs text-muted-foreground">

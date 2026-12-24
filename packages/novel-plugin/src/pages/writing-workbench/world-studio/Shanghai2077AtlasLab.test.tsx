@@ -1,10 +1,17 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let sandboxFetch: typeof fetch;
+
+// jsdom 没有 WebGL，只替换舞台适配器；正式视图、权限、控制器与历史均使用真实实现。
+const phaserStage = vi.hoisted(() => ({
+  setCallbacks: vi.fn(), update: vi.fn(), cancelGesture: vi.fn(), setDraftPreview: vi.fn(),
+  setAnnotations: vi.fn(), getStats: () => ({ zoom: 1 }), destroy: vi.fn(),
+}));
+vi.mock("./phaser-atlas/phaser-loader", () => ({ loadPhaser: async () => ({}) }));
+vi.mock("./phaser-atlas/atlas-phaser-stage", () => ({ createAtlasStage: async () => phaserStage }));
 
 vi.mock("@/hooks/use-api", () => ({
   fetchJson: async (url: string, init?: RequestInit) => {
@@ -26,58 +33,6 @@ vi.mock("@/hooks/use-api", () => ({
 
 vi.mock("@/hooks/use-color-scheme", () => ({
   useColorScheme: () => "light",
-}));
-
-vi.mock("@xyflow/react", () => ({
-  ReactFlowProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
-  ViewportPortal: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  useReactFlow: () => ({
-    screenToFlowPosition: (pt: { x: number; y: number }) => pt,
-    fitView: vi.fn(),
-    zoomIn: vi.fn(),
-    zoomOut: vi.fn(),
-    getViewport: () => ({ x: 0, y: 0, zoom: 1 }),
-    setViewport: vi.fn(),
-  }),
-  ReactFlow: ({
-    nodes = [],
-    edges = [],
-    onNodeClick,
-    children,
-  }: {
-    nodes?: Array<{ id: string; type: string; data: Record<string, unknown> }>;
-    edges?: Array<{ id: string; source: string; target: string; data?: Record<string, unknown> }>;
-    onNodeClick?: (event: unknown, node: { id: string; type: string }) => void;
-    children?: ReactNode;
-  }) => (
-    <div data-testid="mock-reactflow" data-node-count={nodes.length} data-edge-count={edges.length}>
-      {nodes.map((node) => (
-        <button
-          key={node.id}
-          type="button"
-          data-testid={`rf-node-${node.id}`}
-          onClick={() => onNodeClick?.({}, node)}
-        >
-          {String(node.data.name ?? node.id)}
-        </button>
-      ))}
-      {edges.map((edge) => (
-        <div
-          key={edge.id}
-          data-testid={`rf-edge-${edge.id}`}
-          data-terrain={String(edge.data?.terrain ?? "")}
-        />
-      ))}
-      {children}
-    </div>
-  ),
-  applyNodeChanges: (_changes: unknown, nodes: unknown) => nodes,
-  Handle: () => null,
-  Position: { Top: "top", Bottom: "bottom", Left: "left", Right: "right" },
-  BaseEdge: () => null,
-  EdgeLabelRenderer: ({ children }: { children: ReactNode }) => <>{children}</>,
-  getBezierPath: () => ["M0,0 L10,10", 5, 5],
-  getStraightPath: () => ["M0,0 L10,10", 5, 5],
 }));
 
 import { WorldMapDocumentSchema } from "../../../engine/world-map/types";
@@ -144,11 +99,58 @@ describe("Shanghai2077AtlasLab (B1 沪上 2077 两版世界地图交互原型)",
     expect(nonDemoRes.status).toBe(404);
   });
 
+  it("二维图默认 Phaser；仅作者编辑可改稿，切回作者后可撤销", async () => {
+    render(<Shanghai2077AtlasLab initialLayout="docked" />);
+    await screen.findByRole("application", { name: /只读/ });
+    expect(screen.queryByRole("region", { name: "地图编辑工具" })).toBeNull();
+    fireEvent.click(screen.getByTestId("lab-stage-edit"));
+    await screen.findByRole("region", { name: "地图编辑工具" });
+    const drag = phaserStage.setCallbacks.mock.lastCall![0];
+    const point = { locationId: "loc-hongqiao", pos: { u: 0.2, v: 0.3 }, clientX: 60, clientY: 50 };
+    act(() => {
+      expect(drag.onDragStart(point)).toBe(true);
+      drag.onDragEnd({ ...point, pos: { u: 0.4, v: 0.6 } });
+    });
+    expect(screen.getByTestId("lab-save-demo-btn").textContent).toContain("保存沙盒 *");
+    fireEvent.click(screen.getByRole("button", { name: "地图设置" }));
+    expect(screen.getByRole("button", { name: "上传图片底图" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /底图版本与地名核验/ }));
+    fireEvent.keyDown(await screen.findByTestId("world-map-versions-drawer"), { key: "Escape" });
+    fireEvent.click(screen.getByTestId("perspective-reader-btn"));
+    await screen.findByRole("application", { name: /只读/ });
+    expect(screen.queryByRole("button", { name: "地图设置" })).toBeNull();
+    fireEvent.click(screen.getByTestId("perspective-pov-btn"));
+    fireEvent.change(screen.getByTestId("pov-character-input"), { target: { value: "陆沉" } });
+    await screen.findByRole("application", { name: /只读/ });
+    expect(screen.queryByRole("region", { name: "地图编辑工具" })).toBeNull();
+    fireEvent.click(screen.getByTestId("perspective-author-btn"));
+    fireEvent.click(await screen.findByRole("button", { name: "地点与路线" }));
+    const undo = screen.getByRole<HTMLButtonElement>("button", { name: "撤销地图编辑" });
+    expect(undo.disabled).toBe(false);
+    fireEvent.click(undo);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "重做地图编辑" }).disabled).toBe(false);
+  });
+
+  it.each([
+    { kind: "planet-3d", scaleTier: "planet", frame: { kind: "planet", radiusKm: 6371, textureKind: "procedural", textureSeed: 9 } },
+    { kind: "star-map-3d", scaleTier: "star-system", frame: { kind: "space", unit: "AU", extent: 40 } },
+  ] as const)("三维图 $kind 使用正式空间视图而不是二维 Phaser", async (space) => {
+    const doc = buildShanghai2077DemoAtlas();
+    const root = { ...space, id: "space-root", name: "测试外层地图", versions: [] };
+    doc.maps = [root, ...doc.maps.map((map) => map.id === doc.rootMapId ? { ...map, parentMapId: root.id } : map)];
+    doc.rootMapId = root.id;
+    await sandboxFetch("/api/books/demo-shanghai-2077/world-map", { method: "PUT", body: JSON.stringify({ map: doc }) });
+    render(<Shanghai2077AtlasLab />);
+    const view = await screen.findByTestId("fallback-space-view", {}, { timeout: 5000 });
+    expect(view.dataset.mode).toBe(space.kind);
+    expect(screen.queryByTestId("phaser-atlas-host")).toBeNull();
+  });
+
   it("窄屏乙版不挤占画布，证据和时间轴按需展开", async () => {
     vi.stubGlobal("innerWidth", 390);
     try {
       render(<Shanghai2077AtlasLab initialLayout="docked" initialHudOpen />);
-      expect(await screen.findByTestId("rf-node-loc-hongqiao")).toBeTruthy();
+      expect(await screen.findByTestId("phaser-atlas-host")).toBeTruthy();
       expect(screen.queryByTestId("docked-evidence-resize-handle")).toBeNull();
       expect(screen.queryByTestId("atlas-lab-evidence-panel")).toBeNull();
       fireEvent.click(screen.getByTestId("atlas-lab-coverage-badge"));
@@ -163,7 +165,7 @@ describe("Shanghai2077AtlasLab (B1 沪上 2077 两版世界地图交互原型)",
   });
   it("切回乙版恢复并排证据，不继承甲版浮卡或上次收起状态", async () => {
     render(<Shanghai2077AtlasLab initialLayout="docked" />);
-    await screen.findByTestId("rf-node-loc-hongqiao");
+    await screen.findByTestId("phaser-atlas-host");
     const click = (id: string) => fireEvent.click(screen.getByTestId(id));
     click("evidence-close-btn");
     click("layout-switch-floating");
@@ -180,10 +182,10 @@ describe("Shanghai2077AtlasLab (B1 沪上 2077 两版世界地图交互原型)",
     render(<Shanghai2077AtlasLab initialHudOpen />);
 
     expect(screen.getByTestId("demo-disclosure-badge").textContent).toContain(DEMO_SHANGHAI_BADGE_TEXT);
-    expect(await screen.findByTestId("rf-node-loc-hongqiao")).toBeTruthy();
+    expect(await screen.findByTestId("phaser-atlas-host")).toBeTruthy();
 
     // 默认浏览态隐藏顶中绘图编辑杂项，有效地图面积占比达标 ≥ 60%
-    expect(screen.queryByTestId("map-tool-select")).toBeNull();
+    expect(screen.queryByRole("region", { name: "地图编辑工具" })).toBeNull();
     expect(screen.getByTestId("atlas-lab-metrics-panel")).toBeTruthy();
     const pctText = screen.getByTestId("metric-workspace-coverage").textContent ?? "0%";
     expect(Number.parseFloat(pctText)).toBeGreaterThanOrEqual(60);
@@ -201,11 +203,11 @@ describe("Shanghai2077AtlasLab (B1 沪上 2077 两版世界地图交互原型)",
     expect(manuscript.querySelector('[data-highlighted="true"]')).toBeTruthy();
     fireEvent.click(screen.getByTestId("back-to-atlas-from-manuscript"));
     expect(screen.queryByTestId("atlas-lab-manuscript-view")).toBeNull();
-    expect(screen.getByTestId("rf-node-loc-hongqiao")).toBeTruthy();
+    expect(screen.getByTestId("phaser-atlas-host")).toBeTruthy();
 
     // 切到「编辑」状态：解锁绘图工具栏与待放置托盘
     fireEvent.click(screen.getByTestId("lab-stage-edit"));
-    expect(await screen.findByTestId("map-tool-select")).toBeTruthy();
+    expect(await screen.findByRole("region", { name: "地图编辑工具" })).toBeTruthy();
     expect(screen.getByTestId("world-atlas-inspector")).toBeTruthy();
 
     // 切到「按章回放」状态：挂载 Phaser 回放视图

@@ -27,6 +27,7 @@ const sampleModel: AtlasSceneModel = {
     { id: "r2", fromLocationId: "cap", toLocationId: "vil", terrain: "secret", tier: 2, dashed: true, bidirectional: true, points: [{ u: 0.5, v: 0.5 }, { u: 0.56, v: 0.5 }], selected: false, hovered: false, highlighted: false },
   ],
   regions: [],
+  regionLabels: [],
   tracks: [],
 };
 

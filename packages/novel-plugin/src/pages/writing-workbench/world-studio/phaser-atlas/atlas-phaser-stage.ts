@@ -1,5 +1,5 @@
 /**
- * M2 只读 Phaser 舞台：把场景模型画到 WebGL 画布上（框架无关，React 只做包装）。
+ * Phaser 地图舞台：把场景模型画到 WebGL 画布上（框架无关，React 只做包装）。
  *
  * 图层（自下而上）：
  *   0  静态瓦片（底图 / 地形 / 区域 / 路线，按档位烘焙，数据变化才重建）
@@ -9,20 +9,34 @@
  *   20 中文标签（BitmapText + 动态字形图集，M0 网格避让）
  */
 
-import type { GameObjects, Game, Input, Textures } from "phaser";
-
+import type { GameObjects, Game, Textures } from "phaser";
+import type { Pos2D } from "../world-map-client-types";
+import { clientToScreen, createAtlasGesture, worldToPos, type AtlasInputCallbacks, type AtlasStagePoint } from "./atlas-stage-input";
 import type { CanvasHighlightKind } from "../../canvas-kit";
 import type { AtlasSceneLocation, AtlasSceneModel, AtlasSceneRoute, AtlasSceneTrack } from "./atlas-scene-model";
 import { hexToNumber, terrainPaletteFromTheme, type AtlasTheme } from "./atlas-theme";
-import { computeLodZoom, iconAlphaFor, iconFrameFor, lodOverridesFor, pickNearestLocation, routeMinScaleFor } from "./atlas-view-model";
+import {
+  computeLodZoom,
+  iconAlphaFor,
+  iconFrameFor,
+  lodOverridesFor,
+  pickNearestLocation,
+  routeEndpointMinScale,
+  routeMinScaleFor,
+} from "./atlas-view-model";
+import { createAtlasAnnotationTextures, type AtlasAnnotationState } from "./atlas-annotation-textures";
 import { CjkGlyphAtlas } from "./cjk-glyph-atlas";
+import { paintProjectionFog, projectionFog, projectionTrackLabels } from "./atlas-projection-overlay";
 import { layoutAtlasLabels } from "./label-collision";
+import { layoutRegionArcs, type AtlasRegionRun } from "./atlas-region-labels";
 import { cullAtlasScene } from "./lod-culling";
 import type { PhaserModule } from "./phaser-loader";
 import {
   bakeStaticTile,
   buildStaticScene,
   chooseTileScale,
+  computeStaticLayerSignature,
+  pickStaticRoute,
   planVisibleTiles,
   TileLruCache,
   type BakeContext,
@@ -31,6 +45,15 @@ import {
   type StaticTerrainLayer,
   type StaticTile,
 } from "./static-layer-cache";
+
+export type { AtlasStagePoint } from "./atlas-stage-input";
+
+export interface AtlasDraftPreview {
+  readonly kind: "route" | "zone" | "brush";
+  readonly points: readonly Pos2D[];
+  readonly radius?: number;
+  readonly patches?: readonly (Pos2D & { readonly radius: number })[];
+}
 
 export interface AtlasStageData {
   readonly model: AtlasSceneModel;
@@ -43,11 +66,16 @@ export interface AtlasStageData {
   readonly tracks: readonly AtlasSceneTrack[];
   readonly routeColor: (route: AtlasSceneRoute) => string | undefined;
   readonly reducedMotion: boolean;
+  readonly thematicColors?: ReadonlyMap<string, string>;
+  readonly sketchGrid?: boolean;
 }
 
-export interface AtlasStageCallbacks {
+export interface AtlasStageCallbacks extends AtlasInputCallbacks {
+  /** 笔刷、区域等工具接管地点上的拖动时可关闭地点影像。 */
+  readonly previewLocationDrag?: boolean;
   readonly onSelectLocation: (id: string | null) => void;
   readonly onDrillIntoMap?: (childMapId: string) => void;
+  readonly onSelectRoute?: (routeId: string) => void;
   readonly onHoverLocation?: (id: string | null) => void;
   readonly onError?: (message: string) => void;
 }
@@ -70,6 +98,10 @@ export interface AtlasStageStats {
 export interface AtlasStageHandle {
   update(data: AtlasStageData): void;
   setCallbacks(callbacks: AtlasStageCallbacks): void;
+  clientToPos(clientX: number, clientY: number): Pos2D | null;
+  cancelGesture(): void;
+  setDraftPreview(preview: AtlasDraftPreview | null): void;
+  setAnnotations(state: AtlasAnnotationState | null): void;
   fit(): void;
   zoomBy(factor: number): void;
   panBy(dxScreen: number, dyScreen: number): void;
@@ -100,6 +132,15 @@ function highlightColor(theme: AtlasTheme, kind: CanvasHighlightKind | undefined
   }
 }
 
+function tierSignature(locations: readonly AtlasSceneLocation[]): string {
+  let h = 0x811c9dc5;
+  for (const loc of locations) {
+    for (let i = 0; i < loc.id.length; i++) h = Math.imul(h ^ loc.id.charCodeAt(i), 0x01000193);
+    h = Math.imul(h ^ (48 + loc.tier), 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
 export async function createAtlasStage(
   phaser: PhaserModule,
   parent: HTMLElement,
@@ -118,6 +159,7 @@ export async function createAtlasStage(
   class AtlasScene extends Phaser.Scene {
     staticScene: StaticScene | null = null;
     staticRebuilds = 0;
+    applyAnnotations?: ReturnType<typeof createAtlasAnnotationTextures>;
     tiles!: TileLruCache<{ image: GameObjects.Image; tile: StaticTile }>;
     tileSeq = 0;
     pendingTiles: StaticTile[] = [];
@@ -128,19 +170,31 @@ export async function createAtlasStage(
     iconCount = 0;
     labelPool: GameObjects.BitmapText[] = [];
     labelCount = 0;
+    regionGlyphPool: GameObjects.BitmapText[] = [];
+    regionGlyphCount = 0;
+    regionLabelCount = 0;
+    regionLayout?: { source: AtlasSceneModel["regionLabels"]; width: number; height: number; zoom: number; runs: AtlasRegionRun[] };
     hiddenLabels = 0;
     glyphs = new CjkGlyphAtlas({ maxGlyphs: 2048, cellSize: FONT_CELL, atlasCols: 64 });
     glyphTex: Textures.CanvasTexture | null = null;
     fontData: { font: string; size: number; lineHeight: number; retroFont: boolean; chars: Record<number, unknown> } | null = null;
     themeKey = "";
     overlay!: GameObjects.Graphics;
+    trackHeads!: GameObjects.Graphics;
+    fog?: GameObjects.Image;
+    fogKey = "";
     ring!: GameObjects.Graphics;
     visible: readonly AtlasSceneLocation[] = [];
     lastViewKey = "";
     dataVersion = 0;
     hoveredId: string | null = null;
     selectedId: string | null = null;
-    drag: { x: number; y: number; sx: number; sy: number; moved: number } | null = null;
+    gesture?: ReturnType<typeof createAtlasGesture>;
+    detachInput?: () => void;
+    draftLayer!: GameObjects.Graphics;
+    draft: AtlasDraftPreview | null = null;
+    draftKey = "";
+    ghost?: GameObjects.Image;
     lastClick: { id: string; at: number } | null = null;
     fitted = false;
 
@@ -153,8 +207,11 @@ export async function createAtlasStage(
         entry.image.destroy();
         if (this.textures.exists(key)) this.textures.remove(key);
       });
+      this.applyAnnotations = createAtlasAnnotationTextures(this);
       this.overlay = this.add.graphics().setDepth(5);
+      this.trackHeads = this.add.graphics().setDepth(12);
       this.ring = this.add.graphics().setDepth(14);
+      this.draftLayer = this.add.graphics().setDepth(15);
       this.applyTheme();
       this.applyData();
       this.setupInput();
@@ -295,9 +352,26 @@ export async function createAtlasStage(
       this.glyphTex.refresh();
     }
 
+    updateFog() {
+      const holes = projectionFog(data.model);
+      const { worldWidth: width, worldHeight: height, theme } = data;
+      const key = holes ? JSON.stringify([width, height, theme.key, holes]) : "";
+      if (key === this.fogKey) return;
+      this.fog?.destroy();
+      this.fog = undefined;
+      if (this.textures.exists("atlas-fog")) this.textures.remove("atlas-fog");
+      this.fogKey = key;
+      if (!holes) return;
+      const canvas = paintProjectionFog(holes, width, height, theme);
+      if (canvas && this.textures.addCanvas("atlas-fog", canvas)) {
+        this.fog = this.add.image(0, 0, "atlas-fog").setOrigin(0).setDisplaySize(width, height).setDepth(4);
+      }
+    }
+
     // ── 数据 ──
     applyData() {
       this.applyTheme();
+      this.updateFog();
       const theme = data.theme;
       const palette = terrainPaletteFromTheme(theme);
       const locCount = data.model.locations.length;
@@ -306,14 +380,17 @@ export async function createAtlasStage(
         worldWidth: data.worldWidth,
         worldHeight: data.worldHeight,
         basemapKey: data.basemap?.key ?? null,
+        sketchGrid: data.sketchGrid ?? false,
         terrain: data.terrain,
         regions: data.model.regions,
         routes: data.model.routes,
-        themeKey: `${theme.key}|${style.routeMinScale.join(",")}`,
+        // 路线显示档位取决于端点等级：等级分布变化同样需要重建。
+        themeKey: `${theme.key}|${style.routeMinScale.join(",")}|${tierSignature(data.model.locations)}`,
       };
-      const next = buildStaticScene(input, (c) => theme.resolve(c, theme.primary), data.routeColor);
-      if (!this.staticScene || this.staticScene.signature !== next.signature) {
-        this.staticScene = next;
+      if (!this.staticScene || this.staticScene.signature !== computeStaticLayerSignature(input)) {
+        const tierById = new Map(data.model.locations.map((l) => [l.id, l.tier] as const));
+        this.staticScene = buildStaticScene(input, (c) => theme.resolve(c, theme.primary), data.routeColor,
+          (route) => routeEndpointMinScale(route, tierById, data.worldWidth, locCount));
         this.currentStyle = style;
         this.staticRebuilds++;
         this.tiles.clear();
@@ -334,6 +411,7 @@ export async function createAtlasStage(
     staticStyle(theme: AtlasTheme, palette: ReturnType<typeof terrainPaletteFromTheme>, locCount: number): StaticLayerStyle {
       return {
         paper: theme.dark ? theme.background : theme.card,
+        ink: theme.foreground, mutedInk: theme.muted,
         sea: palette.sea,
         landLow: palette.landLow,
         landHigh: palette.landHigh,
@@ -408,49 +486,93 @@ export async function createAtlasStage(
     }
 
     // ── 输入 ──
+    screenAt(clientX: number, clientY: number) {
+      return clientToScreen(clientX, clientY, this.game.canvas.getBoundingClientRect(), this.scale.width, this.scale.height);
+    }
+
+    posAt(screen: { x: number; y: number } | null) {
+      return screen && worldToPos(this.screenToWorld(screen.x, screen.y), data.worldWidth, data.worldHeight);
+    }
+
+    pointAt({ clientX, clientY }: { clientX: number; clientY: number }, locationId?: string | null): AtlasStagePoint | null {
+      const screen = this.screenAt(clientX, clientY);
+      const pos = this.posAt(screen);
+      if (!screen || !pos) return null;
+      return { clientX, clientY, pos, locationId: locationId === undefined ? this.pick(screen.x, screen.y)?.id ?? null : locationId };
+    }
+
     setupInput() {
-      const cam = this.cameras.main;
-      this.input.on("pointerdown", (p: Input.Pointer) => {
-        this.drag = { x: p.x, y: p.y, sx: cam.scrollX, sy: cam.scrollY, moved: 0 };
+      const canvas = this.game.canvas, cam = this.cameras.main;
+      const gesture = this.gesture = createAtlasGesture({
+        callbacks: () => callbacks,
+        point: (p, id) => this.pointAt(p, id),
+        pan: (dx, dy) => {
+          const rect = canvas.getBoundingClientRect();
+          if (rect.width && rect.height) {
+            cam.scrollX -= dx * this.scale.width / rect.width / cam.zoom;
+            cam.scrollY -= dy * this.scale.height / rect.height / cam.zoom;
+          }
+        },
+        select: (point) => {
+          const id = point?.locationId ?? null;
+          const now = performance.now();
+          if (id && this.lastClick?.id === id && now - this.lastClick.at < 350) {
+            const child = this.visible.find((l) => l.id === id)?.childMapId;
+            if (child) { this.lastClick = null; callbacks.onDrillIntoMap?.(child); return; }
+          }
+          this.lastClick = id ? { id, at: now } : null;
+          if (!id && point && this.staticScene && callbacks.onSelectRoute) {
+            const edge = pickStaticRoute(this.staticScene.routeIndex, point.pos.u * data.worldWidth, point.pos.v * data.worldHeight, 6 / cam.zoom, this.shownTileScale);
+            if (edge) { callbacks.onSelectRoute(edge); return; }
+          }
+          callbacks.onSelectLocation(id);
+        },
+        preview: (point) => {
+          const loc = point?.locationId && this.visible.find((l) => l.id === point.locationId);
+          if (!loc || !point || callbacks.previewLocationDrag === false) { this.ghost?.setVisible(false); return; }
+          this.ghost ??= this.add.image(0, 0, "atlas-icons").setDepth(22).setAlpha(0.85);
+          this.ghost.setTexture("atlas-icons", iconFrameFor(loc)).setScale(ICON_PX[loc.tier] / ICON_CELL / cam.zoom)
+            .setPosition(point.pos.u * data.worldWidth, point.pos.v * data.worldHeight).setVisible(true);
+        },
       });
-      this.input.on("pointermove", (p: Input.Pointer) => {
-        if (this.drag && p.isDown) {
-          const dx = p.x - this.drag.x;
-          const dy = p.y - this.drag.y;
-          this.drag.moved = Math.max(this.drag.moved, Math.hypot(dx, dy));
-          cam.scrollX = this.drag.sx - dx / cam.zoom;
-          cam.scrollY = this.drag.sy - dy / cam.zoom;
-          return;
-        }
-        const hit = this.pick(p.x, p.y);
-        const id = hit?.id ?? null;
+      const listeners = new AbortController();
+      const { signal } = listeners;
+      canvas.style.touchAction = "none";
+      canvas.style.cursor = "grab";
+      const hover = (point: AtlasStagePoint | null) => {
+        callbacks.onHoverPoint?.(point);
+        const id = point?.locationId ?? null;
         if (id !== this.hoveredId) {
           this.hoveredId = id;
-          this.game.canvas.style.cursor = id ? "pointer" : "grab";
+          canvas.style.cursor = id ? "pointer" : "grab";
           callbacks.onHoverLocation?.(id);
           this.lastViewKey = "";
         }
-      });
-      const release = (p: Input.Pointer) => {
-        const drag = this.drag;
-        this.drag = null;
-        if (!drag || drag.moved >= 5) return;
-        const hit = this.pick(p.x, p.y);
-        const now = performance.now();
-        if (hit && this.lastClick?.id === hit.id && now - this.lastClick.at < 350 && hit.childMapId) {
-          this.lastClick = null;
-          callbacks.onDrillIntoMap?.(hit.childMapId);
-          return;
-        }
-        this.lastClick = hit ? { id: hit.id, at: now } : null;
-        callbacks.onSelectLocation(hit?.id ?? null);
       };
-      this.input.on("pointerup", release);
-      this.input.on("pointerupoutside", () => { this.drag = null; });
-      this.input.on("wheel", (p: Input.Pointer, _o: unknown, _dx: number, dy: number) => {
-        this.zoomAt(p.x, p.y, cam.zoom * Math.exp(-dy * 0.0015));
-      });
-      this.game.canvas.style.cursor = "grab";
+      canvas.addEventListener("pointerdown", (e) => {
+        if (!e.isPrimary || e.button !== 0 || gesture.pointerId() !== undefined) return;
+        canvas.setPointerCapture(e.pointerId);
+        gesture.down(e);
+      }, { signal });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!e.isPrimary) return;
+        if (gesture.pointerId() !== undefined) gesture.move(e);
+        else if (!e.buttons) hover(this.pointAt(e));
+      }, { signal });
+      canvas.addEventListener("pointerleave", () => hover(null), { signal });
+      canvas.addEventListener("pointerup", (e) => gesture.up(e), { signal });
+      const canceled = (e: PointerEvent) => { if (gesture.pointerId() === e.pointerId) gesture.cancel(); };
+      canvas.addEventListener("pointercancel", canceled, { signal });
+      canvas.addEventListener("lostpointercapture", canceled, { signal });
+      window.addEventListener("blur", gesture.cancel, { signal });
+      window.addEventListener("keydown", (e) => { if (e.key === "Escape") gesture.cancel(); }, { signal });
+      canvas.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const p = this.screenAt(e.clientX, e.clientY);
+        if (p && gesture.pointerId() === undefined) this.zoomAt(p.x, p.y, cam.zoom * Math.exp(-e.deltaY * 0.0015));
+      }, { passive: false, signal });
+      this.detachInput = () => { listeners.abort(); gesture.cancel(); };
+      this.events.once("shutdown", this.detachInput);
     }
 
     pick(sx: number, sy: number) {
@@ -468,6 +590,8 @@ export async function createAtlasStage(
       }
       if (this.pendingTiles.length > 0) this.bakePending();
       this.drawRing(time);
+      const draftKey = `${v.z}|${this.dataVersion}`;
+      if (this.draftKey !== draftKey) { this.draftKey = draftKey; this.drawDraft(); }
     }
 
     refreshView(v: ReturnType<AtlasScene["viewRect"]>) {
@@ -484,9 +608,11 @@ export async function createAtlasStage(
       );
       this.visible = culled.locations;
       this.drawIcons(culled.locations, v.z);
+      this.drawRegionLabels(v);
       const labels = hovered ? model.labels.filter((l) => l.id === hovered).map((l) => ({ ...l, hovered: true })) : [];
       const candidates = hovered ? [...labels, ...culled.labels.filter((l) => l.id !== hovered)] : culled.labels;
-      this.drawLabels(candidates, v);
+      const trackLabels = v.z >= this.fitZoom() * 1.25 ? projectionTrackLabels(data.tracks, 40 / (H * v.z)) : [];
+      this.drawLabels(trackLabels.length ? [...candidates, ...trackLabels] : candidates, v);
       this.drawOverlay(culled.routes, culled.locations, v.z);
     }
 
@@ -571,6 +697,29 @@ export async function createAtlasStage(
       this.iconCount = i;
     }
 
+    drawRegionLabels(v: ReturnType<AtlasScene["viewRect"]>) {
+      const { worldWidth: width, worldHeight: height, model: { regionLabels: source } } = data;
+      const cached = this.regionLayout;
+      if (!cached || cached.source !== source || cached.width !== width || cached.height !== height || cached.zoom !== v.z) {
+        this.regionLayout = { source, width, height, zoom: v.z, runs: layoutRegionArcs(source, width, height, v.z) };
+      }
+      const visible = this.regionLayout!.runs.filter(({ bounds: b }) => b.right >= v.left && b.left <= v.right && b.top <= v.bottom && b.bottom >= v.top);
+      this.regionLabelCount = visible.length;
+      if (visible.length) this.ensureGlyphs(visible.map(r => r.glyphs.map(g => g.char).join("")).join(""));
+      let i = 0;
+      for (const { glyphs, fontSize } of visible) {
+        for (const { char, x, y, angle } of glyphs) {
+          const glyph = this.regionGlyphPool[i] ?? (this.regionGlyphPool[i] = this.add.bitmapText(0, 0, "atlas-cn", "", FONT_CELL)
+            .setOrigin(0.5).setDepth(9).setAlpha(0.72));
+          // 现有图集在 36 像素的字格内使用 26 像素宋体；按实际字面大小缩放。
+          glyph.setText(char).setPosition(x, y).setRotation(angle).setScale(fontSize / 26).setVisible(true);
+          i++;
+        }
+      }
+      for (let k = i; k < this.regionGlyphCount; k++) this.regionGlyphPool[k]!.setVisible(false);
+      this.regionGlyphCount = i;
+    }
+
     drawLabels(candidates: Parameters<typeof layoutAtlasLabels>[0], v: ReturnType<AtlasScene["viewRect"]>) {
       const W = data.worldWidth;
       const H = data.worldHeight;
@@ -625,23 +774,62 @@ export async function createAtlasStage(
         for (let i = 1; i < r.points.length; i++) g.lineTo(r.points[i]!.u * W, r.points[i]!.v * H);
         g.strokePath();
       }
+      const heads = this.trackHeads.clear();
       data.tracks.forEach((track, k) => {
         if (track.points.length === 0) return;
         const color = hexToNumber(theme.charts[k % theme.charts.length] ?? theme.primary);
         g.lineStyle(2.4 / zoom, color, 0.85);
         g.beginPath();
         g.moveTo(track.points[0]!.u * W, track.points[0]!.v * H);
-        for (let i = 1; i < track.points.length; i++) g.lineTo(track.points[i]!.u * W, track.points[i]!.v * H);
+        for (let i = 1; i < track.points.length; i++) {
+          const p = track.points[i]!;
+          if (p.startsSegment) g.moveTo(p.u * W, p.v * H);
+          else g.lineTo(p.u * W, p.v * H);
+        }
         g.strokePath();
         const last = track.points[track.points.length - 1]!;
-        g.fillStyle(color, 1);
-        g.fillCircle(last.u * W, last.v * H, 5 / zoom);
+        const stale = last.staleSinceChapter !== undefined;
+        const x = last.u * W + 7 / zoom, y = last.v * H + 5 / zoom;
+        heads.fillStyle(stale ? hexToNumber(theme.card) : color, 1).fillCircle(x, y, 4.5 / zoom);
+        heads.lineStyle((stale ? 2 : 1) / zoom, hexToNumber(stale ? theme.warning : theme.card), 1).strokeCircle(x, y, 4.5 / zoom);
       });
       for (const loc of locations) {
+        const tint = data.thematicColors?.get(loc.id);
+        if (tint) {
+          const color = hexToNumber(theme.resolve(tint));
+          g.fillStyle(color, loc.dimmed ? 0.3 : 0.8).fillCircle(loc.u * W, loc.v * H, (ICON_PX[loc.tier] * 0.5 + 2) / zoom);
+        }
         if (!loc.highlight) continue;
         g.lineStyle(2.5 / zoom, highlightColor(theme, loc.highlight), 1);
         g.strokeCircle(loc.u * W, loc.v * H, (ICON_PX[loc.tier] * 0.5 + 7) / zoom);
       }
+    }
+
+    drawDraft() {
+      const g = this.draftLayer.clear();
+      const draft = this.draft;
+      if (!draft?.points.length) return;
+      const W = data.worldWidth, H = data.worldHeight, zoom = this.cameras.main.zoom;
+      const color = hexToNumber(data.theme.primary);
+      const points = draft.points.map(({ u, v }) => new Phaser.Math.Vector2(u * W, v * H));
+      const last = points[points.length - 1]!;
+      if (draft.kind === "brush") {
+        const side = Math.min(W, H), radius = Math.max(0, draft.radius ?? 0) * side;
+        g.fillStyle(color, 0.16);
+        // 笔刷是离散采样点，不能把分开的笔势和悬停点连成一道地形。
+        if (draft.patches) {
+          for (const patch of draft.patches) g.fillCircle(patch.u * W, patch.v * H, patch.radius * side);
+        } else if (radius > 0) {
+          for (const p of points) g.fillCircle(p.x, p.y, radius);
+        }
+        if (radius > 0) g.lineStyle(1.5 / zoom, color, 0.95).strokeCircle(last.x, last.y, radius);
+        return;
+      }
+      if (draft.kind === "zone" && points.length >= 3) g.fillStyle(color, 0.16).fillPoints(points, true);
+      g.lineStyle(2 / zoom, color, 1);
+      if (points.length > 1) g.strokePoints(points, draft.kind === "zone" && points.length >= 3);
+      g.fillStyle(color, 1);
+      for (const p of points) g.fillCircle(p.x, p.y, 3 / zoom);
     }
 
     drawRing(time: number) {
@@ -680,7 +868,7 @@ export async function createAtlasStage(
     audio: { noAudio: true },
     antialias: true,
     scale: { mode: Phaser.Scale.RESIZE },
-    input: { keyboard: false, mouse: { preventDefaultWheel: true }, touch: true },
+    input: { keyboard: false, mouse: false, touch: false },
     disableContextMenu: false,
   });
 
@@ -698,11 +886,28 @@ export async function createAtlasStage(
 
   const handle: AtlasStageHandle = {
     update(next) {
+      const s = scene();
+      if (s && (next.model.mapId !== data.model.mapId || next.model.perspectiveMode !== data.model.perspectiveMode)) {
+        s.gesture?.cancel();
+        s.draft = null;
+        s.lastClick = null;
+      }
       data = next;
-      scene()?.applyData();
+      s?.applyData();
     },
     setCallbacks(next) {
+      if ((callbacks.onDragStart && !next.onDragStart) || (callbacks.onPoint && !next.onPoint)) scene()?.gesture?.cancel();
       callbacks = next;
+    },
+    clientToPos(clientX, clientY) {
+      const s = !disposed && scene();
+      return s ? s.posAt(s.screenAt(clientX, clientY)) : null;
+    },
+    cancelGesture() { if (!disposed) scene()?.gesture?.cancel(); },
+    setAnnotations(state) { if (!disposed) scene()?.applyAnnotations?.(state); },
+    setDraftPreview(preview) {
+      const s = !disposed && scene();
+      if (s) { s.draft = preview; s.draftKey = ""; }
     },
     fit() {
       scene()?.fit();
@@ -735,7 +940,7 @@ export async function createAtlasStage(
         frameCpuMs,
         zoom: s?.cameras.main.zoom ?? 0,
         visibleIcons: s?.iconCount ?? 0,
-        visibleLabels: s?.labelCount ?? 0,
+        visibleLabels: (s?.labelCount ?? 0) + (s?.regionLabelCount ?? 0),
         hiddenLabels: s?.hiddenLabels ?? 0,
         cachedTiles: s?.tiles.size ?? 0,
         pendingTiles: s?.pendingTiles.length ?? 0,
@@ -757,6 +962,7 @@ export async function createAtlasStage(
     destroy() {
       if (disposed) return;
       disposed = true;
+      scene()?.detachInput?.();
       scene()?.tiles.clear();
       game.loop.stop();
       game.destroy(true);

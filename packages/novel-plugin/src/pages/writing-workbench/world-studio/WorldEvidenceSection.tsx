@@ -6,7 +6,7 @@ import { ApiRequestError, fetchJson } from "@/hooks/use-api";
 import type { WorldBeliefView } from "../../../engine/world-map/world-beliefs";
 import type { WorldObserver } from "../../../engine/world-map/world-observer";
 import type { EvidenceSource } from "../../../engine/writing-resource/evidence-source";
-import type { AtlasSelection } from "./views/Plane2DView";
+import type { AtlasSelection } from "./atlas-view-contracts";
 import type { DisclosureResolution, WorldProjectionResult } from "./world-map-client-types";
 
 type Belief = Omit<WorldBeliefView, "evidenceText">;

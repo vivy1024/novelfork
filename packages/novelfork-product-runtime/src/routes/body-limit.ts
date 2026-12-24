@@ -97,7 +97,9 @@ function tooLarge(c: Context, limit: number): Response {
 				whatHappened: `这次请求的内容超过了该接口 ${formatLimit(limit)} 的大小上限，已被拒绝，没有做任何处理。`,
 				whyItMatters: "超大的请求体会占满服务内存，拖慢甚至拖垮正在写作的其他会话，所以每个接口都有上限。",
 				suggestedAction:
-					limit >= ARCHIVE_IMPORT_BODY_LIMIT_BYTES
+					limit === CBDB_BYTES
+						? "请用地图资源面板的官方下载链接重新保存 latest.zip，直接导入原文件，不要解压或重新打包。"
+						: limit >= ARCHIVE_IMPORT_BODY_LIMIT_BYTES
 						? "档案过大：请拆分作品或去掉不需要的模块后重新导出、再导入。"
 						: "请把内容拆成几次提交（例如分批导入、分段蒸馏），或精简后重试。",
 			},

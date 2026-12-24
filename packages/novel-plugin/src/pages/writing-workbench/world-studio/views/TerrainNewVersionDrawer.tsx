@@ -34,6 +34,7 @@ import {
   type WorldAtlasDocument,
   type WorldLocationNode,
 } from "../world-map-client-types";
+import type { TerrainSaveVersionOptions } from "../atlas-view-contracts";
 
 export interface SubmergedLocationImpact {
   readonly locationId: string;
@@ -148,10 +149,8 @@ export function computeTerrainVersionImpact(
   };
 }
 
-export interface TerrainNewVersionSubmitPayload {
+export interface TerrainNewVersionSubmitPayload extends TerrainSaveVersionOptions {
   readonly params: TerrainGenerationParams;
-  readonly label?: string;
-  readonly relocatedPositions?: Readonly<Record<string, Pos2D>>;
 }
 
 export interface TerrainNewVersionDrawerProps {

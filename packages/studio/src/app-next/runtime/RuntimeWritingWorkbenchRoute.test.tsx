@@ -258,6 +258,20 @@ describe("RuntimeWritingWorkbenchRoute", () => {
     expect(client.saveWorkspaceResource).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["第4章 不盖章的天明", "第4章 不盖章的天明"],
+    ["第 4 章 不盖章的天明", "第4章 不盖章的天明"],
+    ["第4章", "第4章"],
+    ["不盖章的天明", "第4章 不盖章的天明"],
+    ["第5章的秘密", "第4章 第5章的秘密"],
+  ])("目录标题仅去除同一章号的重复前缀：%s", (title, expected) => {
+    const nodes = mapRuntimeWorkspaceToWorkbenchNodes("book-1", [{
+      id: "chapter:4", kind: "chapter", title, content: "正文",
+      path: "chapters/0004_天明.md", capabilities: { read: true, update: true },
+    }]);
+    expect(nodes[0]?.children?.[0]?.title).toBe(expected);
+  });
+
   it("maps Runtime resources and keeps non-chapter references readable but read-only", () => {
     const nodes = mapRuntimeWorkspaceToWorkbenchNodes("book-1", [
       {

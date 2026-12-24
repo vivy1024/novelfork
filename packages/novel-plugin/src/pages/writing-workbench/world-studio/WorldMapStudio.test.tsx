@@ -2,14 +2,10 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { projectionFog, projectionTrackLabels } from "./phaser-atlas/atlas-projection-overlay";
+import { createAtlasStage, stageFrame } from "./world-map-stage.test-support";
 
 const mockFetchJson = vi.fn();
-const mockFitView = vi.fn();
-const mockZoomIn = vi.fn();
-const mockZoomOut = vi.fn();
-const mockSetViewport = vi.fn();
-
 vi.mock("@/hooks/use-api", () => ({
   fetchJson: (...args: unknown[]) => mockFetchJson(...args),
   useAuthorizedMediaUrl: (src: string | null | undefined) => src ?? null,
@@ -26,71 +22,12 @@ vi.mock("@/hooks/use-color-scheme", () => ({
   useColorScheme: () => "light",
 }));
 
-vi.mock("@xyflow/react", () => ({
-  ReactFlowProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
-  ViewportPortal: ({ children }: { children: ReactNode }) => <div data-testid="mock-viewport-portal">{children}</div>,
-  useReactFlow: () => ({
-    screenToFlowPosition: (pt: { x: number; y: number }) => pt,
-    fitView: (...args: unknown[]) => mockFitView(...args),
-    zoomIn: (...args: unknown[]) => mockZoomIn(...args),
-    zoomOut: (...args: unknown[]) => mockZoomOut(...args),
-    getViewport: () => ({ x: 0, y: 0, zoom: 1 }),
-    setViewport: (...args: unknown[]) => mockSetViewport(...args),
-  }),
-  ReactFlow: ({
-    nodes = [],
-    edges = [],
-    onNodeClick,
-    onEdgeClick,
-    onNodeDoubleClick,
-    children,
-  }: {
-    nodes?: Array<{ id: string; type: string; data: Record<string, unknown> }>;
-    edges?: Array<{ id: string; source: string; target: string; data?: Record<string, unknown> }>;
-    onNodeClick?: (event: unknown, node: { id: string; type: string }) => void;
-    onEdgeClick?: (event: unknown, edge: { id: string }) => void;
-    onNodeDoubleClick?: (event: unknown, node: { id: string; type: string }) => void;
-    children?: ReactNode;
-  }) => (
-    <div data-testid="mock-reactflow" data-node-count={nodes.length} data-edge-count={edges.length}>
-      {nodes.map((node) => (
-        <button
-          key={node.id}
-          type="button"
-          data-testid={`rf-node-${node.id}`}
-          data-node-type={node.type}
-          data-has-child-map={String(Boolean(node.data.childMapId))}
-          data-dimmed={String(Boolean(node.data.dimmed))}
-          data-residents={String(node.data.residents ?? "")}
-          onClick={() => onNodeClick?.({}, node)}
-          onDoubleClick={() => onNodeDoubleClick?.({}, node)}
-        >
-          {String(node.data.name ?? node.id)}
-        </button>
-      ))}
-      {edges.map((edge) => (
-        <div
-          key={edge.id}
-          data-testid={`rf-edge-${edge.id}`}
-          onClick={() => onEdgeClick?.({}, edge)}
-          data-highlighted={String(Boolean(edge.data?.highlighted))}
-          data-dimmed={String(Boolean(edge.data?.dimmed))}
-        />
-      ))}
-      {children}
-    </div>
-  ),
-  applyNodeChanges: (_changes: unknown, nodes: unknown) => nodes,
-  Handle: () => null,
-  Position: { Top: "top", Bottom: "bottom", Left: "left", Right: "right" },
-  BaseEdge: () => null,
-  EdgeLabelRenderer: ({ children }: { children: ReactNode }) => <>{children}</>,
-  getBezierPath: () => ["M0,0 L10,10", 5, 5],
-  getStraightPath: () => ["M0,0 L10,10", 5, 5],
-}));
+vi.mock("./phaser-atlas/phaser-loader", () => ({ loadPhaser: async () => ({}) }));
+vi.mock("./phaser-atlas/atlas-phaser-stage", () => ({ createAtlasStage }));
 
 import { ApiRequestError } from "@/hooks/use-api";
 import { WorldMapStudio } from "./WorldMapStudio";
+import { TRAY_LOCATION_DRAG_MIME } from "./PlacementTray";
 import { buildMapTree } from "./WorldMapTree";
 import { buildViewportTransitionOptions, resolveMapMotion } from "./map-motion";
 import {
@@ -266,11 +203,6 @@ function buildSampleAtlas(): WorldAtlasDocument {
 function setupMockApi(atlasOverride?: WorldAtlasDocument, savedSnapshot?: WorldAtlasDocument) {
   const baseDoc = atlasOverride ?? buildSampleAtlas();
   mockFetchJson.mockReset();
-  mockFitView.mockReset();
-  mockZoomIn.mockReset();
-  mockZoomOut.mockReset();
-  mockSetViewport.mockReset();
-
   mockFetchJson.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
     const method = init?.method ?? "GET";
     if (method === "GET" && (url.includes("/world-map?") || url.includes("/world-map/projection"))) {
@@ -457,7 +389,8 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     setupMockApi(current, snapshot);
     render(<WorldMapStudio bookId="book-1" />);
 
-    fireEvent.click(await screen.findByTestId("picture-versions-btn"));
+    fireEvent.click(await screen.findByRole("button", { name: "地图设置", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /底图版本与地名核验/ }));
     expect(screen.getByText(/切换版本只换底图，保留当前点位/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "换用此底图" }));
     expect(screen.getByText("已换用底图「旧底图」，点位保持不变。")).toBeTruthy();
@@ -467,14 +400,14 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     const saved = JSON.parse(saveRequest?.[1].body).map as WorldAtlasDocument;
     expect(saved.maps.find((map) => map.id === current.rootMapId)?.activeVersionId).toBe("base-0");
     expect(saved.locations).toEqual(current.locations);
-    expect(screen.queryByTestId("rf-node-loc-xijing")).toBeTruthy();
+    expect(screen.queryByTestId("stage-location-loc-xijing")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
     fireEvent.click(screen.getByRole("tab", { name: "设置", exact: true }));
     expect(screen.getByText(/恢复完整地图快照会一并恢复/)).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "恢复此版" }));
     fireEvent.click(screen.getByRole("button", { name: "确认恢复" }));
-    await waitFor(() => expect(screen.queryByTestId("rf-node-loc-xijing")).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId("stage-location-loc-xijing")).toBeNull());
     expect(mockFetchJson).toHaveBeenCalledWith(expect.stringMatching(/\/world-map\/restore$/), expect.objectContaining({ method: "POST", body: JSON.stringify({ historyId: "snapshot-before-move", expectedRevision: "rev-v2-002" }) }));
   });
 
@@ -487,30 +420,34 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     expect(screen.getByTestId("world-map-tree")).toBeTruthy();
     expect(screen.getByTestId("map-tree-item-map-guanzhong")).toBeTruthy();
     expect(screen.getByTestId("map-tree-item-map-fanchuan")).toBeTruthy();
-    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-has-child-map")).toBe("true");
+    await screen.findByTestId("stage-location-loc-fanchuan");
+    expect(stageFrame().model.locations.find((loc) => loc.id === "loc-fanchuan")?.childMapId).toBe("map-fanchuan");
     // 比例尺、指北针、自动图例与数值专题着色开关均可见
     expect(screen.getByTestId("map-scale-bar")).toBeTruthy();
     expect(screen.getByTestId("map-compass")).toBeTruthy();
     expect(screen.getByTestId("map-auto-legend")).toBeTruthy();
-    expect(screen.getByTestId("thematic-attr-勒")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "地图设置", exact: true }));
+    fireEvent.change(screen.getByLabelText("专题着色"), { target: { value: "勒" } });
+    expect(screen.getByLabelText("勒图例")).toBeTruthy();
 
     // 双击「樊川区」节点钻入子图
-    fireEvent.doubleClick(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.doubleClick(await screen.findByTestId("stage-location-loc-fanchuan"));
     expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-fanchuan");
     expect(screen.getByTestId("world-map-breadcrumbs").textContent).toContain("关中");
     expect(screen.getByTestId("world-map-breadcrumbs").textContent).toContain("樊川区");
-    expect(screen.getByTestId("sketch-2d-grid")).toBeTruthy();
+    await waitFor(() => expect(stageFrame().sketchGrid).toBe(true));
 
     // 再双击「麻坪货运中转站」钻入其地表层，应展示「矿井｜地表」叠层标签栏
-    fireEvent.doubleClick(screen.getByTestId("rf-node-loc-hub"));
+    fireEvent.doubleClick(await screen.findByTestId("stage-location-loc-hub"));
     expect(screen.getByTestId("world-map-stack-tabs")).toBeTruthy();
     expect(screen.getByTestId("stack-tab-map-hub-mine").textContent).toContain("矿井");
     expect(screen.getByTestId("stack-tab-map-hub-surface").textContent).toContain("地表");
 
-    // 切换到「矿井」叠层
+    await waitFor(() => expect(stageFrame().model.mapId).toBe("map-hub-surface"));
+    // 地表层就绪后切到矿井，确认舞台收到的不是前一层模型。
     fireEvent.click(screen.getByTestId("stack-tab-map-hub-mine"));
     expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-hub-mine");
-    expect(screen.getByTestId("rf-node-loc-mine-shaft")).toBeTruthy();
+    expect(await screen.findByTestId("stage-location-loc-mine-shaft")).toBeTruthy();
 
     // 点击面包屑祖先「关中」直接返回顶层
     fireEvent.click(screen.getByTestId("breadcrumb-item-map-guanzhong"));
@@ -522,6 +459,11 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     render(<WorldMapStudio bookId="book-1" />);
     await waitFor(() => expect(screen.getByTestId("world-atlas-shell")).toBeTruthy());
 
+    await screen.findByTestId("test-atlas-stage");
+    expect(screen.getByTestId("phaser-atlas-host")).toBeTruthy();
+    expect(document.querySelector(".react-flow")).toBeNull();
+    expect(screen.queryByTestId("terrain-view")).toBeNull();
+    expect(screen.queryByText(/新视图（预览）|改用旧视图/)).toBeNull();
     expect(screen.queryByTestId("basemap-mode-switcher")).toBeNull();
     expect(screen.queryByTestId("world-map-smart-layout")).toBeNull();
     expect(screen.queryByLabelText("底图模式")).toBeNull();
@@ -567,12 +509,35 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     // 点击「放中心」将「杜陵镇」落位到当前关中图
     fireEvent.click(screen.getByTestId("tray-place-center-loc-tray-1"));
     expect(screen.queryByTestId("tray-location-loc-tray-1")).toBeNull();
-    expect(screen.getByTestId("rf-node-loc-tray-1")).toBeTruthy();
+    expect(await screen.findByTestId("stage-location-loc-tray-1")).toBeTruthy();
+    expect(stageFrame().model.locations.find((loc) => loc.id === "loc-tray-1")).toMatchObject({ u: 0.5, v: 0.5 });
 
     // 点击撤销按钮可一步撤回至托盘
-    fireEvent.click(screen.getByTestId("map-tool-undo"));
+    fireEvent.click(screen.getByRole("button", { name: "撤销地图编辑" }));
     expect(screen.getByTestId("tray-location-loc-tray-1")).toBeTruthy();
-    expect(screen.queryByTestId("rf-node-loc-tray-1")).toBeNull();
+    expect(screen.queryByTestId("stage-location-loc-tray-1")).toBeNull();
+  });
+
+  it("托盘拖放使用画布相对坐标，越界不落位；保存时保留转换后的点位", async () => {
+    setupMockApi();
+    render(<WorldMapStudio bookId="book-drop" />);
+    await screen.findByTestId("stage-location-loc-fanchuan");
+    const host = screen.getByTestId("phaser-atlas-host");
+    vi.spyOn(host, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 50, 800, 400));
+    function dropAt(clientX: number, clientY: number) {
+      const event = new MouseEvent("drop", { bubbles: true, cancelable: true, clientX, clientY });
+      Object.defineProperty(event, "dataTransfer", { value: { types: [TRAY_LOCATION_DRAG_MIME], getData: (type: string) => type === TRAY_LOCATION_DRAG_MIME ? "loc-tray-1" : "" } });
+      fireEvent(host, event);
+    }
+    dropAt(99, 350);
+    expect(screen.getByTestId("tray-location-loc-tray-1")).toBeTruthy();
+    dropAt(300, 350);
+    expect(await screen.findByTestId("stage-location-loc-tray-1")).toBeTruthy();
+    expect(screen.queryByTestId("tray-location-loc-tray-1")).toBeNull();
+    await act(async () => fireEvent.click(screen.getByTestId("world-map-save-btn")));
+    const put = mockFetchJson.mock.calls.find(([url, init]) => url.endsWith("/world-map") && init?.method === "PUT");
+    const saved: WorldAtlasDocument = JSON.parse(put?.[1].body).map;
+    expect(saved.locations.find((loc) => loc.id === "loc-tray-1")?.placement).toMatchObject({ mapId: saved.rootMapId, pos: { u: 0.25, v: 0.75 } });
   });
 
   it("建图向导按尺度动态过滤图种，全部五类图种（含地形图/星球/星图）均已解锁可选", async () => {
@@ -664,16 +629,17 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     await screen.findByTestId("scrubber-status");
     const chapter = screen.getByLabelText("投影章节号") as HTMLInputElement;
     expect(chapter.value).toBe("5");
-    expect(screen.queryByTestId("rf-edge-edge-gz-1")).toBeNull();
+    expect(screen.queryByTestId("stage-route-edge-gz-1")).toBeNull();
     fireEvent.click(screen.getByTestId("scrubber-latest-btn"));
-    expect(await screen.findByTestId("plane-2d-track-薛行之")).toBeTruthy();
-    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("薛行之");
+    await waitFor(() => expect(stageFrame().tracks).toMatchObject([{ characterName: "薛行之", points: [{ locationId: "loc-fanchuan", chapterNumber: 9 }] }]));
+    expect(projectionTrackLabels(stageFrame().tracks, 0).map((label) => label.text)).toEqual(["薛行之 · 第9章"]);
+    expect(screen.getByTestId("scrubber-status").textContent).toContain("1 名角色在位");
     for (const n of [1, 3, 4, 5]) {
       fireEvent.change(chapter, { target: { value: String(n) } });
       await screen.findByTestId("scrubber-status");
-      expect(Boolean(screen.queryByTestId("rf-edge-edge-gz-1"))).toBe(n === 3 || n === 4);
-      expect(screen.queryByTestId("plane-2d-character-tracks")).toBeNull();
-      expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("");
+      expect(Boolean(screen.queryByTestId("stage-route-edge-gz-1"))).toBe(n === 3 || n === 4);
+      expect(stageFrame().tracks).toEqual([]);
+      expect(screen.getByTestId("scrubber-status").textContent).toContain("0 名角色在位");
     }
     await act(async () => fireEvent.click(screen.getByTestId("world-map-save-btn")));
     const put = mockFetchJson.mock.calls.find(([url, init]) => String(url).endsWith("/world-map") && init?.method === "PUT");
@@ -709,7 +675,8 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     mockFetchJson.mockImplementation(async (url) => ({ ...await respond(url), latestWrittenChapter: 0 }));
     render(<WorldMapStudio bookId="book-new" />);
     await screen.findByText("请选择截止章");
-    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("");
+    await screen.findByTestId("stage-location-loc-fanchuan");
+    expect(stageFrame().tracks).toEqual([]);
     fireEvent.click(screen.getByTestId("perspective-pov-btn"));
     fireEvent.change(screen.getByLabelText("投影章节号"), { target: { value: "1" } });
     expect(screen.getByText("请输入角色名")).toBeTruthy();
@@ -732,7 +699,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     });
     render(<WorldMapStudio bookId="book-1" />);
     await screen.findByTestId("scrubber-status");
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     const summary = await screen.findByText(/第 5 章末试演配图/);
     expect(mockFetchJson.mock.calls.some(([url]) => url.includes("/media-assets?"))).toBe(false);
     fireEvent.click(summary);
@@ -769,8 +736,9 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     expect((await screen.findByTestId("scrubber-status")).textContent).toContain("0 名角色在位");
     expect(screen.getByText("薛行之：上次确认在第1章樊川区，第3章待重结算")).toBeTruthy();
     expect(screen.getByText("沈砚：第3章樊川区手标待复核，第3章待重结算")).toBeTruthy();
-    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("");
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    await screen.findByTestId("stage-location-loc-fanchuan");
+    expect(projectionTrackLabels(stageFrame().tracks, 0).map((label) => label.text)).toEqual(["薛行之 · 第1章 · 上次确认"]);
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     await screen.findByText("樊川区出现异常灵光");
     expect(screen.getByTestId("inspector-world-evidence").textContent).toContain("第3章待重结算");
   });
@@ -788,12 +756,13 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     });
     const { rerender } = render(<WorldMapStudio bookId="book-1" onOpenChapter={vi.fn()} />);
     await screen.findByTestId("scrubber-status");
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     await screen.findByTestId("world-evidence-open-chapter");
     const chapter = screen.getByLabelText("投影章节号");
     fireEvent.change(chapter, { target: { value: "4" } });
     expect(screen.queryByTestId("inspector-world-evidence")).toBeNull();
-    expect(screen.getByTestId("rf-node-loc-fanchuan").getAttribute("data-residents")).toBe("");
+    await screen.findByTestId("stage-location-loc-fanchuan");
+    expect(stageFrame().tracks).toEqual([]);
     fireEvent.change(chapter, { target: { value: "3" } });
     await screen.findByText(/暂时无法加载本章地图/);
     await act(async () => { release(); });
@@ -819,13 +788,13 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     fireEvent.click(await screen.findByText("恢复此版"));
     fireEvent.click(screen.getByText("确认恢复"));
     await screen.findByText(/地图已有新版本，本次未还原/);
-    expect(screen.getByTestId("rf-node-loc-fanchuan")).toBeTruthy();
+    expect(screen.getByTestId("stage-location-loc-fanchuan")).toBeTruthy();
     const restore = mockFetchJson.mock.calls.find(([url]) => url.endsWith("/restore"));
     expect(JSON.parse(restore?.[1].body)).toEqual({ historyId: "old-map", expectedRevision: "rev-v2-001" });
     fireEvent.click(screen.getByTestId("perspective-reader-btn"));
     await screen.findByTestId("scrubber-status");
     expect(screen.queryByText("重新加载最新地图")).toBeNull();
-    expect(screen.queryByTestId("rf-node-loc-xijing")).toBeNull();
+    expect(screen.queryByTestId("stage-location-loc-xijing")).toBeNull();
   });
 
   it("地点记忆切换立即清空；被取代的成功、失败与跨书响应都不能覆盖当前面板", async () => {
@@ -845,18 +814,18 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     });
     const { rerender } = render(<WorldMapStudio bookId="book-1" />);
     await screen.findByTestId("scrubber-status");
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     await screen.findByText(/樊川四高操场上忽然亮起/);
-    fireEvent.click(screen.getByTestId("rf-node-loc-xijing"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-xijing"));
     expect(screen.queryByText(/樊川四高操场上忽然亮起/)).toBeNull();
     expect(screen.getByTestId("inspector-world-evidence").getAttribute("aria-busy")).toBe("true");
     fireEvent.change(screen.getByLabelText("投影章节号"), { target: { value: "4" } });
     await screen.findByTestId("inspector-world-evidence");
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     await screen.findByText(/地图证据读取失败/);
     rerender(<WorldMapStudio bookId="book-2" />);
     await screen.findByTestId("scrubber-status");
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     await screen.findByText(/暂无可见证据/);
     await act(async () => { release(); });
     expect(screen.queryByText(/樊川四高操场上忽然亮起/)).toBeNull();
@@ -903,7 +872,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     const pov = screen.getByTestId("pov-character-input");
     fireEvent.change(pov, { target: { value: "尚未返回" } });
     expect(screen.queryByTestId("route-query-result")).toBeNull();
-    expect(screen.queryByTestId("rf-node-loc-fanchuan")).toBeNull();
+    expect(screen.queryByTestId("stage-location-loc-fanchuan")).toBeNull();
     fireEvent.change(pov, { target: { value: "不存在" } });
     await screen.findByText(/无法加载角色视角/);
     fireEvent.click(screen.getByTestId("perspective-reader-btn"));
@@ -914,19 +883,19 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     expect(screen.queryByText("按当前进度")).toBeNull();
     expect(screen.getByTestId("scrubber-status").textContent).not.toContain(" / ");
     await measure({ observer: "reader" });
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     expect(mockFetchJson.mock.calls.some(([url]) => url.includes("/memory"))).toBe(false);
   });
 
   it("主角视角切换启用战争迷雾并隐藏未披露地点", async () => {
     setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-xijing")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("stage-location-loc-xijing")).toBeTruthy());
 
     fireEvent.click(screen.getByTestId("perspective-pov-btn"));
-    expect(await screen.findByTestId("rf-node-loc-fanchuan")).toBeTruthy();
-    expect(screen.getByTestId("world-map-fog-layer")).toBeTruthy();
-    expect(screen.queryByTestId("rf-node-loc-xijing")).toBeNull();
+    expect(await screen.findByTestId("stage-location-loc-fanchuan")).toBeTruthy();
+    expect(projectionFog(stageFrame().model)).toHaveLength(1);
+    expect(screen.queryByTestId("stage-location-loc-xijing")).toBeNull();
     expect(screen.queryByTestId("world-map-save-btn")).toBeNull();
     expect(screen.queryByTestId("inspector-tab-settings")).toBeNull();
   });
@@ -934,26 +903,30 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
   it("支持键盘 Enter 钻入、Backspace 返回、快捷键切工具（输入框聚焦时忽略）及顶层补上层 wrap-root", async () => {
     setupMockApi();
     render(<WorldMapStudio bookId="book-1" />);
-    await waitFor(() => expect(screen.getByTestId("rf-node-loc-fanchuan")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("stage-location-loc-fanchuan")).toBeTruthy());
 
     // 选中「樊川区」后按 Enter 钻入子图
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     fireEvent.keyDown(window, { key: "Enter" });
     expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-fanchuan");
 
     // 按 M 切到测距工具，再按 Esc 回到选择工具，再按 Backspace 返回上一层「关中」
-    fireEvent.keyDown(window, { key: "m" });
-    expect(screen.getByTestId("map-tool-measure").getAttribute("aria-pressed")).toBe("true");
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.getByTestId("map-tool-select").getAttribute("aria-pressed")).toBe("true");
+    await screen.findByTestId("stage-location-loc-hub");
+    const host = screen.getByTestId("phaser-atlas-host");
+    fireEvent.keyDown(host, { key: "m" });
+    expect(screen.getByRole("button", { name: "测距", exact: true }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.keyDown(host, { key: "Escape" });
+    expect(screen.getByLabelText("选择", { selector: "button" }).getAttribute("aria-pressed")).toBe("true");
     fireEvent.keyDown(window, { key: "Backspace" });
     expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-guanzhong");
 
     // 输入框获得焦点时，按 M 不应切换工具
     fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
     const input = screen.getByLabelText("新地点名称");
+    fireEvent.click(await screen.findByRole("button", { name: "地图设置", exact: true }));
+    input.focus();
     fireEvent.keyDown(input, { key: "m" });
-    expect(screen.getByTestId("map-tool-select").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "测距", exact: true }).getAttribute("aria-pressed")).toBe("false");
 
     // 左侧目录树点「在顶层上方补一层」调 POST /wrap-root
     fireEvent.click(screen.getByTestId("map-tree-wrap-root-btn"));
@@ -1006,15 +979,19 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
       };
       setupMockApi(withExtraKinds);
       render(<WorldMapStudio bookId="book-1" />);
-      await waitFor(() => expect(screen.getByTestId("plane-2d-view")).toBeTruthy());
+      await waitFor(() => expect(screen.getByTestId("phaser-atlas-view")).toBeTruthy());
 
-      expect(screen.getByTestId("plane-2d-view").getAttribute("data-reduced-motion")).toBe("true");
-      expect(mockFitView).toHaveBeenCalledWith(expect.objectContaining({ duration: 0 }));
+      await waitFor(() => expect(stageFrame().reducedMotion).toBe(true));
+      expect(buildViewportTransitionOptions(resolveMapMotion(stageFrame().reducedMotion)).duration).toBe(0);
+      expect(document.querySelector(".react-flow")).toBeNull();
 
       fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
-      // 切到 terrain-2d 节点：挂载真实 TerrainView + 托盘可见
+      // 地形和图片都由 Phaser 挂载，不再并列旧地形视图。
       fireEvent.click(screen.getByTestId("map-tree-item-map-terrain"));
-      await waitFor(() => expect(screen.getByTestId("terrain-view")).toBeTruthy());
+      await waitFor(() => expect(stageFrame().model.mapId).toBe("map-terrain"));
+      await waitFor(() => expect(stageFrame().terrain?.cells.length).toBeGreaterThan(0), { timeout: 5_000 });
+      expect(screen.queryByTestId("terrain-view")).toBeNull();
+      expect(document.querySelector(".react-flow")).toBeNull();
       expect(screen.getByTestId("placement-tray")).toBeTruthy();
 
       // 切到 planet-3d 节点：在 jsdom 无 WebGL 环境下平滑切到降级视图并保留托盘
@@ -1098,7 +1075,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     // 「2D 平面」：钻到最近的 2D 层（关中），挂载 2D 画布
     fireEvent.click(screen.getByTestId("world-map-dimension-2d"));
     expect(shell.getAttribute("data-active-map-id")).toBe("map-guanzhong");
-    await waitFor(() => expect(screen.getByTestId("plane-2d-view")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("phaser-atlas-view")).toBeTruthy());
     expect(screen.getByTestId("world-map-dimension-2d").getAttribute("aria-pressed")).toBe("true");
 
     // 「3D 立体」：回到星球层
@@ -1127,7 +1104,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     location.placement = { ...location.placement!, source: "inferred", reference: "在城东三里" };
     setupMockApi(atlas);
     render(<WorldMapStudio bookId="book-1" />);
-    fireEvent.click(await screen.findByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     expect(screen.getByText("坐标来源：推断")).toBeTruthy();
     expect(screen.getByText(/推断坐标，尚未核实/)).toBeTruthy();
     expect(screen.getByText("坐标依据：在城东三里")).toBeTruthy();
@@ -1155,10 +1132,10 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     atlas.locations[1].placement = { ...atlas.locations[1].placement!, source: "web", reference: "地方志" };
     setupMockApi(atlas);
     render(<WorldMapStudio bookId="book-1" />);
-    fireEvent.click(await screen.findByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     expect(screen.getByText("坐标来源：资料库")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("横向 U"), { target: { value: "0.8" } });
-    fireEvent.click(screen.getByTestId("rf-node-loc-xijing"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-xijing"));
     expect(screen.getByText("坐标来源：联网")).toBeTruthy();
     expect(screen.queryByText(/条目 101/)).toBeNull();
     expect(screen.getByText("坐标依据：地方志")).toBeTruthy();
@@ -1188,7 +1165,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     const onOpenChapter = vi.fn();
 
     render(<WorldMapStudio bookId="book-1" onOpenChapter={onOpenChapter} />);
-    await waitFor(() => expect(screen.getByTestId("plane-2d-view")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("phaser-atlas-view")).toBeTruthy());
 
     // 1. 待放置托盘展示来源章节、原句，并支持点击忽略
     const trayItem = screen.getByTestId("tray-location-loc-tray-quote");
@@ -1200,7 +1177,7 @@ describe("WorldMapStudio (阶段 2 · 分层外壳与 2D 平面图)", () => {
     expect(screen.queryByTestId("tray-location-loc-tray-quote")).toBeNull();
 
     // 2. 在画布点选「樊川区」节点，右侧检查器展示按章记忆与原句回看，点原句触发带 quote 的章节跳转
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     const memoryBox = await screen.findByTestId("inspector-world-evidence");
     await waitFor(() => expect(memoryBox.textContent).toContain("樊川四高操场上忽然亮起异常灵光"));
 
@@ -1316,14 +1293,15 @@ describe("P1 · 一张地图，两个工作方式（沉浸浏览 / 证据对照�
     expect(screen.getByTestId("immersive-scrubber-bar")).toBeTruthy();
     expect(screen.getByTestId("immersive-scrubber-toggle").getAttribute("aria-expanded")).toBe("false");
 
-    // 点选地点节点才浮出详情卡，Esc 关闭后归还焦点到触发节点，且保留重新查看入口
-    const locBtn = screen.getByTestId("rf-node-loc-fanchuan");
-    locBtn.focus();
+    // WebGL 地点共用画布焦点；关闭详情归还焦点到画布，保留重新查看入口。
+    const locBtn = await screen.findByTestId("stage-location-loc-fanchuan");
+    const mapHost = screen.getByTestId("phaser-atlas-host");
+    mapHost.focus();
     fireEvent.click(locBtn);
     expect(await screen.findByTestId("atlas-immersive-floating-card")).toBeTruthy();
     fireEvent.keyDown(shell, { key: "Escape" });
     expect(screen.queryByTestId("atlas-immersive-floating-card")).toBeNull();
-    expect(document.activeElement).toBe(locBtn);
+    expect(document.activeElement).toBe(mapHost);
     expect(screen.getByTestId("immersive-reopen-detail")).toBeTruthy();
   });
 
@@ -1337,21 +1315,21 @@ describe("P1 · 一张地图，两个工作方式（沉浸浏览 / 证据对照�
     // 钻入子图、落位新地点产生 dirty 草稿、切换章号并选中地点
     fireEvent.click(screen.getByTestId("tray-place-center-loc-tray-1"));
     expect(screen.getByTestId("world-map-save-btn").textContent).toContain("*");
-    fireEvent.doubleClick(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.doubleClick(await screen.findByTestId("stage-location-loc-fanchuan"));
     expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-fanchuan");
     fireEvent.change(screen.getByLabelText("投影章节号"), { target: { value: "3" } });
     await screen.findByTestId("scrubber-status");
-    fireEvent.click(screen.getByTestId("rf-node-loc-hub"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-hub"));
     expect(screen.getByTestId("atlas-immersive-floating-card")).toBeTruthy();
 
     // 在同一图层上连续切换布局：画布 DOM 实例完全不变（零卸载重建）
-    const submapCanvasBeforeSwitch = screen.getByTestId("mock-reactflow");
+    const submapCanvasBeforeSwitch = screen.getByTestId("test-atlas-stage");
 
     // 切到证据对照：画布节点不重建，层级、选中地点、章号、未保存草稿全部保留
     fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
     expect(screen.getByTestId("world-atlas-shell").getAttribute("data-layout-mode")).toBe("evidence");
     expect(screen.getByTestId("world-atlas-main-stage")).toBe(initialMainStage);
-    expect(screen.getByTestId("mock-reactflow")).toBe(submapCanvasBeforeSwitch);
+    expect(screen.getByTestId("test-atlas-stage")).toBe(submapCanvasBeforeSwitch);
     expect(screen.getByTestId("world-atlas-shell").getAttribute("data-active-map-id")).toBe("map-fanchuan");
     expect((screen.getByLabelText("地点名称") as HTMLInputElement).value).toBe("麻坪货运中转站");
     expect((screen.getByLabelText("投影章节号") as HTMLInputElement).value).toBe("3");
@@ -1427,7 +1405,7 @@ describe("P1 · 一张地图，两个工作方式（沉浸浏览 / 证据对照�
     const onOpenEntry = vi.fn();
     render(<WorldMapStudio bookId="book-route" onOpenChapter={onOpenChapter} onOpenEntry={onOpenEntry} />);
     await screen.findByTestId("scrubber-status");
-    fireEvent.click(screen.getByTestId("rf-edge-edge-gz-1"));
+    fireEvent.click(screen.getByTestId("stage-route-edge-gz-1"));
     fireEvent.click(await screen.findByTestId("world-evidence-more"));
     await screen.findByText("早期读者认知");
     const first = { routeId: "edge-gz-1", observer: "author", asOfChapter: "5" };
@@ -1457,7 +1435,7 @@ describe("P1 · 一张地图，两个工作方式（沉浸浏览 / 证据对照�
     });
     render(<WorldMapStudio bookId="book-access" onOpenChapter={vi.fn()} />);
     await screen.findByTestId("scrubber-status");
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     fireEvent.click(await screen.findByTestId("world-evidence-more"));
     await screen.findByText(/当前无法查看此对象的证据/);
     expect(screen.queryByTestId("world-evidence-open-chapter")).toBeNull();
@@ -1482,7 +1460,7 @@ describe("P1 · 一张地图，两个工作方式（沉浸浏览 / 证据对照�
     const onOpenForeshadow = vi.fn();
     render(<WorldMapStudio bookId="book-links" onOpenEntry={onOpenEntry} onOpenForeshadow={onOpenForeshadow} />);
     await screen.findByTestId("scrubber-status");
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     fireEvent.click(await screen.findByText("地点 · 樊川区"));
     fireEvent.click(screen.getByText("曾到访 · 薛行之"));
     expect(onOpenEntry.mock.calls).toEqual([["ent-fanchuan", "樊川区"], ["character-entry", "薛行之"]]);
@@ -1527,7 +1505,7 @@ describe("P1 · 一张地图，两个工作方式（沉浸浏览 / 证据对照�
     });
     render(<WorldMapStudio bookId="book-observers" onOpenEntry={vi.fn()} onOpenChapter={vi.fn()} />);
     await screen.findByTestId("scrubber-status");
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
     await screen.findByTestId("world-evidence-open-chapter");
     fireEvent.click(screen.getByTestId("world-evidence-more"));
     fireEvent.click(screen.getByTestId("perspective-pov-btn"));
@@ -1580,7 +1558,7 @@ describe("P1 · 一张地图，两个工作方式（沉浸浏览 / 证据对照�
     render(<WorldMapStudio bookId="book-p1-evidence" onOpenChapter={onOpenChapter} />);
     await screen.findByTestId("scrubber-status");
     fireEvent.click(screen.getByTestId("atlas-layout-evidence"));
-    fireEvent.click(screen.getByTestId("rf-node-loc-fanchuan"));
+    fireEvent.click(await screen.findByTestId("stage-location-loc-fanchuan"));
 
     await screen.findByTestId("inspector-perspective-comparison");
     expect(screen.getByTestId("inspector-world-evidence").textContent).toContain("樊川区 · 分视角证据");

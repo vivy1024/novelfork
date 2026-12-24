@@ -114,6 +114,14 @@ function generateEmbeddedFrontend(runtimeRoot: string): { path: string; count: n
 	const output = join(runtimeRoot, "server", "generated", "embedded-frontend.ts");
 	const assets = walkRegularFiles(frontendRoot);
 	if (assets.length === 0) fail(`frontend build contains no files: ${frontendRoot}`);
+	if (
+		existsSync(join(runtimeRoot, "scripts", "prepare-drawio-assets.ts")) &&
+		!existsSync(join(frontendRoot, "drawio", "index.html"))
+	) {
+		fail(
+			`draw.io assets missing from frontend build output: ${join(frontendRoot, "drawio", "index.html")}`,
+		);
+	}
 
 	const imports: string[] = [];
 	const entries: string[] = [];

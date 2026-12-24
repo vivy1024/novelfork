@@ -137,11 +137,11 @@ async function readErrorDetails(res: Response): Promise<{ message: string; code?
   return { message: `${res.status} ${res.statusText}`.trim() };
 }
 
-export async function fetchJson<T>(
+export async function fetchAuthorizedResponse(
   path: string,
   init: RequestInit = {},
   deps?: { readonly fetchImpl?: typeof fetch },
-): Promise<T> {
+): Promise<Response> {
   const url = buildApiUrl(path);
   if (!url) {
     throw new Error("API path is required");
@@ -165,6 +165,15 @@ export async function fetchJson<T>(
     throw new ApiRequestError(error.message, { code: error.code, status: res.status });
   }
 
+  return res;
+}
+
+export async function fetchJson<T>(
+  path: string,
+  init: RequestInit = {},
+  deps?: { readonly fetchImpl?: typeof fetch },
+): Promise<T> {
+  const res = await fetchAuthorizedResponse(path, init, deps);
   if (res.status === 204) {
     return undefined as T;
   }

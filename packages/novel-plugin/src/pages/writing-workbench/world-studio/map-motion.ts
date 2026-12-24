@@ -1,7 +1,7 @@
 /**
  * 世界地图 2D 动效令牌与 prefers-reduced-motion 无障碍降级（返工计划 §5，对应 DESIGN.md Motion 节）。
  *
- * 所有时长与曲线单一来源于此处，React Flow 平滑缩放、层交叉淡入、叠层切换、
+ * 所有时长与曲线单一来源于此处，视口平滑缩放、层交叉淡入、叠层切换、
  * 托盘落位弹簧、悬停聚光与战争迷雾全部通过本模块解析，严禁各组件硬编码散落时长。
  */
 
@@ -55,7 +55,7 @@ export interface MapMotionProfile {
   readonly lodFadeMs: number;
   /** 路线流动动画是否启用：减少动效时关闭（静态虚线 + 箭头）。 */
   readonly routeFlowEnabled: boolean;
-  /** React Flow fitView / setViewport 的平滑插值开关。 */
+  /** 画布视口的平滑插值开关。 */
   readonly viewportInterpolate: "smooth" | "linear";
   /** 标准进入缓动曲线。 */
   readonly easeOut: string;
@@ -106,7 +106,7 @@ export function useMapMotion(): MapMotionProfile {
   return resolveMapMotion(reduced);
 }
 
-/** 构造 React Flow 视口过渡参数：减少动效时不传入非零 duration，彻底消除缩放过渡。 */
+/** 构造视口过渡参数：减少动效时不传入非零 duration，彻底消除缩放过渡。 */
 export function buildViewportTransitionOptions(
   motion: MapMotionProfile,
   direction: "drill" | "back" | "fit" = "fit",

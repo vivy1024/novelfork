@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockFetchJson = vi.fn();
@@ -22,26 +21,8 @@ vi.mock("@/hooks/use-color-scheme", () => ({
   useColorScheme: () => "light",
 }));
 
-vi.mock("@xyflow/react", () => ({
-  ReactFlowProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
-  ViewportPortal: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  useReactFlow: () => ({
-    screenToFlowPosition: (pt: { x: number; y: number }) => pt,
-    fitView: vi.fn(),
-    zoomIn: vi.fn(),
-    zoomOut: vi.fn(),
-    getViewport: () => ({ x: 0, y: 0, zoom: 1 }),
-    setViewport: vi.fn(),
-  }),
-  ReactFlow: ({ children }: { children?: ReactNode }) => <div data-testid="mock-reactflow">{children}</div>,
-  applyNodeChanges: (_changes: unknown, nodes: unknown) => nodes,
-  Handle: () => null,
-  Position: { Top: "top", Bottom: "bottom", Left: "left", Right: "right" },
-  BaseEdge: () => null,
-  EdgeLabelRenderer: ({ children }: { children: ReactNode }) => <>{children}</>,
-  getBezierPath: () => ["M0,0 L10,10", 5, 5],
-  getStraightPath: () => ["M0,0 L10,10", 5, 5],
-}));
+// 分隔条只测试外壳的尺寸和焦点，不启动地图画布，避免子级 ResizeObserver 干扰模拟尺寸。
+vi.mock("./views/PhaserAtlasView", () => ({ PhaserAtlasView: () => <div aria-label="地图画布" /> }));
 
 import {
   ATLAS_INSPECTOR_WIDTH,

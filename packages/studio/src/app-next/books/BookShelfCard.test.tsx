@@ -172,7 +172,8 @@ describe("RecentBookHero 与 BookShelfCard 交互", () => {
     expect(onEditCover).toHaveBeenCalledTimes(1);
   });
 
-  it("BookShelfCard 支持长标题与封面点击入口", () => {
+  it("书架标明卷章字数含草稿，并保留长标题与封面入口", async () => {
+    mockFetchJson.mockResolvedValueOnce({ current: null, progress: { volume: "1 卷 · 4 章", wordCount: 3974 } });
     const onEditCover = vi.fn();
     const longTitle = "这是一本非常非常非常长的书名测试卡片在窄屏下不会撑破布局";
     render(
@@ -191,6 +192,7 @@ describe("RecentBookHero 与 BookShelfCard 交互", () => {
       />,
     );
 
+    expect(await screen.findByText("创作统计（含草稿）：1 卷 · 4 章 · 3,974 字")).toBeTruthy();
     expect(screen.getByText(longTitle)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: `更换《${longTitle}》封面` }));
     expect(onEditCover).toHaveBeenCalledTimes(1);

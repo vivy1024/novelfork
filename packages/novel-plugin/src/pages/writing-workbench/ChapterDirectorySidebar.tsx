@@ -450,9 +450,9 @@ function ChapterDirectory({
           }
           return false;
         });
-        const draftedInRange = chapters.filter((c) => {
+        const formalInRange = chapters.filter((c) => {
           const n = c.chapterNumber ?? -1;
-          return n >= vol.from && n <= vol.to;
+          return n >= vol.from && n <= vol.to && c.stage !== "uncommitted";
         }).length;
         return {
           id: vol.id,
@@ -460,7 +460,7 @@ function ChapterDirectory({
           goal: vol.goal,
           chapters: volChapters,
           planned: volPlanned,
-          draftedTotal: draftedInRange,
+          draftedTotal: formalInRange,
           plannedTotal: Math.max(0, vol.to - vol.from + 1) as number | null,
         };
       });
@@ -720,9 +720,7 @@ function ChapterDirectory({
           <div className="min-w-0">
             <h2 className="truncate text-xs font-bold text-foreground">书稿与章纲目录</h2>
             <p className="text-2xs text-muted-foreground">
-              {chapterWordTarget > 0
-                ? `已写 ${chapters.length} 章 · 目标 ${chapterWordTarget} 字/章`
-                : `已写 ${chapters.length} 章`}
+              已写 {chapters.length} 章（含草稿）{chapterWordTarget > 0 ? ` · 目标 ${chapterWordTarget} 字/章` : ""}
             </p>
           </div>
           {onCreateChapter ? (
@@ -834,7 +832,7 @@ function ChapterDirectory({
                     </span>
                     <span className="shrink-0 tabular-nums font-normal">
                       {group.plannedTotal != null
-                        ? `${group.draftedTotal}/${group.plannedTotal} 章`
+                        ? `已入库 ${group.draftedTotal}/${group.plannedTotal} 章`
                         : `${group.draftedTotal} 章`}
                     </span>
                   </button>

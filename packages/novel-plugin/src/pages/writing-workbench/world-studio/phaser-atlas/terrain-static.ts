@@ -4,15 +4,13 @@
  */
 
 import {
-  generateTerrainBundle,
   normalizeTerrainParams,
-  type GeneratedTerrainBundle,
   type TerrainGenerationParams,
 } from "../../../../engine/world-map/terrain";
 import type { MapNode } from "../world-map-client-types";
 import type { StaticTerrainLayer } from "./static-layer-cache";
 
-/** 读取地形图当前激活版本的生成参数（TerrainView 与 Phaser 视图共用同一口径）。 */
+/** 读取当前地形版本的生成参数；未激活版本时兼容第一版。 */
 export function readTerrainParamsForMap(mapNode: MapNode): TerrainGenerationParams {
   const activeVersion = (mapNode.activeVersionId ? mapNode.versions.find((v) => v.versionId === mapNode.activeVersionId) : undefined) ?? mapNode.versions[0];
   const base = normalizeTerrainParams(activeVersion?.generationParams ?? null);
@@ -23,19 +21,7 @@ export function readTerrainParamsForMap(mapNode: MapNode): TerrainGenerationPara
   return base;
 }
 
-export function terrainBundleToStaticLayer(bundle: GeneratedTerrainBundle): StaticTerrainLayer {
-  return {
-    hash: `${bundle.heightmap.heightHash}:${bundle.params.width}x${bundle.params.height}:${bundle.params.seaLevel}`,
-    seaLevel: bundle.params.seaLevel,
-    cells: bundle.heightmap.cells.map((cell) => ({ polygon: cell.polygon, height: cell.height, isLand: cell.isLand })),
-    coastlinePaths: bundle.coastlines.map((c) => c.svgPath),
-    riverPaths: bundle.rivers.map((r) => r.svgPath),
-  };
-}
-
-export function generateStaticTerrainSync(params: TerrainGenerationParams): StaticTerrainLayer {
-  return terrainBundleToStaticLayer(generateTerrainBundle(params));
-}
+import { generateStaticTerrainSync } from "./terrain-bake-input";
 
 const cache = new Map<string, Promise<StaticTerrainLayer>>();
 const CACHE_LIMIT = 4;
@@ -68,9 +54,13 @@ export function generateStaticTerrain(params: TerrainGenerationParams): Promise<
   const hit = cache.get(key);
   if (hit) return hit;
   const task = (typeof Worker === "undefined" ? Promise.reject(new Error("no worker")) : runInWorker(params))
-    .catch(() => new Promise<StaticTerrainLayer>((resolve) => setTimeout(() => resolve(generateStaticTerrainSync(params)), 0)));
+    .catch(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      return generateStaticTerrainSync(params);
+    });
   cache.set(key, task);
-  task.catch(() => cache.delete(key));
+  // 若旧任务已被逐出，不能让它的迟到错误清掉同参数的新任务。
+  task.catch(() => { if (cache.get(key) === task) cache.delete(key); });
   while (cache.size > CACHE_LIMIT) {
     const oldest = cache.keys().next().value;
     if (oldest === undefined) break;

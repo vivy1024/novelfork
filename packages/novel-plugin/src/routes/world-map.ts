@@ -27,6 +27,7 @@ import { undoWorldMapAgentWrite } from "../engine/world-map/collab-undo.js";
 import { readWorldEvidence } from "../engine/world-map/world-evidence.js";
 import { CBDB_BYTES } from "../engine/world-map/cbdb-release.js";
 import { cbdbLibrary } from "../engine/world-map/cbdb-library.js";
+import { StandardMapDownloadError, standardMapImage } from "../engine/world-map/standard-map.js";
 import { streetAction } from "../engine/world-map/street-contract.js";
 import { streetLibraryFor } from "../engine/world-map/street-library.js";
 import { StreetError } from "../engine/world-map/street-source.js";
@@ -183,6 +184,34 @@ export function createWorldMapRouter(
     }
     await assertBookExists(bookId);
   }
+  app.on(["GET", "POST"], "/api/books/:bookId/world-map/standard-map", async (c) => {
+    c.header("Cache-Control", "no-store");
+    await assertMapResourceAccess(c.req.param("bookId"), c.req.url);
+    if (Object.keys(c.req.query()).some((key) => key !== "observer") || (await c.req.arrayBuffer()).byteLength) {
+      throw new WorldMapError("标准地图只接受固定的官方原图。", "WORLD_MAP_INVALID_INPUT", {
+        what: "请求带有额外参数或文件。", why: "下载来源和版本由应用固定。", next: "请在「标准地图」中直接下载原图。",
+      });
+    }
+    try {
+      const image = await standardMapImage(c.req.method === "POST");
+      if (!image) {
+        const what = "本地未找到通过校验的标准地图原图。";
+        return c.json({ error: what, code: "WORLD_MAP_NOT_FOUND", explanation: {
+          what, why: "查看地图不会自动联网。", next: "请在「标准地图」中下载原图。",
+        } }, 404);
+      }
+      return new Response(new Uint8Array(image), { headers: {
+        "Content-Type": "image/jpeg", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+      } });
+    } catch (error) {
+      const failedDownload = error instanceof StandardMapDownloadError;
+      const what = failedDownload ? error.message : "无法读写本地标准地图原图。";
+      return c.json({ error: what, code: "STANDARD_MAP_UNAVAILABLE", explanation: {
+        what, why: "仅展示与审图号一致且通过完整性校验的官方原图。",
+        next: failedDownload ? "请检查网络后重试；如官网已换版，请更新应用。" : "请检查地图目录权限和可用空间后重试。",
+      } }, failedDownload ? 502 : 500);
+    }
+  });
   const cbdbPath = "/api/books/:bookId/world-map/cbdb";
   app.get(cbdbPath, async (c) => {
     await assertMapResourceAccess(c.req.param("bookId"), c.req.url);
@@ -196,6 +225,17 @@ export function createWorldMapRouter(
       throw new WorldMapError("古地名包仅支持安装或重试。", "WORLD_MAP_INVALID_INPUT");
     }
     return c.json({ cbdb: await cbdbLibrary().install() });
+  });
+  app.post(`${cbdbPath}/import`, async (c) => {
+    await assertMapResourceAccess(c.req.param("bookId"), c.req.url);
+    const body = c.req.raw.body;
+    const length = c.req.header("content-length");
+    if (!body || c.req.header("content-type") !== "application/zip" || (length !== undefined && Number(length) !== CBDB_BYTES)) {
+      throw new WorldMapError("请选择本版官网下载的 latest.zip 原文件，不用解压。", "WORLD_MAP_INVALID_INPUT", {
+        what: "未收到匹配的古地名压缩包。", why: "版本或文件大小不符，无法保证资料完整。", next: "从地图资源面板的官方下载链接重新保存 latest.zip，再选「从本地文件导入」。",
+      });
+    }
+    return c.json({ cbdb: await cbdbLibrary().importZip(body) });
   });
   async function streets(bookId: string, url: string) {
     await assertMapResourceAccess(bookId, url);

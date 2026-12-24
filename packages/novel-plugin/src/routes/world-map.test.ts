@@ -2,12 +2,13 @@
  * 世界地图 HTTP 路由测试：读写、乐观锁 409、经纬同步、历史快照与恢复、统一空间查询。
  */
 
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Hono } from "hono";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStorageDatabase, runStorageMigrations, type StorageDatabase } from "@vivy1024/novelfork-core/storage";
 
 import { createBookRepository } from "../engine/jingwei/repositories/book-repo.js";
@@ -205,6 +206,85 @@ describe("按地图对象回看证据", () => {
       "observer=author&routeId=e-ab", "observer=author&offset=-1", "observer=author&perspective=pov"]) {
       expect((await server.request(`${base}/evidence?locationId=loc-a&${args}`)).status, args).toBe(400);
     }
+  });
+});
+
+// 不把官方原图放入仓库；只替换测试指纹和长度，下载地址保持生产值。
+const jpg = vi.hoisted(() => new Uint8Array([0xff, 0xd8, 0xff, 0x00, 0x80, 0xff, 0xd9]));
+vi.mock("../engine/world-map/standard-map-release.js", async (original) => {
+  const { STANDARD_MAP_RELEASE } = await original<typeof import("../engine/world-map/standard-map-release.js")>();
+  return { STANDARD_MAP_RELEASE: {
+    ...STANDARD_MAP_RELEASE, bytes: jpg.length, sha256: createHash("sha256").update(jpg).digest("hex"),
+  } };
+});
+
+describe("独立标准地图原图", () => {
+  const path = "/api/books/book-1/world-map/standard-map";
+  const install = { method: "POST" };
+  beforeEach(() => { vi.stubEnv("NOVELFORK_MAPS_DIR", join(tempDir, "maps")); });
+  afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+
+  it("先检查书籍和作者身份；不接受网址、路径或请求体，未安装只读不会联网", async () => {
+    const server = app();
+    const network = vi.fn();
+    vi.stubGlobal("fetch", network);
+    for (const method of ["GET", "POST"]) {
+      expect((await server.request(path.replace("book-1", "missing"), { method })).status).toBe(404);
+      for (const query of ["observer=reader", "pov=x", "url=https://invalid.example/", "path=x"]) {
+        expect((await server.request(`${path}?${query}`, { method })).status).toBe(400);
+      }
+    }
+    expect((await server.request(path, json({ url: "https://invalid.example/" }))).status).toBe(400);
+    const missing = await server.request(`${path}?observer=author`);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ code: "WORLD_MAP_NOT_FOUND", explanation: { next: expect.any(String) } });
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  it("并发只下载一次，原字节发布，GET 和重复 POST 复用同一缓存；损坏后仅显式重装", async () => {
+    const server = app();
+    const network = vi.fn(async () => new Response(jpg));
+    vi.stubGlobal("fetch", network);
+    const responses = await Promise.all([server.request(path, install), server.request(path, install)]);
+    for (const response of [...responses, await server.request(path), await server.request(path, install)]) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("image/jpeg");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(jpg);
+    }
+    expect(network).toHaveBeenCalledWith("https://www.gov.cn/xhtml/2016gov/images/guoqing/bigmap.jpg", expect.objectContaining({ redirect: "error" }));
+    expect(network).toHaveBeenCalledTimes(1);
+    expect(await readdir(bookRoot)).toEqual([]);
+    const directory = join(tempDir, "maps", "packs");
+    const files = await readdir(directory);
+    expect(files).toEqual([expect.stringMatching(/\.jpg$/)]);
+    const file = join(directory, files[0]);
+    expect(await readFile(file)).toEqual(Buffer.from(jpg));
+    await writeFile(file, new Uint8Array(jpg.length));
+    expect((await server.request(path)).status).toBe(404);
+    expect(network).toHaveBeenCalledTimes(1);
+    expect((await server.request(path, install)).status).toBe(200);
+    expect(network).toHaveBeenCalledTimes(2);
+    expect(await readFile(file)).toEqual(Buffer.from(jpg));
+  });
+
+  it("超长、截断、等长改图和网络异常都不发布；失败不锁住重试", async () => {
+    const server = app();
+    const network = vi.fn(async () => new Response(jpg))
+      .mockResolvedValueOnce(new Response(new Uint8Array(jpg.length + 1)))
+      .mockResolvedValueOnce(new Response(jpg.slice(1)))
+      .mockResolvedValueOnce(new Response(new Uint8Array(jpg.length)))
+      .mockRejectedValueOnce(new Error("network"));
+    vi.stubGlobal("fetch", network);
+    for (let i = 0; i < 4; i++) {
+      const response = await server.request(path, install);
+      expect(response.status).toBe(502);
+      expect(await response.json()).toMatchObject({ code: "STANDARD_MAP_UNAVAILABLE", explanation: {
+        what: expect.any(String), why: expect.any(String), next: expect.any(String),
+      } });
+      expect(await readdir(join(tempDir, "maps", "packs"))).toEqual([]);
+    }
+    expect((await server.request(path, install)).status).toBe(200);
   });
 });
 

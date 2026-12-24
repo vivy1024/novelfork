@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { readChapterIndex } from "../engine/writing-resource/chapter-layout.js";
 import { createWritingResourceService } from "../engine/writing-resource/service.js";
+import { createOverviewRouter } from "../routes/overview.js";
 import { createWriteReadinessRouter } from "../routes/write-readiness.js";
 import { handleMemorySettleChapter } from "./memory-settle-chapter.js";
 import { handleMemorySettleRange } from "./memory-settle-range.js";
@@ -138,8 +139,18 @@ describe("chapter.commit 与磁盘章节对账", () => {
     expect(await readWritingState()).toMatchObject({ stage: "draft-saved", commitMode: "revision" });
     expect(await tool("chapter.commit", { filePath, mode: "new" })).toMatchObject({ error: "commit-mode-mismatch" });
     expect(await readFile(join(bookRoot, filePath), "utf8")).toBe(prose);
+    const router = createOverviewRouter({ storage, loadChapterIndex: () => readChapterIndex(bookRoot) });
+    const overview = async () => {
+      const response = await router.request(`/api/books/${bookId}/overview-stats`);
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const [{ wordCount }] = await readChapterIndex(bookRoot);
+    expect(wordCount).toBeGreaterThan(0);
+    expect(await overview()).toMatchObject({ chapterCount: 0, volumeProgress: { current: 0 }, wordCount: { total: wordCount } });
     const revised = await tool("chapter.commit", { filePath, mode: "revision" });
     expect(revised?.data, revised?.summary).toMatchObject({ saved: true, mode: "revision", chapterNumber: 1 });
+    expect(await overview()).toMatchObject({ chapterCount: 1, volumeProgress: { current: 1 }, wordCount: { total: wordCount } });
     expect(await readWritingState()).toMatchObject({ isIndexed: true, commitMode: "revision" });
   });
 

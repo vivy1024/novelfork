@@ -227,7 +227,26 @@ function ensureCompileTargetsAvailable(platforms: readonly ProductPlatform[]): v
 	}
 }
 
+function assertBunMatchesRuntimePackageManager(): void {
+	const runtimePkgPath = join(runtimeSourceRoot, "package.json");
+	if (!existsSync(runtimePkgPath)) return;
+	const runtimePkg = JSON.parse(readFileSync(runtimePkgPath, "utf8")) as {
+		packageManager?: string;
+	};
+	const match = /^bun@(.+)$/.exec(runtimePkg.packageManager?.trim() ?? "");
+	const expectedVersion = match?.[1];
+	const actualVersion = Bun.version;
+	console.log(`→ Bun version: ${actualVersion} (Runtime expects: ${expectedVersion ?? "unspecified"})`);
+	if (expectedVersion && actualVersion !== expectedVersion) {
+		throw new Error(
+			`Bun version mismatch: compile requires Bun ${expectedVersion} to match Runtime packageManager (${runtimePkg.packageManager}), but running ${actualVersion}. ` +
+				`Prepend ~/.bun-${expectedVersion}/bin to PATH (e.g. PATH="$HOME/.bun-${expectedVersion}/bin:$PATH" pnpm compile).`,
+		);
+	}
+}
+
 async function compileProduct(): Promise<void> {
+	assertBunMatchesRuntimePackageManager();
 	const selectedPlatforms = selectPlatforms(process.argv.slice(2));
 	console.log(
 		`→ Verifying Bun cross-compilation runtimes for ${selectedPlatforms.length} platform(s)...`,
@@ -236,6 +255,21 @@ async function compileProduct(): Promise<void> {
 	const isolatedRuntime = await createIsolatedRuntimeBuild(runtimeSourceRoot);
 
 	try {
+		const drawioScript = join(isolatedRuntime.root, "scripts", "prepare-drawio-assets.ts");
+		if (existsSync(drawioScript)) {
+			run(
+				[process.execPath, drawioScript],
+				isolatedRuntime.root,
+				"Prepare draw.io assets",
+				isolatedRuntime.environment,
+			);
+			const drawioIndex = join(isolatedRuntime.root, "frontend", "public", "drawio", "index.html");
+			if (!existsSync(drawioIndex)) {
+				throw new Error(`draw.io assets missing after preparation: ${drawioIndex}`);
+			}
+			console.log("✓ draw.io assets ready");
+		}
+
 		const productMigrations = prepareEmbeddedProductMigrationData(isolatedRuntime.workspaceRoot);
 		console.log(`→ Embedded ${productMigrations.migrationCount} NovelFork product migration(s)...`);
 

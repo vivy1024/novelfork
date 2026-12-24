@@ -12,6 +12,8 @@
  * - `bakeStaticTile`：对一块瓦片执行 Canvas2D 绘制（ctx 可注入，便于单测）。
  */
 
+import type { TerrainReliefIcon } from "../../../../engine/world-map/terrain";
+import { buildEngravedMountainPaths, buildEngravedHillPaths, buildEngravedForestPaths, type EngravedStampPaths } from "../map-drawing-kit";
 import type { AtlasSceneRegion, AtlasSceneRoute } from "./atlas-scene-model";
 
 // ───────────────────────── 签名 ─────────────────────────
@@ -28,6 +30,8 @@ export interface StaticTerrainLayer {
   readonly hash: string;
   readonly seaLevel: number;
   readonly cells: readonly StaticTerrainCell[];
+  /** 引擎已经按 baseY 由远及近排序，分桶后仍保持此绘制顺序。 */
+  readonly reliefs: readonly TerrainReliefIcon[];
   /** 海岸线 / 河流的 SVG path（Canvas2D 用 Path2D 直接绘制）。 */
   readonly coastlinePaths: readonly string[];
   readonly riverPaths: readonly string[];
@@ -38,6 +42,7 @@ export interface StaticLayerInput {
   readonly worldHeight: number;
   /** 图片底图的缓存键（URL）；没有底图时为 null。 */
   readonly basemapKey: string | null;
+  readonly sketchGrid: boolean;
   readonly terrain: StaticTerrainLayer | null;
   readonly regions: readonly AtlasSceneRegion[];
   readonly routes: readonly AtlasSceneRoute[];
@@ -68,7 +73,7 @@ export function computeStaticLayerSignature(input: StaticLayerInput): string {
   let h = 0x811c9dc5;
   h = fnvNumber(h, input.worldWidth);
   h = fnvNumber(h, input.worldHeight);
-  h = fnvUpdate(h, `b:${input.basemapKey ?? ""}|t:${input.terrain?.hash ?? ""}|th:${input.themeKey}|`);
+  h = fnvUpdate(h, `b:${input.basemapKey ?? ""}|t:${input.terrain?.hash ?? ""}|grid:${Number(input.sketchGrid)}|th:${input.themeKey}|`);
   for (const region of input.regions) {
     h = fnvUpdate(h, `r:${region.id}:${region.color ?? ""}:${region.points.length}|`);
     for (const pt of region.points) {
@@ -241,6 +246,23 @@ export class StaticItemIndex<T> {
   }
 }
 
+/** 复用瓦片索引拾取可见路线；离线远小于拾取半径时也能点选。 */
+export function pickStaticRoute(index: StaticItemIndex<StaticRouteShape>, x: number, y: number, radius: number, tileScale: number): string | null {
+  const candidates = index.query({ minX: x - radius, minY: y - radius, maxX: x + radius, maxY: y + radius });
+  let best = radius * radius, id: string | null = null;
+  for (const route of candidates) {
+    if (tileScale < (route.minScale ?? 0)) continue;
+    for (let i = 1; i < route.points.length; i++) {
+      const [a, b] = route.points[i - 1]!, [c, d] = route.points[i]!;
+      const dx = c - a, dy = d - b, length = dx * dx + dy * dy;
+      const t = length ? Math.max(0, Math.min(1, ((x - a) * dx + (y - b) * dy) / length)) : 0;
+      const squared = (a + t * dx - x) ** 2 + (b + t * dy - y) ** 2;
+      if (squared <= best) { best = squared; id = route.id; }
+    }
+  }
+  return id;
+}
+
 export function boundsOfPoints(points: readonly (readonly [number, number])[], pad = 0): Bounds {
   let minX = Infinity;
   let minY = Infinity;
@@ -269,11 +291,15 @@ export interface StaticRouteShape {
   readonly dashed: boolean;
   /** 路线颜色（按地形类型）；为空时用样式里的等级色。 */
   readonly color?: string;
+  /** 最小烘焙档位（端点地点出现后才画）；缺省为 0。 */
+  readonly minScale?: number;
   readonly points: readonly (readonly [number, number])[];
 }
 
 export interface StaticLayerStyle {
   readonly paper: string;
+  readonly ink: string;
+  readonly mutedInk: string;
   readonly sea: string;
   readonly landLow: string;
   readonly landHigh: string;
@@ -294,6 +320,8 @@ export interface StaticScene {
   readonly worldHeight: number;
   readonly terrain: StaticTerrainLayer | null;
   readonly terrainIndex: StaticItemIndex<StaticTerrainCell> | null;
+  readonly reliefIndex: StaticItemIndex<TerrainReliefIcon> | null;
+  readonly sketchGrid: boolean;
   readonly regionIndex: StaticItemIndex<StaticRegionShape>;
   readonly routeIndex: StaticItemIndex<StaticRouteShape>;
   readonly regionCount: number;
@@ -304,13 +332,21 @@ export function buildStaticScene(
   input: StaticLayerInput,
   resolveColor: (raw: string | undefined) => string,
   resolveRouteColor?: (route: AtlasSceneRoute) => string | undefined,
+  resolveRouteMinScale?: (route: AtlasSceneRoute) => number,
 ): StaticScene {
   const W = input.worldWidth;
   const H = input.worldHeight;
   const toWorld = (pts: readonly { u: number; v: number }[]) => pts.map((p) => [p.u * W, p.v * H] as const);
 
   let terrainIndex: StaticItemIndex<StaticTerrainCell> | null = null;
+  let reliefIndex: StaticItemIndex<TerrainReliefIcon> | null = null;
   if (input.terrain) {
+    reliefIndex = new StaticItemIndex<TerrainReliefIcon>(W, H, 24, 24);
+    for (const icon of input.terrain.reliefs) {
+      // 三种雕版的保守包围盒：包含树梢、山脚曲线和最外侧描边。
+      const r = icon.scale * 17 + 1;
+      reliefIndex.insert(icon, { minX: icon.x - r, maxX: icon.x + r, minY: icon.baseY - r, maxY: icon.baseY + icon.scale + 1 });
+    }
     terrainIndex = new StaticItemIndex<StaticTerrainCell>(W, H, 24, 24);
     for (const cell of input.terrain.cells) {
       if (cell.polygon.length < 3) continue;
@@ -328,7 +364,11 @@ export function buildStaticScene(
   for (const route of input.routes) {
     const points = toWorld(route.points);
     const color = resolveRouteColor?.(route);
-    routeIndex.insert({ id: route.id, tier: route.tier, dashed: route.dashed, ...(color ? { color } : {}), points }, boundsOfPoints(points, 4));
+    const minScale = resolveRouteMinScale?.(route) ?? 0;
+    routeIndex.insert(
+      { id: route.id, tier: route.tier, dashed: route.dashed, ...(color ? { color } : {}), ...(minScale > 0 ? { minScale } : {}), points },
+      boundsOfPoints(points, 4),
+    );
   }
 
   return {
@@ -337,6 +377,8 @@ export function buildStaticScene(
     worldHeight: H,
     terrain: input.terrain,
     terrainIndex,
+    reliefIndex,
+    sketchGrid: input.sketchGrid,
     regionIndex,
     routeIndex,
     regionCount: input.regions.length,
@@ -409,9 +451,58 @@ export function containFit(imgW: number, imgH: number, boxW: number, boxH: numbe
   return { x: (boxW - w) / 2, y: (boxH - h) / 2, w, h };
 }
 
+const reliefGeometry = new WeakMap<TerrainReliefIcon, EngravedStampPaths>();
+
+function drawRelief(ctx: BakeContext, icon: TerrainReliefIcon, style: StaticLayerStyle, makePath: (d: string) => Path2D): void {
+  let paths = reliefGeometry.get(icon);
+  if (!paths) {
+    paths = icon.kind === "mountain" ? buildEngravedMountainPaths(icon.x, icon.baseY, 16 * icon.scale)
+      : icon.kind === "hill" ? buildEngravedHillPaths(icon.x, icon.baseY, 12 * icon.scale)
+      : buildEngravedForestPaths(icon.x, icon.baseY, icon.scale);
+    reliefGeometry.set(icon, paths);
+  }
+  ctx.fillStyle = style.paper;
+  ctx.globalAlpha = icon.kind === "forest" ? 0.9 : 0.82;
+  ctx.fill(makePath(paths.light));
+  ctx.fillStyle = style.ink;
+  ctx.globalAlpha = icon.kind === "forest" ? 0.3 : 0.22;
+  ctx.fill(makePath(paths.shade));
+  ctx.strokeStyle = style.mutedInk;
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = 0.7;
+  ctx.stroke(makePath(paths.hatch));
+  ctx.strokeStyle = style.ink;
+  ctx.globalAlpha = 0.78;
+  ctx.lineWidth = 1.1;
+  ctx.stroke(makePath(paths.outline));
+  ctx.globalAlpha = 0.6;
+  ctx.lineWidth = 0.85;
+  ctx.stroke(makePath(paths.detail));
+  ctx.globalAlpha = 1;
+}
+
+/** 旧手绘图的 40×40 方格，以世界原点而不是瓦片边界对齐。 */
+function drawSketchGrid(ctx: BakeContext, rect: Bounds, ink: string): void {
+  const step = 40;
+  ctx.beginPath();
+  for (let x = Math.ceil(rect.minX / step) * step; x <= rect.maxX; x += step) {
+    ctx.moveTo(x, rect.minY);
+    ctx.lineTo(x, rect.maxY);
+  }
+  for (let y = Math.ceil(rect.minY / step) * step; y <= rect.maxY; y += step) {
+    ctx.moveTo(rect.minX, y);
+    ctx.lineTo(rect.maxX, y);
+  }
+  ctx.strokeStyle = ink;
+  ctx.globalAlpha = 0.1;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
 /**
  * 把一块瓦片烘焙进 ctx（画布尺寸 = 瓦片世界尺寸 × scale）。
- * 层序：纸面 → 底图 / 地形 → 海岸线 → 河流 → 区域 → 路线（按级别从细到粗）。
+ * 层序：纸面 → 草图网格 / 底图 / 地形 → 海岸线 → 河流 → 雕版 → 区域 → 路线（按级别从细到粗）。
  */
 export function bakeStaticTile(ctx: BakeContext, scene: StaticScene, tile: StaticTile, options: BakeOptions): BakeStats {
   const { style } = options;
@@ -470,7 +561,10 @@ export function bakeStaticTile(ctx: BakeContext, scene: StaticScene, tile: Stati
       for (const d of scene.terrain.coastlinePaths) ctx.stroke(options.makePath(d));
       ctx.fillStyle = style.river;
       for (const d of scene.terrain.riverPaths) ctx.fill(options.makePath(d));
+      for (const icon of scene.reliefIndex!.query(rect)) drawRelief(ctx, icon, style, options.makePath);
     }
+  } else if (scene.sketchGrid) {
+    drawSketchGrid(ctx, rect, style.ink);
   }
 
   const regions = scene.regionIndex.query(rect);
@@ -499,7 +593,7 @@ export function bakeStaticTile(ctx: BakeContext, scene: StaticScene, tile: Stati
     // 同级、同虚实、同颜色的路线合并成一条路径一次描边。
     const groups = new Map<string, StaticRouteShape[]>();
     for (const route of routes) {
-      if (route.tier !== tier) continue;
+      if (route.tier !== tier || s < (route.minScale ?? 0)) continue;
       const key = `${route.dashed ? 1 : 0}|${route.color ?? style.route[tier]}`;
       const list = groups.get(key);
       if (list) list.push(route);

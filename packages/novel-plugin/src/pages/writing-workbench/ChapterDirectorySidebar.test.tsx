@@ -98,8 +98,8 @@ describe("ChapterDirectorySidebar", () => {
       />,
     );
 
-    expect(screen.getByText("已写 2 章 · 目标 3000 字/章")).toBeTruthy();
-    expect(screen.getByText("2/10 章")).toBeTruthy();
+    expect(screen.getByText("已写 2 章（含草稿） · 目标 3000 字/章")).toBeTruthy();
+    expect(screen.getByText("已入库 2/10 章")).toBeTruthy();
     expect(screen.getByText("2,850 / 3,000 字")).toBeTruthy();
     expect(screen.getByText("3,200 / 3,000 字")).toBeTruthy();
     // 第1章已审通过显示「已审」，第2章未审不显示「净」或「已审」
@@ -152,6 +152,22 @@ describe("ChapterDirectorySidebar", () => {
     fireEvent.click(screen.getByTestId("chapter-filter-issues"));
     expect(screen.queryByTestId("chapter-card-file:chapters/0001_雨夜起笔.md")).toBeNull();
     expect(screen.getByTestId("chapter-card-file:chapters/0002_青梅入城.md")).toBeTruthy();
+  });
+
+  it("草稿计入已写并可打开，入库后才推进所在卷", () => {
+    const props = {
+      chapterNodes: [1, 2, 3, 4].map(n => makeChapter(n, `书稿${n}`, 1000)),
+      volumes: [{ id: "v1", title: "第一卷", from: 1, to: 4 }],
+      onOpenChapter: vi.fn(),
+    };
+    const { rerender } = render(<ChapterDirectorySidebar {...props} chapterStageSummary={{ 4: "uncommitted" }} />);
+    expect(screen.getByText("已写 4 章（含草稿）")).toBeTruthy();
+    expect(screen.getByText("已入库 3/4 章")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("chapter-card-file:chapters/0004_书稿4.md"));
+    expect(props.onOpenChapter).toHaveBeenCalledWith(props.chapterNodes[3]);
+    rerender(<ChapterDirectorySidebar {...props} chapterStageSummary={{ 4: "unsettled" }} />);
+    expect(screen.getByText("已写 4 章（含草稿）")).toBeTruthy();
+    expect(screen.getByText("已入库 4/4 章")).toBeTruthy();
   });
 
   it("显性展示章节生命周期阶段（草稿未入库 / 未结算 / 记忆过期），已闭环不重复堆标", () => {
@@ -215,7 +231,7 @@ describe("ChapterDirectorySidebar", () => {
       />,
     );
 
-    expect(screen.getByText("已写 1 章")).toBeTruthy();
+    expect(screen.getByText("已写 1 章（含草稿）")).toBeTruthy();
     expect(screen.getByTestId("chapter-card-chapter:1")).toBeTruthy();
 
     const zhFileNode = mapBookFileEntryToNode(

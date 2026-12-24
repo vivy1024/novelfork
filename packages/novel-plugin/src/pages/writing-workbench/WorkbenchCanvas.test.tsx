@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -17,6 +18,7 @@ vi.mock("./ChapterSettlementBanner", () => ({
 }));
 
 import { WorkbenchCanvas } from "./WorkbenchCanvas";
+import { dispatchWritingProgress } from "./writing-progress-event";
 import type { WorkbenchResourceNode } from "./useWorkbenchResources";
 
 function node(overrides: Partial<WorkbenchResourceNode> = {}): WorkbenchResourceNode {
@@ -43,6 +45,29 @@ afterEach(() => {
 });
 
 describe("WorkbenchCanvas", () => {
+  it("首页正式进度随入库刷新，创作总字数始终含草稿", async () => {
+    let formal = 3;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/overview-stats")
+      ? { chapterCount: formal, volumeProgress: { current: formal, total: 5, percent: formal * 20 }, wordCount: { total: 3974 }, foreshadowing: { planted: 0, recovered: 0, recoveryRate: 0 } }
+      : { items: [] })));
+    render(<QueryClientProvider client={new QueryClient()}>
+      <WorkbenchCanvas node={null} nodes={[node()]} bookId="book-1" onSave={vi.fn()} />
+    </QueryClientProvider>);
+    expect(await screen.findByText("目标 5 · 60%")).toBeTruthy();
+    expect(screen.getByText("正式章节")).toBeTruthy();
+    expect(screen.getByText("3 章")).toBeTruthy();
+    expect(screen.getByText("3 / 5")).toBeTruthy();
+    expect(screen.getByText("正式 3 章")).toBeTruthy();
+    expect(screen.getByText("已保存正文，含草稿")).toBeTruthy();
+    expect(screen.getByText("3,974 字")).toBeTruthy();
+    formal = 4;
+    dispatchWritingProgress({ bookId: "book-1", reason: "chapter.commit", scopes: ["chapter"] });
+    expect(await screen.findByText("目标 5 · 80%")).toBeTruthy();
+    expect(screen.getByText("4 章")).toBeTruthy();
+    expect(screen.getByText("4 / 5")).toBeTruthy();
+    expect(screen.getByText("3,974 字")).toBeTruthy();
+  });
+
   it("支持打开资源、标记 dirty、输出 canvasContext 并触发保存回调", async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     const onCanvasContextChange = vi.fn();

@@ -372,18 +372,30 @@ describe("novel Runtime contribution", () => {
     const definitions = new Map((NOVEL_RUNTIME_CONTRIBUTION.tools ?? []).map((entry) => [entry.definition.name, entry.definition]));
     const trimmed = [...definitions.values()].filter((definition) => definition.validationInputSchema).map((definition) => definition.name);
     // chapter.commit 的蓝图只认本会话写章记录，参数里没有 sceneSpec，也就无需精简版 schema。
-    expect(trimmed.sort()).toEqual(["chapter.audit", "chapter.preflight"]);
+    expect(trimmed.sort()).toEqual(["chapter.audit", "chapter.preflight", "jingwei.write", "workflow.step"]);
     expect(definitions.get("chapter.commit")!.inputSchema.properties).not.toHaveProperty("sceneSpec");
     for (const name of trimmed) {
       const definition = definitions.get(name)!;
       const model = definition.inputSchema.properties as Record<string, Record<string, unknown>>;
       const full = definition.validationInputSchema!.properties as Record<string, Record<string, unknown>>;
-      // 校验用的完整 schema 保留蓝图结构；字段集合只多不少。
-      expect(full.sceneSpec?.properties).toBeDefined();
-      expect(model.sceneSpec?.properties).toBeUndefined();
+      // 校验用的完整 schema 字段集合只多不少。
       expect(Object.keys(model).every((key) => key in full)).toBe(true);
       expect(definition.inputSchema.required).toEqual(definition.validationInputSchema!.required);
     }
+    // sceneSpec 省略只发生在蓝图下游工序类工具上。
+    for (const name of ["chapter.audit", "chapter.preflight"]) {
+      const definition = definitions.get(name)!;
+      expect(definition.validationInputSchema!.properties.sceneSpec?.properties).toBeDefined();
+      expect((definition.inputSchema.properties as Record<string, unknown>).sceneSpec).toBeUndefined();
+    }
+    // jingwei.write / workflow.step 的服务端 schema 完整保留嵌套结构（地图对象、payload.sceneSpec）。
+    const jingweiWriteFull = definitions.get("jingwei.write")!.validationInputSchema!.properties as Record<string, Record<string, unknown>>;
+    expect(jingweiWriteFull.location?.type).toBe("object");
+    expect((jingweiWriteFull.location?.properties as Record<string, unknown>).isVehicle).toBeDefined();
+    const workflowStepModelPayload = (definitions.get("workflow.step")!.inputSchema.properties as Record<string, Record<string, unknown>>).payload;
+    expect((workflowStepModelPayload?.properties as Record<string, unknown>).sceneSpec).toBeUndefined();
+    const workflowStepFullPayload = (definitions.get("workflow.step")!.validationInputSchema!.properties as Record<string, Record<string, unknown>>).payload;
+    expect(((workflowStepFullPayload?.properties as Record<string, Record<string, unknown>>).sceneSpec)?.properties).toBeDefined();
     // sceneSpec 完整子结构只在 chapter.blueprint 里展开一次（它是蓝图的唯一权威入口）。
     expect(definitions.get("chapter.blueprint")!.validationInputSchema).toBeUndefined();
     expect((definitions.get("chapter.blueprint")!.inputSchema.properties as Record<string, Record<string, unknown>>)
@@ -394,7 +406,8 @@ describe("novel Runtime contribution", () => {
     const definitions = new Map((NOVEL_RUNTIME_CONTRIBUTION.tools ?? []).map((entry) => [entry.definition.name, entry.definition]));
 
     // 数组字段必须声明 items 类型，否则宿主 schema 校验会退化成 any。
-    const jingweiWriteSchema = definitions.get("jingwei.write")?.inputSchema as Record<string, unknown>;
+    // jingwei.write 模型面做了瘦身（省略低频字段），数组结构断言以完整校验 schema 为准。
+    const jingweiWriteSchema = definitions.get("jingwei.write")?.validationInputSchema as Record<string, unknown>;
     const jingweiWriteProperties = jingweiWriteSchema.properties as Record<string, Record<string, unknown>>;
     for (const field of ["aliases", "tags", "relatedEntryIds"]) {
       expect(jingweiWriteProperties[field]?.items).toMatchObject({ type: "string" });

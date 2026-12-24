@@ -15,6 +15,7 @@ import { fetchJson } from "@/hooks/use-api";
 import { resourceNeedsDetailHydration } from "./ResourceDetailLoader";
 import { useResourceAutosave, type SaveResource } from "./use-resource-autosave";
 import { ChapterLocationContext } from "./ide/chapter-location";
+import { useWritingProgressRefresh } from "./use-writing-progress-refresh";
 import { ChapterConflict } from "./ChapterConflict";
 import type { AcceptSnapshot, ChapterSnapshot } from "./use-resource-autosave";
 import { chapterNodePath } from "./ChapterDirectorySidebar";
@@ -933,21 +934,24 @@ function StatCard({ label, value, sub }: { label: string; value: string; sub: st
 function DefaultCockpitView({ bookId, currentChapter, onJumpToChapter, chapterStageSummary }: { bookId: string; chapterStageSummary?: Readonly<Record<number, ChapterStageStatus>>; currentChapter?: number; onJumpToChapter?: (chapterNumber: number) => void }) {
   const [stats, setStats] = useState<OverviewStats | null>(null);
 
-  // Fetch overview stats
+  const [statsRevision, setStatsRevision] = useState(0);
+  useWritingProgressRefresh(bookId, () => setStatsRevision((revision) => revision + 1), {
+    scopes: ["chapter", "memory", "outline", "hooks", "jingwei"], debounceMs: 150,
+  });
   useEffect(() => {
     let active = true;
     fetchJson<OverviewStats>(`/api/books/${encodeURIComponent(bookId)}/overview-stats`)
       .then(data => { if (active && data) setStats(data); })
       .catch(() => {});
     return () => { active = false; };
-  }, [bookId]);
+  }, [bookId, statsRevision]);
 
   return (
     <div className="flex h-full flex-col min-h-0">
       {stats && (
         <div className="shrink-0 grid grid-cols-3 gap-2 px-3 pt-3 pb-2">
           <StatCard
-            label="章节进度" value={`${stats.chapterCount} 章`}
+            label="正式章节" value={`${stats.chapterCount} 章`}
             sub={`目标 ${stats.volumeProgress.total} · ${stats.volumeProgress.percent}%`}
           />
           <StatCard
@@ -955,9 +959,9 @@ function DefaultCockpitView({ bookId, currentChapter, onJumpToChapter, chapterSt
             sub={`埋 ${stats.foreshadowing.planted} / 收 ${stats.foreshadowing.recovered}`}
           />
           <StatCard
-            label="总字数"
+            label="创作总字数"
             value={stats.wordCount.total >= 10000 ? `${(stats.wordCount.total / 10000).toFixed(1)} 万字` : `${stats.wordCount.total.toLocaleString()} 字`}
-            sub="作品累计正文"
+            sub="已保存正文，含草稿"
           />
           <div className="col-span-3 rounded-lg border border-border bg-card px-3 py-2">
             <div className="flex items-center justify-between text-2xs text-muted-foreground mb-1">
@@ -977,7 +981,7 @@ function DefaultCockpitView({ bookId, currentChapter, onJumpToChapter, chapterSt
       </div>
 
       {/* 底部状态条（纯信息展示，设置入口已移至 ActivityBar） */}
-      <StatusBar bookId={bookId} />
+      <StatusBar bookId={bookId} formalChapterCount={stats?.chapterCount} />
     </div>
   );
 }

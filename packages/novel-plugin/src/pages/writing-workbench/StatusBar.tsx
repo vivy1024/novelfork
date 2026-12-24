@@ -11,6 +11,7 @@ import { useApi } from "@/hooks/use-api";
 
 export interface StatusBarProps {
   bookId: string;
+  formalChapterCount?: number;
   cursorLine?: number;
   cursorColumn?: number;
   wordCount?: number;
@@ -47,6 +48,7 @@ function SaveIndicator({ status }: { status: "saved" | "saving" | "dirty" }) {
 
 export function StatusBar({
   bookId,
+  formalChapterCount,
   cursorLine,
   cursorColumn,
   wordCount,
@@ -55,30 +57,21 @@ export function StatusBar({
 }: StatusBarProps) {
   const { data } = useApi<Record<string, unknown>>(`/api/books/${encodeURIComponent(bookId)}/health`);
 
-  const health = useMemo(() => {
-    if (!data) return null;
+  const alertCount = useMemo(() => {
+    if (!data) return 0;
     const healthObj = (data.health ?? {}) as {
       chapters?: Array<{ auditStatus?: string }>;
       warnings?: unknown[];
-      totalChapters?: { value?: number };
     };
     const chapters = Array.isArray(healthObj.chapters) ? healthObj.chapters : [];
     const warnings = Array.isArray(healthObj.warnings) ? healthObj.warnings : [];
     const auditFails = chapters.filter((c) => c.auditStatus === "warn").length;
 
-    return {
-      chapterCount:
-        typeof data.chapterCount === "number"
-          ? data.chapterCount
-          : typeof healthObj.totalChapters?.value === "number"
-            ? healthObj.totalChapters.value
-            : 0,
-      alertCount: auditFails + warnings.length,
-    };
+    return auditFails + warnings.length;
   }, [data]);
 
-  const chapterLabel = health ? `${health.chapterCount} 章` : "— 章";
-  const alertLabel = health?.alertCount ? `${health.alertCount} 项告警` : "";
+  const chapterLabel = `正式 ${formalChapterCount ?? "—"} 章`;
+  const alertLabel = alertCount ? `${alertCount} 项告警` : "";
   const cursorLabel =
     cursorLine != null && cursorColumn != null ? `${cursorLine}:${cursorColumn}` : null;
 

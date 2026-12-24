@@ -140,7 +140,7 @@ export function buildSyntheticAtlasModel(count: number, seed = 20261205, worldWi
   }
 
   return {
-    model: { mapId: "synthetic", perspectiveMode: "author", locations, routes, regions, labels, tracks: [] },
+    model: { mapId: "synthetic", perspectiveMode: "author", locations, routes, regions, labels, regionLabels: [], tracks: [] },
     worldWidth,
     worldHeight,
   };
