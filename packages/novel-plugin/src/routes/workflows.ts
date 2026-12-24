@@ -45,9 +45,16 @@ import {
   summarizeWorkflowProposal,
   toWorkflowExplanation,
   workflowCanvasSelections,
+  workflowCollabState,
   workflowProposalPath,
   workflowSelectionKey,
+  proposeWorkflowEdit,
 } from "../engine/workflows/workflow-proposal.js";
+import { checkUserBaseRevision } from "../engine/canvas-collab/revision.js";
+import {
+  drawioXmlToWorkflowConversion,
+  workflowRecipeToDrawioXml,
+} from "../engine/workflows/workflow-drawio-codec.js";
 
 export interface CreateWorkflowsRouterOptions {
   readonly resolveBookRoot?: (bookId: string) => string;
@@ -168,6 +175,313 @@ export function createWorkflowsRouter(
         return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
       }
       return c.json({ error: error instanceof Error ? error.message : String(error), code: "EXPORT_WORKFLOW_FAILED" }, 500);
+    }
+  });
+
+  // 导出工作流方案为 draw.io mxfile XML（携带无损元数据与布局坐标）
+  app.get("/api/books/:bookId/workflow-recipes/:recipeId/drawio", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const recipeId = c.req.param("recipeId");
+      const rev = parseOptionalInt(c.req.query("rev"));
+      const found = await getWorkflowRecipeView(bookRoot, recipeId, rev);
+      if (!found) {
+        return c.json({
+          error: "Workflow recipe not found",
+          code: "recipe-not-found",
+          explanation: {
+            what: `找不到工作流方案「${recipeId}」`,
+            why: "方案可能已被删除，或编号有误",
+            action: "刷新工作流面板后重试",
+          },
+        }, 404);
+      }
+      const encoded = workflowRecipeToDrawioXml(found.body);
+      if (!encoded.ok) {
+        return c.json({ error: encoded.explanation.what, code: encoded.code, explanation: encoded.explanation }, 400);
+      }
+      if (c.req.query("format") === "xml") {
+        return c.body(encoded.xml, 200, {
+          "Content-Type": "application/xml; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+        });
+      }
+      return c.json({
+        ok: true,
+        bookId,
+        recipeId,
+        revision: found.view.ledgerRevision,
+        head: found.view.head,
+        rev: found.rev,
+        name: found.body.name,
+        status: found.body.status,
+        xml: encoded.xml,
+        cellCount: encoded.cellCount,
+        byteLength: encoded.byteLength,
+      });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error), code: "EXPORT_DRAWIO_FAILED" }, 500);
+    }
+  });
+
+  // 将 draw.io XML 转回工作流方案（preview / apply / propose）
+  app.post("/api/books/:bookId/workflow-recipes/:recipeId/drawio", async (c) => {
+    try {
+      const bookId = sanitizeBookId(c.req.param("bookId"));
+      const bookRoot = resolveBookRoot(bookId);
+      const recipeId = c.req.param("recipeId");
+      const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!body || typeof body.xml !== "string") {
+        return c.json({
+          error: "xml is required",
+          code: "INVALID_DRAWIO_INPUT",
+          explanation: {
+            what: "缺少 draw.io XML 内容",
+            why: "没有图数据就无法解析工作流改动",
+            action: "从 draw.io 编辑器导出或同步后重试",
+          },
+        }, 400);
+      }
+      const modeRaw = typeof body.mode === "string" ? body.mode : "apply";
+      if (modeRaw !== "preview" && modeRaw !== "apply" && modeRaw !== "propose") {
+        return c.json({
+          error: "mode must be preview | apply | propose",
+          code: "INVALID_MODE",
+          explanation: {
+            what: `不支持的转换模式「${modeRaw}」`,
+            why: "draw.io 转回仅支持 preview、apply、propose 三种模式",
+            action: "改用受支持的模式后重试",
+          },
+        }, 400);
+      }
+      const found = await getWorkflowRecipeView(bookRoot, recipeId);
+      if (!found) {
+        return c.json({
+          error: "Workflow recipe not found",
+          code: "recipe-not-found",
+          explanation: {
+            what: `找不到工作流方案「${recipeId}」`,
+            why: "方案可能已被删除，或编号有误",
+            action: "刷新工作流面板后重试",
+          },
+        }, 404);
+      }
+
+      const converted = drawioXmlToWorkflowConversion(body.xml, { baseRecipe: found.view.current });
+      if (!converted.ok) {
+        return c.json({ error: converted.explanation.what, code: converted.code, explanation: converted.explanation }, 400);
+      }
+      if (converted.sourceRecipeId && converted.sourceRecipeId !== recipeId) {
+        return c.json({
+          error: `draw.io XML belongs to "${converted.sourceRecipeId}" instead of "${recipeId}"`,
+          code: "drawio-recipe-mismatch",
+          explanation: {
+            what: `这份 draw.io 内容属于方案「${converted.sourceRecipeId}」，与当前打开的「${recipeId}」不一致`,
+            why: "跨方案粘贴会把当前方案的名称、指令和节点整张覆盖掉",
+            action: "请切到对应的工作流方案后再转回，或使用方案包导入功能新建方案",
+          },
+        }, 400);
+      }
+      if (converted.opsError) {
+        return c.json({ error: converted.opsError.what, code: "ops-rejected", explanation: converted.opsError }, 400);
+      }
+
+      if (modeRaw === "preview") {
+        return c.json({
+          ok: true,
+          outcome: "preview",
+          bookId,
+          recipeId,
+          revision: found.view.ledgerRevision,
+          recipe: converted.recipe,
+          ops: converted.ops,
+          issues: converted.issues,
+          recognizedNodeCount: converted.recognizedNodeCount,
+          recognizedEdgeCount: converted.recognizedEdgeCount,
+          unrecognizedSuggestions: converted.unrecognizedSuggestions,
+          hasStructuralChanges: converted.hasStructuralChanges,
+          hasLayoutChanges: converted.hasLayoutChanges,
+          hasUnrecognized: converted.hasUnrecognized,
+        });
+      }
+
+      // 写入 / 提议一律做严格乐观并发校验（apply 与 propose 都必须带合法整数 expectedRevision）
+      const hasRawRevision = Object.hasOwn(body, "expectedRevision") && body.expectedRevision !== undefined;
+      const expectedRevision = parseOptionalInt(body.expectedRevision);
+      if (!hasRawRevision || expectedRevision === undefined || expectedRevision < 0) {
+        return c.json({
+          error: hasRawRevision ? "expectedRevision must be a non-negative integer" : "expectedRevision is required",
+          code: hasRawRevision ? "INVALID_REVISION" : "REVISION_REQUIRED",
+          explanation: {
+            what: hasRawRevision ? "修订号 expectedRevision 格式不合法，没有写入" : "缺少修订号 expectedRevision，没有写入",
+            why: "需要确认你编辑的 draw.io 图与当前工作流账本一致，防止静默覆盖最新改动",
+            action: "重新从工作流打开 draw.io 后再转回",
+          },
+        }, 400);
+      }
+      const conflict = checkUserBaseRevision(workflowCollabState(found.view), expectedRevision, {
+        canvasLabel: `工作流「${found.view.current.name}」`,
+      });
+      if (conflict) {
+        return c.json({
+          error: conflict.error,
+          code: conflict.reason,
+          reason: conflict.reason,
+          revision: conflict.revision,
+          updatedBy: conflict.updatedBy,
+          explanation: toWorkflowExplanation(conflict.explanation),
+        }, 409);
+      }
+
+      // 无结构改动且无未识别图形：若有纯布局改动则在 apply 时直接保存布局，否则无变化返回
+      if (!converted.hasStructuralChanges && !converted.hasUnrecognized) {
+        if (modeRaw === "apply" && converted.hasLayoutChanges) {
+          const saved = await saveWorkflowRecipeToLedger(
+            bookRoot,
+            { ...found.view.current, layout: converted.recipe.layout },
+            {
+              expectedRevision: expectedRevision!,
+              createdBy: "author",
+              note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : "从 draw.io 同步节点位置",
+            },
+          );
+          return c.json({
+            ok: true,
+            outcome: "applied",
+            bookId,
+            recipeId,
+            revision: saved.view.ledgerRevision,
+            rev: saved.rev,
+            recipe: saved.view.current,
+            ledger: saved.view,
+            issues: checkWorkflowGraph(saved.view.current),
+            unrecognizedSuggestions: [],
+          });
+        }
+        return c.json({
+          ok: true,
+          outcome: "unchanged",
+          bookId,
+          recipeId,
+          revision: found.view.ledgerRevision,
+          recipe: found.view.current,
+          ledger: found.view,
+          issues: checkWorkflowGraph(found.view.current),
+          unrecognizedSuggestions: [],
+        });
+      }
+
+      // 含未识别图形或显式 propose 模式：一律走 proposeWorkflowEdit（三色差异审阅，不直接覆盖账本）
+      if (modeRaw === "propose" || converted.hasUnrecognized) {
+        // 已有待审 AI 提议时不静默叠加，避免混合作者 draw.io 改动与未审叙述者提议
+        const existingProposal = await readWorkflowProposal(bookRoot, recipeId).catch(() => null);
+        if (existingProposal) {
+          return c.json({
+            error: "A pending proposal already exists",
+            code: "proposal-exists",
+            explanation: {
+              what: `方案「${found.view.current.name}」当前已有待审的修改提议`,
+              why: "直接把 draw.io 改动叠在未审提议上会混淆两批修改，难以逐项审阅",
+              action: "先在工作流面板接受或拒绝现有提议，再把 draw.io 改动转回",
+            },
+          }, 409);
+        }
+        const needsDraft = found.view.current.status === "published" && converted.issues.length > 0;
+        const defaultNote = converted.hasUnrecognized
+          ? `draw.io 导入识别到 ${converted.unrecognizedSuggestions.length} 处待确认元素${needsDraft ? "（尚有未连接节点，暂按草稿提议）" : ""}`
+          : "从 draw.io 同步工作流改动";
+        const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : defaultNote;
+        const proposed = await proposeWorkflowEdit(bookRoot, {
+          view: found.view,
+          ops: converted.ops,
+          ...(needsDraft ? { status: "draft" } : {}),
+          note,
+        });
+        if (!proposed.ok) {
+          const status = proposed.code === "proposal-stale" ? 409 : 400;
+          return c.json({ error: proposed.explanation.what, code: proposed.code, explanation: proposed.explanation }, status);
+        }
+        if (proposed.proposal === null) {
+          return c.json({
+            ok: true,
+            outcome: "unchanged",
+            bookId,
+            recipeId,
+            revision: found.view.ledgerRevision,
+            recipe: found.view.current,
+            ledger: found.view,
+            issues: checkWorkflowGraph(found.view.current),
+            unrecognizedSuggestions: [],
+          });
+        }
+        return c.json({
+          ok: true,
+          outcome: "proposal",
+          bookId,
+          recipeId,
+          revision: found.view.ledgerRevision,
+          proposal: {
+            ...summarizeWorkflowProposal(proposed.proposal, found.view.ledgerRevision, { capIds: false }),
+            changes: proposed.proposal.changes,
+            proposed: proposed.proposal.proposed,
+          },
+          unrecognizedSuggestions: converted.unrecognizedSuggestions,
+          issues: checkWorkflowGraph(proposed.proposal.proposed),
+          ...(needsDraft
+            ? {
+                notice: {
+                  what: "新增的 draw.io 建议节点尚未连入主干，暂按草稿提议生成",
+                  why: "已发布方案要求结构完整，直接按已发布提议会无法通过结构校验",
+                  action: "接受后在画布中连线并发布，或在审阅面板逐项拒绝不需要的元素",
+                },
+              }
+            : {}),
+        });
+      }
+
+      // 无损结构改动且 mode === "apply"：若已发布方案出现结构问题，带明确 graph-invalid 引导按草稿提议转回
+      if (found.view.current.status === "published" && converted.issues.length > 0) {
+        return c.json({
+          error: converted.issues[0]!.explanation.what,
+          code: "graph-invalid",
+          explanation: {
+            what: `转回后的已发布方案还有 ${converted.issues.length} 处结构问题：${converted.issues[0]!.explanation.what}`,
+            why: "已发布方案要求结构完整，直接写入会导致后续运行卡住",
+            action: "点击「按提议审阅转回」将改动带回节点画布连好线后再发布",
+          },
+          issues: converted.issues,
+        }, 400);
+      }
+      const saved = await saveWorkflowRecipeToLedger(
+        bookRoot,
+        { ...converted.recipe, status: found.view.current.status },
+        {
+          expectedRevision,
+          createdBy: "author",
+          note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : "从 draw.io 转回工作流",
+        },
+      );
+      return c.json({
+        ok: true,
+        outcome: "applied",
+        bookId,
+        recipeId,
+        revision: saved.view.ledgerRevision,
+        rev: saved.rev,
+        recipe: saved.view.current,
+        ledger: saved.view,
+        issues: checkWorkflowGraph(saved.view.current),
+        unrecognizedSuggestions: [],
+      });
+    } catch (error) {
+      if (error instanceof WorkflowStoreError) {
+        return c.json(storeErrorBody(error), error.status as 400 | 404 | 409 | 500);
+      }
+      return c.json({ error: error instanceof Error ? error.message : String(error), code: "APPLY_DRAWIO_FAILED" }, 500);
     }
   });
 

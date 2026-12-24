@@ -13,8 +13,8 @@ vi.mock("../workflows/workflow-api", async (importOriginal) => {
 });
 
 vi.mock("./workflow-canvas/WorkflowRecipeEditor", () => ({
-  WorkflowRecipeEditor: ({ recipe }: { recipe: WorkflowGraphRecipe }) => (
-    <div data-testid="mock-recipe-editor">{recipe.name}</div>
+  WorkflowRecipeEditor: ({ recipe, narratorId }: { recipe: WorkflowGraphRecipe; narratorId?: string }) => (
+    <div data-testid="mock-recipe-editor" data-narrator-id={narratorId ?? ""}>{recipe.name}</div>
   ),
 }));
 
@@ -30,16 +30,18 @@ vi.mock("../workflows/WorkflowSubagentRoster", () => ({
 import { BookWorkflowStudio } from "./BookWorkflowStudio";
 
 const sampleRecipe: WorkflowGraphRecipe = {
+  schemaVersion: 2,
   id: "fanqie-xuanhuan-serial",
   name: "番茄玄幻连载",
   commandId: "/novel:fanqie-xuanhuan-serial",
-  summary: "标准写章流程",
+  description: "标准写章流程",
   status: "published",
   revision: 0,
-  updatedAt: 1717000000000,
+  resultStrategy: "formal-chapter",
+  maxRetries: 1,
   nodes: [
     { id: "start", type: "start", label: "开始" },
-    { id: "write", type: "step", label: "写正文", kind: "draft-prose", enabled: true },
+    { id: "write", type: "step", label: "写正文", kind: "writer-generate", enabled: true },
     { id: "end", type: "end", label: "完成" },
   ],
   edges: [
@@ -170,5 +172,12 @@ describe("BookWorkflowStudio 工作流方案", () => {
       expect(screen.getByTestId("wf-studio-notice").textContent).toContain("已自动重命名为 fanqie-xuanhuan-serial-import"),
     );
     expect(screen.getByTestId("mock-recipe-editor").textContent).toBe("番茄玄幻连载（导入）");
+  });
+
+  it("渲染工作流定位副标题并向编辑器透传 narratorId", async () => {
+    render(<BookWorkflowStudio bookId="book-1" currentChapter={3} narratorId="nar-9" />);
+    const editor = await screen.findByTestId("mock-recipe-editor");
+    expect(screen.getByTestId("wf-studio-subtitle").textContent).toContain("把写作方法、改编剧本、漫剧制作做成可复用的工作流");
+    expect(editor.getAttribute("data-narrator-id")).toBe("nar-9");
   });
 });

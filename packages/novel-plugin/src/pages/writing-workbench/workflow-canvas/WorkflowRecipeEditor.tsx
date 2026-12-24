@@ -16,6 +16,7 @@ import {
   AlertCircle,
   Bot,
   CopyPlus,
+  FileCode2,
   FilePlus2,
   Flag,
   GitMerge,
@@ -65,7 +66,9 @@ import {
 } from "./workflow-canvas-model";
 import { LEGACY_AGENT_TEMPLATE, NOVEL_SUBAGENT_ROSTER } from "../../../engine/agents/roster.js";
 import { WorkflowCanvas } from "./WorkflowCanvas";
+import { WorkflowDrawioEditor } from "./WorkflowDrawioEditor";
 import { WorkflowInspector, type SubagentOption } from "./WorkflowInspector";
+import { useColorScheme } from "@/hooks/use-color-scheme";
 import { WorkflowVersionDrawer } from "./WorkflowVersionDrawer";
 import { SubagentSideDrawer } from "./SubagentSideDrawer";
 import {
@@ -106,6 +109,8 @@ export interface WorkflowRecipeEditorProps {
   readonly defaultInspectorOpen?: boolean;
   /** 本书 id：用于视口记忆与监听叙述者工具完成后的刷新事件。 */
   readonly bookId?: string;
+  /** 可选叙述者会话 id：传入时 draw.io 编辑模式自动同步 Runtime draw.io 会话。 */
+  readonly narratorId?: string;
   /** 递增时（聊天结果卡「打开差异预览」）强制打开 AI 提议差异审阅；处理后调用 onOpenProposalHandled 让父组件归零。 */
   readonly openProposalSeq?: number;
   readonly onOpenProposalHandled?: () => void;
@@ -144,9 +149,11 @@ export function WorkflowRecipeEditor({
   onDirtyChange,
   defaultInspectorOpen = true,
   bookId,
+  narratorId,
   openProposalSeq = 0,
   onOpenProposalHandled,
 }: WorkflowRecipeEditorProps) {
+  const colorMode = useColorScheme();
   const isBuiltinRecipe = externalLedger?.isBuiltin ?? false;
   const isUnsavedNew = recipe.revision === 0 && !isBuiltinRecipe;
 
@@ -159,6 +166,9 @@ export function WorkflowRecipeEditor({
   const [previewState, setPreviewState] = useState<{ rev: number; recipe: WorkflowGraphRecipe } | null>(null);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [drawioMode, setDrawioMode] = useState(false);
+  const [drawioDirty, setDrawioDirty] = useState(false);
+  const [drawioSnapshot, setDrawioSnapshot] = useState<{ recipe: WorkflowGraphRecipe; expectedRevision: number } | null>(null);
 
   const [problem, setProblem] = useState<Explanation | null>(null);
   const [saveError, setSaveError] = useState<{ message: string; explanation?: Explanation; conflict: boolean } | null>(null);
@@ -274,6 +284,9 @@ export function WorkflowRecipeEditor({
       setProblem(null);
       setSaveError(null);
       setSyncNotice(null);
+      setDrawioMode(false);
+      setDrawioDirty(false);
+      setDrawioSnapshot(null);
       setProposalData(null);
       setReviewing(false);
       setRejectedIds(new Set());
@@ -287,7 +300,7 @@ export function WorkflowRecipeEditor({
     setDirty(recipe.revision === 0 && !(externalLedger?.isBuiltin ?? false));
   }, [recipe, externalLedger?.isBuiltin]);
 
-  useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
+  useEffect(() => onDirtyChange?.(dirty || drawioDirty), [dirty, drawioDirty, onDirtyChange]);
 
   // AI 提议：打开方案、收到叙述者工具刷新事件、轮询与窗口聚焦时拉取。
   const loadProposal = useCallback(async () => {
@@ -307,7 +320,7 @@ export function WorkflowRecipeEditor({
   const proposal = proposalData?.proposal ?? null;
   const proposalId = proposal?.proposalId ?? null;
 
-  // 新提议到达：作者没有未保存修改时自动进入差异审阅；有未保存修改时只提示，不覆盖。
+  // 新提议到达：作者没有未保存修改且不在 draw.io 模式时自动进入差异审阅；否则只提示，不覆盖。
   useEffect(() => {
     if (!proposalId) {
       setReviewing(false);
@@ -315,13 +328,13 @@ export function WorkflowRecipeEditor({
       return;
     }
     if (autoOpenedProposalRef.current === proposalId) return;
-    if (dirtyRef.current) return;
+    if (dirtyRef.current || drawioMode) return;
     autoOpenedProposalRef.current = proposalId;
     setRejectedIds(new Set());
     setReviewError(null);
     setPreviewState(null);
     setReviewing(true);
-  }, [proposalId, dirty]);
+  }, [proposalId, dirty, drawioMode]);
 
   // 聊天结果卡「打开差异预览」：强制打开（作者先前点过「稍后再审」也重新打开）。
   useEffect(() => {
@@ -343,7 +356,7 @@ export function WorkflowRecipeEditor({
     const poll = async () => {
       if (!active) return;
       void loadProposal();
-      if (dirtyRef.current || previewState !== null) return;
+      if (dirtyRef.current || previewState !== null || drawioMode) return;
       const body = await fetchJsonSafe(`${apiBase}/workflow-recipes/${encodeURIComponent(recipe.id)}/versions`);
       if (!active || !body || typeof body !== "object") return;
       const nextLedger = (body as { ledger?: WorkflowRecipeLedgerClientView }).ledger;
@@ -361,7 +374,7 @@ export function WorkflowRecipeEditor({
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [apiBase, recipe.id, isUnsavedNew, previewState, onSaved, loadProposal]);
+  }, [apiBase, recipe.id, isUnsavedNew, previewState, drawioMode, onSaved, loadProposal]);
 
   const inReview = reviewing && proposal !== null && proposalData !== null && previewState === null;
   const reviewGraph = useMemo(
@@ -375,7 +388,7 @@ export function WorkflowRecipeEditor({
   );
 
   const activeRecipe = reviewGraph?.recipe ?? previewState?.recipe ?? working;
-  const editable = previewState === null && !inReview;
+  const editable = previewState === null && !inReview && !drawioMode;
   // 差异审阅时幽灵节点不参与结构检查：只看提议后的图。
   const issues = useMemo(() => checkWorkflowGraph(inReview && proposal ? proposal.proposed : activeRecipe), [activeRecipe, inReview, proposal]);
 
@@ -645,6 +658,21 @@ export function WorkflowRecipeEditor({
     setReviewing(true);
   };
 
+  const toggleDrawioMode = () => {
+    if (drawioMode) {
+      if (drawioDirty) {
+        setSyncNotice("draw.io 中有未转回的修改，请使用编辑器内「返回节点画布」确认或先点击「转回工作流」。");
+        return;
+      }
+      setDrawioMode(false);
+      setDrawioSnapshot(null);
+      return;
+    }
+    setDrawioSnapshot({ recipe: working, expectedRevision });
+    setDrawioDirty(false);
+    setDrawioMode(true);
+  };
+
   const isDraft = activeRecipe.status === "draft";
   const publishable = issues.length === 0;
   const toolButton = "inline-flex items-center gap-1 rounded border border-border bg-background/90 px-2 py-1 text-2xs hover:bg-muted disabled:opacity-50";
@@ -724,28 +752,40 @@ export function WorkflowRecipeEditor({
         <div className="flex flex-wrap items-center gap-1">
           <button
             type="button"
+            className={`${toolButton} ${drawioMode ? "border-primary bg-primary/10 text-primary" : ""}`}
+            onClick={toggleDrawioMode}
+            disabled={busy || inReview || previewState !== null}
+            data-testid="toggle-workflow-drawio"
+            title={inReview ? "请先完成差异审阅" : previewState !== null ? "历史版本预览中不可切换 draw.io 编辑" : "切换到嵌入式 draw.io 视图编辑当前工作流"}
+          >
+            <FileCode2 className="size-3.5" />
+            {drawioMode ? "节点画布" : "draw.io 编辑"}
+          </button>
+          <button
+            type="button"
             className={toolButton}
             onClick={() => setInspectorOpen((v) => !v)}
+            disabled={drawioMode}
             data-testid="toggle-workflow-inspector"
           >
             {inspectorOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
             {inspectorOpen ? "收起设置" : "方案设置"}
           </button>
-          <button type="button" className={toolButton} onClick={() => onCreate("copy")} disabled={busy || dirty} title={dirty ? "先保存或放弃当前修改" : "复制为新方案"}>
+          <button type="button" className={toolButton} onClick={() => onCreate("copy")} disabled={busy || dirty || drawioMode} title={dirty || drawioMode ? "先保存或退出 draw.io 编辑" : "复制为新方案"}>
             <CopyPlus className="size-3" />
             复制为新方案
           </button>
-          <button type="button" className={toolButton} onClick={() => onCreate("blank")} disabled={busy || dirty} title={dirty ? "先保存或放弃当前修改" : "新建空白方案"}>
+          <button type="button" className={toolButton} onClick={() => onCreate("blank")} disabled={busy || dirty || drawioMode} title={dirty || drawioMode ? "先保存或退出 draw.io 编辑" : "新建空白方案"}>
             <FilePlus2 className="size-3" />
             新建空白
           </button>
-          {dirty ? (
+          {dirty && !drawioMode ? (
             <button type="button" className={toolButton} onClick={discard} disabled={busy}>
               <Undo2 className="size-3" />
               放弃
             </button>
           ) : null}
-          {!isBuiltinRecipe ? (
+          {!isBuiltinRecipe && !drawioMode ? (
             confirmDelete ? (
               <>
                 <button type="button" className={`${toolButton} border-destructive/50 text-destructive`} onClick={() => void remove()} disabled={busy}>
@@ -843,7 +883,73 @@ export function WorkflowRecipeEditor({
         </div>
       ) : null}
 
-      {/* 主无限画布 + 右上角悬浮双页配置抽屉 */}
+      {/* 主无限画布（或嵌入式 draw.io 视图）+ 右上角悬浮双页配置抽屉 */}
+      {drawioMode && drawioSnapshot ? (
+        <div className="min-h-[420px] flex-1 overflow-hidden">
+          <WorkflowDrawioEditor
+            recipe={drawioSnapshot.recipe}
+            apiBase={apiBase}
+            expectedRevision={drawioSnapshot.expectedRevision}
+            isUnsavedNew={isUnsavedNew}
+            {...(narratorId ? { narratorId } : {})}
+            dark={colorMode === "dark"}
+            onDirtyChange={setDrawioDirty}
+            onReload={onReload}
+            onBackToCanvas={() => {
+              setDrawioMode(false);
+              setDrawioDirty(false);
+              setDrawioSnapshot(null);
+            }}
+            onApplied={(saved, nextLedger, outcome) => {
+              setDrawioMode(false);
+              setDrawioDirty(false);
+              setDrawioSnapshot(null);
+              setLedger(nextLedger);
+              setWorking(saved);
+              setDirty(false);
+              dirtyRef.current = false;
+              setSyncNotice(outcome === "unchanged" ? "draw.io 图与当前工作流无差异" : `已从 draw.io 同步并保存为 v${nextLedger.head}`);
+              onSaved(saved, nextLedger);
+            }}
+            onApplyLocal={(nextRecipe, suggestions) => {
+              setDrawioMode(false);
+              setDrawioDirty(false);
+              setDrawioSnapshot(null);
+              commit(nextRecipe);
+              if (suggestions.length > 0) {
+                setSyncNotice(`已从 draw.io 转回，含 ${suggestions.length} 处自由图形建议，请在节点画布核对并连线`);
+              } else {
+                setSyncNotice("已从 draw.io 转回当前未保存草稿");
+              }
+            }}
+            onProposalCreated={({ proposal: createdProposal, note }) => {
+              const snapshotRev = drawioSnapshot.expectedRevision;
+              const snapshotBase = drawioSnapshot.recipe;
+              setDrawioMode(false);
+              setDrawioDirty(false);
+              setDrawioSnapshot(null);
+              setPreviewState(null);
+              if (createdProposal) {
+                setProposalData({
+                  ledgerRevision: snapshotRev,
+                  base: ledger?.current ?? snapshotBase,
+                  proposal: createdProposal,
+                });
+                autoOpenedProposalRef.current = createdProposal.proposalId;
+              } else {
+                autoOpenedProposalRef.current = null;
+                void loadProposal();
+              }
+              if (dirtyRef.current) {
+                setSyncNotice(note ?? "draw.io 改动已生成修改提议；已保留你本地未保存的修改，请先处理后再审阅提议。");
+              } else {
+                setSyncNotice(note ?? "draw.io 改动已生成修改提议，请在差异审阅面板核对");
+                setReviewing(true);
+              }
+            }}
+          />
+        </div>
+      ) : (
       <div className="relative min-h-[420px] flex-1 overflow-hidden rounded-lg border border-border bg-[var(--nf-paper,var(--background))]">
         <WorkflowCanvas
           fitViewKey={fitViewKey}
@@ -936,6 +1042,7 @@ export function WorkflowRecipeEditor({
           </aside>
         ) : null}
       </div>
+      )}
 
       {/* 底部可折叠版本账本抽屉 */}
       <WorkflowVersionDrawer
@@ -943,7 +1050,7 @@ export function WorkflowRecipeEditor({
         recipeId={recipe.id}
         ledger={ledger}
         previewRev={previewState?.rev ?? null}
-        dirty={dirty}
+        dirty={dirty || drawioDirty || drawioMode}
         onPreviewVersion={(rev, snapshot) => {
           if (rev !== null && snapshot) setReviewing(false);
           setPreviewState(rev !== null && snapshot ? { rev, recipe: snapshot } : null);

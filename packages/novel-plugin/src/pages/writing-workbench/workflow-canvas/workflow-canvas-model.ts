@@ -206,6 +206,48 @@ export function connectionToOp(connection: { source: string | null; target: stri
   };
 }
 
+/** 校验画布拖出的连线是否合法（防止连向起点、从终点连出、自环、正向成环与非法打回线）。 */
+export function isValidWorkflowConnection(
+  recipe: WorkflowGraphShape,
+  connection: {
+    readonly source: string | null;
+    readonly target: string | null;
+    readonly sourceHandle?: string | null;
+    readonly targetHandle?: string | null;
+  },
+): boolean {
+  if (!connection.source || !connection.target || connection.source === connection.target) return false;
+  const sourceNode = recipe.nodes.find((node) => node.id === connection.source);
+  const targetNode = recipe.nodes.find((node) => node.id === connection.target);
+  if (!sourceNode || !targetNode) return false;
+  if (targetNode.type === "start" || sourceNode.type === "end") return false;
+
+  const isReject = connection.sourceHandle === HANDLE_REJECT || connection.targetHandle === HANDLE_REJECT_IN;
+  if (isReject) {
+    if (connection.sourceHandle !== HANDLE_REJECT) return false;
+    if (!canRejectFromNode(sourceNode)) return false;
+    if (targetNode.type !== "step" && targetNode.type !== "runner") return false;
+    if (!forwardDescendants(recipe, targetNode.id).has(sourceNode.id)) return false;
+    if (recipe.edges.some((edge) => edge.kind === "reject" && edge.source === sourceNode.id)) return false;
+    return true;
+  }
+
+  if (
+    recipe.edges.some(
+      (edge) =>
+        edge.kind === "next"
+        && edge.source === sourceNode.id
+        && edge.target === targetNode.id
+        && edge.outcome === undefined,
+    )
+  ) {
+    return false;
+  }
+  // 正向连线不能形成环：如果 source 本来就能从 target 到达，再连 source → target 会成环。
+  if (forwardDescendants(recipe, targetNode.id).has(sourceNode.id)) return false;
+  return true;
+}
+
 export const NEW_NODE_LABEL: Record<Exclude<WorkflowNodeType, "start">, string> = {
   step: "新工序",
   runner: "执行器",

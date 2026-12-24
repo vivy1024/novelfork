@@ -1388,8 +1388,8 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
     properties: {
       target: enumSchema(["recipe", "agent"], "操作对象：recipe 工作流方案（默认）| agent 本书子代理帮手。"),
       action: enumSchema(
-        ["list", "get", "versions", "diff", "create", "copy", "edit", "distill", "rollback", "label", "set_head", "set_default", "start", "proposal", "discard_proposal"],
-        "操作：list / get / versions / diff / create / copy / edit / distill / rollback / label / set_head / set_default / start / proposal（读取待审提议）/ discard_proposal（撤回提议）。已发布方案的 edit 不直接生效：生成「AI 提议草稿」，作者在工作流面板接受后才写入新版本（已有待审提议时继续叠加）；草稿方案的 edit 直接保存。",
+        ["list", "get", "versions", "diff", "create", "copy", "edit", "distill", "rollback", "label", "set_head", "set_default", "start", "proposal", "discard_proposal", "open_drawio", "sync_drawio"],
+        "操作：list / get / versions / diff / create / copy / edit / distill / rollback / label / set_head / set_default / start / proposal / discard_proposal / open_drawio（导出 draw.io XML）/ sync_drawio（从 XML 同步回工作流）。已发布方案的 edit/sync_drawio 生成提议草稿，作者接受后生效。",
       ),
       recipeId: stringSchema("recipe：方案 ID（start 省略时用本书默认工作流）。"),
       agentId: stringSchema("agent：子代理 ID（如 nf-writer 或本书自定义 id）。"),
@@ -1399,7 +1399,7 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
       fromRev: numberSchema("diff / copy：源版本号（0 表示出厂版）。"),
       toRev: numberSchema("diff：目标版本号（省略取 head）。"),
       targetRev: numberSchema("rollback：要回退到的目标版本号（0 表示出厂版）。"),
-      base_revision: numberSchema("recipe edit 必填：get 返回的 revision（账本修订号）。不一致时失败 stale（被别处更新）或 user_edited（作者刚手改），先重新 get 再改。"),
+      base_revision: numberSchema("recipe edit/sync_drawio 必填：读取返回的 revision。不一致时返回 stale/user_edited。"),
       expectedRevision: numberSchema("rollback：期望的账本修订号；recipe edit 的旧字段名，改用 base_revision。"),
       status: enumSchema(["draft", "published"], "recipe create/edit：草稿或直接发布（发布需结构无错）。"),
       name: stringSchema("新建/复制名称（agent 时也作 nameZh）。"),
@@ -1434,6 +1434,7 @@ export const NOVEL_TOOL_SCHEMAS: Record<string, ToolInputSchema> = {
       }),
       fromMessageRange: arraySchema("recipe distill：来源会话消息起止 ID（2 元素数组）。", { type: "string" }),
       chapterNumber: numberSchema("start：目标章节号。"),
+      xml: stringSchema("sync_drawio：未压缩 draw.io mxfile XML。"),
     },
     required: ["action"],
     additionalProperties: false,

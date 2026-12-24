@@ -22,6 +22,7 @@ import {
   ReactFlow,
   useReactFlow,
   type Connection,
+  type Edge,
   type EdgeChange,
   type NodeChange,
 } from "@xyflow/react";
@@ -34,6 +35,7 @@ import type {
 } from "../../../engine/workflows/workflow-graph.js";
 import {
   connectionToOp,
+  isValidWorkflowConnection,
   toCanvasEdges,
   toCanvasNodes,
   type CanvasRunStep,
@@ -193,6 +195,11 @@ export function WorkflowCanvas({
     if (op) onOps?.([op]);
   }, [onOps]);
 
+  const isValidConnection = useCallback(
+    (connection: Edge | Connection) => isValidWorkflowConnection(recipe, connection),
+    [recipe],
+  );
+
   const onDelete = useCallback(({ nodes: removedNodes, edges: removedEdges }: { nodes: WorkflowCanvasNode[]; edges: WorkflowCanvasEdge[] }) => {
     const removedNodeIds = new Set(removedNodes.map((node) => node.id));
     const ops: WorkflowGraphOp[] = [
@@ -225,6 +232,7 @@ export function WorkflowCanvas({
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={editable ? onConnect : undefined}
+        isValidConnection={editable ? isValidConnection : undefined}
         onDelete={editable ? onDelete : undefined}
         onNodeClick={(_, node) => onSelect?.({ kind: "node", id: node.id })}
         onNodeDoubleClick={(_, node) => setActiveFocus((prev) => ({ id: node.id, seq: (prev?.seq ?? 0) + 1 }))}

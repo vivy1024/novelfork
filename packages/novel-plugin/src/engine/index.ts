@@ -78,6 +78,7 @@ export * from "./workflows/draft-write-scope.js";
 export * from "./workflows/server-driver.js";
 export * from "./workflows/runner-executor.js";
 export * from "./workflows/workflow-export.js";
+export * from "./workflows/workflow-drawio-codec.js";
 export * from "./agents/roster.js";
 export * from "./agents/roster-prompt.js";
 export * from "./agents/custom-subagents.js";

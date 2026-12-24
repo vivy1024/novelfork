@@ -53,6 +53,10 @@ import {
 } from "../engine/workflows/workflow-ledger.js";
 import { WorkflowStoreError } from "../engine/workflows/workflow-store.js";
 import {
+  drawioXmlToWorkflowConversion,
+  workflowRecipeToDrawioXml,
+} from "../engine/workflows/workflow-drawio-codec.js";
+import {
   discardWorkflowProposal,
   proposeWorkflowEdit,
   readWorkflowProposal,
@@ -87,6 +91,8 @@ const RECIPE_ACTIONS = [
   "start",
   "proposal",
   "discard_proposal",
+  "open_drawio",
+  "sync_drawio",
 ] as const;
 
 const AGENT_ACTIONS = [
@@ -513,6 +519,170 @@ export async function executeWorkflowRecipeTool(
         ledger: found.view,
         ...(liveSelection && liveSelection.ids.length > 0 ? { selection: liveSelection } : {}),
         ...(pending ? { pendingProposal: summarizeWorkflowProposal(pending, found.view.ledgerRevision) } : {}),
+      },
+    };
+  }
+
+  if (manageAction === "open_drawio") {
+    const recipeId = typeof input.recipeId === "string" ? input.recipeId.trim() : "";
+    const view = findView(recipeId);
+    if (!view) {
+      return explainedFailure("recipe-not-found", {
+        what: `找不到工作流方案「${recipeId}」`,
+        why: "方案可能已被删除或编号有误",
+        action: '先调用 workflow_manage(action="list") 查看可用方案，再传正确的 recipeId',
+      });
+    }
+    const encoded = workflowRecipeToDrawioXml(view.current);
+    if (!encoded.ok) return explainedFailure(encoded.code, encoded.explanation);
+    const title = `工作流 · ${view.current.name} [${view.id}]`;
+    return {
+      ok: true,
+      summary: `已将工作流「${view.current.name}」（revision ${view.ledgerRevision}）导出为 draw.io XML（${encoded.cellCount} 个元素）。编辑完成后调用 workflow_manage(action="sync_drawio", recipeId="${view.id}", base_revision=${view.ledgerRevision}, xml=…) 同步回来。`,
+      data: {
+        recipeId: view.id,
+        title,
+        revision: view.ledgerRevision,
+        status: view.current.status,
+        xml: encoded.xml,
+        cellCount: encoded.cellCount,
+        byteLength: encoded.byteLength,
+      },
+    };
+  }
+
+  if (manageAction === "sync_drawio") {
+    const recipeId = typeof input.recipeId === "string" ? input.recipeId.trim() : "";
+    const view = findView(recipeId);
+    if (!view) {
+      return explainedFailure("recipe-not-found", {
+        what: `找不到工作流方案「${recipeId}」`,
+        why: "方案可能已被删除或编号有误",
+        action: '先调用 workflow_manage(action="list") 查看可用方案，再传正确的 recipeId',
+      });
+    }
+    const xml = typeof input.xml === "string" ? input.xml : "";
+    if (!xml.trim()) {
+      return explainedFailure("drawio-xml-required", {
+        what: "缺少要同步的 draw.io XML 内容",
+        why: "没有图数据就无法解析工作流改动",
+        action: "先从 draw.io 读取最新 XML，再连同 base_revision 一起传回",
+      });
+    }
+    const state = workflowCollabState(view);
+    const hint = { canvasLabel: `工作流「${view.current.name}」`, readHint: RECIPE_READ_HINT };
+    const resolved = resolveBaseRevision(input, ["expectedRevision"]);
+    let baseRevision: number;
+    if (resolved.kind === "base") {
+      baseRevision = resolved.value;
+    } else if (resolved.kind === "legacy") {
+      const legacy = typeof resolved.value === "string" && /^\d+$/u.test(resolved.value.trim()) ? Number(resolved.value.trim()) : parseOptionalInt(resolved.value);
+      if (legacy === undefined || legacy < 0) return canvasFailure(invalidBaseRevisionFailure(resolved.value, state, hint));
+      baseRevision = legacy;
+    } else if (resolved.kind === "invalid") {
+      return canvasFailure(invalidBaseRevisionFailure(resolved.raw, state, hint));
+    } else {
+      return canvasFailure(missingBaseRevisionFailure(state, hint));
+    }
+    const conflict = checkBaseRevision(state, baseRevision, hint);
+    if (conflict) return canvasFailure(conflict);
+
+    const converted = drawioXmlToWorkflowConversion(xml, { baseRecipe: view.current });
+    if (!converted.ok) return explainedFailure(converted.code, converted.explanation);
+    if (converted.sourceRecipeId && converted.sourceRecipeId !== view.id) {
+      return explainedFailure("drawio-recipe-mismatch", {
+        what: `这份 draw.io 内容属于方案「${converted.sourceRecipeId}」，与目标「${view.id}」不一致`,
+        why: "跨方案同步会把目标方案的名称、指令和整张图误覆盖",
+        action: `改传 recipeId="${converted.sourceRecipeId}"，或重新 open_drawio 读取目标方案`,
+      });
+    }
+    if (converted.opsError) {
+      return explainedFailure("ops-rejected", converted.opsError);
+    }
+    if (converted.ops.length > 0) {
+      const batchFailure = checkOperationBatch(converted.ops);
+      if (batchFailure) return canvasFailure(batchFailure);
+    }
+
+    if (!converted.hasStructuralChanges && !converted.hasUnrecognized) {
+      return {
+        ok: true,
+        summary: `draw.io 图与方案「${view.current.name}」当前版本结构一致，无需写入（revision ${view.ledgerRevision}）。`,
+        data: { recipeId: view.id, outcome: "unchanged", revision: view.ledgerRevision },
+      };
+    }
+
+    // 已发布方案或包含未识别图形：一律走提议草稿，绝不静默覆盖
+    if (view.current.status === "published" || converted.hasUnrecognized) {
+      const needsDraft = view.current.status === "published" && converted.issues.length > 0;
+      const note = typeof input.note === "string" && input.note.trim()
+        ? input.note.trim()
+        : converted.hasUnrecognized
+          ? `draw.io 同步识别到 ${converted.unrecognizedSuggestions.length} 处待确认元素${needsDraft ? "（暂按草稿提议）" : ""}`
+          : "叙述者从 draw.io 同步工作流改动";
+      const proposed = await proposeWorkflowEdit(binding.root, {
+        view,
+        ops: converted.ops,
+        ...(needsDraft ? { status: "draft" } : {}),
+        ...(narratorId ? { narratorId } : {}),
+        note,
+      });
+      if (!proposed.ok) {
+        return explainedFailure(proposed.code, proposed.explanation, { revision: view.ledgerRevision });
+      }
+      if (proposed.proposal === null) {
+        return {
+          ok: true,
+          summary: `同步后的 draw.io 图与方案「${view.current.name}」无实质差异，未生成提议。`,
+          data: { recipeId: view.id, outcome: "unchanged", proposal: null, revision: view.ledgerRevision },
+        };
+      }
+      const summary = summarizeWorkflowProposal(proposed.proposal, view.ledgerRevision);
+      return {
+        ok: true,
+        summary:
+          `已从 draw.io 为「${view.current.name}」生成修改提议（新增 ${summary.counts.created}、修改 ${summary.counts.changed}、删除 ${summary.counts.removed}` +
+          `${converted.unrecognizedSuggestions.length > 0 ? `，含 ${converted.unrecognizedSuggestions.length} 处未识别图形建议` : ""}` +
+          `${needsDraft ? "，因尚有未连接节点暂将状态设为草稿" : ""}）。` +
+          `方案尚未生效（仍是 revision ${view.ledgerRevision}），请作者在工作流面板审阅接受。`,
+        data: {
+          recipeId: view.id,
+          outcome: "proposal",
+          proposal: summary,
+          proposed: recipeForModel(proposed.proposal.proposed),
+          unrecognizedSuggestions: converted.unrecognizedSuggestions,
+          revision: view.ledgerRevision,
+          artifact: {
+            kind: "workbench-deep-link",
+            id: `workflow-proposal:${view.id}`,
+            title: `「${view.current.name}」的 draw.io 同步提议`,
+            metadata: { label: "打开差异预览", target: { type: "workflow-proposal", recipeId: view.id } },
+          },
+        },
+      };
+    }
+
+    // 草稿方案且无未识别图形：直接落账本（历史可回退）
+    const saved = await saveWorkflowRecipeToLedger(
+      binding.root,
+      { ...converted.recipe, status: "draft", createdBy: "narrator" },
+      {
+        expectedRevision: baseRevision,
+        createdBy: "narrator",
+        ...(narratorId ? { narratorId } : {}),
+        note: typeof input.note === "string" && input.note.trim() ? input.note.trim() : "叙述者从 draw.io 同步草稿",
+      },
+    );
+    return {
+      ok: true,
+      summary: `已从 draw.io 同步草稿「${saved.view.current.name}」至 v${saved.rev}（revision ${saved.view.ledgerRevision}）。`,
+      data: {
+        recipeId: view.id,
+        outcome: "applied",
+        recipe: recipeForModel(saved.view.current),
+        rev: saved.rev,
+        revision: saved.view.ledgerRevision,
+        ledger: saved.view,
       },
     };
   }

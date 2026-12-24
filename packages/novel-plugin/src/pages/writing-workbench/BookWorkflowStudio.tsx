@@ -335,11 +335,16 @@ export function BookWorkflowStudio({
     <div className="flex h-full min-h-0 flex-col bg-background" data-testid="book-workflow-studio">
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/80 px-4 py-2">
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1.5">
-            <Workflow className="size-4 text-primary" />
-            <h2 className="text-sm font-bold text-foreground">
-              工作流无限画布 & 写作帮手{bookTitle ? ` · 《${bookTitle}》` : ""}
-            </h2>
+          <div className="flex flex-col">
+            <div className="flex items-center gap-1.5">
+              <Workflow className="size-4 text-primary" />
+              <h2 className="text-sm font-bold text-foreground">
+                工作流无限画布 & 写作帮手{bookTitle ? ` · 《${bookTitle}》` : ""}
+              </h2>
+            </div>
+            <p className="text-2xs text-muted-foreground" data-testid="wf-studio-subtitle">
+              把写作方法、改编剧本、漫剧制作做成可复用的工作流
+            </p>
           </div>
 
           <div
@@ -553,6 +558,7 @@ export function BookWorkflowStudio({
                     ledger={selectedLedger}
                     apiBase={apiBase}
                     bookId={bookId}
+                    {...(narratorId ? { narratorId } : {})}
                     openProposalSeq={openProposalSeq}
                     onOpenProposalHandled={() => setOpenProposalSeq(0)}
                     defaultInspectorOpen={false}
