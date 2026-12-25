@@ -28,8 +28,8 @@ NarraFork 宿主系统与开发者规则
 
 Runtime 源头权威（公开仓库，不在本仓库内）
 └─ NarraFork/novelfork-runtime（NarraFork/NarraFork 的 fork，MPL-2.0）
-   当前 fork 分支：novelfork/upgrade-0.9.19（头 c942186b，本地宿主库就绪待推送；UPSTREAM.lock.json 指向它）
-   v0.1.1 发货树 = MPL 快照 source/v0.1.1 = a4c7c709；当前上游锚点 release: v0.9.19 = ae7c9e668
+   当前 fork 分支：novelfork/upgrade-0.9.19（头 c942186b，已推送；UPSTREAM.lock.json 指向它）
+   v0.2.0 发货树 = MPL 快照 source/v0.2.0 = c942186b（v0.1.1 = a4c7c709）；当前上游锚点 release: v0.9.19 = ae7c9e668
 
 本地辅助（均不提交）
 ├─ packages/.narrafork-runtime-sync/          宿主 git 库：公开上游镜像 + 公开 fork 分支（worktree 从这里开）
@@ -305,7 +305,7 @@ NarraFork/novelfork-runtime      公开 fork，分支 novelfork/upgrade-<版本>
 
 ### 当前版本
 
-- 最新本地候选版 **v0.2.0**（2026-12-25，本地已提交与编译核验、待体验后推送并发布）：内嵌 Runtime 0.9.15 → 0.9.19（fork `novelfork/upgrade-0.9.19` @ `c942186b`，Bun `1.4.5`）、全站极简高反差书房界面与 `check:ui` 静态门禁、分层世界地图 v2 与 Phaser 4 跨尺度沙盘、工作流 ⇄ 离线 draw.io 无损双向协同、写作闭环收敛/节奏档案/三态披露及统一媒体资产库（27 个小说工具）。详见 `CHANGELOG.md` 的 v0.2.0 节。
+- 最新正式发版 **v0.2.0**（2026-12-25，tag `v0.2.0`，22 个资产含 7 个 `.metadata.json`）：内嵌 Runtime 0.9.15 → 0.9.19（fork `novelfork/upgrade-0.9.19` @ `c942186b`，Bun `1.4.5`）、全站极简高反差书房界面与 `check:ui` 静态门禁、分层世界地图 v2 与 Phaser 4 跨尺度沙盘、工作流 ⇄ 离线 draw.io 无损双向协同、写作闭环收敛/节奏档案/三态披露及统一媒体资产库（27 个小说工具）。详见 `CHANGELOG.md` 的 v0.2.0 节。
 - 上一正式发版 **v0.1.1**（2026-11-22，tag `v0.1.1`，22 个资产含 7 个 `.metadata.json`）：内嵌 Runtime 0.9.11 → 0.9.15、NovelFork 自有自动更新、启动状态页、长任务实时进度与可中断、文风蒸馏后台化、工作流原生写入越界拦截。
 - 上游 PR NarraFork/NarraFork#576、#577 已于 2026-11-24 合并；下次升级 fork 时去掉对应补丁。
 
