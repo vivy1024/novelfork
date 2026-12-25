@@ -191,8 +191,8 @@ export function B4EvidenceDrawer({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <aside className="flex h-full w-full max-w-xl flex-col border-l border-border bg-card shadow-lg sm:rounded-l-lg">
-        <header className="flex items-start justify-between gap-3 border-b border-border px-4 py-3.5 sm:px-5">
+      <aside className="flex h-full w-full max-w-xl flex-col border-l border-[var(--nf-hairline)] bg-card shadow-overlay sm:rounded-l-xl">
+        <header className="flex items-start justify-between gap-3 border-b border-[var(--nf-hairline)] px-4 py-3.5 sm:px-5">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <BookOpen className="size-4 shrink-0 text-primary" aria-hidden="true" />
@@ -225,7 +225,7 @@ export function B4EvidenceDrawer({
 
         <nav
           aria-label="切换参考书章节核验上下文"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/60 px-4 py-2 sm:px-5"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--nf-hairline)] bg-muted/20 px-4 py-2 sm:px-5"
         >
           <div className="flex flex-wrap items-center gap-1.5">
             {windowOrdinals.map((ord) => {

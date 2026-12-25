@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "@tanstack/react-router";
 import { BookMarked, ExternalLink, Sparkles } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { fetchJson } from "@/hooks/use-api";
@@ -157,17 +156,14 @@ export function GlobalDissectPage({
 
   return (
     <section
-      className="flex h-full w-full min-h-0 min-w-0 flex-1 flex-col bg-background"
+      className="flex h-full w-full min-h-0 min-w-0 flex-1 flex-col bg-card"
       data-testid="global-dissect-page"
       aria-label="拆书与练笔"
     >
-      <header className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-border bg-card px-4 py-2 sm:px-5">
-        <div className="flex items-center gap-2 pr-1">
-          <BookMarked className="size-4 text-primary" strokeWidth={1.75} />
+      <header className="flex h-11 min-h-11 shrink-0 items-center gap-3 overflow-x-auto border-b border-[var(--nf-hairline)] bg-card px-4 sm:px-5">
+        <div className="flex shrink-0 items-center gap-2 pr-1">
+          <BookMarked className="size-4 text-primary" strokeWidth={1.65} />
           <span className="nf-display text-sm font-semibold text-foreground">拆书与练笔</span>
-          <Badge variant="outline" className="hidden text-2xs font-normal text-muted-foreground sm:inline-flex">
-            {showPersonal ? "作者独立库" : "作品归档库"}
-          </Badge>
         </div>
 
         <Tabs
@@ -193,18 +189,18 @@ export function GlobalDissectPage({
             }
           }}
         >
-          <TabsList aria-label="学习方式">
-            <TabsTrigger value="dissect">拆书库</TabsTrigger>
-            <TabsTrigger value="compare">多书横评</TabsTrigger>
-            <TabsTrigger value="practice">刻意练笔</TabsTrigger>
+          <TabsList aria-label="学习方式" className="h-7 rounded-lg bg-muted/60 p-0.5">
+            <TabsTrigger value="dissect" className="h-6 rounded-md px-2.5 text-xs">拆书库</TabsTrigger>
+            <TabsTrigger value="compare" className="h-6 rounded-md px-2.5 text-xs">多书横评</TabsTrigger>
+            <TabsTrigger value="practice" className="h-6 rounded-md px-2.5 text-xs">刻意练笔</TabsTrigger>
           </TabsList>
         </Tabs>
 
         {books.length > 0 ? (
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <select
               aria-label="资料来源"
-              className="h-8 max-w-48 truncate rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+              className="h-7 max-w-44 truncate rounded-md border border-[var(--nf-hairline)] bg-muted/30 px-2 text-xs text-foreground outline-none transition-colors hover:bg-muted/60 focus:border-primary"
               value={source}
               onChange={(e) => {
                 if (!preventLoss()) {
@@ -232,7 +228,7 @@ export function GlobalDissectPage({
               <Button
                 size="sm"
                 variant="ghost"
-                className="h-8 gap-1 text-xs"
+                className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 onClick={() => onOpenBook(oldBook.id, mode === "practice" ? "practice" : "dissect")}
               >
                 <ExternalLink className="size-3.5" />
@@ -245,9 +241,9 @@ export function GlobalDissectPage({
         {showPersonal && scopeId ? (
           <Button
             size="sm"
-            variant={assistantOpen ? "secondary" : "outline"}
+            variant={assistantOpen ? "secondary" : "ghost"}
             aria-pressed={assistantOpen}
-            className="ml-auto h-8 gap-1.5 text-xs"
+            className="ml-auto h-7 shrink-0 gap-1.5 px-2.5 text-xs"
             onClick={() => setAssistantOpen((prev) => !prev)}
           >
             <Sparkles data-icon="inline-start" className="size-3.5 text-primary" />

@@ -65,17 +65,7 @@ button:not(:disabled):active {
   transition: transform 0.1s ease;
 }
 
-/* Subtle grain texture for physical feel */
-body::before {
-  content: '';
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 50;
-  opacity: 0.035;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)'/%3E%3C/svg%3E");
-  mix-blend-mode: overlay;
-}
+/* Clean matte surface: removed full-viewport feTurbulence SVG overlay (compositor bottleneck) */
 
 /* 标题默认用界面字体；页面大标题要用主题标题字体时加 .nf-display（见 styles/novelfork-motifs.css） */
 h1, h2, h3, h4 {

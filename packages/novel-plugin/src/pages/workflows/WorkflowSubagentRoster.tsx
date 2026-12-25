@@ -278,7 +278,7 @@ export function WorkflowSubagentRoster({ bookId, initialScope = "all" }: Workflo
   };
 
   return (
-    <section className="space-y-4" aria-label="子代理一览" data-testid="workflow-subagent-roster">
+    <section className="space-y-4 [container-type:inline-size]" aria-label="子代理一览" data-testid="workflow-subagent-roster">
       {runtimeModels.length > 0 ? (
         <datalist id={modelDatalistId}>
           {runtimeModels.map((model) => (
@@ -290,8 +290,8 @@ export function WorkflowSubagentRoster({ bookId, initialScope = "all" }: Workflo
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-md border border-border bg-muted/50 p-0.5 text-2xs" role="tablist" aria-label="子代理作用域筛选" data-testid="subagent-scope-switcher">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex rounded-lg bg-muted/60 p-0.5 text-2xs" role="tablist" aria-label="子代理作用域筛选" data-testid="subagent-scope-switcher">
             {(
               [
                 ["all", "全部"],
@@ -305,8 +305,8 @@ export function WorkflowSubagentRoster({ bookId, initialScope = "all" }: Workflo
                 role="tab"
                 aria-selected={scope === key}
                 onClick={() => setScope(key)}
-                className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                  scope === key ? "bg-card text-primary shadow-2xs" : "text-muted-foreground hover:text-foreground"
+                className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                  scope === key ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                 }`}
               >
                 {label}
@@ -318,7 +318,7 @@ export function WorkflowSubagentRoster({ bookId, initialScope = "all" }: Workflo
           </p>
         </div>
         {bookId ? (
-          <Button type="button" size="xs" variant="outline" className="gap-1" onClick={startBlank} data-testid="create-custom-subagent">
+          <Button type="button" size="xs" variant="outline" className="h-7 gap-1 border-[var(--nf-hairline)]" onClick={startBlank} data-testid="create-custom-subagent">
             <Plus className="size-3.5" />
             新建子代理
           </Button>
@@ -432,9 +432,9 @@ export function WorkflowSubagentRoster({ bookId, initialScope = "all" }: Workflo
       {scope !== "global" && bookId && (customList.length > 0 || loading) ? (
         <div className="space-y-2" data-testid="custom-subagent-list">
           <div className="text-xs font-semibold text-foreground">本书定制子代理（{customList.length}）</div>
-          <ul className="grid gap-2 sm:grid-cols-2">
+          <ul className="grid grid-cols-1 gap-3 [@container_(min-width:34rem)]:grid-cols-2">
             {customList.map((agent) => (
-              <li key={agent.id} className="space-y-1.5 rounded-lg border border-primary/25 bg-card p-3" data-testid={`custom-subagent-${agent.id}`}>
+              <li key={agent.id} className="group flex flex-col justify-between space-y-2.5 rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-3.5 transition-colors hover:bg-muted/30" data-testid={`custom-subagent-${agent.id}`}>
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <Bot className="size-4 shrink-0 text-primary" aria-hidden />
@@ -475,9 +475,9 @@ export function WorkflowSubagentRoster({ bookId, initialScope = "all" }: Workflo
       {scope !== "book" && globalList.length > 0 ? (
         <div className="space-y-2" data-testid="runtime-global-subagent-list">
           <div className="text-xs font-semibold text-foreground">NarraFork 全局自定义子代理（{globalList.length}）</div>
-          <ul className="grid gap-2 sm:grid-cols-2">
+          <ul className="grid grid-cols-1 gap-3 [@container_(min-width:34rem)]:grid-cols-2">
             {globalList.map((agent) => (
-              <li key={agent.name} className="space-y-1.5 rounded-lg border bg-card p-3" data-testid={`global-subagent-${agent.name}`}>
+              <li key={agent.name} className="group flex flex-col justify-between space-y-2.5 rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-3.5 transition-colors hover:bg-muted/30" data-testid={`global-subagent-${agent.name}`}>
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <Globe className="size-4 shrink-0 text-primary" aria-hidden />
@@ -521,68 +521,66 @@ export function WorkflowSubagentRoster({ bookId, initialScope = "all" }: Workflo
       {scope !== "global" ? (
       <div className="space-y-2">
         <div className="text-xs font-semibold text-foreground">内置写作帮手（{NOVEL_SUBAGENT_ROSTER.length}，可直接定制并留存版本）</div>
-      <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+      <ul className="grid grid-cols-1 gap-3 [@container_(min-width:34rem)]:grid-cols-2 [@container_(min-width:56rem)]:grid-cols-3">
         {NOVEL_SUBAGENT_ROSTER.map((template) => {
           const view = ledgerViews[template.id];
           const displayName = view?.current.nameZh ?? template.nameZh;
           const displayDesc = view?.current.description ?? template.description;
           const displayTools = view?.current.tools ?? template.tools;
           return (
-          <li key={template.id} className="flex flex-col justify-between space-y-2 rounded-lg border bg-card p-3" data-testid={`workflow-subagent-${template.id}`}>
+          <li key={template.id} className="group flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-3.5 transition-colors hover:bg-muted/30" data-testid={`workflow-subagent-${template.id}`}>
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
                   <Bot className="size-4 shrink-0 text-primary" aria-hidden />
-                  <span className="truncate text-sm font-medium">{displayName}</span>
+                  <span className="truncate text-sm font-semibold text-foreground">{displayName}</span>
                   {view?.customized ? (
-                    <Badge variant="default" className="h-4 px-1 text-2xs tabular-nums">v{view.head}</Badge>
+                    <Badge variant="default" className="h-4 shrink-0 px-1 text-2xs tabular-nums">v{view.head}</Badge>
                   ) : null}
-                  {displayTools.includes(SUBMITS) ? <Badge variant="outline" className="h-4 px-1 text-2xs">交产物</Badge> : null}
+                  {displayTools.includes(SUBMITS) ? <Badge variant="outline" className="h-4 shrink-0 px-1 text-2xs border-[var(--nf-hairline)]">交产物</Badge> : null}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => viewBuiltin(template)}
+                  data-testid={`view-subagent-${template.id}`}
+                  aria-label={`查看 ${displayName}`}
+                  className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <Eye className="size-3.5" />
+                </button>
+              </div>
+              <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">{displayDesc}</p>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <div className="flex min-w-0 flex-wrap gap-1" aria-label={`${displayName}可用的工具`}>
+                {[...new Set(displayTools.map(toolDisplayName))].slice(0, 3).map((name) => (
+                  <span key={name} className="rounded-md bg-card/85 px-1.5 py-0.5 text-2xs text-muted-foreground">{name}</span>
+                ))}
+                {new Set(displayTools.map(toolDisplayName)).size > 3 ? (
+                  <span className="rounded-md bg-card/85 px-1.5 py-0.5 text-2xs text-muted-foreground">+{new Set(displayTools.map(toolDisplayName)).size - 3}</span>
+                ) : null}
+              </div>
+              {bookId ? (
                 <div className="flex shrink-0 items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => viewBuiltin(template)}
-                    data-testid={`view-subagent-${template.id}`}
-                    aria-label={`查看 ${displayName}`}
-                    className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-                    title="查看提示词与工具"
+                    onClick={() => setDrawerAgentId(template.id)}
+                    data-testid={`edit-subagent-${template.id}`}
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-[var(--nf-hairline)] bg-card px-1.5 py-0.5 text-2xs text-foreground hover:bg-muted"
                   >
-                    <Eye className="size-3.5" />
+                    <Pencil className="size-3" />
+                    定制
                   </button>
-                  {bookId ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setDrawerAgentId(template.id)}
-                        data-testid={`edit-subagent-${template.id}`}
-                        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-2xs text-foreground hover:bg-muted"
-                      >
-                        <Pencil className="size-3" />
-                        定制
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => startCopyFromTemplate(template)}
-                        data-testid={`copy-subagent-${template.id}`}
-                        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground"
-                        title="以此为模板新建独立帮手"
-                      >
-                        <CopyPlus className="size-3" />
-                        复制
-                      </button>
-                    </>
-                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => startCopyFromTemplate(template)}
+                    data-testid={`copy-subagent-${template.id}`}
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-[var(--nf-hairline)] bg-card px-1.5 py-0.5 text-2xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <CopyPlus className="size-3" />
+                    复制
+                  </button>
                 </div>
-              </div>
-              <p className="line-clamp-2 text-xs text-muted-foreground">{displayDesc}</p>
-            </div>
-            <div className="flex flex-wrap gap-1" aria-label={`${displayName}可用的工具`}>
-              {[...new Set(displayTools.map(toolDisplayName))].slice(0, 5).map((name) => (
-                <span key={name} className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">{name}</span>
-              ))}
-              {new Set(displayTools.map(toolDisplayName)).size > 5 ? (
-                <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground">+{new Set(displayTools.map(toolDisplayName)).size - 5}</span>
               ) : null}
             </div>
           </li>

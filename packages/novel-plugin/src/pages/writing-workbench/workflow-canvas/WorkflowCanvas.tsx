@@ -254,8 +254,12 @@ export function WorkflowCanvas({
         minZoom={0.25}
         maxZoom={1.6}
       >
-        <Background variant={BackgroundVariant.Dots} gap={18} size={1} />
-        <Controls showInteractive={false} fitViewOptions={{ ...FIT_VIEW_PADDING, duration: motion.viewportMs }} />
+        <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="var(--muted-foreground)" style={{ opacity: 0.2 }} />
+        <Controls
+          showInteractive={false}
+          fitViewOptions={{ ...FIT_VIEW_PADDING, duration: motion.viewportMs }}
+          className="!rounded-xl !border !border-[var(--nf-hairline)] !bg-card/90 !shadow-sm !backdrop-blur-md"
+        />
         <ViewportController
           signal={fitViewKey}
           focusRequest={activeFocus}

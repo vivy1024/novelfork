@@ -1241,10 +1241,10 @@ export function StudyAssistant({
       <aside
         aria-label="AI 研究助手"
         data-testid="study-assistant-pane"
-        className="fixed inset-y-0 right-0 z-40 flex h-full w-[min(24rem,calc(100vw-1.5rem))] flex-col border-l border-border bg-card shadow-lg 2xl:static 2xl:z-auto 2xl:w-[384px] 2xl:shrink-0 2xl:shadow-none"
+        className="fixed inset-y-0 right-0 z-40 flex h-full w-[min(24rem,calc(100vw-1.5rem))] flex-col border-l border-[var(--nf-hairline)] bg-card shadow-overlay 2xl:static 2xl:z-auto 2xl:w-[376px] 2xl:shrink-0 2xl:shadow-none"
       >
         {/* 顶栏 */}
-        <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3.5 py-2">
+        <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--nf-hairline)] px-3.5">
           <div className="flex min-w-0 items-center gap-2">
             <Sparkles className="size-4 shrink-0 text-primary" />
             <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-foreground">AI 研究助手</span>
@@ -1270,7 +1270,7 @@ export function StudyAssistant({
         </header>
 
         {/* 会话管理条：切换 / 新建 / 重命名 / 删除 */}
-        <div className="flex shrink-0 flex-col gap-1.5 border-b border-border/80 bg-background/50 px-3 py-2 text-xs">
+        <div className="flex shrink-0 flex-col gap-1.5 border-b border-[var(--nf-hairline)] bg-muted/20 px-3 py-2 text-xs">
           <div className="flex items-center gap-1.5">
             <select
               aria-label="切换研究会话"
@@ -1278,7 +1278,7 @@ export function StudyAssistant({
               value={activeThread?.id ?? ""}
               disabled={threadsLoading || threadBusy}
               onChange={(e) => void handleSelectThread(e.currentTarget.value)}
-              className="h-8 min-w-0 flex-1 truncate rounded-md border border-input bg-background px-2 text-xs text-foreground"
+              className="h-7 min-w-0 flex-1 truncate rounded-md border border-[var(--nf-hairline)] bg-card px-2 text-xs text-foreground outline-none focus:border-primary"
             >
               {threads.length === 0 && !activeThread ? (
                 <option value="">尚未建立会话（提问时自动创建）</option>
@@ -1513,10 +1513,10 @@ export function StudyAssistant({
             <div
               key={index}
               data-testid={`study-thread-msg-${index}`}
-              className={`flex flex-col gap-1.5 rounded-xl p-3 text-xs ${
+              className={`flex flex-col gap-1.5 text-xs ${
                 m.role === "user"
-                  ? "ml-4 border border-primary/25 bg-primary/8 text-foreground"
-                  : "border border-border bg-background/80 text-foreground"
+                  ? "ml-6 rounded-xl bg-primary/8 px-3.5 py-2.5 text-foreground"
+                  : "px-1 py-1 text-foreground"
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-1 text-2xs text-muted-foreground">
@@ -1695,10 +1695,10 @@ export function StudyAssistant({
         </div>
 
         {/* 底部上下文显式控制 + 提问与投递区 */}
-        <div className="flex shrink-0 flex-col gap-2 border-t border-border bg-card p-3">
+        <div className="flex shrink-0 flex-col gap-2 border-t border-[var(--nf-hairline)] bg-card p-3">
           {/* 本次提问参考书上下文可视化与主动切换/解除栏 */}
           <div
-            className="flex items-center gap-1.5 rounded-md border border-border/80 bg-background/70 px-2 py-1 text-2xs"
+            className="flex items-center gap-1.5 rounded-md bg-muted/35 px-2 py-1 text-2xs"
             data-testid="study-context-bar"
           >
             <span className="shrink-0 text-muted-foreground">提问引用：</span>
@@ -1719,7 +1719,7 @@ export function StudyAssistant({
                   if (picked) setContextOverride({ kind: "manual", book: picked });
                 }
               }}
-              className="h-7 min-w-0 flex-1 truncate rounded border border-input bg-card px-1.5 text-2xs text-foreground"
+              className="h-6 min-w-0 flex-1 truncate rounded bg-transparent px-1 text-2xs text-foreground outline-none"
             >
               <option value="auto">
                 {autoBookContext

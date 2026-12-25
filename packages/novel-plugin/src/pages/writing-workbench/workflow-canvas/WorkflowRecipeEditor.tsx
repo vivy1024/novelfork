@@ -11,7 +11,7 @@
  * - 视口按方案记在浏览器里；自动排版用分层布局，作者拖过的节点（pinned）保持原位。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Bot,
@@ -68,8 +68,8 @@ import {
 } from "./workflow-canvas-model";
 import { LEGACY_AGENT_TEMPLATE, NOVEL_SUBAGENT_ROSTER } from "../../../engine/agents/roster.js";
 import { WorkflowCanvas } from "./WorkflowCanvas";
-import { WorkflowDrawioEditor } from "./WorkflowDrawioEditor";
 import { WorkflowInspector, type SubagentOption } from "./WorkflowInspector";
+const LazyWorkflowDrawioEditor = lazy(() => import("./WorkflowDrawioEditor").then((m) => ({ default: m.WorkflowDrawioEditor })));
 import { useColorScheme } from "@/hooks/use-color-scheme";
 import { WorkflowVersionDrawer } from "./WorkflowVersionDrawer";
 import { SubagentSideDrawer } from "./SubagentSideDrawer";
@@ -355,8 +355,13 @@ export function WorkflowRecipeEditor({
   useEffect(() => {
     if (isUnsavedNew) return;
     let active = true;
-    const poll = async () => {
+    let lastPollAt = 0;
+    const poll = async (force = false) => {
       if (!active) return;
+      if (!force && document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (!force && now - lastPollAt < 3000) return;
+      lastPollAt = now;
       void loadProposal();
       if (dirtyRef.current || previewState !== null || drawioMode) return;
       const body = await fetchJsonSafe(`${apiBase}/workflow-recipes/${encodeURIComponent(recipe.id)}/versions`);
@@ -368,8 +373,8 @@ export function WorkflowRecipeEditor({
       setSyncNotice(`已同步最新版本 v${nextLedger.head}（修订 ${nextLedger.ledgerRevision}）`);
       onSaved(nextLedger.current, nextLedger);
     };
-    const timer = setInterval(() => void poll(), SYNC_POLL_MS);
-    const onFocus = () => void poll();
+    const timer = setInterval(() => void poll(false), SYNC_POLL_MS);
+    const onFocus = () => void poll(false);
     window.addEventListener("focus", onFocus);
     return () => {
       active = false;
@@ -685,10 +690,10 @@ export function WorkflowRecipeEditor({
   const effectiveSelection = inspectorTab === "recipe" ? null : selection;
 
   return (
-    <section className="flex h-full min-h-[540px] flex-col gap-2 bg-transparent" data-testid="workflow-recipe-editor">
+    <section className="flex h-full min-h-[540px] flex-col bg-card" data-testid="workflow-recipe-editor">
       {/* 单行紧凑方案状态条：draw.io 模式下隐藏，避免双层废按钮条挤压画布 */}
       {!inDrawio ? (
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto px-1">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[var(--nf-hairline)] bg-card px-3.5">
         <div className="flex min-w-0 shrink items-center gap-1.5 overflow-hidden text-xs">
           <span className="min-w-0 truncate font-semibold">{activeRecipe.name}</span>
           <span
@@ -866,7 +871,8 @@ export function WorkflowRecipeEditor({
       {/* 主无限画布（或嵌入式 draw.io 视图）+ 右上角悬浮双页配置抽屉 */}
       {drawioMode && drawioSnapshot ? (
         <div className="min-h-[420px] flex-1 overflow-hidden">
-          <WorkflowDrawioEditor
+          <Suspense fallback={<div role="status" className="flex h-full items-center justify-center text-xs text-muted-foreground">正在载入 draw.io 编辑器…</div>}>
+          <LazyWorkflowDrawioEditor
             recipe={drawioSnapshot.recipe}
             apiBase={apiBase}
             expectedRevision={drawioSnapshot.expectedRevision}
@@ -928,9 +934,10 @@ export function WorkflowRecipeEditor({
               }
             }}
           />
+          </Suspense>
         </div>
       ) : (
-      <div className="relative min-h-[420px] flex-1 overflow-hidden rounded-lg border border-border bg-[var(--nf-paper,var(--background))]">
+      <div className="relative min-h-[420px] flex-1 overflow-hidden bg-[var(--nf-paper,var(--background))]">
         <WorkflowCanvas
           fitViewKey={fitViewKey}
           focusRequest={focusRequest}
@@ -948,43 +955,45 @@ export function WorkflowRecipeEditor({
           className="h-full min-h-[420px]"
         />
 
-        {/* 画布底部居中悬浮胶囊工具坞：释放顶部纵向空间 */}
-        <div
-          role="toolbar"
-          aria-label="画布节点工具"
-          className="nf-float-pill nf-pop-enter pointer-events-auto absolute bottom-3 right-3 z-20 flex max-w-[calc(100%-3.5rem)] items-center gap-0.5 overflow-x-auto rounded-xl px-1.5 py-1 xl:right-auto xl:left-1/2 xl:-translate-x-1/2"
-          data-testid="workflow-floating-toolbar"
-        >
-          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("step")} disabled={!editable}>
-            <Plus className="size-3 shrink-0" />
-            工序
-          </Button>
-          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("runner")} disabled={!editable}>
-            <Plus className="size-3 shrink-0" />
-            执行器
-          </Button>
-          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("gate")} disabled={!editable}>
-            <Plus className="size-3 shrink-0" />
-            门禁
-          </Button>
-          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("join")} disabled={!editable}>
-            <GitMerge className="size-3 shrink-0" />
-            汇合
-          </Button>
-          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("end")} disabled={!editable}>
-            <Flag className="size-3 shrink-0" />
-            终点
-          </Button>
-          <span className="mx-0.5 h-4 w-px shrink-0 bg-border/80" aria-hidden />
-          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={autoLayout} disabled={!editable} title="自动整理节点布局（拖动过的节点保持原位）">
-            <LayoutGrid className="size-3 shrink-0" />
-            排版
-          </Button>
-          {editable && (working.layout?.pinned?.length ?? 0) > 0 ? (
-            <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={unpinAll} title="解除拖动固定，下次排版重排全部节点" data-testid="workflow-unpin-all">
-              解除固定
+        {/* 画布底部居中悬浮胶囊工具坞：用外层 flex 居中避免动画 transform 覆盖 -translate-x-1/2 */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-5 z-10 flex justify-center px-11">
+          <div
+            role="toolbar"
+            aria-label="画布节点工具"
+            className="nf-float-pill nf-pop-enter pointer-events-auto flex max-w-full items-center gap-0.5 overflow-x-auto rounded-xl px-1.5 py-1"
+            data-testid="workflow-floating-toolbar"
+          >
+            <Button type="button" size="xs" variant="ghost" className="h-6 shrink-0 whitespace-nowrap px-1.5 text-2xs" onClick={() => addNode("step")} disabled={!editable}>
+              <Plus className="size-3 shrink-0" />
+              工序
             </Button>
-          ) : null}
+            <Button type="button" size="xs" variant="ghost" className="h-6 shrink-0 whitespace-nowrap px-1.5 text-2xs" onClick={() => addNode("runner")} disabled={!editable}>
+              <Plus className="size-3 shrink-0" />
+              执行器
+            </Button>
+            <Button type="button" size="xs" variant="ghost" className="h-6 shrink-0 whitespace-nowrap px-1.5 text-2xs" onClick={() => addNode("gate")} disabled={!editable}>
+              <Plus className="size-3 shrink-0" />
+              门禁
+            </Button>
+            <Button type="button" size="xs" variant="ghost" className="h-6 shrink-0 whitespace-nowrap px-1.5 text-2xs" onClick={() => addNode("join")} disabled={!editable}>
+              <GitMerge className="size-3 shrink-0" />
+              汇合
+            </Button>
+            <Button type="button" size="xs" variant="ghost" className="h-6 shrink-0 whitespace-nowrap px-1.5 text-2xs" onClick={() => addNode("end")} disabled={!editable}>
+              <Flag className="size-3 shrink-0" />
+              终点
+            </Button>
+            <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/80" aria-hidden />
+            <Button type="button" size="xs" variant="ghost" className="h-6 shrink-0 whitespace-nowrap px-1.5 text-2xs" onClick={autoLayout} disabled={!editable} title="自动整理节点布局（拖动过的节点保持原位）">
+              <LayoutGrid className="size-3 shrink-0" />
+              排版
+            </Button>
+            {editable && (working.layout?.pinned?.length ?? 0) > 0 ? (
+              <Button type="button" size="xs" variant="ghost" className="h-6 shrink-0 whitespace-nowrap px-1.5 text-2xs" onClick={unpinAll} title="解除拖动固定，下次排版重排全部节点" data-testid="workflow-unpin-all">
+                解除固定
+              </Button>
+            ) : null}
+          </div>
         </div>
 
         {inReview && proposal ? (
@@ -1005,19 +1014,19 @@ export function WorkflowRecipeEditor({
 
         {inspectorOpen ? (
           <aside
-            className="absolute top-3 right-3 bottom-3 z-20 flex w-[320px] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-lg border border-border/90 bg-card/95 shadow-lg backdrop-blur-md"
+            className="absolute top-3 right-3 bottom-3 z-20 flex w-[min(300px,calc(100%-1.5rem))] flex-col overflow-hidden rounded-xl border border-[var(--nf-hairline)] bg-card/95 shadow-overlay backdrop-blur-md"
             data-testid="workflow-floating-inspector"
           >
-            <div className="flex shrink-0 items-center justify-between border-b border-border/70 px-2.5 py-1.5">
-              <div className="inline-flex rounded bg-muted/60 p-0.5 text-2xs" role="tablist" aria-label="配置面板页签">
+            <div className="flex shrink-0 items-center justify-between border-b border-[var(--nf-hairline)] px-3 py-2">
+              <div className="inline-flex rounded-lg bg-muted/60 p-0.5 text-2xs" role="tablist" aria-label="配置面板页签">
                 <button
                   type="button"
                   role="tab"
                   aria-selected={inspectorTab === "item"}
                   disabled={!selection}
                   onClick={() => setInspectorTab("item")}
-                  className={`rounded px-2 py-0.5 font-medium transition-colors disabled:opacity-40 ${
-                    inspectorTab === "item" ? "bg-card text-primary shadow-2xs" : "text-muted-foreground hover:text-foreground"
+                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors disabled:opacity-40 ${
+                    inspectorTab === "item" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
                   本步配置
@@ -1027,8 +1036,8 @@ export function WorkflowRecipeEditor({
                   role="tab"
                   aria-selected={inspectorTab === "recipe"}
                   onClick={() => setInspectorTab("recipe")}
-                  className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                    inspectorTab === "recipe" ? "bg-card text-primary shadow-2xs" : "text-muted-foreground hover:text-foreground"
+                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                    inspectorTab === "recipe" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
                   方案设置

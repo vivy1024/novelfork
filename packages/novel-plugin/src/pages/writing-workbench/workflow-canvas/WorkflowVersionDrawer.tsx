@@ -188,12 +188,12 @@ export function WorkflowVersionDrawer({
 
   return (
     <div
-      className="rounded-lg border border-border/80 bg-card/90 text-xs"
+      className="border-t border-[var(--nf-hairline)] bg-card text-xs"
       data-testid="workflow-version-drawer"
     >
       {pendingProposal ? (
         <div
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-primary/5 px-3 py-1.5"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--nf-hairline)] bg-primary/5 px-3.5 py-1.5"
           data-testid="workflow-pending-proposal"
         >
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -292,16 +292,16 @@ export function WorkflowVersionDrawer({
       </div>
 
       {open ? (
-        <div className="border-t border-border/70 px-3 py-2 space-y-2">
+        <div className="border-t border-[var(--nf-hairline)] px-3.5 py-2.5 space-y-2 bg-muted/10">
           {error ? (
-            <div role="alert" className="rounded border border-destructive/40 bg-destructive/5 px-2 py-1 text-2xs text-destructive">
+            <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-2xs text-destructive">
               {error}
             </div>
           ) : null}
           {dirty ? (
             <p className="text-2xs text-warning">当前有未保存修改；请先保存或放弃后再切换或回退版本。</p>
           ) : null}
-          <ul className="max-h-48 space-y-1.5 overflow-y-auto pr-1" data-testid="workflow-version-list">
+          <ul className="max-h-48 space-y-1 overflow-y-auto pr-1" data-testid="workflow-version-list">
             {sortedVersions.map((ver) => {
               const isHead = ver.rev === currentHead;
               const isPreviewing = previewRev === ver.rev;
@@ -310,12 +310,12 @@ export function WorkflowVersionDrawer({
                 <li
                   key={ver.rev}
                   className={cn(
-                    "flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 transition-colors",
+                    "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 transition-colors",
                     isPreviewing
-                      ? "border-warning/60 bg-warning/10"
+                      ? "border-warning/45 bg-warning/10"
                       : isHead
-                        ? "border-primary/40 bg-primary/5"
-                        : "border-border/60 bg-background/60",
+                        ? "border-primary/35 bg-primary/6"
+                        : "border-[var(--nf-hairline)] bg-card",
                   )}
                 >
                   <div className="min-w-0 flex-1 space-y-0.5">

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
   Check,
@@ -20,14 +20,12 @@ import {
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Empty,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
 } from "@/components/ui/empty";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { fetchJson } from "@/lib/api-client";
 import {
@@ -273,6 +271,177 @@ function defaultRankKeys(platform: "all" | "qidian" | "fanqie"): string[] {
   return platform === "fanqie" ? ["male_read"] : ["newbook"];
 }
 
+type DecoratedRankRecord = RankRecord & { readonly source: string };
+
+const MarketRankSnapshotTable = memo(function MarketRankSnapshotTable({
+  records,
+  expandedIntros,
+  searchQuery,
+  onToggleIntro,
+  onSampleChapters,
+}: {
+  readonly records: readonly DecoratedRankRecord[];
+  readonly expandedIntros: Readonly<Record<string, boolean>>;
+  readonly searchQuery: string;
+  readonly onToggleIntro: (key: string) => void;
+  readonly onSampleChapters: (record: RankRecord) => void;
+}) {
+  if (records.length === 0) {
+    return (
+      <Empty className="py-16">
+        <EmptyHeader>
+          <EmptyTitle className="text-sm">未找到匹配的书籍快照</EmptyTitle>
+          <EmptyDescription className="text-xs">
+            {searchQuery ? "可尝试清空搜索关键词或重置题材筛选" : "点右上角「扫一次并留存」，结果将缓存在本机。"}
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
+  }
+
+  return (
+    <div className="overflow-x-auto">
+      <Table>
+        <TableHeader>
+          <TableRow className="border-b border-[var(--nf-hairline)] hover:bg-transparent">
+            <TableHead className="w-10 text-2xs font-medium text-muted-foreground">#</TableHead>
+            <TableHead className="w-44 text-2xs font-medium text-muted-foreground">作品</TableHead>
+            <TableHead className="w-24 text-2xs font-medium text-muted-foreground">作者</TableHead>
+            <TableHead className="w-20 text-2xs font-medium text-muted-foreground">题材</TableHead>
+            <TableHead className="text-2xs font-medium text-muted-foreground">简介</TableHead>
+            <TableHead className="w-24 text-2xs font-medium text-muted-foreground">来源</TableHead>
+            <TableHead className="w-16 text-right text-2xs font-medium text-muted-foreground">操作</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {records.map((record) => {
+            const rowKey = `${record.platform}-${record.rank_type}-${record.book_id}-${record.rank}`;
+            const targetUrl = bookUrl(record.platform, record.book_id);
+            const isExpanded = expandedIntros[rowKey] ?? false;
+            const isTop3 = record.rank <= 3;
+
+            return (
+              <TableRow key={rowKey} className="group border-b border-[var(--nf-hairline)] transition-colors hover:bg-muted/25">
+                <TableCell className={`font-mono text-xs tabular-nums ${isTop3 ? "font-semibold text-primary" : "text-muted-foreground"}`}>
+                  {record.rank}
+                </TableCell>
+                <TableCell>
+                  <div className="flex flex-col gap-0.5">
+                    {targetUrl ? (
+                      <a
+                        href={targetUrl}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        className="inline-flex items-center gap-1 font-medium text-foreground transition-colors hover:text-primary hover:underline"
+                      >
+                        <span className="truncate">{record.title}</span>
+                        <ExternalLink className="size-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-60" />
+                      </a>
+                    ) : (
+                      <span className="font-medium text-foreground">{record.title}</span>
+                    )}
+                    {record.word_count ? (
+                      <span className="text-2xs text-muted-foreground tabular-nums">
+                        {record.word_count > 10000 ? `${(record.word_count / 10000).toFixed(1)}万字` : `${record.word_count}字`}
+                      </span>
+                    ) : null}
+                  </div>
+                </TableCell>
+                <TableCell className="text-xs text-muted-foreground">{record.author || "—"}</TableCell>
+                <TableCell>
+                  <span className="inline-flex items-center rounded-md bg-muted/60 px-1.5 py-0.5 text-2xs text-foreground/85">
+                    {record.category || "未分类"}
+                  </span>
+                </TableCell>
+                <TableCell className="text-xs">
+                  {record.intro?.trim() ? (
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      className="cursor-pointer select-text rounded-md px-1 py-0.5 transition-colors hover:bg-muted/40"
+                      onClick={() => onToggleIntro(rowKey)}
+                      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") onToggleIntro(rowKey); }}
+                    >
+                      <p className={isExpanded ? "whitespace-pre-wrap leading-relaxed text-foreground/90" : "line-clamp-2 leading-snug text-muted-foreground"}>
+                        {record.intro}
+                      </p>
+                      <div className="mt-0.5 inline-flex items-center gap-0.5 text-2xs text-primary/85">
+                        {isExpanded ? (
+                          <><span>收起</span><ChevronUp className="size-3" /></>
+                        ) : (
+                          <><span>展开完整简介</span><ChevronDown className="size-3" /></>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <span className="text-muted-foreground">—</span>
+                  )}
+                </TableCell>
+                <TableCell className="text-2xs text-muted-foreground">{record.source}</TableCell>
+                <TableCell className="text-right">
+                  {record.platform === "fanqie" ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-6 gap-1 px-1.5 text-2xs text-muted-foreground hover:text-foreground"
+                      onClick={() => onSampleChapters(record)}
+                    >
+                      <Sparkles className="size-3 text-warning" />
+                      采样
+                    </Button>
+                  ) : (
+                    <span className="text-2xs text-muted-foreground">—</span>
+                  )}
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
+    </div>
+  );
+});
+
+const MarketAnalysisPane = memo(function MarketAnalysisPane({
+  markdown,
+  totalBooks,
+  totalSnapshots,
+}: {
+  readonly markdown: string;
+  readonly totalBooks: number;
+  readonly totalSnapshots: number;
+}) {
+  return (
+    <div
+      className="flex min-w-[280px] flex-1 flex-col overflow-auto bg-muted/10 px-5 py-4"
+      data-testid="market-analysis-panel"
+    >
+      <div className="mb-3 flex items-center justify-between border-b border-[var(--nf-hairline)] pb-2.5">
+        <div className="flex items-center gap-2">
+          <BarChart3 className="size-4 text-primary" />
+          <h2 className="text-sm font-semibold text-foreground">市场分析</h2>
+        </div>
+        <div className="flex items-center gap-1.5 text-2xs text-muted-foreground tabular-nums">
+          <span>{totalBooks} 本书</span>
+          <span>·</span>
+          <span>{totalSnapshots} 份快照</span>
+        </div>
+      </div>
+
+      {markdown ? (
+        <div className="prose prose-sm dark:prose-invert max-w-none leading-relaxed prose-headings:font-semibold prose-h1:text-base prose-h1:mb-2 prose-h2:mt-4 prose-h2:mb-1.5 prose-h2:text-xs prose-p:text-xs prose-li:text-xs">
+          <MarkdownRenderer content={markdown} />
+        </div>
+      ) : (
+        <div className="flex flex-1 flex-col items-center justify-center gap-2 py-16 text-center text-muted-foreground">
+          <BarChart3 className="size-7 stroke-1 opacity-35" />
+          <p className="text-xs">还没有分析数据，点右上角扫一次榜即可生成趋势报告。</p>
+        </div>
+      )}
+    </div>
+  );
+});
+
 export function MarketResearchPage() {
   const storedPrefs = useMemo(() => loadLocalScanPrefs(), []);
   const [platform, setPlatform] = useState<"all" | "qidian" | "fanqie">(storedPrefs.platform ?? "qidian");
@@ -443,7 +612,11 @@ export function MarketResearchPage() {
     return () => window.clearTimeout(timer);
   }, [categories, limit, platform, rankKeys]);
 
-  // 拖动分栏宽度控制
+  // 拖动分栏宽度控制（rAF 合帧 + 仅松手时落盘 localStorage）
+  const splitterRafRef = useRef<number | null>(null);
+  const latestRatioRef = useRef(splitRatio);
+  latestRatioRef.current = splitRatio;
+
   const handleSplitterMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
     isDraggingSplitter.current = true;
@@ -452,16 +625,26 @@ export function MarketResearchPage() {
 
     const onMouseMove = (moveEvent: MouseEvent) => {
       if (!isDraggingSplitter.current) return;
-      const rect = container.getBoundingClientRect();
       const clientX = moveEvent.clientX;
-      const newLeftPct = Math.round(((clientX - rect.left) / rect.width) * 100);
-      const clamped = Math.min(75, Math.max(30, newLeftPct));
-      setSplitRatio(clamped);
-      saveSplitRatio(clamped);
+      if (splitterRafRef.current !== null) return;
+      splitterRafRef.current = window.requestAnimationFrame(() => {
+        splitterRafRef.current = null;
+        const rect = container.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const newLeftPct = Math.round(((clientX - rect.left) / rect.width) * 100);
+        const clamped = Math.min(75, Math.max(30, newLeftPct));
+        latestRatioRef.current = clamped;
+        setSplitRatio(clamped);
+      });
     };
 
     const onMouseUp = () => {
       isDraggingSplitter.current = false;
+      if (splitterRafRef.current !== null) {
+        window.cancelAnimationFrame(splitterRafRef.current);
+        splitterRafRef.current = null;
+      }
+      saveSplitRatio(latestRatioRef.current);
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
     };
@@ -497,9 +680,9 @@ export function MarketResearchPage() {
     setCustomGenre("");
   }
 
-  function toggleIntro(key: string) {
+  const toggleIntro = useCallback((key: string) => {
     setExpandedIntros((prev) => ({ ...prev, [key]: !prev[key] }));
-  }
+  }, []);
 
   async function scanNow() {
     setScanning(true);
@@ -636,7 +819,7 @@ export function MarketResearchPage() {
     await persistLexicon(next);
   }
 
-  async function sampleChapters(record: RankRecord) {
+  const sampleChapters = useCallback(async (record: RankRecord) => {
     setSampleBookId(record.book_id);
     setSampleBookTitle(record.title);
     setSampling(true);
@@ -659,604 +842,293 @@ export function MarketResearchPage() {
     } finally {
       setSampling(false);
     }
-  }
+  }, []);
+
+  const handleSampleChapters = useCallback((record: RankRecord) => {
+    void sampleChapters(record);
+  }, [sampleChapters]);
 
   const analysis = snapshotsQuery.data?.analysis;
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-auto" data-testid="market-research-page">
-      <div className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-5 p-6 sm:px-8">
-      {/* 顶部标题栏 */}
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/70 pb-4">
-        <div>
-          <h1 className="nf-display flex items-center gap-2 text-2xl font-semibold tracking-tight text-foreground">
-            <TrendingUp className="size-5 text-primary" />
-            市场风向
-          </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            采集起点与番茄公开榜单快照，分析热门题材、黄金三章节奏与市场分布（结果保存在本机）。
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button onClick={() => void scanNow()} disabled={scanning}>
-            {scanning ? <LoaderCircle className="mr-2 size-4 animate-spin" /> : null}
-            {scanning ? "正在扫榜…" : "扫一次并留存"}
-          </Button>
-        </div>
-      </div>
-
-      {/* 1. 扫榜配置卡片 */}
-      <Card className="shrink-0">
-        <CardHeader>
-          <CardTitle>扫哪些榜</CardTitle>
-          <CardDescription>
-            每个平台每次最多扫 2 个榜，换题材不用重扫。
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          {/* 平台选择 */}
-          <div className="flex items-center gap-3">
-            <span className="text-xs font-medium text-muted-foreground">目标平台：</span>
-            <div className="flex flex-wrap gap-2">
-              {(["qidian", "fanqie", "all"] as const).map((item) => (
-                <Button
-                  key={item}
-                  size="sm"
-                  variant={platform === item ? "default" : "outline"}
-                  onClick={() => {
-                    setPlatform(item);
-                    setRankKeys(defaultRankKeys(item));
-                  }}
-                >
-                  {PLATFORM_LABEL[item]}
-                </Button>
-              ))}
-            </div>
-          </div>
-
-          {/* 榜单选择 */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-medium text-muted-foreground">抓取榜单（至多选 2 个）：</span>
-            {rankOptions.map((rank) => {
-              const active = rankKeys.includes(rank.key);
-              return (
-                <Button
-                  key={rank.key}
-                  size="sm"
-                  variant={active ? "secondary" : "ghost"}
-                  onClick={() => {
-                    setRankKeys((current) => {
-                      if (current.includes(rank.key)) return current.filter((key) => key !== rank.key);
-                      return [...current, rank.key].slice(-2);
-                    });
-                  }}
-                >
-                  {active ? <Check className="mr-1 size-3.5" /> : null}
-                  {rank.name}
-                </Button>
-              );
-            })}
-          </div>
-
-          {/* 题材自由配置 */}
-          <div className="space-y-2 border-t pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-medium">关注题材</span>
-                <span className="text-xs text-muted-foreground">
-                  （已选中 {categories.length} 个；空选为全题材）
-                </span>
-              </div>
-              <div className="flex items-center gap-1.5 text-xs">
-                <Button type="button" size="xs" variant="ghost" onClick={selectAllCategories}>全选</Button>
-                <Button type="button" size="xs" variant="ghost" onClick={clearAllCategories}>清空</Button>
-                <Button type="button" size="xs" variant="ghost" onClick={invertCategories}>反选</Button>
-              </div>
+    <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-auto bg-card" data-testid="market-research-page">
+      <div className="mx-auto flex w-full max-w-[1680px] flex-1 flex-col gap-4 px-5 py-4 sm:px-6">
+        {/* 顶栏与紧凑扫榜控制带（首屏直接展现下方榜单与报告主舞台） */}
+        <header className="space-y-3 border-b border-[var(--nf-hairline)] pb-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-baseline gap-2.5">
+              <h1 className="nf-display flex items-center gap-2 text-lg font-semibold tracking-tight text-foreground">
+                <TrendingUp className="size-4 text-primary" />
+                市场风向
+              </h1>
+              <span className="text-2xs text-muted-foreground tabular-nums">
+                {analysis?.summary.total_books ?? 0} 本书 · {analysis?.summary.total_snapshots ?? 0} 份本机快照
+                {latestRecords[0] ? ` · 最近观察 ${latestRecords[0].observed_at}` : ""}
+              </span>
             </div>
 
-            <div className="flex flex-wrap gap-1.5" data-testid="market-genre-options">
-              {genreOptions.map((genre) => {
-                const active = categories.includes(genre);
-                return (
-                  <Button
-                    key={genre}
-                    size="sm"
-                    variant={active ? "secondary" : "outline"}
-                    aria-pressed={active}
-                    className="h-7 text-xs"
-                    onClick={() => toggleCategory(genre)}
+            <div className="flex flex-wrap items-center gap-2">
+              {/* 平台分段胶囊 */}
+              <div className="inline-flex rounded-lg bg-muted/60 p-0.5 text-xs" role="group" aria-label="目标平台">
+                {(["qidian", "fanqie", "all"] as const).map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    aria-pressed={platform === item}
+                    onClick={() => {
+                      setPlatform(item);
+                      setRankKeys(defaultRankKeys(item));
+                    }}
+                    className={`h-7 rounded-md px-2.5 font-medium transition-colors ${
+                      platform === item ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
+                    }`}
                   >
-                    {active ? <Check className="mr-1 size-3" /> : null}
-                    {genre}
-                  </Button>
-                );
-              })}
-            </div>
+                    {PLATFORM_LABEL[item]}
+                  </button>
+                ))}
+              </div>
 
-            {/* 自定义题材添加输入 */}
-            <div className="flex max-w-md items-center gap-2 pt-1">
-              <Input
-                aria-label="自定义题材"
-                value={customGenre}
-                placeholder="输入任意自定义题材（回车快速加入）"
-                onChange={(event) => setCustomGenre(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    addCustomGenre();
-                  }
-                }}
-              />
-              <Button type="button" size="sm" variant="outline" onClick={addCustomGenre}>
-                <Plus className="mr-1 size-3.5" />
-                添加
+              {/* 保留本数紧凑控制 */}
+              <div className="flex items-center gap-1.5 rounded-lg border border-[var(--nf-hairline)] bg-muted/20 px-2 py-0.5 text-xs">
+                <label htmlFor="market-scan-limit" className="shrink-0 text-2xs text-muted-foreground">每榜</label>
+                <Input
+                  id="market-scan-limit"
+                  aria-label="每个榜保留多少本"
+                  type="number"
+                  min={1}
+                  max={MAX_SCAN_LIMIT}
+                  value={limit}
+                  onChange={(event) => setLimit(clampLimit(Number(event.target.value)))}
+                  className="h-6 w-14 border-0 bg-transparent px-1 text-center text-xs tabular-nums shadow-none focus-visible:ring-0"
+                />
+                <span className="h-3.5 w-px bg-[var(--nf-hairline)]" aria-hidden />
+                <div className="hidden items-center gap-0.5 sm:flex">
+                  {[10, 20, 50, 100, 200].map((num) => (
+                    <button
+                      key={num}
+                      type="button"
+                      onClick={() => setLimit(num)}
+                      className={`h-6 rounded px-1.5 text-2xs tabular-nums transition-colors ${
+                        limit === num ? "bg-primary/12 font-medium text-primary" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                      }`}
+                    >
+                      {num} 本
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <Button size="sm" className="h-8 gap-1.5 px-3 text-xs" onClick={() => void scanNow()} disabled={scanning}>
+                {scanning ? <LoaderCircle className="size-3.5 animate-spin" /> : null}
+                {scanning ? "正在扫榜…" : "扫一次并留存"}
               </Button>
             </div>
           </div>
 
-          {/* 条数配置快捷选择 */}
-          <div className="flex flex-wrap items-center gap-4 border-t pt-3">
-            <Field className="max-w-[200px]">
-              <FieldLabel htmlFor="market-scan-limit">每榜保留本数：</FieldLabel>
-              <Input
-                id="market-scan-limit"
-                aria-label="每个榜保留多少本"
-                type="number"
-                min={1}
-                max={MAX_SCAN_LIMIT}
-                value={limit}
-                onChange={(event) => setLimit(clampLimit(Number(event.target.value)))}
-              />
-              <FieldDescription>1–{MAX_SCAN_LIMIT} 本，写入本机快照。</FieldDescription>
-            </Field>
+          {/* 榜单与题材筛选紧凑条 */}
+          <div className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-0.5 text-2xs font-medium text-muted-foreground">榜单（至多 2 个）</span>
+              {rankOptions.map((rank) => {
+                const active = rankKeys.includes(rank.key);
+                return (
+                  <button
+                    key={rank.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setRankKeys((current) => {
+                        if (current.includes(rank.key)) return current.filter((key) => key !== rank.key);
+                        return [...current, rank.key].slice(-2);
+                      });
+                    }}
+                    className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors ${
+                      active
+                        ? "bg-primary/12 text-primary"
+                        : "bg-muted/45 text-muted-foreground hover:bg-muted/75 hover:text-foreground"
+                    }`}
+                  >
+                    {active ? <Check className="size-3" /> : null}
+                    {rank.name}
+                  </button>
+                );
+              })}
+            </div>
 
-            <div className="flex items-center gap-1 self-end pb-3 text-xs">
-              <span className="text-muted-foreground">快捷档位：</span>
-              {[10, 20, 50, 100, 200].map((num) => (
-                <Button
-                  key={num}
-                  type="button"
-                  size="xs"
-                  variant={limit === num ? "default" : "outline"}
-                  onClick={() => setLimit(num)}
-                >
-                  {num} 本
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="mr-0.5 text-2xs font-medium text-muted-foreground">
+                  关注题材（已选中 {categories.length} 个）
+                </span>
+                <div className="flex flex-wrap items-center gap-1" data-testid="market-genre-options">
+                  {genreOptions.map((genre) => {
+                    const active = categories.includes(genre);
+                    return (
+                      <Button
+                        key={genre}
+                        size="xs"
+                        variant={active ? "secondary" : "ghost"}
+                        aria-pressed={active}
+                        className={`h-6 rounded-md px-2 text-2xs ${
+                          active ? "bg-primary/12 text-primary hover:bg-primary/18" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                        }`}
+                        onClick={() => toggleCategory(genre)}
+                      >
+                        {active ? <Check className="mr-0.5 size-3" /> : null}
+                        {genre}
+                      </Button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1">
+                <Button type="button" size="xs" variant="ghost" className="h-6 px-1.5 text-2xs text-muted-foreground" onClick={selectAllCategories}>全选</Button>
+                <Button type="button" size="xs" variant="ghost" className="h-6 px-1.5 text-2xs text-muted-foreground" onClick={clearAllCategories}>清空</Button>
+                <Button type="button" size="xs" variant="ghost" className="h-6 px-1.5 text-2xs text-muted-foreground" onClick={invertCategories}>反选</Button>
+                <span className="mx-0.5 h-3.5 w-px bg-[var(--nf-hairline)]" aria-hidden />
+                <Input
+                  aria-label="自定义题材"
+                  value={customGenre}
+                  placeholder="自定义题材…"
+                  className="h-6 w-28 rounded-md border-[var(--nf-hairline)] bg-muted/20 px-2 text-2xs"
+                  onChange={(event) => setCustomGenre(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      addCustomGenre();
+                    }
+                  }}
+                />
+                <Button type="button" size="xs" variant="ghost" className="h-6 gap-0.5 px-1.5 text-2xs" onClick={addCustomGenre}>
+                  <Plus className="size-3" />
+                  添加
                 </Button>
-              ))}
+              </div>
             </div>
           </div>
 
-          {scanSummary ? <Alert data-testid="market-scan-summary"><AlertTitle>扫榜已完成</AlertTitle><AlertDescription>{scanSummary}</AlertDescription></Alert> : null}
-          {scanError ? <Alert className="border-destructive/40" data-testid="market-scan-error"><AlertTitle>扫榜出现问题</AlertTitle><AlertDescription>{scanError}</AlertDescription></Alert> : null}
+          {scanSummary ? (
+            <Alert className="border-success/30 bg-success/5 py-2" data-testid="market-scan-summary">
+              <AlertTitle className="text-xs">扫榜已完成</AlertTitle>
+              <AlertDescription className="text-xs">{scanSummary}</AlertDescription>
+            </Alert>
+          ) : null}
+          {scanError ? (
+            <Alert className="border-destructive/35 bg-destructive/5 py-2" data-testid="market-scan-error">
+              <AlertTitle className="text-xs">扫榜出现问题</AlertTitle>
+              <AlertDescription className="text-xs">{scanError}</AlertDescription>
+            </Alert>
+          ) : null}
           {failedRanks.length > 0 ? (
-            <Alert data-testid="market-rank-health">
-              <AlertTitle>来源与时效状态</AlertTitle>
-              <AlertDescription>
-                <ul className="mt-1 list-disc pl-5">
+            <Alert className="border-warning/30 bg-warning/5 py-2" data-testid="market-rank-health">
+              <AlertTitle className="text-xs">来源与时效状态</AlertTitle>
+              <AlertDescription className="text-2xs">
+                <ul className="mt-0.5 flex flex-wrap gap-x-4 gap-y-0.5">
                   {failedRanks.map((rank) => (
-                    <li key={`${rank.platform}-${rank.rankType}`}>{rank.reason}</li>
+                    <li key={`${rank.platform}-${rank.rankType}`}>· {rank.reason}</li>
                   ))}
                 </ul>
               </AlertDescription>
             </Alert>
           ) : null}
-        </CardContent>
-      </Card>
+        </header>
 
-      {/* 2. 榜单管理与自定义探测 */}
-      <Card className="shrink-0" data-testid="market-rank-manager">
-        <CardHeader>
-          <CardTitle>自定义榜单</CardTitle>
-          <CardDescription>添加起点或番茄的榜单链接，保存前先点「探测链接」确认能读出书。</CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted-foreground">内置官方榜：</span>
-            {(ranksQuery.data?.qidian ?? []).map((rank) => (
-              <Badge key={`qidian-${rank.key}`} variant="outline">起点 · {rank.name}</Badge>
-            ))}
-            {(ranksQuery.data?.fanqie ?? []).map((rank) => (
-              <Badge key={`fanqie-${rank.key}`} variant="outline">番茄 · {rank.name}</Badge>
-            ))}
-          </div>
-
-          <div className="grid gap-2 md:grid-cols-[120px_1fr_1fr_1.8fr_auto_auto]" data-testid="market-custom-rank-form">
-            <select
-              aria-label="自定义榜平台"
-              className="h-8 rounded-md border border-input bg-transparent px-2 text-xs"
-              value={rankForm.platform}
-              onChange={(event) => {
-                const next = event.target.value as "qidian" | "fanqie";
-                setRankForm((current) => ({ ...current, platform: next }));
-              }}
-            >
-              <option value="qidian">起点 (qidian.com)</option>
-              <option value="fanqie">番茄 (fanqienovel.com)</option>
-            </select>
-            <Input
-              aria-label="自定义榜 key"
-              placeholder="key（字母/数字/下划线）"
-              value={rankForm.key}
-              onChange={(event) => {
-                const key = event.target.value;
-                setRankForm((current) => ({ ...current, key }));
-              }}
-            />
-            <Input
-              aria-label="自定义榜名称"
-              placeholder="榜单显示名"
-              value={rankForm.name}
-              onChange={(event) => {
-                const name = event.target.value;
-                setRankForm((current) => ({ ...current, name }));
-              }}
-            />
-            <Input
-              aria-label="自定义榜 URL"
-              placeholder="https://www.qidian.com/rank/..."
-              value={rankForm.url}
-              onChange={(event) => {
-                const url = event.target.value;
-                setRankForm((current) => ({ ...current, url }));
-              }}
-            />
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={probing || !rankForm.url.trim()}
-              onClick={() => void probeCustomRank()}
-            >
-              {probing ? <LoaderCircle className="mr-1 size-3.5 animate-spin" /> : <Eye className="mr-1 size-3.5" />}
-              探测链接
-            </Button>
-            <Button type="button" size="sm" disabled={rankBusy} onClick={() => void addCustomRank()}>
-              <Plus className="mr-1 size-4" />
-              添加榜
-            </Button>
-          </div>
-
-          {/* 探测结果实时预览 */}
-          {probeResult ? (
-            <div className="rounded-md border bg-muted/30 p-3 text-xs">
-              <div className="flex items-center justify-between font-medium">
-                <span>探测结果：{probeResult.ok ? "解析成功" : "解析未命中"}</span>
-                {probeResult.error ? <span className="text-destructive">{probeResult.error}</span> : null}
-              </div>
-              {probeResult.sampleBooks && probeResult.sampleBooks.length > 0 ? (
-                <ul className="mt-2 space-y-1">
-                  {probeResult.sampleBooks.map((b, i) => (
-                    <li key={b.book_id || i} className="text-muted-foreground">
-                      第 {i + 1} 本：《{b.title}》· 作者：{b.author || "未知"} · 题材：{b.category || "未分类"}
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-            </div>
-          ) : null}
-
-          {rankError ? <Alert className="border-destructive/40"><AlertTitle>榜单操作失败</AlertTitle><AlertDescription>{rankError}</AlertDescription></Alert> : null}
-
-          {customRanks.length === 0 ? (
-            <p className="text-xs text-muted-foreground">当前还没有自定义榜。添加并通过探测后，可直接在上方勾选抓取。</p>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>平台</TableHead>
-                  <TableHead>key</TableHead>
-                  <TableHead>名称</TableHead>
-                  <TableHead>抓取 URL</TableHead>
-                  <TableHead className="w-[80px]" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {customRanks.map((rank) => (
-                  <TableRow key={rank.key}>
-                    <TableCell><Badge variant="outline">{PLATFORM_LABEL[rank.platform]}</Badge></TableCell>
-                    <TableCell className="font-mono text-xs">{rank.key}</TableCell>
-                    <TableCell className="font-medium">{rank.name}</TableCell>
-                    <TableCell className="max-w-[280px] truncate text-xs text-muted-foreground" title={rank.url}>{rank.url}</TableCell>
-                    <TableCell>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        disabled={rankBusy}
-                        aria-label={`删除自定义榜 ${rank.name}`}
-                        onClick={() => void removeCustomRank(rank.key)}
-                      >
-                        <Trash2 className="size-3.5 text-muted-foreground hover:text-destructive" />
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* 3. 题材词库管理 */}
-      <Card className="shrink-0" data-testid="market-lexicon-manager">
-        <CardHeader>
-          <CardTitle>题材别名</CardTitle>
-          <CardDescription>
-            给题材加别名，平台叫法不同时也能算到一起。
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <div className="flex max-w-2xl flex-wrap items-center gap-2">
-            <Input
-              aria-label="词库标准类目"
-              placeholder="标准类目（如 诸天）"
-              value={lexiconCanonical}
-              onChange={(event) => setLexiconCanonical(event.target.value)}
-            />
-            <Input
-              aria-label="词库别名"
-              placeholder="新增别名（如 无限流）"
-              value={lexiconAlias}
-              onChange={(event) => setLexiconAlias(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  void addLexiconAlias();
-                }
-              }}
-            />
-            <Button type="button" size="sm" variant="outline" disabled={lexiconBusy} onClick={() => void addLexiconAlias()}>
-              <Plus className="mr-1 size-3.5" />
-              添加别名
-            </Button>
-          </div>
-
-          {lexiconError ? <Alert className="border-destructive/40"><AlertTitle>词库未保存</AlertTitle><AlertDescription>{lexiconError}</AlertDescription></Alert> : null}
-
-          <div className="flex flex-col gap-2.5">
-            {lexiconEntries.map(([canonical, aliases]) => (
-              <div key={canonical} className="flex flex-wrap items-center gap-1.5">
-                <Badge className="font-medium">{canonical}</Badge>
-                {aliases.filter((alias) => alias !== canonical).map((alias) => (
-                  <Badge key={`${canonical}-${alias}`} variant="secondary" className="gap-1 pl-2 pr-1">
-                    {alias}
-                    <button
-                      type="button"
-                      disabled={lexiconBusy}
-                      aria-label={`删除别名 ${alias}`}
-                      className="rounded-full p-0.5 hover:bg-muted"
-                      onClick={() => void removeLexiconAlias(canonical, alias)}
-                    >
-                      <Trash2 className="size-2.5 text-muted-foreground hover:text-destructive" />
-                    </button>
-                  </Badge>
-                ))}
-              </div>
-            ))}
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* 4. 可拖拽分割布局：左侧快照列表 vs 右侧完整深度分析 */}
-      <div
-        ref={splitterContainerRef}
-        className="relative flex min-h-[600px] w-full items-stretch overflow-hidden rounded-xl border bg-card shadow-sm"
-        data-testid="market-splitter-container"
-      >
-        {/* 左栏：快照书单 */}
+        {/* 核心主舞台：可拖拽双栏（左侧高密度榜单快照 vs 右侧深度分析阅读） */}
         <div
-          className="flex min-w-[300px] flex-col overflow-auto p-4"
-          style={{ width: `${splitRatio}%` }}
+          ref={splitterContainerRef}
+          className="relative flex min-h-[540px] w-full items-stretch overflow-hidden rounded-xl border border-[var(--nf-hairline)] bg-card"
+          data-testid="market-splitter-container"
         >
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-semibold">最新公开榜单快照</h2>
-              <p className="text-xs text-muted-foreground">
-                共 {latestRecords.length} 本书{latestRecords[0] ? `（最近观察日 ${latestRecords[0].observed_at}）` : ""}
-              </p>
-            </div>
-
-            {/* 即时搜索框 */}
-            <div className="flex items-center gap-2">
-              <div className="relative w-48">
-                <Search className="absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
+          {/* 左栏：快照书单 */}
+          <div
+            className="flex min-w-[300px] flex-col overflow-auto px-4 py-3.5"
+            style={{ width: `${splitRatio}%` }}
+          >
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-baseline gap-2">
+                <h2 className="text-sm font-semibold text-foreground">最新公开榜单快照</h2>
+                <span className="text-2xs text-muted-foreground tabular-nums">
+                  共 {latestRecords.length} 本{latestRecords[0] ? ` · ${latestRecords[0].observed_at}` : ""}
+                </span>
+              </div>
+              <div className="relative w-52">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
-                  className="h-8 pl-8 text-xs"
-                  placeholder="快速搜书名/作者/简介..."
+                  className="h-7 rounded-md border-[var(--nf-hairline)] bg-muted/25 pl-8 text-xs focus:bg-card"
+                  placeholder="搜书名 / 作者 / 简介…"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                 />
               </div>
             </div>
+
+            <MarketRankSnapshotTable
+              records={latestRecords}
+              expandedIntros={expandedIntros}
+              searchQuery={searchQuery}
+              onToggleIntro={toggleIntro}
+              onSampleChapters={handleSampleChapters}
+            />
           </div>
 
-          {latestRecords.length === 0 ? (
-            <Empty>
-              <EmptyHeader>
-                <EmptyTitle>未找到匹配的书籍快照</EmptyTitle>
-                <EmptyDescription>
-                  {searchQuery ? "可尝试清空搜索关键词或重置题材筛选" : "点右上角扫一次，结果会留在本机，下次打开还能看。"}
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          ) : (
-            <div className="overflow-x-auto rounded-lg border">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="w-12">排名</TableHead>
-                    <TableHead className="w-44">作品名</TableHead>
-                    <TableHead className="w-24">作者</TableHead>
-                    <TableHead className="w-20">题材</TableHead>
-                    <TableHead>简介</TableHead>
-                    <TableHead className="w-24">来源</TableHead>
-                    <TableHead className="w-20">操作</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {latestRecords.map((record) => {
-                    const rowKey = `${record.platform}-${record.rank_type}-${record.book_id}-${record.rank}`;
-                    const targetUrl = bookUrl(record.platform, record.book_id);
-                    const isExpanded = expandedIntros[rowKey] ?? false;
-
-                    return (
-                      <TableRow key={rowKey} className="group">
-                        <TableCell className="font-mono text-xs font-semibold">{record.rank}</TableCell>
-                        <TableCell>
-                          {targetUrl ? (
-                            <a
-                              href={targetUrl}
-                              target="_blank"
-                              rel="noreferrer noopener"
-                              className="flex items-center gap-1 font-medium text-primary hover:underline"
-                              title={`去 ${PLATFORM_LABEL[record.platform]} 官方主页查看`}
-                            >
-                              <span className="truncate">{record.title}</span>
-                              <ExternalLink className="size-3 shrink-0 opacity-60 group-hover:opacity-100" />
-                            </a>
-                          ) : (
-                            <span className="font-medium">{record.title}</span>
-                          )}
-                          {record.word_count ? (
-                            <span className="text-2xs text-muted-foreground">
-                              {record.word_count > 10000 ? `${(record.word_count / 10000).toFixed(1)}万字` : `${record.word_count}字`}
-                            </span>
-                          ) : null}
-                        </TableCell>
-                        <TableCell className="text-xs">{record.author || "—"}</TableCell>
-                        <TableCell><Badge variant="secondary" className="text-2xs">{record.category || "未分类"}</Badge></TableCell>
-                        <TableCell className="text-xs">
-                          {record.intro?.trim() ? (
-                            <div
-                              role="button"
-                              tabIndex={0}
-                              className="cursor-pointer select-text rounded p-1 hover:bg-muted/50"
-                              onClick={() => toggleIntro(rowKey)}
-                              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") toggleIntro(rowKey); }}
-                              title="点击展开/收起完整简介"
-                            >
-                              <p className={isExpanded ? "whitespace-pre-wrap leading-relaxed" : "line-clamp-2 text-muted-foreground"}>
-                                {record.intro}
-                              </p>
-                              <div className="mt-0.5 flex items-center gap-1 text-2xs text-primary">
-                                {isExpanded ? (
-                                  <><span>收起</span><ChevronUp className="size-3" /></>
-                                ) : (
-                                  <><span>展开完整简介</span><ChevronDown className="size-3" /></>
-                                )}
-                              </div>
-                            </div>
-                          ) : (
-                            <span className="text-muted-foreground">—</span>
-                          )}
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant="outline" className="text-2xs">{record.source}</Badge>
-                        </TableCell>
-                        <TableCell>
-                          {record.platform === "fanqie" ? (
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="h-6 gap-1 px-1.5 text-2xs"
-                              title="采样分析公开前 3 章结构指标"
-                              onClick={() => void sampleChapters(record)}
-                            >
-                              <Sparkles className="size-3 text-warning" />
-                              采样
-                            </Button>
-                          ) : (
-                            <span className="text-2xs text-muted-foreground">—</span>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            </div>
-          )}
-        </div>
-
-        {/* 自由拖动 Divider 分割线手柄 */}
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-valuenow={splitRatio}
-          tabIndex={0}
-          title="左右拖动调整宽度；双击重置为 60:40"
-          className="group relative flex w-2.5 cursor-col-resize select-none items-center justify-center bg-border/40 hover:bg-primary/20 active:bg-primary/40"
-          onMouseDown={handleSplitterMouseDown}
-          onDoubleClick={() => {
-            setSplitRatio(60);
-            saveSplitRatio(60);
-          }}
-        >
-          <div className="h-8 w-1 rounded-full bg-muted-foreground/40 transition-colors group-hover:bg-primary" />
-        </div>
-
-        {/* 右栏：真实完整 Markdown 深度市场分析 */}
-        <div
-          className="flex min-w-[280px] flex-1 flex-col overflow-auto bg-muted/10 p-4"
-          data-testid="market-analysis-panel"
-        >
-          <div className="mb-3 flex items-center justify-between border-b pb-2">
-            <div className="flex items-center gap-2">
-              <BarChart3 className="size-4 text-primary" />
-              <h2 className="text-base font-semibold">市场分析</h2>
-            </div>
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span>{analysis?.summary.total_books ?? 0} 本书</span>
-              <span>·</span>
-              <span>{analysis?.summary.total_snapshots ?? 0} 份快照</span>
-            </div>
+          {/* 精致细线分割手柄 */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-valuenow={splitRatio}
+            tabIndex={0}
+            aria-label="左右拖动调整宽度，双击重置为 60:40"
+            className="group relative flex w-1.5 cursor-col-resize select-none items-center justify-center transition-colors hover:bg-primary/15 active:bg-primary/25"
+            onMouseDown={handleSplitterMouseDown}
+            onDoubleClick={() => {
+              setSplitRatio(60);
+              latestRatioRef.current = 60;
+              saveSplitRatio(60);
+            }}
+          >
+            <div className="h-full w-px bg-[var(--nf-hairline)] transition-colors group-hover:bg-primary" />
           </div>
 
-          {analysis?.markdown ? (
-            <div className="prose prose-sm dark:prose-invert max-w-none">
-              <MarkdownRenderer content={analysis.markdown} />
-            </div>
-          ) : (
-            <div className="flex h-64 flex-col items-center justify-center gap-2 text-muted-foreground">
-              <BarChart3 className="size-8 stroke-1 opacity-40" />
-              <p className="text-xs">还没有分析数据，先扫一次榜。</p>
-            </div>
-          )}
+          {/* 右栏：Markdown 深度市场分析 */}
+          <MarketAnalysisPane
+            markdown={analysis?.markdown ?? ""}
+            totalBooks={analysis?.summary.total_books ?? 0}
+            totalSnapshots={analysis?.summary.total_snapshots ?? 0}
+          />
         </div>
-      </div>
 
-      {/* 5. 快速采样弹层抽屉（番茄前 3 章结构指标） */}
-      {sampleBookId ? (
-        <Card className="shrink-0 border-primary/40 bg-card/95 shadow-md">
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <div>
-              <CardTitle className="text-base">《{sampleBookTitle}》公开前 3 章结构采样</CardTitle>
-              <CardDescription>对话比例、问叹句、金手指与冲突词命中</CardDescription>
+        {/* 快速采样结果面板（番茄前 3 章结构指标） */}
+        {sampleBookId ? (
+          <section className="shrink-0 rounded-xl border border-primary/30 bg-card p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">《{sampleBookTitle}》公开前 3 章结构采样</h3>
+                <p className="text-2xs text-muted-foreground">对话比例、问叹句、金手指与冲突词命中</p>
+              </div>
+              <Button size="xs" variant="ghost" onClick={() => setSampleBookId(null)}>关闭</Button>
             </div>
-            <Button size="xs" variant="outline" onClick={() => setSampleBookId(null)}>关闭</Button>
-          </CardHeader>
-          <CardContent>
             {sampling ? (
-              <div className="flex items-center justify-center p-8 text-xs text-muted-foreground">
+              <div className="flex items-center justify-center p-6 text-xs text-muted-foreground">
                 <LoaderCircle className="mr-2 size-4 animate-spin" />
                 正在采样公开免费前 3 章结构指标，请稍候…
               </div>
             ) : sampleError ? (
-              <Alert className="border-destructive/40"><AlertTitle>采样失败</AlertTitle><AlertDescription>{sampleError}</AlertDescription></Alert>
+              <Alert className="border-destructive/35 bg-destructive/5"><AlertTitle>采样失败</AlertTitle><AlertDescription>{sampleError}</AlertDescription></Alert>
             ) : samples.length === 0 ? (
               <p className="text-xs text-muted-foreground">未提取到章节采样数据</p>
             ) : (
               <div className="grid gap-3 md:grid-cols-3">
                 {samples.map((s, idx) => (
-                  <div key={s.chapter_id || idx} className="rounded-lg border bg-muted/20 p-3 text-xs">
+                  <div key={s.chapter_id || idx} className="rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-3 text-xs">
                     <p className="font-semibold text-foreground">第 {idx + 1} 章：{s.title}</p>
-                    <div className="mt-2 space-y-1 text-muted-foreground">
+                    <div className="mt-2 space-y-1 text-muted-foreground tabular-nums">
                       <div>字数：{s.chapter_word_count} 字 · 段落：{s.paragraph_count}</div>
                       <div>对话比：{(s.dialogue_ratio * 100).toFixed(1)}%</div>
                       <div>问叹句：问号 {s.question_mark_count} / 感叹号 {s.exclamation_mark_count}</div>
                       <div>金手指命中：{s.golden_finger_hits} 次 · 冲突词：{s.conflict_word_hits} 次</div>
                       {s.structural_summary ? (
-                        <p className="mt-2 rounded bg-background p-1.5 text-xs leading-relaxed text-foreground">
+                        <p className="mt-2 rounded-md bg-card p-2 text-xs leading-relaxed text-foreground">
                           {s.structural_summary}
                         </p>
                       ) : null}
@@ -1265,9 +1137,214 @@ export function MarketResearchPage() {
                 ))}
               </div>
             )}
-          </CardContent>
-        </Card>
-      ) : null}
+          </section>
+        ) : null}
+
+        {/* 底部双列数据源与词库管理（主舞台之后，首屏专注看榜与趋势，向下即管数据源） */}
+        <div className="grid gap-4 pb-2 xl:grid-cols-2">
+          {/* 自定义榜单 */}
+          <section className="flex flex-col gap-3 rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-4" data-testid="market-rank-manager">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-foreground">自定义榜单</h2>
+                <p className="mt-0.5 text-2xs text-muted-foreground">添加起点或番茄的榜单链接，保存前可先「探测链接」核验。</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {(ranksQuery.data?.qidian ?? []).map((rank) => (
+                  <Badge key={`qidian-${rank.key}`} variant="outline" className="border-[var(--nf-hairline)] text-2xs font-normal">起点 · {rank.name}</Badge>
+                ))}
+                {(ranksQuery.data?.fanqie ?? []).map((rank) => (
+                  <Badge key={`fanqie-${rank.key}`} variant="outline" className="border-[var(--nf-hairline)] text-2xs font-normal">番茄 · {rank.name}</Badge>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid gap-2 sm:grid-cols-[112px_1fr_1fr]" data-testid="market-custom-rank-form">
+              <select
+                aria-label="自定义榜平台"
+                className="h-8 rounded-md border border-[var(--nf-hairline)] bg-card px-2 text-xs outline-none focus:border-primary"
+                value={rankForm.platform}
+                onChange={(event) => {
+                  const next = event.target.value as "qidian" | "fanqie";
+                  setRankForm((current) => ({ ...current, platform: next }));
+                }}
+              >
+                <option value="qidian">起点</option>
+                <option value="fanqie">番茄</option>
+              </select>
+              <Input
+                aria-label="自定义榜 key"
+                placeholder="key（字母/数字/下划线）"
+                className="h-8 border-[var(--nf-hairline)] bg-card text-xs"
+                value={rankForm.key}
+                onChange={(event) => {
+                  const key = event.target.value;
+                  setRankForm((current) => ({ ...current, key }));
+                }}
+              />
+              <Input
+                aria-label="自定义榜名称"
+                placeholder="榜单显示名"
+                className="h-8 border-[var(--nf-hairline)] bg-card text-xs"
+                value={rankForm.name}
+                onChange={(event) => {
+                  const name = event.target.value;
+                  setRankForm((current) => ({ ...current, name }));
+                }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                aria-label="自定义榜 URL"
+                placeholder="https://www.qidian.com/rank/..."
+                className="h-8 min-w-[200px] flex-1 border-[var(--nf-hairline)] bg-card text-xs"
+                value={rankForm.url}
+                onChange={(event) => {
+                  const url = event.target.value;
+                  setRankForm((current) => ({ ...current, url }));
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 border-[var(--nf-hairline)] bg-card text-xs"
+                disabled={probing || !rankForm.url.trim()}
+                onClick={() => void probeCustomRank()}
+              >
+                {probing ? <LoaderCircle className="mr-1 size-3.5 animate-spin" /> : <Eye className="mr-1 size-3.5" />}
+                探测链接
+              </Button>
+              <Button type="button" size="sm" className="h-8 text-xs" disabled={rankBusy} onClick={() => void addCustomRank()}>
+                <Plus className="mr-1 size-3.5" />
+                添加榜
+              </Button>
+            </div>
+
+            {probeResult ? (
+              <div className="rounded-lg border border-[var(--nf-hairline)] bg-card p-3 text-xs">
+                <div className="flex items-center justify-between font-medium">
+                  <span>探测结果：{probeResult.ok ? "解析成功" : "解析未命中"}</span>
+                  {probeResult.error ? <span className="text-destructive">{probeResult.error}</span> : null}
+                </div>
+                {probeResult.sampleBooks && probeResult.sampleBooks.length > 0 ? (
+                  <ul className="mt-2 space-y-1">
+                    {probeResult.sampleBooks.map((b, i) => (
+                      <li key={b.book_id || i} className="text-muted-foreground">
+                        第 {i + 1} 本：《{b.title}》· 作者：{b.author || "未知"} · 题材：{b.category || "未分类"}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+
+            {rankError ? <Alert className="border-destructive/35 bg-destructive/5"><AlertTitle>榜单操作失败</AlertTitle><AlertDescription>{rankError}</AlertDescription></Alert> : null}
+
+            {customRanks.length === 0 ? (
+              <p className="text-2xs text-muted-foreground">当前还没有自定义榜。添加并通过探测后，可直接在上方勾选抓取。</p>
+            ) : (
+              <div className="overflow-x-auto rounded-lg border border-[var(--nf-hairline)] bg-card">
+                <Table>
+                  <TableHeader>
+                    <TableRow className="border-b border-[var(--nf-hairline)] hover:bg-transparent">
+                      <TableHead className="text-2xs">平台</TableHead>
+                      <TableHead className="text-2xs">key</TableHead>
+                      <TableHead className="text-2xs">名称</TableHead>
+                      <TableHead className="text-2xs">抓取 URL</TableHead>
+                      <TableHead className="w-12" />
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {customRanks.map((rank) => (
+                      <TableRow key={rank.key} className="border-b border-[var(--nf-hairline)] last:border-b-0">
+                        <TableCell><Badge variant="outline" className="border-[var(--nf-hairline)] text-2xs">{PLATFORM_LABEL[rank.platform]}</Badge></TableCell>
+                        <TableCell className="font-mono text-2xs">{rank.key}</TableCell>
+                        <TableCell className="text-xs font-medium">{rank.name}</TableCell>
+                        <TableCell className="max-w-[200px] truncate text-2xs text-muted-foreground">{rank.url}</TableCell>
+                        <TableCell>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={rankBusy}
+                            aria-label={`删除自定义榜 ${rank.name}`}
+                            onClick={() => void removeCustomRank(rank.key)}
+                          >
+                            <Trash2 className="size-3.5 text-muted-foreground hover:text-destructive" />
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </section>
+
+          {/* 题材词库 */}
+          <section className="flex flex-col gap-3 rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-4" data-testid="market-lexicon-manager">
+            <div>
+              <h2 className="text-sm font-semibold text-foreground">题材别名</h2>
+              <p className="mt-0.5 text-2xs text-muted-foreground">给题材加别名，不同平台叫法不同时也能归并统计。</p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                aria-label="词库标准类目"
+                placeholder="标准类目（如 诸天）"
+                className="h-8 min-w-[140px] flex-1 border-[var(--nf-hairline)] bg-card text-xs"
+                value={lexiconCanonical}
+                onChange={(event) => setLexiconCanonical(event.target.value)}
+              />
+              <Input
+                aria-label="词库别名"
+                placeholder="新增别名（如 无限流）"
+                className="h-8 min-w-[140px] flex-1 border-[var(--nf-hairline)] bg-card text-xs"
+                value={lexiconAlias}
+                onChange={(event) => setLexiconAlias(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void addLexiconAlias();
+                  }
+                }}
+              />
+              <Button type="button" size="sm" variant="outline" className="h-8 border-[var(--nf-hairline)] bg-card text-xs" disabled={lexiconBusy} onClick={() => void addLexiconAlias()}>
+                <Plus className="mr-1 size-3.5" />
+                添加别名
+              </Button>
+            </div>
+
+            {lexiconError ? <Alert className="border-destructive/35 bg-destructive/5"><AlertTitle>词库未保存</AlertTitle><AlertDescription>{lexiconError}</AlertDescription></Alert> : null}
+
+            <div className="flex flex-col gap-2">
+              {lexiconEntries.map(([canonical, aliases]) => (
+                <div key={canonical} className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant="secondary" className="text-2xs font-medium">{canonical}</Badge>
+                  {aliases.filter((alias) => alias !== canonical).map((alias) => (
+                    <span
+                      key={`${canonical}-${alias}`}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--nf-hairline)] bg-card py-0.5 pl-2 pr-1 text-2xs text-foreground/85"
+                    >
+                      {alias}
+                      <button
+                        type="button"
+                        disabled={lexiconBusy}
+                        aria-label={`删除别名 ${alias}`}
+                        className="rounded p-0.5 hover:bg-muted"
+                        onClick={() => void removeLexiconAlias(canonical, alias)}
+                      >
+                        <Trash2 className="size-2.5 text-muted-foreground hover:text-destructive" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
       </div>
     </div>
   );

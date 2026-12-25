@@ -695,14 +695,14 @@ export function WorkflowTimelinePanel({
   const revision = detail?.run.revision ?? 0;
 
   return (
-    <div className="flex h-full flex-col gap-4 overflow-y-auto bg-background p-6 text-foreground" data-testid="workflow-run-monitor">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border bg-card p-4 shadow-sm">
-        <div className="flex flex-col gap-1">
+    <div className={hideEmbeddedEditor ? "mx-auto flex h-full w-full max-w-5xl flex-col gap-4 overflow-y-auto bg-card px-6 py-5 text-foreground" : "flex h-full flex-col gap-4 overflow-y-auto bg-card p-6 text-foreground"} data-testid="workflow-run-monitor">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--nf-hairline)] bg-muted/20 px-4 py-3">
+        <div className="flex flex-col gap-0.5">
           <div className="flex items-center gap-2">
-            <Workflow className="size-5 text-primary" />
-            <h2 className="text-base font-semibold">创作工作流</h2>
+            <Workflow className="size-4 text-primary" />
+            <h2 className="text-sm font-semibold">创作工作流</h2>
           </div>
-          <p className="text-xs text-muted-foreground">
+          <p className="text-2xs text-muted-foreground">
             选好方案和章号后启动，需要你确认的工序会停下来等你。
           </p>
         </div>
@@ -712,8 +712,7 @@ export function WorkflowTimelinePanel({
             value={selectedRecipe?.id ?? ""}
             onChange={(e) => setActiveRecipeId(e.target.value)}
             disabled={isLoading || recipes.length === 0 || runIsActive || editorDirty}
-            title={editorDirty ? "画布上有未保存的修改，先保存或放弃" : undefined}
-            className="rounded-lg border bg-background px-3 py-1.5 text-xs font-medium outline-none focus:border-primary disabled:opacity-50"
+            className="h-8 rounded-md border border-[var(--nf-hairline)] bg-card px-2.5 text-xs font-medium outline-none focus:border-primary disabled:opacity-50"
           >
             {recipes.length === 0 ? (
               <option value="">{isLoading ? "正在读取配置…" : "无可用工作流"}</option>
@@ -837,7 +836,7 @@ export function WorkflowTimelinePanel({
       ) : null}
 
       {detail && runIsActive ? (
-        <section className="space-y-3 rounded-xl border bg-card p-4" data-testid="workflow-active-run">
+        <section className="space-y-3 rounded-xl border border-[var(--nf-hairline)] bg-card p-4" data-testid="workflow-active-run">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-sm font-semibold">
               {detail.run.recipeName} · 第 {detail.run.chapterNumber} 章
@@ -1021,19 +1020,21 @@ export function WorkflowTimelinePanel({
 
       {recent.length > 0 ? (
         <section className="space-y-1.5" data-testid="workflow-recent-runs">
-          <div className="text-xs font-semibold text-muted-foreground">最近的运行</div>
-          {recent.map((run) => (
-            <div key={run.id} className="flex items-center justify-between rounded-lg border bg-card px-3 py-2 text-xs">
-              <span>第 {run.chapterNumber} 章 · {run.recipeName}</span>
-              <span className="text-muted-foreground">{RUN_STATUS_LABEL[run.status]}</span>
-            </div>
-          ))}
+          <div className="px-1 text-2xs font-medium text-muted-foreground">最近的运行</div>
+          <div className="divide-y divide-[var(--nf-hairline)] rounded-xl border border-[var(--nf-hairline)] bg-card">
+            {recent.map((run) => (
+              <div key={run.id} className="flex items-center justify-between px-3.5 py-2.5 text-xs">
+                <span className="font-medium text-foreground">第 {run.chapterNumber} 章 · {run.recipeName}</span>
+                <span className="text-2xs text-muted-foreground">{RUN_STATUS_LABEL[run.status]}</span>
+              </div>
+            ))}
+          </div>
         </section>
       ) : hideEmbeddedEditor && !runIsActive ? (
-        <section className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed bg-card/50 py-14 text-center">
-          <Workflow className="size-8 text-muted-foreground/40" />
+        <section className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--nf-hairline)] bg-muted/10 py-16 text-center">
+          <Workflow className="size-7 text-muted-foreground/35" strokeWidth={1.5} />
           <p className="text-sm font-medium text-foreground">当前没有运行中的工作流</p>
-          <p className="max-w-sm text-xs text-muted-foreground">
+          <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
             选好上方方案与章号后点击「启动工作流」，或直接在写作对话里让叙述者按流程开写；启动后这里会实时展示工序进度、产物审阅与执行日志。
           </p>
         </section>

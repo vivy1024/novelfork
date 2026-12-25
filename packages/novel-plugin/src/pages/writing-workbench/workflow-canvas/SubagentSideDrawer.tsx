@@ -28,7 +28,7 @@ export interface SubagentSideDrawerProps {
   readonly onSaved: (view: SubagentLedgerClientView) => void;
 }
 
-const fieldClass = "w-full rounded border border-border bg-background px-2 py-1.5 text-xs text-foreground outline-none focus:border-primary";
+const fieldClass = "h-8 w-full rounded-md border border-[var(--nf-hairline)] bg-muted/25 px-2.5 text-xs text-foreground outline-none transition-colors focus:border-primary focus:bg-card";
 
 export function SubagentSideDrawer({
   open,
@@ -143,12 +143,12 @@ export function SubagentSideDrawer({
 
   return (
     <div
-      className="fixed inset-y-0 right-0 z-50 flex w-full max-w-md flex-col border-l border-border bg-card shadow-2xl"
+      className="fixed inset-y-0 right-0 z-50 flex w-full max-w-md flex-col border-l border-[var(--nf-hairline)] bg-card shadow-overlay"
       role="dialog"
       aria-label="编辑写作帮手"
       data-testid="subagent-side-drawer"
     >
-      <header className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
+      <header className="flex items-center justify-between gap-2 border-b border-[var(--nf-hairline)] px-4 py-3">
         <div className="min-w-0 flex items-center gap-2">
           <Bot className="size-4 shrink-0 text-primary" />
           <div className="min-w-0">

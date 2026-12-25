@@ -210,9 +210,9 @@ export function DissectLibrarySearchView({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background" data-testid="dissect-fulltext-search-view">
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-card" data-testid="dissect-fulltext-search-view">
       {/* 顶部检索与范围控制条 */}
-      <div className="flex shrink-0 flex-col gap-2.5 border-b border-border bg-card/80 px-4 py-3 sm:px-6">
+      <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--nf-hairline)] bg-card px-4 py-3 sm:px-6">
         <div className="flex flex-wrap items-center gap-2">
           {onReturnReading ? (
             <Button
@@ -258,7 +258,7 @@ export function DissectLibrarySearchView({
             ) : null}
           </div>
 
-          <div role="group" aria-label="跨书检索范围" className="inline-flex items-center gap-0.5 rounded-md border border-border bg-background p-0.5">
+          <div role="group" aria-label="跨书检索范围" className="inline-flex items-center gap-0.5 rounded-lg bg-muted/60 p-0.5">
             {(
               [
                 ["all", "全部"],
@@ -357,8 +357,8 @@ export function DissectLibrarySearchView({
                       onClick={() => onSelectHit(hit, result?.q ?? query.trim())}
                       className={`flex w-full flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-colors ${
                         active
-                          ? "border-primary/60 bg-primary/6 shadow-2xs"
-                          : "border-border bg-card hover:border-primary/35 hover:bg-muted/35"
+                          ? "border-primary/50 bg-primary/6"
+                          : "border-[var(--nf-hairline)] bg-muted/10 hover:border-border hover:bg-muted/25"
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -457,8 +457,8 @@ export function VirtualChapterToc({
   };
 
   return (
-    <section className="flex flex-col rounded-xl border border-border bg-card xl:col-span-7" aria-label="全书章节直达目录">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+    <section className="flex flex-col rounded-xl border border-[var(--nf-hairline)] bg-card xl:col-span-7" aria-label="全书章节直达目录">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--nf-hairline)] px-4 py-3">
         <div>
           <h3 className="text-sm font-semibold text-foreground">
             章节目录与节奏速览
@@ -528,7 +528,7 @@ export function VirtualChapterToc({
           data-testid="virtual-chapter-toc-scroll"
         >
           {topPad > 0 ? <div style={{ height: `${topPad}px` }} aria-hidden="true" /> : null}
-          <ul className="divide-y divide-border/60">
+          <ul className="divide-y divide-[var(--nf-hairline)]">
             {visibleSlice.map((ch) => {
               const isStudied = completedSet.has(ch.number);
               return (

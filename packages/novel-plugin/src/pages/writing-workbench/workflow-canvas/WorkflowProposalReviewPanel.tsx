@@ -64,11 +64,11 @@ export function WorkflowProposalReviewPanel({
   const isDrawio = isDrawioAuthorProposal(proposal);
   return (
     <aside
-      className="absolute top-3 bottom-3 left-3 z-20 flex w-[300px] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-lg border border-border/90 bg-card/95 shadow-lg backdrop-blur-md"
+      className="absolute top-3 bottom-3 left-3 z-20 flex w-[300px] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-xl border border-[var(--nf-hairline)] bg-card/95 shadow-overlay backdrop-blur-md"
       data-testid="workflow-proposal-review"
       aria-label={isDrawio ? "draw.io 提议差异审阅" : "AI 提议差异审阅"}
     >
-      <header className="flex shrink-0 items-start justify-between gap-2 border-b border-border/70 px-3 py-2">
+      <header className="flex shrink-0 items-start justify-between gap-2 border-b border-[var(--nf-hairline)] px-3.5 py-2.5">
         <div className="min-w-0 space-y-0.5">
           <div className="flex items-center gap-1.5 text-xs font-semibold">
             {isDrawio ? <FileCode2 className="size-3.5 text-primary" /> : <Bot className="size-3.5 text-primary" />}

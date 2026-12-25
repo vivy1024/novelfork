@@ -177,37 +177,54 @@ export function B4PersonalBookshelf({
   const knowledgeCount = books.filter((b) => b.info.kind === "knowledge").length;
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6" data-testid="b4-personal-bookshelf">
+    <div className="min-h-0 flex-1 overflow-y-auto bg-card p-5 sm:p-7" data-testid="b4-personal-bookshelf">
       <div className="mx-auto max-w-6xl space-y-5">
-        {/* 书架案头栏 */}
-        <div className="rounded-lg border border-border bg-card p-4 sm:p-5">
+        {/* 书架清爽单行案头栏（无外框套娃） */}
+        <div className="space-y-3 border-b border-[var(--nf-hairline)] pb-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="nf-display text-lg font-semibold text-foreground">
-                  {personal ? "个人参考书架" : "作品参考书架"}
-                </h2>
-                <Badge variant="secondary" className="text-2xs">
-                  共 {books.length} 册
-                </Badge>
-              </div>
-              <p className="mt-1 text-xs text-muted-foreground">
-                书架负责收纳与分类参考读物；点开任意一册即进入「原文 · 技法卡片 · 隔离练笔」同屏研习案头。
-              </p>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="nf-display text-lg font-semibold text-foreground">
+                {personal ? "个人参考书架" : "作品参考书架"}
+              </h2>
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {books.length} 册
+              </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="relative w-44 sm:w-52">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <input
+                  type="search"
+                  value={shelfQuery}
+                  onChange={(e) => onShelfQueryChange(e.currentTarget.value)}
+                  placeholder="搜书名、作者、分类…"
+                  aria-label="检索拆书书架"
+                  className="h-8 w-full rounded-md border border-[var(--nf-hairline)] bg-muted/25 pl-8 pr-7 text-xs text-foreground outline-none transition-colors focus:border-primary focus:bg-card"
+                />
+                {shelfQuery ? (
+                  <button
+                    type="button"
+                    aria-label="清空书架搜索"
+                    onClick={() => onShelfQueryChange("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                ) : null}
+              </div>
+
               {personal && onOpenSearch ? (
                 <Button
                   type="button"
                   size="sm"
-                  variant="outline"
+                  variant="ghost"
                   data-testid="shelf-fulltext-search-btn"
                   onClick={onOpenSearch}
-                  className="h-8 gap-1.5 text-xs"
+                  className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <Search className="size-3.5" />
-                  <span>跨书全文检索</span>
+                  <span>跨书检索</span>
                 </Button>
               ) : null}
 
@@ -215,9 +232,9 @@ export function B4PersonalBookshelf({
                 <Button
                   type="button"
                   size="sm"
-                  variant="outline"
+                  variant="ghost"
                   onClick={onOpenCompare}
-                  className="h-8 gap-1.5 text-xs"
+                  className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
                 >
                   <Scale className="size-3.5" />
                   <span>多书横评</span>
@@ -229,7 +246,7 @@ export function B4PersonalBookshelf({
                 size="sm"
                 onClick={onOpenImport}
                 disabled={busy}
-                className="h-8 gap-1.5 text-xs"
+                className="h-8 gap-1.5 px-3 text-xs"
               >
                 <FileUp className="size-3.5" />
                 <span>导入参考书</span>
@@ -237,9 +254,8 @@ export function B4PersonalBookshelf({
             </div>
           </div>
 
-          {/* 分类与书架检索 */}
-          <div className="mt-4 flex flex-col gap-2.5 border-t border-border pt-3.5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="参考书类型筛选">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-0.5 rounded-lg bg-muted/60 p-0.5" role="group" aria-label="参考书类型筛选">
               {(
                 [
                   ["all", `全部 ${books.length}`],
@@ -252,38 +268,19 @@ export function B4PersonalBookshelf({
                   type="button"
                   aria-pressed={shelfKind === kindKey}
                   onClick={() => onShelfKindChange(kindKey)}
-                  className={`min-h-8 rounded-md px-3 text-xs font-medium transition-colors motion-reduce:transition-none ${
+                  className={`h-7 rounded-md px-2.5 text-xs font-medium transition-colors motion-reduce:transition-none ${
                     shelfKind === kindKey
-                      ? "bg-primary text-primary-foreground"
-                      : "border border-border bg-background text-foreground hover:bg-accent"
+                      ? "bg-card text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
                   {label}
                 </button>
               ))}
             </div>
-
-            <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <input
-                type="search"
-                value={shelfQuery}
-                onChange={(e) => onShelfQueryChange(e.currentTarget.value)}
-                placeholder="搜书名、作者、分类…"
-                aria-label="检索拆书书架"
-                className="h-8 w-full rounded-md border border-input bg-background pl-8 pr-7 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              />
-              {shelfQuery ? (
-                <button
-                  type="button"
-                  aria-label="清空书架搜索"
-                  onClick={() => onShelfQueryChange("")}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                >
-                  <X className="size-3.5" />
-                </button>
-              ) : null}
-            </div>
+            <p className="hidden text-2xs text-muted-foreground md:block">
+              点开任意一册即进入「原文 · 技法卡片 · 隔离练笔」同屏研习案头
+            </p>
           </div>
         </div>
 
@@ -293,7 +290,7 @@ export function B4PersonalBookshelf({
             没有匹配的参考书，可调整筛选条件或导入新书。
           </div>
         ) : (
-          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,19rem),1fr))] gap-4">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,19rem),1fr))] gap-4">
             {filteredBooks.map(({ node, info }) => {
               const unit = info.kind === "knowledge" ? "节" : "章";
               const total = info.meta?.totalChapters ?? 0;
@@ -312,7 +309,7 @@ export function B4PersonalBookshelf({
                   key={node.path}
                   data-testid={testId}
                   data-book-identity={dissectEntryKey(info)}
-                  className="group flex flex-col justify-between rounded-lg border border-border border-l-4 border-l-primary/70 bg-card p-4 transition-colors motion-reduce:transition-none hover:border-primary/60"
+                  className="group flex flex-col justify-between rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-4 transition-colors motion-reduce:transition-none hover:border-primary/35 hover:bg-muted/30"
                 >
                   <div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -320,9 +317,8 @@ export function B4PersonalBookshelf({
                         type="button"
                         onClick={() => onEnterBookStudy(node.title, info.kind, resumeOrd)}
                         className="min-h-8 min-w-0 flex-[1_1_10rem] text-left"
-                        title={node.title}
                       >
-                        <h3 className="nf-display line-clamp-2 break-words text-base font-semibold text-foreground group-hover:text-primary">
+                        <h3 className="nf-display line-clamp-2 break-words text-base font-semibold text-foreground transition-colors group-hover:text-primary">
                           《{node.title}》
                         </h3>
                       </button>
@@ -368,12 +364,13 @@ export function B4PersonalBookshelf({
                     </div>
                   </div>
 
-                  <div className="mt-4 flex items-center justify-between gap-2 border-t border-border pt-3">
+                  <div className="mt-4 flex items-center justify-between gap-2 pt-2">
                     <Button
                       type="button"
                       size="sm"
+                      variant="secondary"
                       onClick={() => onEnterBookStudy(node.title, info.kind, resumeOrd)}
-                      className="h-8 gap-1.5 text-xs"
+                      className="h-8 gap-1.5 bg-card text-xs hover:bg-primary hover:text-primary-foreground"
                     >
                       <BookOpenText className="size-3.5" />
                       <span>
@@ -395,9 +392,9 @@ export function B4PersonalBookshelf({
                       }
                       data-testid={`delete-book-${info.kind}-${node.title}`}
                       onClick={() => onRequestDelete({ slug: node.title, kind: info.kind })}
-                      className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive"
+                      className="h-8 w-8 p-0 text-muted-foreground opacity-60 transition-opacity hover:text-destructive group-hover:opacity-100"
                     >
-                      <Trash2 className="size-4" />
+                      <Trash2 className="size-3.5" />
                     </Button>
                   </div>
                 </article>
@@ -410,7 +407,7 @@ export function B4PersonalBookshelf({
         {comparisons.length > 0 ? (
           <section
             aria-label="跨书横评研究笔记"
-            className="rounded-lg border border-border bg-card p-4"
+            className="rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-4"
           >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-foreground">
@@ -678,10 +675,10 @@ export function B4StudyDesk({
     : `第 ${ordinal} ${unit}`;
 
   return (
-    <div className="relative min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-5 [container:study/inline-size]" data-testid="b4-study-desk">
+    <div className="relative min-h-0 min-w-0 flex-1 overflow-y-auto bg-card px-4 py-3.5 sm:px-6 [container:study/inline-size]" data-testid="b4-study-desk">
       <div className="mx-auto max-w-[1600px] space-y-4">
-        {/* 顶部 B4 隔离声明与模式控制头 */}
-        <header className="rounded-lg border border-border bg-card p-4">
+        {/* 顶部 B4 隔离声明与模式控制带（去盒化紧凑双行） */}
+        <header className="space-y-2.5 border-b border-[var(--nf-hairline)] pb-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
@@ -756,7 +753,7 @@ export function B4StudyDesk({
                 }}
                 className={`inline-flex min-h-9 items-center gap-1.5 rounded-md border px-3 text-xs font-medium transition-colors motion-reduce:transition-none ${
                   sourceCompareOpen
-                    ? "border-primary bg-primary text-primary-foreground"
+                    ? "border-primary/45 bg-primary/10 text-primary"
                     : "border-border bg-card text-foreground hover:bg-accent"
                 }`}
               >
@@ -800,7 +797,7 @@ export function B4StudyDesk({
           </div>
 
           {/* 次级工具带：章节切换 + 虚拟化目录抽屉 + AI 精读 + 档案与笔记收纳 */}
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
             <div className="flex flex-wrap items-center gap-1.5">
               <Button
                 type="button"
@@ -1152,7 +1149,7 @@ export function B4StudyDesk({
             >
               {/* 技法卡片 / 逐段批注面板 */}
               <div
-                className={`rounded-lg border border-border bg-card p-4 ${
+                className={`rounded-xl border border-[var(--nf-hairline)] bg-muted/10 p-4 ${
                   !practicePaneOpen && sourceCompareOpen ? "[@container_study_(min-width:58rem)]:order-2 [@container_study_(min-width:58rem)]:col-span-5" : ""
                 }`}
               >
@@ -1363,7 +1360,7 @@ export function B4StudyDesk({
                 <section
                   aria-label="参考书只读原文对照"
                   data-testid="readonly-source-compare"
-                  className={`rounded-lg border border-border bg-card p-4 ${
+                  className={`rounded-xl border border-[var(--nf-hairline)] bg-card p-4 ${
                     !practicePaneOpen ? "[@container_study_(min-width:58rem)]:order-1 [@container_study_(min-width:58rem)]:col-span-7" : ""
                   }`}
                 >

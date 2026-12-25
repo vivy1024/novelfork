@@ -560,7 +560,7 @@ export function B4InlinePracticeSandbox({
       {/* 主卡：隔离练笔沙盒 */}
       <section
         aria-label="隔离练笔沙盒"
-        className="rounded-lg border border-border bg-card p-4 sm:p-5"
+        className="rounded-xl border border-[var(--nf-hairline)] bg-card p-4 sm:p-5"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -961,7 +961,7 @@ export function B4InlinePracticeSandbox({
 
           <div
             data-testid="b4-practice-one-thing"
-            className="rounded-lg border-2 border-primary/60 bg-primary/6 p-3.5"
+            className="rounded-xl border border-primary/35 bg-primary/6 p-3.5"
           >
             <span className="text-xs font-semibold text-primary">下一稿只改这一件事</span>
             <p className="mt-1 text-sm font-medium leading-relaxed text-foreground">
@@ -1041,19 +1041,19 @@ export function B4InlinePracticeSandbox({
         aria-label="本地规则与约束即时反馈"
         aria-live="polite"
         data-testid="b4-live-feedback"
-        className="rounded-lg border border-border bg-card p-4 sm:p-5"
+        className="rounded-xl border border-[var(--nf-hairline)] bg-muted/10 p-4"
       >
-        <h3 className="nf-display text-sm font-semibold text-foreground">
+        <h3 className="text-xs font-semibold text-muted-foreground">
           本地规则与约束即时反馈（零外发、不打总分）
         </h3>
-        <ul className="mt-3 space-y-2">
+        <ul className="mt-2.5 space-y-1.5">
           {liveChecks.map((chk) => (
             <li
               key={chk.id}
-              className={`rounded-md border p-3 text-xs ${
+              className={`rounded-lg border px-3 py-2 text-xs ${
                 chk.passed
-                  ? "border-success/40 bg-success/8 text-foreground"
-                  : "border-warning/40 bg-warning/10 text-foreground"
+                  ? "border-success/25 bg-success/6 text-foreground"
+                  : "border-warning/30 bg-warning/8 text-foreground"
               }`}
             >
               <div className="flex items-center gap-2 font-semibold">

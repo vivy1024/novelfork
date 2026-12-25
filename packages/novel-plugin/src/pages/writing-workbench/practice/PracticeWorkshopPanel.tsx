@@ -761,14 +761,14 @@ function PracticeWorkshop({
 
   return (
     <div className="flex h-full w-full min-h-0 min-w-0 flex-1 [container-type:inline-size]">
-    <div className="flex h-full w-full min-h-0 min-w-0 flex-1 bg-background [@container_(max-width:42rem)]:flex-col">
+    <div className="flex h-full w-full min-h-0 min-w-0 flex-1 bg-card [@container_(max-width:42rem)]:flex-col">
       {/* 左侧可折叠练笔历史与定向出题栏 */}
       {!sidebarCollapsed ? (
         <aside
-          className="flex w-64 shrink-0 flex-col border-r border-border bg-card xl:w-72 [@container_(max-width:42rem)]:w-full [@container_(max-width:42rem)]:border-b [@container_(max-width:42rem)]:border-r-0"
+          className="flex w-60 shrink-0 flex-col border-r border-[var(--nf-hairline)] bg-muted/15 xl:w-64 [@container_(max-width:42rem)]:w-full [@container_(max-width:42rem)]:border-b [@container_(max-width:42rem)]:border-r-0"
           aria-label="练笔历史与操作"
         >
-          <header className="flex items-center justify-between border-b border-border px-3 py-2.5 [@container_(max-width:42rem)]:hidden">
+          <header className="flex h-10 items-center justify-between border-b border-[var(--nf-hairline)] px-3 [@container_(max-width:42rem)]:hidden">
             <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
               <PenLine className="size-4 text-primary" strokeWidth={1.65} />
               <span>练笔历史（{sessions.length}）</span>
@@ -857,7 +857,7 @@ function PracticeWorkshop({
                         data-testid="practice-ref-book-select"
                         value={selectedRefOption}
                         onChange={(e) => setSelectedRefOption(e.currentTarget.value)}
-                        className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                        className="h-8 w-full rounded-md border border-[var(--nf-hairline)] bg-card px-2 text-xs text-foreground outline-none focus:border-primary"
                       >
                         <option value="">请选择参考书…</option>
                         {selectedRefParsed
@@ -887,7 +887,7 @@ function PracticeWorkshop({
                         type="button"
                         size="sm"
                         variant="outline"
-                        className="h-8 w-full text-xs"
+                        className="h-auto min-h-8 w-full whitespace-normal border-[var(--nf-hairline)] bg-card px-2.5 py-1.5 text-center text-xs leading-snug"
                         onClick={() => setActiveId(null)}
                       >
                         在右侧展开《{selectedRefParsed.title}》
@@ -910,7 +910,7 @@ function PracticeWorkshop({
                         aria-label="专项技法选择"
                         value={selectedTechnique}
                         onChange={(e) => setSelectedTechnique(e.currentTarget.value)}
-                        className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs text-foreground"
+                        className="h-8 w-full rounded-md border border-[var(--nf-hairline)] bg-card px-2 text-xs text-foreground outline-none focus:border-primary"
                       >
                         <option value="">随机轮换通用技法</option>
                         {Array.from(new Set((seeds ?? []).map((s) => s.technique).filter(Boolean))).map((tech) => (
@@ -1019,7 +1019,7 @@ function PracticeWorkshop({
                         setError(null);
                         setActiveId(item.id);
                       }}
-                      className="flex min-h-8 min-w-0 flex-1 flex-col rounded-lg border border-transparent px-2.5 py-2 text-left transition-colors motion-reduce:transition-none hover:bg-muted aria-[current=page]:border-primary/35 aria-[current=page]:bg-primary/10"
+                      className="flex min-h-8 min-w-0 flex-1 flex-col rounded-lg px-2.5 py-2 text-left transition-colors motion-reduce:transition-none hover:bg-muted/60 aria-[current=page]:bg-primary/10"
                       data-testid={`practice-session-${item.id}`}
                     >
                       <span className="flex w-full items-center justify-between gap-1">
@@ -1062,7 +1062,7 @@ function PracticeWorkshop({
 
       {/* 右侧主训练台 */}
       <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden [container-type:inline-size] [overflow-wrap:anywhere]">
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2.5 sm:px-5">
+        <header className="flex h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--nf-hairline)] bg-card px-4 sm:px-5">
           <div className="flex items-center gap-2">
             {sidebarCollapsed ? (
               <Button
@@ -1124,7 +1124,7 @@ function PracticeWorkshop({
           personal && (seedSourceMode === "book" || Boolean(selectedRefParsed?.title)) ? (
             <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6" data-testid="practice-derived-stage">
               <div className="mx-auto max-w-4xl space-y-5">
-                <div className="rounded-xl border border-border bg-card p-5">
+                <div className="rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-5">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="space-y-1">
                       <h3 className="nf-display text-lg font-semibold text-foreground">选择本次刻意练笔题源</h3>
@@ -1392,7 +1392,7 @@ function PracticeWorkshop({
               {/* 左列：题目卡 + 稿面写作区 + 前后稿对照 */}
               <div className={`flex min-w-0 flex-col gap-4 [container-type:inline-size] ${review ? "[@container_(min-width:60rem)]:col-span-7" : ""}`}>
                 {/* 题目卡 */}
-                <div className="rounded-xl border border-border bg-card p-4 sm:p-5" data-testid="practice-prompt-card">
+                <div className="rounded-xl border border-[var(--nf-hairline)] bg-muted/15 p-4 sm:p-5" data-testid="practice-prompt-card">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <ClipboardList className="size-4 text-primary" strokeWidth={1.65} />
@@ -1450,7 +1450,7 @@ function PracticeWorkshop({
                 </div>
 
                 {/* 稿面质感写稿区 */}
-                <div className="rounded-xl border border-border bg-card p-4 sm:p-5">
+                <div className="rounded-xl border border-[var(--nf-hairline)] bg-card p-4 sm:p-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-foreground" aria-live="polite">
                       {round === 2 ? (draftLocked ? "第二稿（已提交）" : "第二稿草稿") : hasServerDraft ? "初稿（已提交）" : "练笔写稿区"}

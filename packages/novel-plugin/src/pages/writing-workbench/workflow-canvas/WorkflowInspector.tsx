@@ -55,7 +55,8 @@ export interface WorkflowInspectorProps {
   readonly onEditSubagent?: (agentId: string) => void;
 }
 
-const fieldClass = "w-full rounded border bg-background px-2 py-1 text-xs text-foreground outline-none focus:border-primary disabled:opacity-60";
+const fieldClass = "h-8 w-full rounded-md border border-[var(--nf-hairline)] bg-muted/25 px-2.5 text-xs text-foreground outline-none transition-colors focus:border-primary focus:bg-card disabled:opacity-60";
+const textareaClass = "w-full rounded-md border border-[var(--nf-hairline)] bg-muted/25 px-2.5 py-2 text-xs text-foreground outline-none transition-colors focus:border-primary focus:bg-card disabled:opacity-60";
 const labelClass = "flex flex-col gap-1 text-2xs text-muted-foreground";
 
 const SOURCE_BADGE_TEXT: Record<SubagentSourceKind, string> = {
@@ -100,7 +101,7 @@ function CommitInput({
       onChange={(event) => setDraft(event.target.value)}
       onBlur={commit}
       onKeyDown={onKeyDown}
-      className={`${fieldClass} min-h-16`}
+      className={`${textareaClass} min-h-16`}
     />
   ) : (
     <input

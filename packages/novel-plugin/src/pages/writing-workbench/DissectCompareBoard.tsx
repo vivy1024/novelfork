@@ -622,9 +622,9 @@ export function DissectCompareBoard({
       : "章";
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background" data-testid="dissect-compare-board">
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-card" data-testid="dissect-compare-board">
       {/* 顶部横评控制带：按（kind + slug）联合身份选书 + 对照模式 + 分析维度 + 章/节序 + AI 横评 */}
-      <div className="flex shrink-0 flex-col gap-2.5 border-b border-border bg-card/75 px-4 py-2.5 sm:px-5">
+      <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--nf-hairline)] bg-muted/15 px-4 py-2.5 sm:px-5">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="选择参与横评的参考书">
             <span className="mr-0.5 text-xs font-medium text-muted-foreground">对照书目（选 2–3 本，保持点选顺序）：</span>
@@ -675,9 +675,9 @@ export function DissectCompareBoard({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--nf-hairline)] pt-2">
           <div className="flex flex-wrap items-center gap-2">
-            <div role="tablist" aria-label="横评对照视角" className="inline-flex items-center gap-0.5 rounded-md border border-border bg-background p-0.5">
+            <div role="tablist" aria-label="横评对照视角" className="inline-flex items-center gap-0.5 rounded-lg bg-muted/60 p-0.5">
               {(
                 [
                   ["report", "报告横评", FileText],
@@ -1084,7 +1084,7 @@ export function DissectCompareBoard({
 
       {/* 并排对比主舞台（严格按用户点选顺序 + 书种独立渲染） */}
       <div
-        className={`grid min-h-0 flex-1 grid-cols-1 divide-y divide-border overflow-y-auto lg:divide-x lg:divide-y-0 ${
+        className={`grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--nf-hairline)] overflow-y-auto lg:divide-x lg:divide-y-0 ${
           selectedEntries.length >= 3 ? "lg:grid-cols-3" : "lg:grid-cols-2"
         }`}
         data-testid="compare-columns-grid"
@@ -1111,12 +1111,12 @@ export function DissectCompareBoard({
           return (
             <section
               key={key}
-              className="flex min-h-0 min-w-0 flex-col bg-card/40"
+              className="flex min-h-0 min-w-0 flex-col bg-card"
               data-testid={`compare-col-${kind}-${slug}`}
               data-compare-slug={slug}
               data-compare-kind={kind}
             >
-              <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-4 py-3">
+              <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--nf-hairline)] bg-card px-4 py-3">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-2xs font-semibold text-primary tabular-nums">

@@ -1297,7 +1297,7 @@ export function DissectLibraryPanel({
         || Boolean(edit)
         || activeDocUserModified
         || activeStudyUserModified) ? (
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card px-4 py-2.5 sm:px-5">
+        <header className="flex h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--nf-hairline)] bg-card px-4 sm:px-5">
           <div className="flex min-w-0 items-center gap-2">
             {view.kind === "doc" ? (
               <>
@@ -1907,7 +1907,7 @@ function DissectImportForm({
     <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-6">
       <div className="mx-auto grid max-w-5xl grid-cols-1 gap-6 lg:grid-cols-12">
         <form
-          className="flex flex-col gap-4 rounded-lg border border-border bg-card p-5 lg:col-span-7"
+          className="flex flex-col gap-4 rounded-xl border border-[var(--nf-hairline)] bg-card p-5 lg:col-span-7"
           onSubmit={(event) => {
             event.preventDefault();
             void run(preview ? "build" : "preview");
@@ -2166,7 +2166,7 @@ function EvidenceArchiveView({
               {parsed.hits.map((hit) => (
                 <li
                   key={`${hit.ordinal}-${hit.segment}-${hit.query}`}
-                  className="rounded-lg border border-border/70 bg-background/60 px-3 py-2.5"
+                  className="rounded-xl border border-[var(--nf-hairline)] bg-muted/15 px-3.5 py-2.5"
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <button

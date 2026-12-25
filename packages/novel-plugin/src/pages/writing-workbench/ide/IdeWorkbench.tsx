@@ -34,18 +34,16 @@ import { EditorTabs } from "./EditorTabs";
 import { useIdeTabs, type TabKind, type TabView } from "./use-ide-tabs";
 import { mapBookFileEntryToNode, useBookFileTree } from "./use-book-file-tree";
 import type { BookWritingStateSummary } from "../../../handlers/writing-state-shared";
-import { BookSettingsPanel, type BookSettingsSection } from "../panels/BookSettingsPanel";
-import { DissectLibraryPanel, type DissectChapterTarget } from "../DissectLibraryPanel";
+import type { BookSettingsSection } from "../panels/BookSettingsPanel";
+import type { DissectChapterTarget } from "../DissectLibraryPanel";
 import { ChapterDirectorySidebar, chapterNodePath, normalizeChapterDirectoryPath, type ChapterDirectoryMutation, type ChapterDirectoryChange, type ChapterStageStatus, type PlannedOutlineChapterItem, type VolumeGroupMeta } from "../ChapterDirectorySidebar";
 import type { ResourceSaveBaseline, ResourceSaveResult, SaveResource } from "../use-resource-autosave";
 import { useNarrativeStructure } from "../useNarrativeStructure";
 import { emitDeepLinkFocus } from "../deep-link-focus";
-import { BookWorkflowStudio } from "../BookWorkflowStudio";
-import { PracticeWorkshopPanel } from "../practice/PracticeWorkshopPanel";
 import { storylineTabForCategory, type StorylineSubTab } from "./sidebar-tabs-model";
-import { StoryProgressionCanvas, type StoryProgressionView } from "../StoryProgressionCanvas";
+import type { StoryProgressionView } from "../StoryProgressionCanvas";
 import { CompanionRail } from "../CompanionRail";
-import { LoreCompanion, type LoreCardOpenRequest } from "../LoreCompanion";
+import type { LoreCardOpenRequest } from "../LoreCompanion";
 import { QualityCenterPanel } from "../panels/QualityCenterPanel";
 import { BookCreationReminderBar } from "../book-creation/BookCreationReminderBar";
 import { notifyBookCreationChanged } from "../book-creation/book-creation-client";
@@ -57,7 +55,7 @@ import { dispatchWritingProgress } from "../writing-progress-event";
 import { useWritingProgressRefresh } from "../use-writing-progress-refresh";
 import type { WorkbenchDeepLinkTarget } from "../deep-link";
 import { useChapterReconcile, type ChapterCursor } from "../use-chapter-reconcile";
-import { NewBookGuide, type GuidedSetupOutcome } from "../NewBookGuide";
+import type { GuidedSetupOutcome } from "../NewBookGuide";
 import { resourceDisplayTitle } from "../chapter-display-title";
 import { buildOnboardingRequestMessage } from "../onboarding-request";
 import { useIdeKeybindings } from "./use-ide-keybindings";
@@ -92,8 +90,15 @@ import {
 import { IdePaneResizeHandle } from "./IdePaneResizeHandle";
 import { enterFocusMode, exitFocusMode, FOCUS_MODE_IDLE, type FocusModeState } from "./focus-mode";
 
-// React Flow 与可选 3D 只在打开地图时加载。
+// 重型中栏浮层全部按需懒加载，减轻首屏写作台包体压力。
 const LazyWorldMapStudio = lazy(() => import("../world-studio/WorldMapStudio").then(({ WorldMapStudio }) => ({ default: WorldMapStudio })));
+const LazyBookWorkflowStudio = lazy(() => import("../BookWorkflowStudio").then(({ BookWorkflowStudio }) => ({ default: BookWorkflowStudio })));
+const LazyDissectLibraryPanel = lazy(() => import("../DissectLibraryPanel").then(({ DissectLibraryPanel }) => ({ default: DissectLibraryPanel })));
+const LazyPracticeWorkshopPanel = lazy(() => import("../practice/PracticeWorkshopPanel").then(({ PracticeWorkshopPanel }) => ({ default: PracticeWorkshopPanel })));
+const LazyStoryProgressionCanvas = lazy(() => import("../StoryProgressionCanvas").then(({ StoryProgressionCanvas }) => ({ default: StoryProgressionCanvas })));
+const LazyLoreCompanion = lazy(() => import("../LoreCompanion").then(({ LoreCompanion }) => ({ default: LoreCompanion })));
+const LazyBookSettingsPanel = lazy(() => import("../panels/BookSettingsPanel").then(({ BookSettingsPanel }) => ({ default: BookSettingsPanel })));
+const LazyNewBookGuide = lazy(() => import("../NewBookGuide").then(({ NewBookGuide }) => ({ default: NewBookGuide })));
 
 /**
  * T3 · 提拔回写的大纲 fields 合并：保留 volumeNumber/goal 等既有字段，
@@ -3420,8 +3425,8 @@ export function IdeWorkbench({
                       ) : null}
                       <div className="min-h-0 min-w-0 flex-1 overflow-hidden" data-testid="center-overlay-body">
                         <EditorErrorBoundary>
+                          <Suspense fallback={<div role="status" className="flex h-full items-center justify-center text-xs text-muted-foreground">正在载入工作区…</div>}>
                           {overlayKind === "world-map" && bookId ? (
-                            <Suspense fallback={<div role="status" className="p-3 text-sm text-muted-foreground">正在铺开世界地图…</div>}>
                               <LazyWorldMapStudio
                                 key={bookId}
                                 bookId={bookId}
@@ -3435,9 +3440,8 @@ export function IdeWorkbench({
                                   handleJumpToChapter(chapterNumber, quote);
                                 }}
                               />
-                            </Suspense>
                           ) : overlayKind === "lore" && bookId ? (
-                            <LoreCompanion
+                            <LazyLoreCompanion
                               key={bookId}
                               bookId={bookId}
                               nodes={loreFlatNodes}
@@ -3452,7 +3456,7 @@ export function IdeWorkbench({
                               onSendToNarrator={onSendToNarrator}
                             />
                           ) : overlayKind === "outline-fullscreen" && bookId ? (
-                            <StoryProgressionCanvas
+                            <LazyStoryProgressionCanvas
                               key={bookId}
                               bookId={bookId}
                               initialView={outlineFocus}
@@ -3473,7 +3477,7 @@ export function IdeWorkbench({
                               onPrefillNarrator={prefillNarrator}
                             />
                           ) : overlayKind === "workflow" && bookId ? (
-                            <BookWorkflowStudio
+                            <LazyBookWorkflowStudio
                               bookId={bookId}
                               bookTitle={bookRoot?.title}
                               currentChapter={derivedWorkflowChapter}
@@ -3483,8 +3487,8 @@ export function IdeWorkbench({
                               backButtonTestId="center-overlay-back"
                             />
                           ) : overlayKind === "dissect" && bookId ? (
-                            <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
-                              <div role="tablist" aria-label="拆书库用途" className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border bg-card/60 px-3 py-1.5">
+                            <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-card">
+                              <div role="tablist" aria-label="拆书库用途" className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--nf-hairline)] bg-card px-3 py-1.5">
                                 {([
                                   ["dissect", "本书笔记"],
                                   ["personal", "个人拆书库"],
@@ -3497,9 +3501,9 @@ export function IdeWorkbench({
                                     aria-selected={dissectOverlayMode === mode}
                                     data-testid={`dissect-overlay-mode-${mode}`}
                                     onClick={() => changeDissectMode(mode)}
-                                    className={`min-h-8 shrink-0 whitespace-nowrap rounded-md px-3 text-xs font-medium transition-colors duration-150 motion-reduce:transition-none ${
+                                    className={`min-h-7 shrink-0 whitespace-nowrap rounded-md px-3 text-xs font-medium transition-colors duration-150 motion-reduce:transition-none ${
                                       dissectOverlayMode === mode
-                                        ? "bg-primary/12 text-primary"
+                                        ? "bg-primary/10 text-primary"
                                         : "text-muted-foreground hover:bg-muted/60 hover:text-foreground"
                                     }`}
                                   >
@@ -3516,7 +3520,7 @@ export function IdeWorkbench({
                               </div>
                               <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
                                 {dissectOverlayMode === "practice" ? (
-                                  <PracticeWorkshopPanel
+                                  <LazyPracticeWorkshopPanel
                                     key={`practice:${bookId}`}
                                     bookId={bookId}
                                     defaultSidebarCollapsed
@@ -3524,7 +3528,7 @@ export function IdeWorkbench({
                                     onSendToNarrator={onSendToNarrator}
                                   />
                                 ) : (
-                                  <DissectLibraryPanel
+                                  <LazyDissectLibraryPanel
                                     key={`${bookId}:${dissectOverlayMode}`}
                                     personal={dissectOverlayMode === "personal"}
                                     onOpenGlobalDissect={onOpenGlobalDissect}
@@ -3541,7 +3545,7 @@ export function IdeWorkbench({
                             </div>
                           ) : overlayKind === "settings" && bookId ? (
                             <div className="h-full overflow-y-auto">
-                              <BookSettingsPanel
+                              <LazyBookSettingsPanel
                                 key={bookId}
                                 bookId={bookId}
                                 projectSettingsSlot={projectSettingsSlot}
@@ -3563,7 +3567,7 @@ export function IdeWorkbench({
                             </div>
                           ) : overlayKind === "new-book-guide" && bookId ? (
                             <div className="h-full overflow-y-auto">
-                              <NewBookGuide
+                              <LazyNewBookGuide
                                 bookId={bookId}
                                 bookTitle={bookRoot?.title ?? "未命名作品"}
                                 onComplete={(outcome) => {
@@ -3574,6 +3578,7 @@ export function IdeWorkbench({
                               />
                             </div>
                           ) : null}
+                          </Suspense>
                         </EditorErrorBoundary>
                       </div>
                     </div>

@@ -25,6 +25,23 @@ const EMPTY_DATA: RuntimeShellData = {
   error: null,
 };
 
+function shellDataFingerprint(data: RuntimeShellData): string {
+  try {
+    return JSON.stringify({
+      books: data.books,
+      sessions: data.sessions,
+      recentTabs: data.recentTabs,
+      providerSummary: data.providerSummary,
+      providerStatus: data.providerStatus,
+      storageIntegrity: data.storageIntegrity,
+    });
+  } catch {
+    return String(Date.now());
+  }
+}
+
+const FOCUS_REFRESH_THROTTLE_MS = 5_000;
+
 /** Runtime-backed shell loader with focus and lightweight status refresh. */
 export function useRuntimeShellData(
   client: RuntimeShellDataClient = createRuntimeProductClient(),
@@ -43,8 +60,11 @@ export function useRuntimeShellData(
   const [data, setData] = useState<RuntimeShellData>(EMPTY_DATA);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
+  const fingerprintRef = useRef<string>(shellDataFingerprint(EMPTY_DATA));
+  const lastRefreshAtRef = useRef<number>(0);
 
   const refresh = useCallback(async (showLoading: boolean) => {
+    lastRefreshAtRef.current = Date.now();
     if (showLoading) setLoading(true);
     try {
       const next = await loadRuntimeShellData(
@@ -52,10 +72,17 @@ export function useRuntimeShellData(
         narratorClientRef.current,
         activeNarratorIdRef.current,
       );
-      setData(next);
-      setError(null);
+      const nextFp = shellDataFingerprint(next);
+      if (showLoading || nextFp !== fingerprintRef.current) {
+        fingerprintRef.current = nextFp;
+        setData(next);
+      }
+      setError((prev) => (prev === null ? prev : null));
     } catch (cause) {
-      if (showLoading) setData(EMPTY_DATA);
+      if (showLoading) {
+        fingerprintRef.current = shellDataFingerprint(EMPTY_DATA);
+        setData(EMPTY_DATA);
+      }
       setError(cause instanceof Error ? cause : new Error(String(cause)));
     } finally {
       if (showLoading) setLoading(false);
@@ -69,16 +96,21 @@ export function useRuntimeShellData(
   }, [activeNarratorId, reload]);
 
   useEffect(() => {
-    const refreshVisible = () => {
+    const refreshInterval = () => {
       if (document.visibilityState === "visible") void refresh(false);
     };
-    const interval = window.setInterval(refreshVisible, 15_000);
-    window.addEventListener("focus", refreshVisible);
-    document.addEventListener("visibilitychange", refreshVisible);
+    const refreshOnFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastRefreshAtRef.current < FOCUS_REFRESH_THROTTLE_MS) return;
+      void refresh(false);
+    };
+    const interval = window.setInterval(refreshInterval, 15_000);
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
     return () => {
       window.clearInterval(interval);
-      window.removeEventListener("focus", refreshVisible);
-      document.removeEventListener("visibilitychange", refreshVisible);
+      window.removeEventListener("focus", refreshOnFocus);
+      document.removeEventListener("visibilitychange", refreshOnFocus);
     };
   }, [refresh]);
 

@@ -310,22 +310,27 @@ export function BookWorkflowStudio({
         disabled={dirty && !active}
         onClick={() => setSelectedId(recipe.id)}
         className={cn(
-          "w-full rounded-md border p-2 text-left text-xs transition-colors disabled:opacity-50",
-          active ? "border-primary bg-card font-semibold text-primary shadow-2xs" : "border-border/60 hover:bg-card",
+          "group relative w-full rounded-lg px-2.5 py-2 text-left text-xs transition-colors disabled:opacity-50",
+          active
+            ? "bg-primary/10 font-medium text-foreground"
+            : "text-foreground/85 hover:bg-muted/60 hover:text-foreground",
         )}
       >
-        <div className="flex items-center justify-between gap-1">
+        {active ? (
+          <span className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-primary" aria-hidden />
+        ) : null}
+        <div className="flex items-center justify-between gap-1.5">
           <span className="truncate">{recipe.name}</span>
           <span className="flex shrink-0 items-center gap-1">
             {view?.customized ? (
-              <span className="rounded bg-primary/10 px-1 text-2xs font-medium text-primary tabular-nums">
+              <span className="rounded bg-primary/12 px-1 py-0.5 text-2xs font-medium text-primary tabular-nums">
                 v{view.head}
               </span>
             ) : null}
             {isDef ? <Star className="size-3 fill-current text-warning" /> : null}
           </span>
         </div>
-        <div className="mt-0.5 text-2xs text-muted-foreground">
+        <div className="mt-0.5 truncate text-2xs text-muted-foreground tabular-nums">
           {stepListOf(recipe).steps.length} 道工序 · {recipe.status === "draft" ? "草稿" : "已发布"}
           {view?.isBuiltin && view.customized ? " · 已改" : ""}
         </div>
@@ -334,9 +339,9 @@ export function BookWorkflowStudio({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background" data-testid="book-workflow-studio">
-      <header className="flex h-10 min-h-10 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-border/75 bg-card/90 px-2.5">
-        <div className="flex min-w-0 shrink-0 items-center gap-1.5">
+    <div className="flex h-full min-h-0 flex-col bg-card text-foreground" data-testid="book-workflow-studio">
+      <header className="flex h-11 min-h-11 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[var(--nf-hairline)] bg-card px-3.5">
+        <div className="flex min-w-0 shrink-0 items-center gap-2">
           {onBackToWrite ? (
             <>
               <Button
@@ -345,30 +350,26 @@ export function BookWorkflowStudio({
                 variant="ghost"
                 onClick={onBackToWrite}
                 data-testid={backButtonTestId ?? "wf-back-to-write"}
-                className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-xs text-foreground hover:bg-muted/80"
+                className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-xs text-muted-foreground hover:bg-muted/70 hover:text-foreground"
               >
-                <ArrowLeft className="size-3.5" strokeWidth={1.8} />
+                <ArrowLeft className="size-3.5" strokeWidth={1.7} />
                 回到稿纸
               </Button>
-              <span className="h-4 w-px shrink-0 bg-border/80" aria-hidden />
+              <span className="h-3.5 w-px shrink-0 bg-[var(--nf-hairline)]" aria-hidden />
             </>
           ) : null}
 
-          <div
-            className="hidden min-w-0 items-center gap-1.5 2xl:flex"
-            title={bookTitle ? `工作流工坊 · 《${bookTitle}》` : "工作流工坊"}
-          >
-            <Workflow className="size-3.5 shrink-0 text-primary" />
+          <div className="hidden min-w-0 items-center gap-2 xl:flex">
             <h2 className="shrink-0 whitespace-nowrap text-xs font-semibold text-foreground">
-              工作流工坊
+              工作流{bookTitle ? ` · ${bookTitle}` : ""}
             </h2>
-            <span className="truncate text-2xs text-muted-foreground" data-testid="wf-studio-subtitle">
+            <span className="hidden truncate text-2xs text-muted-foreground 2xl:inline" data-testid="wf-studio-subtitle">
               把写作方法、改编剧本、漫剧制作做成可复用的工作流
             </span>
           </div>
 
           <div
-            className="inline-flex shrink-0 rounded-md border border-border/80 bg-muted/50 p-0.5 text-2xs"
+            className="inline-flex shrink-0 rounded-lg bg-muted/60 p-0.5 text-2xs"
             role="tablist"
             aria-label="工作流工坊模式切换"
           >
@@ -379,8 +380,8 @@ export function BookWorkflowStudio({
               data-testid="wf-studio-tab-canvas"
               onClick={() => setMode("canvas")}
               className={cn(
-                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 font-medium transition-colors",
-                mode === "canvas" ? "bg-card text-primary shadow-sm" : "text-muted-foreground hover:text-foreground",
+                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 font-medium transition-colors",
+                mode === "canvas" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground",
               )}
             >
               <Workflow className="size-3 shrink-0" />
@@ -393,8 +394,8 @@ export function BookWorkflowStudio({
               data-testid="wf-studio-tab-logs"
               onClick={() => setMode("logs")}
               className={cn(
-                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 font-medium transition-colors",
-                mode === "logs" ? "bg-card text-primary shadow-sm" : "text-muted-foreground hover:text-foreground",
+                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 font-medium transition-colors",
+                mode === "logs" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground",
               )}
             >
               <ScrollText className="size-3 shrink-0" />
@@ -407,8 +408,8 @@ export function BookWorkflowStudio({
               data-testid="wf-studio-tab-agents"
               onClick={() => setMode("agents")}
               className={cn(
-                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 font-medium transition-colors",
-                mode === "agents" ? "bg-card text-primary shadow-sm" : "text-muted-foreground hover:text-foreground",
+                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 font-medium transition-colors",
+                mode === "agents" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground",
               )}
             >
               <Bot className="size-3 shrink-0" />
@@ -436,12 +437,11 @@ export function BookWorkflowStudio({
                 disabled={busy || dirty}
                 onClick={() => importFileInputRef.current?.click()}
                 data-testid="wf-studio-import-json"
-                className="h-7 shrink-0 gap-1 whitespace-nowrap px-2"
+                className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-muted-foreground hover:text-foreground"
                 aria-label="导入 JSON"
-                title={dirty ? "请先保存当前画布修改再导入" : "导入单个工作流方案 JSON 包（同名自动改名避免覆盖）"}
               >
                 <Upload className="size-3.5 shrink-0" />
-                <span className="hidden 2xl:inline">导入</span>
+                <span className="hidden xl:inline">导入</span>
               </Button>
               {selected && (selectedLedger?.isBuiltin || selected.revision > 0) ? (
                 <Button
@@ -451,12 +451,11 @@ export function BookWorkflowStudio({
                   disabled={busy}
                   onClick={() => void handleExportSelected()}
                   data-testid="wf-studio-export-json"
-                  className="h-7 shrink-0 gap-1 whitespace-nowrap px-2"
+                  className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-muted-foreground hover:text-foreground"
                   aria-label="导出 JSON"
-                  title={`导出「${selected.name}」为可复用的单方案 JSON 文件`}
                 >
                   <Download className="size-3.5 shrink-0" />
-                  <span className="hidden 2xl:inline">导出</span>
+                  <span className="hidden xl:inline">导出</span>
                 </Button>
               ) : null}
             </>
@@ -471,7 +470,6 @@ export function BookWorkflowStudio({
               data-testid="wf-studio-run-selected"
               className="h-7 shrink-0 gap-1 whitespace-nowrap px-2.5"
               aria-label={`运行此方案（第 ${currentChapter ?? 1} 章）`}
-              title={!narratorId ? "需先在右侧连接叙述者对话" : dirty ? "请先保存当前画布修改再运行" : `立即对第 ${currentChapter ?? 1} 章运行「${selected.name}」`}
             >
               <Play className="size-3 shrink-0" />
               <span>运行 · 第 {currentChapter ?? 1} 章</span>
@@ -483,27 +481,29 @@ export function BookWorkflowStudio({
       <div className="min-h-0 flex-1 overflow-hidden">
         {mode === "canvas" ? (
           <div className="flex h-full min-h-0">
-            <aside className="flex w-44 shrink-0 flex-col border-r border-border bg-card/50 xl:w-52">
-              <div className="space-y-1.5 border-b border-border p-2.5 text-2xs">
-                <div className="flex items-center gap-1 font-semibold text-foreground">
-                  <Star className="size-3.5 text-warning" />
-                  <span>本书默认工作流</span>
-                </div>
-                <div className="truncate text-muted-foreground">
-                  {defaultView?.recipeName && defaultView.recipeId
-                    ? defaultView.recipeName
-                    : "未设置（写章时按需选）"}
+            <aside className="flex w-44 shrink-0 flex-col border-r border-[var(--nf-hairline)] bg-muted/15 xl:w-48 2xl:w-56">
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--nf-hairline)] px-3 py-2 text-2xs">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1 font-medium text-muted-foreground">
+                    <Star className="size-3 shrink-0 text-warning" />
+                    <span>本书默认</span>
+                  </div>
+                  <div className="mt-0.5 truncate font-medium text-foreground">
+                    {defaultView?.recipeName && defaultView.recipeId
+                      ? defaultView.recipeName
+                      : "未绑定（按需选择）"}
+                  </div>
                 </div>
                 {selected && selected.status === "published" && (selectedLedger?.isBuiltin || selected.revision > 0) && defaultView?.recipeId !== selected.id ? (
                   <Button
                     type="button"
                     size="xs"
-                    variant="outline"
+                    variant="ghost"
                     disabled={busy}
                     onClick={() => void handleSetDefault(selected.id)}
-                    className="h-6 w-full text-2xs"
+                    className="h-6 shrink-0 px-1.5 text-2xs text-primary hover:bg-primary/10"
                   >
-                    设为本书默认
+                    设为默认
                   </Button>
                 ) : defaultView?.storedRecipeId ? (
                   <Button
@@ -512,29 +512,28 @@ export function BookWorkflowStudio({
                     variant="ghost"
                     disabled={busy}
                     onClick={() => void handleSetDefault(null)}
-                    className="h-6 w-full text-2xs"
+                    className="h-6 shrink-0 px-1.5 text-2xs text-muted-foreground"
                   >
-                    取消默认绑定
+                    取消
                   </Button>
                 ) : null}
               </div>
 
-              <div className="flex items-center justify-between px-2.5 pt-2 pb-1">
-                <span className="text-2xs font-bold text-muted-foreground">工作流方案</span>
-              </div>
-
-              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-2 pb-3">
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2 py-3">
                 {mine.length > 0 ? (
-                  <div className="space-y-1">
-                    <div className="px-1 text-2xs font-semibold text-primary">本书自建方案 ({mine.length})</div>
+                  <div className="space-y-0.5">
+                    <div className="flex items-center justify-between px-2 pb-1 text-2xs font-medium text-muted-foreground">
+                      <span>本书方案</span>
+                      <span className="tabular-nums opacity-70">{mine.length}</span>
+                    </div>
                     {mine.map(renderRecipeItem)}
                   </div>
                 ) : null}
 
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between px-1 text-2xs font-semibold text-muted-foreground">
+                <div className="space-y-0.5">
+                  <div className="flex items-center justify-between px-2 pb-1 text-2xs font-medium text-muted-foreground">
                     <span>出厂方案基线</span>
-                    <Badge variant="secondary" className="h-4 px-1 text-2xs">直改留版</Badge>
+                    <Badge variant="secondary" className="h-4 px-1.5 text-2xs font-normal">直改留版</Badge>
                   </div>
                   {builtin.map(renderRecipeItem)}
                 </div>
@@ -542,9 +541,9 @@ export function BookWorkflowStudio({
             </aside>
 
             {/* 唯一统一无限画布：所有方案（含出厂基线）直接可编辑，不再 key={id:rev} 销毁重建 */}
-            <div className="flex min-w-0 flex-1 flex-col p-2">
+            <div className="flex min-w-0 flex-1 flex-col">
               {notice ? (
-                <div role="status" className="mb-2 flex items-center justify-between rounded-md border border-success/35 bg-success/5 px-3 py-1.5 text-xs text-success" data-testid="wf-studio-notice">
+                <div role="status" className="flex items-center justify-between border-b border-success/25 bg-success/5 px-3.5 py-1.5 text-xs text-success" data-testid="wf-studio-notice">
                   <span className="inline-flex items-center gap-1.5">
                     <CheckCircle2 className="size-3.5 shrink-0" />
                     {notice}
@@ -555,7 +554,7 @@ export function BookWorkflowStudio({
                 </div>
               ) : null}
               {error ? (
-                <div role="alert" className="mb-2 flex items-center justify-between rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                <div role="alert" className="flex items-center justify-between border-b border-destructive/25 bg-destructive/5 px-3.5 py-2 text-xs text-destructive">
                   <span className="inline-flex items-center gap-1.5">
                     <AlertCircle className="size-3.5" />
                     {error.explanation?.what ?? error.message}
@@ -592,7 +591,7 @@ export function BookWorkflowStudio({
             </div>
           </div>
         ) : mode === "logs" ? (
-          <div className="h-full overflow-y-auto p-4">
+          <div className="h-full overflow-y-auto bg-card">
             <WorkflowTimelinePanel
               bookId={bookId}
               currentChapter={currentChapter}
@@ -603,8 +602,10 @@ export function BookWorkflowStudio({
             />
           </div>
         ) : (
-          <div className="h-full overflow-y-auto p-4">
-            <WorkflowSubagentRoster bookId={bookId} />
+          <div className="h-full overflow-y-auto bg-card px-6 py-5">
+            <div className="mx-auto max-w-6xl">
+              <WorkflowSubagentRoster bookId={bookId} />
+            </div>
           </div>
         )}
       </div>
