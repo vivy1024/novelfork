@@ -1389,23 +1389,23 @@ export function ChapterEditor({
       data-reading={reading}
       onKeyDown={handleKeyDown}
     >
-      <style>{`.chapter-editor .chapter-editor-wrapper { background-color: var(--background); padding: 14px 16px 28px; }
-.chapter-editor .chapter-editor__content { max-width: 680px; margin: 0 auto; min-height: calc(100% - 8px); border-radius: var(--radius-md, 8px); border: 1px solid color-mix(in srgb, var(--border) 82%, transparent); background-color: var(--nf-paper, var(--card)); box-shadow: var(--shadow-sm); padding: 20px 28px 40px; transition: max-width 0.18s ease, background-color 0.25s ease; }
+      <style>{`.chapter-editor .chapter-editor-wrapper { background-color: var(--nf-paper, var(--card)); padding: 8px 24px 32px; }
+.chapter-editor .chapter-editor__content { max-width: 680px; margin: 0 auto; min-height: calc(100% - 8px); border-radius: 0; border: 0; background-color: transparent; box-shadow: none; padding: 20px 20px 48px; transition: max-width 0.18s ease, background-color 0.2s ease; }
 .chapter-editor .chapter-editor__content .tiptap { outline: none; min-height: 460px; font-family: var(--font-prose, serif); font-size: var(--prose-size, 16px); line-height: var(--prose-line-height, 2); }
 .chapter-editor .chapter-editor__content .tiptap p { line-height: inherit; margin-block: 0; }
 /* 让每个文本块从自己的行框起算，标题、段间距和窄屏内边距不会让下一段错行。 */
 .chapter-editor[data-paper-lines="true"] .tiptap :is(p,h1,h2,h3,h4,h5,h6) {
-  --paper-rule: linear-gradient(to bottom, transparent calc(100% - 1px), var(--nf-grid, var(--border)) 0);
+  --paper-rule: linear-gradient(to bottom, transparent calc(100% - 1px), color-mix(in srgb, var(--nf-grid, var(--border)) 55%, transparent) 0);
   background-image: var(--paper-rule);
   background-origin: content-box;
   background-clip: content-box;
   background-size: 100% 1lh;
 }
 .chapter-editor[data-paper-mode="grid"] .tiptap :is(p,h1,h2,h3,h4,h5,h6) {
-  background-image: linear-gradient(to right, color-mix(in srgb, var(--nf-grid, var(--border)) 72%, transparent) 1px, transparent 1px), var(--paper-rule);
+  background-image: linear-gradient(to right, color-mix(in srgb, var(--nf-grid, var(--border)) 45%, transparent) 1px, transparent 1px), var(--paper-rule);
   background-size: 1.5em 1lh, 100% 1lh;
 }
-.chapter-editor[data-mobile-width="true"] .chapter-editor__content { max-width: 380px; padding-inline: 16px; border-radius: 14px; border-color: var(--primary); }
+.chapter-editor[data-mobile-width="true"] .chapter-editor__content { max-width: 380px; padding-inline: 18px; border-radius: 14px; border: 1px solid var(--nf-hairline, var(--border)); background-color: var(--card); box-shadow: var(--shadow-sm); }
 .chapter-editor[data-reading="true"] .tiptap { caret-color: transparent; }
 .chapter-editor { container: manuscript / inline-size; }
 @container manuscript (max-width: 560px) {
@@ -1890,7 +1890,7 @@ export function ChapterEditor({
       ) : null}
 
       {showPaperBar && (
-        <footer className="flex shrink-0 items-center gap-3 border-t border-border px-4 py-1.5 text-2xs text-muted-foreground">
+        <footer className="flex shrink-0 items-center gap-3 border-t border-[var(--nf-hairline,var(--border))] bg-transparent px-4 py-1 text-2xs text-muted-foreground/80">
           <span className="shrink-0 tabular-nums">{wordCount} {language === "en" ? "words" : "字"}</span>
           <span aria-hidden="true" className="shrink-0 text-border">|</span>
           <ChapterMentionsBar

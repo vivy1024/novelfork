@@ -181,29 +181,50 @@ function ChapterStatusBar({
     ? { label: stageDisplay.badgeLabel, className: stageDisplay.badgeClassName }
     : null;
 
+  const stageDotClass = stage === "uncommitted" || stage === "stale"
+    ? "bg-warning"
+    : stage === "unsettled"
+      ? "bg-info"
+      : stage === "fresh"
+        ? "bg-primary"
+        : "bg-muted-foreground/50";
+
   return (
-    <div data-testid="chapter-status-bar" className="shrink-0 bg-muted/20 px-3 py-1.5 tabular-nums">
+    <div data-testid="chapter-status-bar" className="shrink-0 bg-transparent px-4 pt-1.5 pb-0.5 tabular-nums">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted-foreground">
-        {showChapterNumber && typeof chapterNumber === "number" ? <span>第 {chapterNumber} 章</span> : null}
+        {showChapterNumber && typeof chapterNumber === "number" ? (
+          <>
+            <span>第 {chapterNumber} 章</span>
+            <span aria-hidden="true" className="text-border">·</span>
+          </>
+        ) : null}
         {stageBadge ? (
-          <Badge variant="outline" className={`h-4 px-1.5 text-2xs ${stageBadge.className}`} data-testid="chapter-stage-badge">
-            {stageBadge.label}
-          </Badge>
+          <span className="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${stageDotClass}`} />
+            <span className="text-2xs text-foreground/80" data-testid="chapter-stage-badge">
+              {stageBadge.label}
+            </span>
+          </span>
         ) : null}
         {(stage === "unsettled" || stage === "stale") && onOpenMemoryTab ? (
           <button
             type="button"
-            className="min-h-8 rounded px-1 font-medium text-primary hover:underline focus-visible:ring-2"
+            className="min-h-6 rounded px-1 font-medium text-primary hover:underline focus-visible:ring-2"
             data-testid="chapter-stage-memory-btn"
             onClick={onOpenMemoryTab}
           >
             处理本章记忆
           </button>
         ) : null}
+        {stageBadge ? <span aria-hidden="true" className="text-border">·</span> : null}
         <span>正文 {wordCount.toLocaleString()} / 目标 {targetLabel}</span>
-        <Badge variant="outline" className="h-4 px-1.5 text-2xs">{progressLabel}</Badge>
+        <span aria-hidden="true" className="text-border">·</span>
+        <span className="text-muted-foreground/85">{progressLabel}</span>
         {bookId && typeof chapterNumber === "number" ? (
-          <AuthorShareBadge bookId={bookId} chapterNumber={chapterNumber} content={content} revision={revision} />
+          <>
+            <span aria-hidden="true" className="text-border">·</span>
+            <AuthorShareBadge bookId={bookId} chapterNumber={chapterNumber} content={content} revision={revision} />
+          </>
         ) : null}
       </div>
     </div>

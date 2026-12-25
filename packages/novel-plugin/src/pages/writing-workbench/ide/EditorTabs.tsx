@@ -86,7 +86,7 @@ export function EditorTabs({
   if (tabs.length === 0) return null;
 
   return (
-    <div className="flex h-[35px] items-center border-b border-border bg-secondary/40">
+    <div className="flex h-9 items-center gap-1 border-b border-[var(--nf-hairline,var(--border))] bg-muted/20 px-1.5">
       <ScrollableTabs
         tabs={tabs}
         activeTabId={activeTabId}
@@ -225,11 +225,10 @@ function SortableTab({
           role="tab"
           aria-selected={isActive}
           tabIndex={0}
-          className={`group relative flex shrink-0 cursor-pointer items-center gap-1.5 h-full border-r border-border/60 text-xs transition-colors pl-2.5 pr-2 ${isActive ? "bg-background text-foreground" : "bg-transparent text-muted-foreground hover:bg-muted/30 hover:text-foreground"} ${tab.pinned ? "border-l-2 border-l-primary" : ""}`}
+          className={`group relative my-1 flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors ${isActive ? "bg-card font-medium text-foreground shadow-2xs ring-1 ring-[var(--nf-hairline,var(--border))]" : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"} ${tab.pinned ? "ring-1 ring-primary/30" : ""}`}
           onMouseDown={(e) => { if (e.button === 1 && !tab.pinned) { e.preventDefault(); onClose(tab.id); } }}
           onClick={() => onActivate(tab.id)}
         >
-          {isActive && <span className={`absolute inset-x-0 top-0 h-[2px] ${tab.dirty ? "bg-warning" : "bg-primary"}`} />}
           {tab.pinned ? <Pin className="size-3 text-primary" strokeWidth={1.6} /> : <Icon className={`size-3.5 shrink-0 ${color}`} strokeWidth={1.6} />}
           <span className="truncate max-w-[120px]">{tab.title}</span>
           <span role="button" tabIndex={-1} className="relative flex size-5 items-center justify-center rounded hover:bg-muted cursor-pointer" onClick={(e) => { e.stopPropagation(); if (!tab.pinned) onClose(tab.id); }}>

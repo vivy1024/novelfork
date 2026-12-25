@@ -144,7 +144,7 @@ export function AgentShell({
   const hideGlobalSidebar = route.kind === "book";
 
   return (
-    <div className="flex h-dvh bg-background text-foreground" data-slot="agent-shell" data-testid="agent-shell">
+    <div className="nf-workbench-frame flex h-dvh text-foreground" data-slot="agent-shell" data-testid="agent-shell">
       {!hideGlobalSidebar ? (
         <div className="hidden h-full shrink-0 md:block">
           <ShellSidebar
@@ -169,7 +169,7 @@ export function AgentShell({
       <div className="flex min-w-0 flex-1 flex-col">
         <header
           data-slot="mobile-shell-header"
-          className="flex h-12 shrink-0 items-center gap-2 border-b border-border bg-background px-3 md:hidden"
+          className="flex h-12 shrink-0 items-center gap-2 border-b border-[var(--nf-hairline,var(--border))] bg-transparent px-3 md:hidden"
         >
           <Sheet open={mobileNavigationOpen} onOpenChange={setMobileNavigationOpen}>
             <SheetTrigger asChild>
@@ -223,9 +223,17 @@ export function AgentShell({
         </header>
 
         {banner}
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" data-testid="shell-main">
-          {children}
-        </main>
+        {hideGlobalSidebar ? (
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" data-testid="shell-main">
+            {children}
+          </main>
+        ) : (
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:p-2 md:pl-0" data-testid="shell-main">
+            <div className="nf-workbench-stage flex min-h-0 min-w-0 flex-1 flex-col">
+              {children}
+            </div>
+          </main>
+        )}
       </div>
 
       <NarratorWorkspaceDrawer

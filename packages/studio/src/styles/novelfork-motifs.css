@@ -389,17 +389,8 @@
   --primary: var(--nf-highlight);
   --primary-foreground: var(--nf-rail);
   --ring: var(--nf-highlight);
+  background-color: var(--nf-rail);
   color: var(--foreground);
-}
-
-/* 天青汝窑侧栏：浅雾青瓷纯色底 */
-:root[data-nf-style="ruyao"] [data-nf-surface="rail"] {
-  background-color: var(--secondary);
-}
-
-/* 夜更烛光侧栏：干净纯色底 */
-:root[data-nf-style="yegeng"] [data-nf-surface="rail"] {
-  background-color: var(--background);
 }
 
 /* ── 组件级通用风格修饰（绑定 data-slot 与 .nf-* 类，不按主题名写死分支） ── */
@@ -549,12 +540,9 @@
   letter-spacing: 0.04em;
 }
 
-/* ── 稿面：章节编辑器 ── */
+/* ── 稿面：章节编辑器（去除外层墙纸方格，格线由稿面内部按模式渲染） ── */
 .chapter-editor-wrapper {
-  background-color: var(--nf-manuscript-bg);
-  background-image: var(--nf-manuscript-pattern);
-  background-size: var(--nf-manuscript-pattern-size);
-  background-attachment: var(--nf-manuscript-attachment);
+  background-color: var(--nf-paper, var(--card));
 }
 
 /* ── 书封 ── */

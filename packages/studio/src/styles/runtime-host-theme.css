@@ -77,24 +77,24 @@
   --mantine-color-default-color: var(--foreground);
   --mantine-color-default-border: color-mix(in srgb, var(--border) 55%, transparent);
   --mantine-color-disabled: var(--muted);
-  --mantine-color-disabled-color: color-mix(in oklch, var(--muted-foreground) 70%, transparent);
+  --mantine-color-disabled-color: color-mix(in srgb, var(--muted-foreground) 70%, transparent);
   --mantine-color-disabled-border: var(--border);
 
   --mantine-primary-color-filled: var(--primary);
   --mantine-primary-color-filled-hover: color-mix(in oklch, var(--primary) 88%, var(--foreground));
-  --mantine-primary-color-light: color-mix(in oklch, var(--primary) 12%, transparent);
-  --mantine-primary-color-light-hover: color-mix(in oklch, var(--primary) 20%, transparent);
+  --mantine-primary-color-light: color-mix(in srgb, var(--primary) 12%, transparent);
+  --mantine-primary-color-light-hover: color-mix(in srgb, var(--primary) 20%, transparent);
   --mantine-primary-color-light-color: var(--primary);
   --mantine-primary-color-contrast: var(--primary-foreground);
 
   --mantine-color-indigo-text: var(--primary);
   --mantine-color-indigo-filled: var(--primary);
   --mantine-color-indigo-filled-hover: color-mix(in oklch, var(--primary) 88%, var(--foreground));
-  --mantine-color-indigo-light: color-mix(in oklch, var(--primary) 12%, transparent);
-  --mantine-color-indigo-light-hover: color-mix(in oklch, var(--primary) 20%, transparent);
+  --mantine-color-indigo-light: color-mix(in srgb, var(--primary) 12%, transparent);
+  --mantine-color-indigo-light-hover: color-mix(in srgb, var(--primary) 20%, transparent);
   --mantine-color-indigo-light-color: var(--primary);
   --mantine-color-indigo-outline: var(--primary);
-  --mantine-color-indigo-outline-hover: color-mix(in oklch, var(--primary) 10%, transparent);
+  --mantine-color-indigo-outline-hover: color-mix(in srgb, var(--primary) 10%, transparent);
 }
 
 /*

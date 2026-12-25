@@ -91,7 +91,7 @@ export function ChapterEditorPaperBar(props: ChapterEditorPaperBarProps) {
       role="toolbar"
       data-slot="chapter-paper-bar"
       aria-label="码字工具条"
-      className="[container-type:inline-size] flex min-w-0 shrink-0 items-center overflow-x-auto border-b border-border/60 bg-card/85 px-2 py-1 text-muted-foreground"
+      className="[container-type:inline-size] flex min-w-0 shrink-0 items-center overflow-x-auto border-b border-[var(--nf-hairline,var(--border))] bg-transparent px-3 py-0.5 text-xs text-muted-foreground"
       onKeyDown={navigateToolbar}
     >
       <Button

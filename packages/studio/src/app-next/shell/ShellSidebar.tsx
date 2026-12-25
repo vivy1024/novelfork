@@ -40,7 +40,6 @@ import {
 import { resolveRecentNarrators } from "./NarratorWorkspaceDrawer";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { BookCover } from "@/components/BookCover";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -424,8 +423,8 @@ export function ShellSidebar({
       <aside
         aria-label="NovelFork 主导航"
         className={cn(
-          "flex h-full shrink-0 flex-col bg-secondary/75 transition-[width] duration-200 motion-reduce:transition-none",
-          isMobile ? "w-full" : "border-r border-border",
+          "flex h-full shrink-0 flex-col transition-[width] duration-200 motion-reduce:transition-none",
+          isMobile ? "w-full bg-card" : "bg-transparent",
           !isMobile && (isCollapsed ? "w-16" : "w-[212px]"),
         )}
         data-slot="shell-sidebar"
@@ -433,18 +432,16 @@ export function ShellSidebar({
         data-collapsed={isCollapsed ? "true" : "false"}
         data-testid="shell-sidebar"
       >
-        {/* 顶栏：NovelFork 书房台 */}
+        {/* 顶栏：NovelFork 书房 */}
         {isCollapsed ? (
-          <div className="flex items-center justify-center border-b border-border py-1" role="banner">
+          <div className="flex items-center justify-center py-1.5" role="banner">
             <ShellRailItem icon={railIcon(PanelLeftOpen)} label="展开侧栏" onClick={onToggleCollapse} />
           </div>
         ) : (
-          <div className="flex items-center justify-between border-b border-border px-2.5 py-2" role="banner">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="nf-display truncate text-sm font-bold tracking-wide text-foreground">NovelFork</span>
-              <Badge variant="outline" className="h-4 px-1.5 text-2xs font-medium text-muted-foreground">
-                书房台
-              </Badge>
+          <div className="flex h-11 shrink-0 items-center justify-between px-3" role="banner">
+            <div className="flex min-w-0 items-baseline gap-1.5">
+              <span className="nf-display truncate text-sm font-semibold tracking-wide text-foreground">NovelFork</span>
+              <span className="shrink-0 text-2xs text-muted-foreground">书房</span>
             </div>
             <Button
               type="button"
@@ -528,64 +525,57 @@ export function ShellSidebar({
                     {books.map((book) => {
                       const isBookActive = route.kind === "book" && route.bookId === book.id;
                       const isSettingsActive = isBookActive && activeBookZone === "settings";
+                      const subline = book.manuscriptImportJobId
+                        ? `${formatBookSubline(book)} · 导入待确认`
+                        : formatBookSubline(book);
                       return (
                         <div
                           key={book.id}
                           data-testid={`shelf-book-card-${book.id}`}
                           className={cn(
-                            "rounded-md border p-1.5 transition-colors",
+                            "group/book rounded-lg px-2 py-1.5 transition-colors",
                             isBookActive
-                              ? "border-primary bg-card shadow-xs"
-                              : "border-border/80 bg-card/40 hover:border-primary/40 hover:bg-card/80",
+                              ? "bg-card/90 shadow-2xs"
+                              : "hover:bg-background/55",
                           )}
                         >
-                          <button
-                            type="button"
-                            aria-label={book.title}
-                            aria-current={isBookActive ? "page" : undefined}
-                            onClick={() => onNavigate({ kind: "book", bookId: book.id })}
-                            className="flex min-h-8 w-full items-center gap-2 text-left"
-                          >
-                            <BookCover bookId={book.id} title={book.title} size="xs" />
-                            <div className="min-w-0 flex-1">
-                              <div className={cn("truncate text-xs", isBookActive ? "font-bold text-foreground" : "font-medium text-foreground/90")}>
-                                {book.title}
-                              </div>
-                              <div className="truncate text-2xs text-muted-foreground">
-                                {formatBookSubline(book)}
-                              </div>
-                            </div>
-                          </button>
-                          <div className="mt-1 flex items-center justify-between gap-1">
-                            <span
-                              className={cn(
-                                "inline-flex items-center rounded px-1.5 py-0.5 text-2xs font-medium",
-                                book.manuscriptImportJobId
-                                  ? "bg-warning/15 text-warning"
-                                  : "bg-primary/12 text-primary",
-                              )}
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label={book.title}
+                              aria-current={isBookActive ? "page" : undefined}
+                              onClick={() => onNavigate({ kind: "book", bookId: book.id })}
+                              className="flex min-h-8 min-w-0 flex-1 items-center gap-2 text-left"
                             >
-                              {book.manuscriptImportJobId ? "导入待确认" : "就绪"}
-                            </span>
+                              <BookCover bookId={book.id} title={book.title} size="xs" />
+                              <div className="min-w-0 flex-1">
+                                <div className={cn("truncate text-xs", isBookActive ? "font-semibold text-foreground" : "font-medium text-foreground/90")}>
+                                  {book.title}
+                                </div>
+                                <div className="truncate text-2xs text-muted-foreground">
+                                  {subline}
+                                </div>
+                              </div>
+                            </button>
                             {!isBookActive ? (
                               <button
                                 type="button"
                                 aria-label={`设置 ${book.title}`}
                                 onClick={() => navigateBookZone(book.id, "settings")}
                                 className={cn(
-                                  "-mx-1 -my-0.5 inline-flex min-h-8 min-w-8 items-center justify-center rounded px-2 text-2xs font-semibold transition-colors",
+                                  "inline-flex size-7 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                                   isSettingsActive
-                                    ? "bg-primary/15 text-primary"
-                                    : "text-muted-foreground hover:text-primary",
+                                    ? "bg-primary/12 text-primary"
+                                    : "text-muted-foreground/70 opacity-70 hover:bg-muted/70 hover:text-foreground group-hover/book:opacity-100",
                                 )}
                               >
-                                本书设置
+                                <Settings className="size-3.5" strokeWidth={1.65} />
                               </button>
                             ) : null}
                           </div>
                           {isBookActive ? (
                             <div
-                              className="mt-1 flex flex-col gap-0.5 border-t border-border/50 pt-1"
+                              className="mt-1 flex flex-col gap-0.5 border-t border-[var(--nf-hairline,var(--border))] pt-1"
                               data-testid="book-sub-entries"
                             >
                               {BOOK_SUB_ENTRIES.map((entry) => {
@@ -600,22 +590,16 @@ export function ShellSidebar({
                                         aria-current={active ? "page" : undefined}
                                         onClick={() => navigateBookZone(book.id, entry.zone)}
                                         className={cn(
-                                          "relative flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-offset-0",
+                                          "relative flex min-h-8 w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-offset-0",
                                           active
-                                            ? "bg-primary/10 font-semibold text-primary"
+                                            ? "bg-primary/10 font-medium text-primary"
                                             : "text-muted-foreground hover:bg-muted/70 hover:text-foreground",
                                         )}
                                       >
-                                        {active && (
-                                          <span
-                                            aria-hidden="true"
-                                            className="absolute bottom-1.5 left-0 top-1.5 w-[2.5px] rounded-r bg-primary"
-                                          />
-                                        )}
                                         <Icon
                                           aria-hidden="true"
                                           className={cn("size-3.5 shrink-0", active ? "text-primary" : "text-muted-foreground")}
-                                          strokeWidth={1.75}
+                                          strokeWidth={1.7}
                                         />
                                         <span className="truncate">{entry.label}</span>
                                       </button>
@@ -631,9 +615,9 @@ export function ShellSidebar({
                     })}
                   </div>
                 ) : (
-                  <div className="rounded-md border border-dashed border-border bg-card/40 px-2.5 py-2 text-2xs text-muted-foreground">
+                  <p className="px-2 py-2 text-2xs text-muted-foreground">
                     暂无书籍，点击下方新建作品开书。
-                  </div>
+                  </p>
                 )}
 
                 <button
@@ -641,16 +625,16 @@ export function ShellSidebar({
                   data-testid="sidebar-create-book"
                   // 跳到书架并直接打开「新建作品」对话框，不让作者再找一次按钮。
                   onClick={() => onNavigate({ kind: "books", create: true })}
-                  className="flex min-h-8 w-full items-center justify-center gap-1 rounded-md border border-dashed border-primary/40 bg-primary/5 px-2 py-1 text-2xs font-medium text-primary transition-colors hover:bg-primary/10"
+                  className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-primary/90 transition-colors hover:bg-background/55 hover:text-primary"
                 >
-                  <Plus className="size-3" />
+                  <Plus className="size-3.5" strokeWidth={1.75} />
                   <span>新建作品</span>
                 </button>
               </>
             )}
           </section>
 
-          <div className="border-t border-border/80" />
+          <div className="mx-1 border-t border-[var(--nf-hairline,var(--border))]" />
 
           {/* 2. 一级常驻入口：市场风向（扫榜开书）与拆书库 */}
           <section className={cn("flex flex-col", isCollapsed ? "items-center gap-0.5" : "gap-0.5")} aria-label="市场与拆书">
@@ -680,13 +664,13 @@ export function ShellSidebar({
                   aria-current={route.kind === "market" ? "page" : undefined}
                   onClick={() => onNavigate({ kind: "market" })}
                   className={cn(
-                    "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors duration-150 motion-reduce:transition-none",
+                    "flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs transition-colors duration-150 motion-reduce:transition-none",
                     route.kind === "market"
-                      ? "border-primary bg-card font-semibold text-primary shadow-2xs"
-                      : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
+                      ? "bg-card/90 font-medium text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:bg-background/55 hover:text-foreground",
                   )}
                 >
-                  <Compass className={cn("size-3.5 shrink-0", route.kind === "market" ? "text-primary" : "text-muted-foreground")} strokeWidth={1.75} />
+                  <Compass className={cn("size-3.5 shrink-0", route.kind === "market" ? "text-primary" : "text-muted-foreground")} strokeWidth={1.7} />
                   <span className="truncate">市场风向</span>
                 </button>
                 <button
@@ -695,13 +679,13 @@ export function ShellSidebar({
                   aria-current={dissectActive ? "page" : undefined}
                   onClick={openDissectLibrary}
                   className={cn(
-                    "flex min-h-8 w-full items-center gap-2 rounded-md border-l-[3px] px-2 py-1.5 text-left text-xs transition-colors duration-150 motion-reduce:transition-none",
+                    "flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs transition-colors duration-150 motion-reduce:transition-none",
                     dissectActive
-                      ? "border-primary bg-card font-semibold text-primary shadow-2xs"
-                      : "border-transparent text-foreground/85 hover:bg-card/60 hover:text-foreground",
+                      ? "bg-card/90 font-medium text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:bg-background/55 hover:text-foreground",
                   )}
                 >
-                  <Feather className={cn("size-3.5 shrink-0", dissectActive ? "text-primary" : "text-muted-foreground")} strokeWidth={1.75} />
+                  <Feather className={cn("size-3.5 shrink-0", dissectActive ? "text-primary" : "text-muted-foreground")} strokeWidth={1.7} />
                   <span className="truncate">拆书与练笔</span>
                 </button>
               </>
@@ -712,7 +696,7 @@ export function ShellSidebar({
         {/* 3. 底部：系统工具折叠组（默认收起）+ 设置 / 退出登录 */}
         <nav
           className={cn(
-            "flex flex-col gap-1 border-t border-border bg-secondary/90 py-2",
+            "flex flex-col gap-1 border-t border-[var(--nf-hairline,var(--border))] bg-transparent py-2",
             isCollapsed ? "items-center px-1" : "px-2",
           )}
           aria-label="全局入口"
@@ -759,7 +743,7 @@ export function ShellSidebar({
                 aria-expanded={systemFoldOpen}
                 data-testid="system-tools-fold-toggle"
                 onClick={() => setSystemFoldOpen(!systemFoldOpen)}
-                className="flex min-h-8 w-full items-center justify-between rounded-md px-2 py-1 text-2xs font-semibold text-muted-foreground transition-colors duration-150 hover:bg-card/60 hover:text-foreground motion-reduce:transition-none"
+                className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-2xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-background/55 hover:text-foreground motion-reduce:transition-none"
               >
                 <span className="inline-flex items-center gap-1.5">
                   <PackageMinus className="size-3.5" />
@@ -769,7 +753,7 @@ export function ShellSidebar({
               </button>
 
               {systemFoldOpen && (
-                <div className="space-y-1.5 rounded-md bg-card/50 p-1.5" data-testid="system-tools-fold-body">
+                <div className="space-y-1.5 rounded-lg bg-background/45 p-1.5" data-testid="system-tools-fold-body">
                   {/* 独立叙述者会话收纳于此 */}
                   <div className="space-y-0.5">
                     <div className="flex items-center justify-between px-1.5 py-0.5">
@@ -855,7 +839,7 @@ export function ShellSidebar({
                     </button>
                   </div>
 
-                  <div className="border-t border-border/60 pt-1">
+                  <div className="border-t border-[var(--nf-hairline,var(--border))] pt-1">
                     {systemGlobalItems.map((item) => {
                       const Icon = globalNavIcon(item.route.kind);
                       const isActive = isShellNavItemActive(item, route);
@@ -887,10 +871,10 @@ export function ShellSidebar({
                   aria-current={route.kind === "settings" ? "page" : undefined}
                   onClick={() => onNavigate({ kind: "settings" })}
                   className={cn(
-                    "inline-flex min-h-8 flex-1 items-center gap-1.5 rounded-md px-2 py-1 text-2xs transition-colors duration-150 motion-reduce:transition-none",
+                    "inline-flex h-8 flex-1 items-center gap-1.5 rounded-lg px-2.5 text-2xs transition-colors duration-150 motion-reduce:transition-none",
                     route.kind === "settings"
-                      ? "bg-primary/10 font-semibold text-primary"
-                      : "text-muted-foreground hover:bg-card/60 hover:text-foreground",
+                      ? "bg-card/90 font-medium text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:bg-background/55 hover:text-foreground",
                   )}
                 >
                   <Settings className="size-3.5 shrink-0" />
@@ -902,7 +886,7 @@ export function ShellSidebar({
                     aria-label="退出登录"
                     title="退出登录"
                     onClick={onLogout}
-                    className="inline-flex min-h-8 min-w-8 items-center gap-1 rounded-md px-2 py-1 text-2xs text-muted-foreground transition-colors duration-150 hover:bg-destructive/10 hover:text-destructive motion-reduce:transition-none"
+                    className="inline-flex h-8 min-w-8 items-center gap-1 rounded-lg px-2 text-2xs text-muted-foreground transition-colors duration-150 hover:bg-destructive/10 hover:text-destructive motion-reduce:transition-none"
                   >
                     <LogOut className="size-3.5 shrink-0" />
                     <span>退出</span>

@@ -294,11 +294,11 @@ export function BookManagementPage({
 
   return (
     <div
-      className="flex h-full w-full min-w-0 flex-1 flex-col overflow-auto"
+      className="flex h-full w-full min-w-0 flex-1 flex-col overflow-auto bg-card"
       data-testid="book-management-page"
     >
       <div className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8">
-        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border/70 pb-5">
+        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--nf-hairline,var(--border))] pb-5">
           <div className="space-y-1">
             <div className="flex items-baseline gap-2.5">
               <h1 className="nf-display text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">

@@ -50,7 +50,7 @@ html body {
   -moz-osx-font-smoothing: grayscale;
   background-color: var(--background);
   color: var(--foreground);
-  transition: background 0.5s ease, color 0.5s ease;
+  transition: background-color 160ms ease, color 160ms ease;
 }
 
 /* ── Cursor interaction rules ── */
@@ -110,12 +110,12 @@ h3 { font-size: 1.25rem; }
 }
 
 ::-webkit-scrollbar-thumb {
-  background-color: color-mix(in oklch, var(--foreground) 14%, transparent);
+  background-color: color-mix(in srgb, var(--foreground) 14%, transparent);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background-color: color-mix(in oklch, var(--foreground) 26%, transparent);
+  background-color: color-mix(in srgb, var(--foreground) 26%, transparent);
 }
 
 .nf-scrollbar-hidden {
@@ -131,12 +131,12 @@ img:not([draggable="true"]):not(.chapter-editor__content img) {
   -webkit-user-drag: none;
 }
 
-/* 画布悬浮胶囊工具栏统一材质 */
+/* 画布悬浮胶囊工具栏统一材质（与 transparent 混合必须用 in srgb，避免 oklch 0° 色相偏紫） */
 .nf-float-pill {
-  background-color: color-mix(in oklch, var(--card) 92%, transparent);
-  border: 1px solid color-mix(in oklch, var(--border) 82%, transparent);
+  background-color: color-mix(in srgb, var(--card) 88%, transparent);
+  border: 1px solid var(--nf-hairline, color-mix(in srgb, var(--border) 68%, transparent));
   box-shadow: var(--shadow-float);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(14px);
 }
 
 /* 开合不对称微动效：浮层快速淡入微抬 */
@@ -192,8 +192,8 @@ img:not([draggable="true"]):not(.chapter-editor__content img) {
 /* ── Premium Layout Utilities ── */
 .glass-panel {
   backdrop-filter: blur(16px);
-  background-color: color-mix(in oklch, var(--card) 70%, transparent);
-  border: 1px solid color-mix(in oklch, var(--border) 50%, transparent);
+  background-color: color-mix(in srgb, var(--card) 70%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
   box-shadow: var(--shadow-3d);
 }
 
@@ -285,42 +285,42 @@ img:not([draggable="true"]):not(.chapter-editor__content img) {
 /* Running: left border pulse + subtle background breathing */
 @keyframes toolRunningPulse {
   0%, 100% {
-    border-left-color: color-mix(in oklch, var(--info) 30%, transparent);
-    background-color: color-mix(in oklch, var(--info) 2%, transparent);
+    border-left-color: color-mix(in srgb, var(--info) 30%, transparent);
+    background-color: color-mix(in srgb, var(--info) 2%, transparent);
   }
   50% {
-    border-left-color: color-mix(in oklch, var(--info) 85%, transparent);
-    background-color: color-mix(in oklch, var(--info) 5%, transparent);
+    border-left-color: color-mix(in srgb, var(--info) 85%, transparent);
+    background-color: color-mix(in srgb, var(--info) 5%, transparent);
   }
 }
 .tool-card-running {
-  border-left: 3px solid color-mix(in oklch, var(--info) 50%, transparent);
+  border-left: 3px solid color-mix(in srgb, var(--info) 50%, transparent);
   animation: toolRunningPulse 2s ease-in-out infinite;
 }
 
 /* Done: success flash then fade */
 @keyframes toolDoneFlash {
-  0% { border-left-color: color-mix(in oklch, var(--success) 90%, transparent); }
-  100% { border-left-color: color-mix(in oklch, var(--success) 25%, transparent); }
+  0% { border-left-color: color-mix(in srgb, var(--success) 90%, transparent); }
+  100% { border-left-color: color-mix(in srgb, var(--success) 25%, transparent); }
 }
 .tool-card-done {
-  border-left: 3px solid color-mix(in oklch, var(--success) 25%, transparent);
+  border-left: 3px solid color-mix(in srgb, var(--success) 25%, transparent);
   animation: toolDoneFlash 0.6s ease-out forwards;
 }
 
 /* Error: destructive flash then fade */
 @keyframes toolErrorFlash {
-  0% { border-left-color: color-mix(in oklch, var(--destructive) 90%, transparent); }
-  100% { border-left-color: color-mix(in oklch, var(--destructive) 25%, transparent); }
+  0% { border-left-color: color-mix(in srgb, var(--destructive) 90%, transparent); }
+  100% { border-left-color: color-mix(in srgb, var(--destructive) 25%, transparent); }
 }
 .tool-card-error {
-  border-left: 3px solid color-mix(in oklch, var(--destructive) 25%, transparent);
+  border-left: 3px solid color-mix(in srgb, var(--destructive) 25%, transparent);
   animation: toolErrorFlash 0.6s ease-out forwards;
 }
 
 /* Pending: warning left border, no animation */
 .tool-card-pending {
-  border-left: 3px solid color-mix(in oklch, var(--warning) 55%, transparent);
+  border-left: 3px solid color-mix(in srgb, var(--warning) 55%, transparent);
 }
 
 /* Panel slide transition */
@@ -361,7 +361,7 @@ img:not([draggable="true"]):not(.chapter-editor__content img) {
 .chapter-editor__content .tiptap .nf-entity-mention {
   text-decoration-line: underline;
   text-decoration-style: dotted;
-  text-decoration-color: color-mix(in oklch, var(--primary) 55%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--primary) 55%, transparent);
   text-decoration-thickness: 1px;
   text-underline-offset: 0.25em;
 }
@@ -371,12 +371,12 @@ img:not([draggable="true"]):not(.chapter-editor__content img) {
   cursor: pointer;
   text-decoration-line: underline;
   text-decoration-style: wavy;
-  text-decoration-color: color-mix(in oklch, var(--warning) 80%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--warning) 80%, transparent);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 0.24em;
 }
 .chapter-editor__content .tiptap .nf-audit-underline[data-audit-severity="critical"] {
-  text-decoration-color: color-mix(in oklch, var(--destructive) 85%, transparent);
+  text-decoration-color: color-mix(in srgb, var(--destructive) 85%, transparent);
 }
 
 /* 稿面里的章节标题用主题的标题字体（全局 h1–h3 是界面字体） */
@@ -539,7 +539,7 @@ img:not([draggable="true"]):not(.chapter-editor__content img) {
   gap: 4px;
   padding: 6px 8px;
   border-radius: var(--radius-md);
-  background: color-mix(in oklch, var(--card) 95%, transparent);
+  background: color-mix(in srgb, var(--card) 95%, transparent);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-lg);
   backdrop-filter: blur(8px);

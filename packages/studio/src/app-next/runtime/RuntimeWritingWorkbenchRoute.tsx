@@ -810,14 +810,14 @@ function BookWritingWorkbench({
           {...(dissectMode ? { dissectMode } : {})}
           {...(dissectDocPath ? { dissectDocPath } : {})}
           chatNoticeSlot={needsModel ? (
-            <Alert role="status" className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-none border-0 bg-warning/10 px-3 py-2 text-xs leading-relaxed">
-              <span className="min-w-0 flex-[1_1_10rem]">
+            <div role="status" className="mx-2.5 mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/25 bg-warning/8 px-2.5 py-1.5 text-2xs text-muted-foreground">
+              <span className="min-w-0 flex-1 text-foreground/85">
                 {boundNarrator ? "当前对话没有可用模型，AI 暂时无法回复。" : "还没有设置默认模型，AI 暂时无法回复。"}
               </span>
               {onConfigureModel ? (
-                <Button type="button" variant="outline" onClick={onConfigureModel}>去设置模型</Button>
+                <Button type="button" size="xs" variant="outline" className="h-6 px-2 text-2xs" onClick={onConfigureModel}>去设置模型</Button>
               ) : null}
-            </Alert>
+            </div>
           ) : null}
           chatSlot={boundNarrator ? (
             <RuntimeNarratorPanelMount

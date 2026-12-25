@@ -10,7 +10,6 @@
  */
 import { useEffect, useMemo, useState } from "react";
 
-import { Badge } from "@/components/ui/badge";
 import { fetchJson } from "@/hooks/use-api";
 
 import { computeAuthorShare } from "../../engine/writing-layers/style-vault-share";
@@ -80,8 +79,8 @@ export function AuthorShareBadge({ bookId, chapterNumber, content, revision }: A
   }
 
   return (
-    <span title={title} aria-label={label} data-testid="author-share-badge" className="inline-flex rounded-full">
-      <Badge variant={share ? "secondary" : "outline"} className="h-4 px-1.5 text-2xs">{label}</Badge>
+    <span title={title} aria-label={label} data-testid="author-share-badge" className="inline-flex items-center">
+      <span className={share ? "text-2xs font-medium text-foreground/80" : "text-2xs text-muted-foreground/80"}>{label}</span>
     </span>
   );
 }
