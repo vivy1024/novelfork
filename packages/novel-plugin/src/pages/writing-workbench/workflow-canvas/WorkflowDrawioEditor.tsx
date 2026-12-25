@@ -14,6 +14,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowLeft, CheckCircle2, FileCode2, GitCompare, RefreshCw, Sparkles } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import type { WorkflowExplanationText, WorkflowGraphRecipe } from "../../../engine/workflows/workflow-graph.js";
 import {
   drawioXmlToWorkflowConversion,
@@ -50,25 +52,28 @@ const DRAWIO_INIT_TIMEOUT_MS = 10_000;
 const DRAWIO_AUTOSAVE_DEBOUNCE_MS = 600;
 const DRAWIO_ENTRY_PATH = "/drawio/index.html";
 
-const DRAWIO_EMBED_CONFIG = Object.freeze({
-  enableSync: false,
-  googleAppId: "",
-  enableGoogle: false,
-  enableMicrosoft: false,
-  enableDropbox: false,
-  enableOneDrive: false,
-  enableGapi: false,
-  enableGraph: false,
-  update: false,
-  checkUpdate: false,
-  defaultFonts: "",
-  enableUsageStats: false,
-  libraries: true,
-  background: "#ffffff",
-  grid: true,
-  noSaveBtn: true,
-  noExitBtn: true,
-});
+function buildDrawioEmbedConfig(dark: boolean) {
+  return {
+    enableSync: false,
+    googleAppId: "",
+    enableGoogle: false,
+    enableMicrosoft: false,
+    enableDropbox: false,
+    enableOneDrive: false,
+    enableGapi: false,
+    enableGraph: false,
+    update: false,
+    checkUpdate: false,
+    defaultFonts: "",
+    enableUsageStats: false,
+    libraries: true,
+    // 深色模式省略 background，交由 draw.io 原生 dark=1 主题绘制暗底，避免闪白。
+    ...(dark ? {} : { background: "#ffffff" }),
+    grid: true,
+    noSaveBtn: true,
+    noExitBtn: true,
+  };
+}
 
 function buildDrawioIframeUrl(dark: boolean): string {
   const params = new URLSearchParams({
@@ -104,6 +109,10 @@ export function WorkflowDrawioEditor({
   // 冻结本轮进入 draw.io 时的初始编码结果，防止父组件重渲染冲掉正在编辑的画布。
   const encoded = useMemo(() => workflowRecipeToDrawioXml(recipe), [recipe.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const initialXmlRef = useRef(encoded.ok ? encoded.xml : "");
+  const recipeRef = useRef(recipe);
+  recipeRef.current = recipe;
+  const darkRef = useRef(dark);
+  darkRef.current = dark;
   const recipeNameRef = useRef(recipe.name);
   recipeNameRef.current = recipe.name;
 
@@ -232,7 +241,18 @@ export function WorkflowDrawioEditor({
           setSyncStatus("synced");
           return;
         }
-        // 已有会话内容与当前工作流不一致：不静默覆写远端，提示作者选择是否载入远端会话
+        // 字符串不同时再做语义比对，避免 revision 递增或 mxGraph 重排属性顺序触发误报。
+        const semanticCheck = drawioXmlToWorkflowConversion(state.xml, { baseRecipe: recipeRef.current });
+        if (
+          semanticCheck.ok
+          && !semanticCheck.hasStructuralChanges
+          && !semanticCheck.hasLayoutChanges
+          && !semanticCheck.hasUnrecognized
+        ) {
+          setSyncStatus("synced");
+          return;
+        }
+        // 已有会话内容与当前工作流存在实质差异：不静默覆写远端，提示作者选择是否载入远端会话
         setRemotePendingXml({ revision: state.revision, xml: state.xml });
         setSyncNotice("检测到该工作流已有未同步的 draw.io 会话内容，当前展示工作流版本；如需继续上次会话可点击载入。");
         setSyncStatus("conflict");
@@ -369,7 +389,7 @@ export function WorkflowDrawioEditor({
       const msg = decoded as Record<string, unknown>;
       const eventName = msg.event;
       if (eventName === "configure") {
-        postToIframe({ action: "configure", config: DRAWIO_EMBED_CONFIG });
+        postToIframe({ action: "configure", config: buildDrawioEmbedConfig(darkRef.current) });
         return;
       }
       if (eventName === "init") {
@@ -450,6 +470,29 @@ export function WorkflowDrawioEditor({
         return;
       }
       if (body?.recipe && body.ledger) {
+        // 保存成功后尽量把规范化的最新 XML 回写 Runtime 会话，避免下次重开因 revision 不一致产生差异提示。
+        if (body.outcome === "applied" && narratorId && sessionIdRef.current) {
+          const syncedEnc = workflowRecipeToDrawioXml(body.recipe);
+          if (syncedEnc.ok) {
+            const sessionBase = `/api/narrators/${encodeURIComponent(narratorId)}/drawio-sessions/${encodeURIComponent(sessionIdRef.current)}`;
+            try {
+              const syncRes = await fetch(`${sessionBase}/state`, {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ baseRevision: sessionRevisionRef.current, xml: syncedEnc.xml }),
+              });
+              if (syncRes.ok) {
+                const syncBody = (await syncRes.json().catch(() => null)) as { revision?: number } | null;
+                if (typeof syncBody?.revision === "number") {
+                  sessionRevisionRef.current = syncBody.revision;
+                }
+              }
+            } catch {
+              // 会话回写为 best-effort，不阻塞工作流保存返回。
+            }
+          }
+        }
         onApplied(body.recipe, body.ledger, body.outcome === "unchanged" ? "unchanged" : "applied");
         return;
       }
@@ -484,13 +527,14 @@ export function WorkflowDrawioEditor({
   return (
     <div className="flex h-full min-h-[500px] flex-col gap-2" data-testid="workflow-drawio-editor">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5 text-xs">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1 font-semibold text-foreground">
-            <FileCode2 className="size-3.5 text-primary" />
-            draw.io 协同编辑
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="inline-flex min-w-0 items-center gap-1 font-semibold text-foreground">
+            <FileCode2 className="size-3.5 shrink-0 text-primary" />
+            <span className="max-w-[180px] truncate">{recipe.name}</span>
+            <span className="shrink-0 font-normal text-muted-foreground">· draw.io</span>
           </span>
           <span
-            className="rounded bg-card px-1.5 py-0.5 text-2xs text-muted-foreground"
+            className="rounded-full bg-card px-1.5 py-0.5 text-2xs text-muted-foreground"
             data-testid="workflow-drawio-sync-status"
           >
             {syncStatus === "connecting"
@@ -511,31 +555,35 @@ export function WorkflowDrawioEditor({
             </span>
           ) : null}
           {remotePendingXml ? (
-            <button
+            <Button
               type="button"
-              className="rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 text-2xs text-primary hover:bg-primary/20"
+              size="xs"
+              variant="outline"
+              className="border-primary/40 bg-primary/10 text-primary hover:bg-primary/20"
               onClick={applyRemoteSessionXml}
               data-testid="workflow-drawio-load-remote"
             >
               载入远端版本
-            </button>
+            </Button>
           ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <button
+          <Button
             type="button"
-            className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-2xs hover:bg-muted"
+            size="xs"
+            variant="outline"
             onClick={() => setShowXmlFallback((v) => !v)}
             data-testid="workflow-drawio-xml-toggle"
           >
             <FileCode2 className="size-3" />
             {showXmlFallback ? "回到画布" : "XML 文本"}
-          </button>
+          </Button>
           {!isUnsavedNew ? (
-            <button
+            <Button
               type="button"
-              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-2xs hover:bg-muted disabled:opacity-50"
+              size="xs"
+              variant="outline"
               onClick={() => void convertBack("propose")}
               disabled={busy || !encoded.ok}
               data-testid="workflow-drawio-propose"
@@ -543,34 +591,36 @@ export function WorkflowDrawioEditor({
             >
               <GitCompare className="size-3" />
               按提议审阅转回
-            </button>
+            </Button>
           ) : null}
-          <button
+          <Button
             type="button"
-            className="inline-flex items-center gap-1 rounded bg-primary px-2.5 py-1 text-2xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+            size="xs"
+            variant="default"
             onClick={() => void convertBack("apply")}
             disabled={busy || !encoded.ok}
             data-testid="workflow-drawio-apply"
           >
             <CheckCircle2 className="size-3" />
             {busy ? "正在转换…" : "转回工作流"}
-          </button>
+          </Button>
           {confirmExit ? (
-            <div className="inline-flex items-center gap-1 rounded border border-warning/60 bg-warning/10 px-1.5 py-0.5 text-2xs text-warning">
+            <div className="inline-flex items-center gap-1 rounded-md border border-warning/60 bg-warning/10 px-1.5 py-0.5 text-2xs text-warning">
               <span>放弃未转回修改？</span>
               <button type="button" className="font-semibold underline" onClick={requestExit}>确认返回</button>
               <button type="button" className="text-muted-foreground hover:text-foreground" onClick={() => setConfirmExit(false)}>取消</button>
             </div>
           ) : (
-            <button
+            <Button
               type="button"
-              className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-2xs hover:bg-muted"
+              size="xs"
+              variant="outline"
               onClick={requestExit}
               data-testid="workflow-drawio-back"
             >
               <ArrowLeft className="size-3" />
               返回节点画布
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -621,13 +671,15 @@ export function WorkflowDrawioEditor({
             <div className="font-semibold text-foreground">{encoded.explanation.what}</div>
             <div className="text-muted-foreground">原因：{encoded.explanation.why}</div>
             <div className="text-muted-foreground">建议：{encoded.explanation.action}</div>
-            <button
-              type="button"
-              className="mt-2 rounded border border-border px-3 py-1 hover:bg-muted"
-              onClick={onBackToCanvas}
-            >
-              返回节点画布
-            </button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                className="mt-2"
+                onClick={onBackToCanvas}
+              >
+                返回节点画布
+              </Button>
           </div>
         ) : showXmlFallback ? (
           <div className="flex h-full flex-col gap-2 p-3">
@@ -660,28 +712,31 @@ export function WorkflowDrawioEditor({
               建议：点击重试，或切到「XML 文本」导入/导出未压缩 mxfile XML；也可直接返回节点画布继续编辑
             </div>
             <div className="mt-2 flex items-center gap-2">
-              <button
+              <Button
                 type="button"
-                className="inline-flex items-center gap-1 rounded border border-border px-3 py-1 hover:bg-muted"
+                size="xs"
+                variant="outline"
                 onClick={() => setProbeSeq((n) => n + 1)}
               >
                 <RefreshCw className="size-3" />
                 重试
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                className="rounded border border-border px-3 py-1 hover:bg-muted"
+                size="xs"
+                variant="outline"
                 onClick={() => setShowXmlFallback(true)}
               >
                 打开 XML 文本
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                className="rounded bg-primary px-3 py-1 text-primary-foreground"
+                size="xs"
+                variant="default"
                 onClick={requestExit}
               >
                 返回节点画布
-              </button>
+              </Button>
             </div>
           </div>
         ) : (
@@ -696,7 +751,7 @@ export function WorkflowDrawioEditor({
                 ref={iframeRef}
                 src={iframeUrl}
                 title={`draw.io 编辑 - ${recipe.name}`}
-                className="h-full min-h-[420px] w-full border-0 bg-white"
+                className={cn("h-full min-h-[420px] w-full border-0", dark ? "bg-background" : "bg-white")}
                 data-testid="workflow-drawio-iframe"
               />
             ) : null}

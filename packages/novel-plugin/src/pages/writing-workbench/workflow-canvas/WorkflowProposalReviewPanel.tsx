@@ -6,11 +6,12 @@
  * - 冲突（409）时显示服务端的三段式说明并提供「重新加载」。
  */
 
-import { AlertCircle, Bot, X } from "lucide-react";
+import { AlertCircle, Bot, FileCode2, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
+  isDrawioAuthorProposal,
   PROPOSAL_KIND_LABELS,
   type ProposalItemKind,
   type ProposalReviewItem,
@@ -60,17 +61,18 @@ export function WorkflowProposalReviewPanel({
 }: WorkflowProposalReviewPanelProps) {
   const rejectedCount = items.filter((item) => rejectedIds.has(item.id)).length;
   const allRejected = items.length > 0 && rejectedCount === items.length;
+  const isDrawio = isDrawioAuthorProposal(proposal);
   return (
     <aside
       className="absolute top-3 bottom-3 left-3 z-20 flex w-[300px] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-lg border border-border/90 bg-card/95 shadow-lg backdrop-blur-md"
       data-testid="workflow-proposal-review"
-      aria-label="AI 提议差异审阅"
+      aria-label={isDrawio ? "draw.io 提议差异审阅" : "AI 提议差异审阅"}
     >
       <header className="flex shrink-0 items-start justify-between gap-2 border-b border-border/70 px-3 py-2">
         <div className="min-w-0 space-y-0.5">
           <div className="flex items-center gap-1.5 text-xs font-semibold">
-            <Bot className="size-3.5 text-primary" />
-            AI 提议（待审）
+            {isDrawio ? <FileCode2 className="size-3.5 text-primary" /> : <Bot className="size-3.5 text-primary" />}
+            {isDrawio ? "draw.io 提议（待审）" : "AI 提议（待审）"}
           </div>
           <p className="text-2xs text-muted-foreground tabular-nums">
             新增 {proposal.counts.created} · 修改 {proposal.counts.changed + proposal.counts.meta} · 删除 {proposal.counts.removed}
@@ -93,7 +95,7 @@ export function WorkflowProposalReviewPanel({
         <div role="alert" className="mx-3 mt-2 shrink-0 rounded-md border border-warning/60 bg-warning/10 p-2 text-2xs text-warning" data-testid="workflow-proposal-stale">
           <div className="font-medium">方案在提议之后又被修改，这份提议已过期</div>
           <div>原因：提议是按旧版本算出的差异，接受会覆盖之后的修改。</div>
-          <div>建议：全部拒绝后，请叙述者按最新版本重新提交。</div>
+          <div>建议：{isDrawio ? "全部拒绝后，请重新从工作流打开 draw.io 后再转回。" : "全部拒绝后，请叙述者按最新版本重新提交。"}</div>
         </div>
       ) : null}
 

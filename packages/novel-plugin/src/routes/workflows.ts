@@ -289,6 +289,22 @@ export function createWorkflowsRouter(
       if (converted.opsError) {
         return c.json({ error: converted.opsError.what, code: "ops-rejected", explanation: converted.opsError }, 400);
       }
+      if (converted.unresolvedOmittedFields.length > 0) {
+        const fieldsPreview = converted.unresolvedOmittedFields.slice(0, 6).join("、");
+        const suffix = converted.unresolvedOmittedFields.length > 6
+          ? ` 等 ${converted.unresolvedOmittedFields.length} 项`
+          : "";
+        return c.json({
+          error: `Unresolved omitted fields: ${converted.unresolvedOmittedFields.join(", ")}`,
+          code: "drawio-unresolved-omitted",
+          unresolvedOmittedFields: converted.unresolvedOmittedFields,
+          explanation: {
+            what: `这份 draw.io 内容有无法回填的省略字段：${fieldsPreview}${suffix}`,
+            why: "部分超长配置在导出时被标记为省略（omitted），但当前方案基准里找不到对应字段，继续写入会丢失配置",
+            action: "请从原方案重新打开 draw.io 后再编辑，或补齐对应节点配置后再转回",
+          },
+        }, 400);
+      }
 
       if (modeRaw === "preview") {
         return c.json({
@@ -378,7 +394,7 @@ export function createWorkflowsRouter(
       // 含未识别图形或显式 propose 模式：一律走 proposeWorkflowEdit（三色差异审阅，不直接覆盖账本）
       if (modeRaw === "propose" || converted.hasUnrecognized) {
         // 已有待审 AI 提议时不静默叠加，避免混合作者 draw.io 改动与未审叙述者提议
-        const existingProposal = await readWorkflowProposal(bookRoot, recipeId).catch(() => null);
+        const existingProposal = await readWorkflowProposal(bookRoot, recipeId);
         if (existingProposal) {
           return c.json({
             error: "A pending proposal already exists",
@@ -825,8 +841,8 @@ export function createWorkflowsRouter(
     try {
       const bookId = sanitizeBookId(c.req.param("bookId"));
       const bookRoot = resolveBookRoot(bookId);
-      const expectedRevision = Number(c.req.query("expectedRevision"));
-      if (!Number.isInteger(expectedRevision)) {
+      const expectedRevision = parseOptionalInt(c.req.query("expectedRevision"));
+      if (expectedRevision === undefined || expectedRevision < 0) {
         return c.json({ error: "expectedRevision is required", code: "REVISION_REQUIRED" }, 400);
       }
       await deleteWorkflowRecipe(bookRoot, c.req.param("recipeId"), { expectedRevision });

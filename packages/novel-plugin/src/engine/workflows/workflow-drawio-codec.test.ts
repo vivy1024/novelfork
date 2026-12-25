@@ -260,6 +260,9 @@ describe("workflow-drawio-codec", () => {
     const encoded = workflowRecipeToDrawioXml(recipe);
     expect(encoded.ok).toBe(true);
     if (!encoded.ok) return;
+    for (const match of encoded.xml.matchAll(/style="([^"]*)"/g)) {
+      expect(match[1]!.length).toBeLessThanOrEqual(4096);
+    }
 
     const decoded = drawioXmlToWorkflowConversion(encoded.xml, { baseRecipe: recipe });
     expect(decoded.ok).toBe(true);

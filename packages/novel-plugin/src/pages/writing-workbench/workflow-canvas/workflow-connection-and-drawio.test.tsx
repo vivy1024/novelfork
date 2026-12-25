@@ -11,6 +11,7 @@ import {
   isValidWorkflowConnection,
 } from "./workflow-canvas-model";
 import { WorkflowDrawioEditor } from "./WorkflowDrawioEditor";
+import { WorkflowProposalReviewPanel } from "./WorkflowProposalReviewPanel";
 
 const sampleRecipe: WorkflowGraphRecipe = {
   schemaVersion: WORKFLOW_GRAPH_SCHEMA_VERSION,
@@ -117,5 +118,151 @@ describe("WorkflowDrawioEditor", () => {
     fireEvent.click(screen.getByTestId("workflow-drawio-propose"));
     await waitFor(() => expect(onProposalCreated).toHaveBeenCalledTimes(1));
     expect(onProposalCreated).toHaveBeenCalledWith({ note: "已生成提议" });
+  });
+
+  it("远端会话仅 revision 或属性顺序不同不误报冲突；真有结构差异才进入 conflict", async () => {
+    const encoded = workflowRecipeToDrawioXml(sampleRecipe);
+    expect(encoded.ok).toBe(true);
+    if (!encoded.ok) return;
+
+    // 模拟仅 revision 变化 + mxCell 属性顺序重排（语义与 sampleRecipe 完全一致）
+    const reorderedXml = encoded.xml.replace(
+      /<mxCell id="start" value="([^"]*)" style="([^"]*)" vertex="1" parent="1">/,
+      '<mxCell parent="1" vertex="1" style="$2" value="$1" id="start">',
+    );
+    const sameSemanticWithNewRev = workflowRecipeToDrawioXml({ ...sampleRecipe, revision: 99 });
+    expect(sameSemanticWithNewRev.ok).toBe(true);
+    if (!sameSemanticWithNewRev.ok) return;
+
+    let remoteXml = sameSemanticWithNewRev.xml === encoded.xml ? reorderedXml : sameSemanticWithNewRev.xml;
+    // 确保字符串确实不同于初始编码
+    if (remoteXml === encoded.xml) {
+      remoteXml = reorderedXml.replace('<mxfile ', '<mxfile  ');
+    }
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("/drawio/index.html") && init?.method === "HEAD") {
+        return new Response(null, { status: 200 });
+      }
+      if (url.endsWith("/drawio-sessions") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ sessions: [{ id: "sess-1", title: `工作流 · ${sampleRecipe.name} [${sampleRecipe.id}]` }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/drawio-sessions/sess-1") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ id: "sess-1", revision: 2, xml: remoteXml }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const { unmount } = render(
+      <WorkflowDrawioEditor
+        recipe={sampleRecipe}
+        apiBase="/api/books/book-1"
+        expectedRevision={1}
+        isUnsavedNew={false}
+        narratorId="narrator-1"
+        onBackToCanvas={() => undefined}
+        onApplied={() => undefined}
+        onApplyLocal={() => undefined}
+        onProposalCreated={() => undefined}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workflow-drawio-sync-status").textContent).toBe("已连接叙述者会话");
+    });
+    expect(screen.queryByTestId("workflow-drawio-load-remote")).toBeNull();
+    unmount();
+
+    // 真实结构差异（新增自由图形）仍应进入 conflict 并提供载入按钮
+    remoteXml = encoded.xml.replace(
+      "</root>",
+      '<mxCell id="extra-box" value="新增审校节点" style="rounded=1;" vertex="1" parent="1"><mxGeometry x="300" y="100" width="120" height="60" as="geometry"/></mxCell></root>',
+    );
+    render(
+      <WorkflowDrawioEditor
+        recipe={sampleRecipe}
+        apiBase="/api/books/book-1"
+        expectedRevision={1}
+        isUnsavedNew={false}
+        narratorId="narrator-1"
+        onBackToCanvas={() => undefined}
+        onApplied={() => undefined}
+        onApplyLocal={() => undefined}
+        onProposalCreated={() => undefined}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("workflow-drawio-sync-status").textContent).toBe("检测到远端差异");
+    });
+    expect(screen.getByTestId("workflow-drawio-load-remote")).toBeTruthy();
+  });
+});
+
+describe("WorkflowProposalReviewPanel 来源文案区分", () => {
+  const baseProposal = {
+    proposalId: "prop-1",
+    recipeId: sampleRecipe.id,
+    baseRevision: 1,
+    baseRev: 1,
+    counts: { created: 1, changed: 0, removed: 0, meta: 0 },
+    changes: {
+      nodes: { created: ["n1"], changed: [], removed: [] },
+      edges: { created: [], changed: [], removed: [] },
+      meta: [],
+    },
+    proposed: sampleRecipe,
+    createdAt: 1,
+    updatedAt: 1,
+    stale: true,
+    issueCount: 0,
+  };
+
+  it("作者 draw.io 提议显示 draw.io 提议（待审），AI 提议保持 AI 提议（待审）", () => {
+    const { unmount } = render(
+      <WorkflowProposalReviewPanel
+        proposal={{ ...baseProposal, note: "从 draw.io 同步工作流改动" }}
+        items={[{ id: "n1", target: "node", kind: "created", label: "新节点" }]}
+        rejectedIds={new Set()}
+        busy={false}
+        error={null}
+        onToggleReject={() => undefined}
+        onFocusItem={() => undefined}
+        onAccept={() => undefined}
+        onRejectAll={() => undefined}
+        onClose={() => undefined}
+        onReload={() => undefined}
+      />,
+    );
+
+    expect(screen.getByTestId("workflow-proposal-review").textContent).toContain("draw.io 提议（待审）");
+    expect(screen.getByTestId("workflow-proposal-stale").textContent).toContain("draw.io");
+    unmount();
+
+    render(
+      <WorkflowProposalReviewPanel
+        proposal={{ ...baseProposal, narratorId: "narrator-1", note: "补充润色工序" }}
+        items={[{ id: "n1", target: "node", kind: "created", label: "新节点" }]}
+        rejectedIds={new Set()}
+        busy={false}
+        error={null}
+        onToggleReject={() => undefined}
+        onFocusItem={() => undefined}
+        onAccept={() => undefined}
+        onRejectAll={() => undefined}
+        onClose={() => undefined}
+        onReload={() => undefined}
+      />,
+    );
+
+    expect(screen.getByTestId("workflow-proposal-review").textContent).toContain("AI 提议（待审）");
+    expect(screen.getByTestId("workflow-proposal-stale").textContent).toContain("叙述者");
   });
 });

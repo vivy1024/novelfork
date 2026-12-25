@@ -239,4 +239,50 @@ describe("workflows draw.io 路由与 workflow.manage 协同", () => {
     expect(secondProp.status).toBe(409);
     expect(JSON.parse(secondProp.body).code).toBe("proposal-exists");
   });
+
+  it("POST /drawio 拦截 unresolvedOmittedFields；DELETE 拒绝空串 expectedRevision", async () => {
+    const hugePrompt = "细纲约束。".repeat(1600);
+    const hugeRecipe: WorkflowGraphRecipe = {
+      ...draftRecipe,
+      id: "huge-omitted-route-test",
+      nodes: [
+        draftRecipe.nodes[0]!,
+        { id: "step-1", type: "step", label: "大字段工序", kind: "writer-generate", enabled: true, customPrompt: hugePrompt },
+        draftRecipe.nodes[2]!,
+      ],
+    };
+    const hugeEnc = workflowRecipeToDrawioXml(hugeRecipe);
+    expect(hugeEnc.ok).toBe(true);
+    if (!hugeEnc.ok) return;
+    // 改写 node id / recipe id 模拟把超长 omitted XML 贴入缺失对应大字段的方案
+    const saved = await saveWorkflowRecipeToLedger(bookDir, {
+      ...draftRecipe,
+      id: "huge-omitted-route-test",
+      nodes: [
+        draftRecipe.nodes[0]!,
+        { id: "step-other", type: "step", label: "普通工序", kind: "writer-generate", enabled: true },
+        draftRecipe.nodes[2]!,
+      ],
+      edges: [
+        { id: "e1", source: "start", target: "step-other", kind: "next" },
+        { id: "e2", source: "step-other", target: "end", kind: "next" },
+      ],
+    }, { expectedRevision: 0, createdBy: "author", note: "seed" });
+
+    const res = await api(`/workflow-recipes/${saved.view.current.id}/drawio`, jsonInit("POST", {
+      xml: hugeEnc.xml,
+      mode: "apply",
+      expectedRevision: saved.view.ledgerRevision,
+    }));
+    expect(res.status).toBe(400);
+    const body = JSON.parse(res.body) as Record<string, any>;
+    expect(body.code).toBe("drawio-unresolved-omitted");
+    expect(body.unresolvedOmittedFields).toContain("node:step-1.customPrompt");
+    expect(body.explanation?.what).toBeTruthy();
+
+    // DELETE 空串 expectedRevision="" 不得被 Number("") 转成 0
+    const delRes = await api(`/workflow-recipes/${saved.view.current.id}?expectedRevision=`, { method: "DELETE" });
+    expect(delRes.status).toBe(400);
+    expect(JSON.parse(delRes.body).code).toBe("REVISION_REQUIRED");
+  });
 });

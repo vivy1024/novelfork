@@ -789,7 +789,7 @@ export function WorkflowTimelinePanel({
             <button
               type="button"
               onClick={() => void handleEnableTeamPlugin()}
-              className="shrink-0 rounded-lg bg-info px-3 py-1.5 font-medium text-white hover:bg-info/85"
+              className="shrink-0 rounded-lg bg-info px-3 py-1.5 font-medium text-primary-foreground hover:bg-info/85"
               data-testid="workflow-enable-team-plugin"
             >
               一键启用{teamPlugin.version ? `（内置 v${teamPlugin.version}）` : ""}

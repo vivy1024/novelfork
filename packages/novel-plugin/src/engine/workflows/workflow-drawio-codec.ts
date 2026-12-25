@@ -40,10 +40,10 @@ import {
 /** 与 Runtime `shared/drawio.ts` 保持一致的上限常量。 */
 export const WORKFLOW_DRAWIO_MAX_XML_BYTES = 256 * 1024;
 export const WORKFLOW_DRAWIO_MAX_CELLS = 500;
-/** 单个 style 元数据段长度上限（为紧凑 cell schema 的 8192 上限留足样式前缀余量）。 */
-const MAX_STYLE_META_CHARS = 5800;
-/** 单个 cell 组合 style（基础样式 + nfNode + nfRecipe）硬上限，避免超过 Runtime 8192 限制。 */
-const MAX_COMBINED_STYLE_CHARS = 8192;
+/** 单个 style 元数据段长度上限（与 Runtime Drawio(action="apply") 的 style 4096 上限对齐并留出样式前缀余量）。 */
+const MAX_STYLE_META_CHARS = 3400;
+/** 单个 cell 组合 style（基础样式 + nfNode + nfRecipe）硬上限，避免超过 Runtime 4096 限制。 */
+const MAX_COMBINED_STYLE_CHARS = 4096;
 /** XML 解析最大嵌套深度，防止恶意深度嵌套输入引发栈溢出。 */
 const MAX_XML_DEPTH = 64;
 
@@ -1008,7 +1008,7 @@ export function drawioXmlToWorkflowConversion(
       assignedNodeIds.add(nodeId);
       usedIds.add(nodeId);
 
-      // 仅当未复制且基准节点同类型时按 omitted 回填大字段，避免跨类型/旧字段污染
+      // 若基准节点同类型则按 omitted 回填大字段（含复制节点），避免跨类型/旧字段污染
       const merged: Record<string, unknown> = { ...parsedMeta.node, id: nodeId };
       if (Array.isArray(parsedMeta.omitted)) {
         const canBackfill = baseNode && baseNode.type === parsedMeta.node.type;

@@ -526,12 +526,12 @@ export function BookWorkflowStudio({
             {/* 唯一统一无限画布：所有方案（含出厂基线）直接可编辑，不再 key={id:rev} 销毁重建 */}
             <div className="flex min-w-0 flex-1 flex-col p-3">
               {notice ? (
-                <div role="status" className="mb-2 flex items-center justify-between rounded-md border border-emerald-500/35 bg-emerald-500/5 px-3 py-1.5 text-xs text-emerald-700 dark:text-emerald-300" data-testid="wf-studio-notice">
+                <div role="status" className="mb-2 flex items-center justify-between rounded-md border border-success/35 bg-success/5 px-3 py-1.5 text-xs text-success" data-testid="wf-studio-notice">
                   <span className="inline-flex items-center gap-1.5">
                     <CheckCircle2 className="size-3.5 shrink-0" />
                     {notice}
                   </span>
-                  <button type="button" onClick={() => setNotice(null)} aria-label="关闭提示" className="rounded p-0.5 hover:bg-emerald-500/10">
+                  <button type="button" onClick={() => setNotice(null)} aria-label="关闭提示" className="rounded p-0.5 hover:bg-success/10">
                     <X className="size-3" />
                   </button>
                 </div>

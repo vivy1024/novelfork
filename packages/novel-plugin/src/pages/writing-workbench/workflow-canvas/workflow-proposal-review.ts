@@ -26,9 +26,15 @@ export interface WorkflowProposalPayload {
   readonly proposed: WorkflowGraphRecipe;
   readonly createdAt: number;
   readonly updatedAt: number;
+  readonly narratorId?: string;
   readonly note?: string;
   readonly stale: boolean;
   readonly issueCount: number;
+}
+
+/** 识别由作者在 draw.io 编辑器中提交生成的待审提议。 */
+export function isDrawioAuthorProposal(proposal: Pick<WorkflowProposalPayload, "narratorId" | "note">): boolean {
+  return !proposal.narratorId && Boolean(proposal.note?.includes("draw.io"));
 }
 
 export interface WorkflowProposalResponse {

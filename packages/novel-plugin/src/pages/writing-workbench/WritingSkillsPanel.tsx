@@ -379,10 +379,10 @@ export function WritingSkillsPanel({ bookId }: WritingSkillsPanelProps) {
 
       {invalidSkills.length > 0 && (
         <div
-          className="rounded border border-amber-500/30 bg-amber-500/5 px-2.5 py-2 text-2xs space-y-1"
+          className="rounded border border-warning/30 bg-warning/5 px-2.5 py-2 text-2xs space-y-1"
           data-testid="writing-skills-invalid-diagnostics"
         >
-          <p className="font-medium text-amber-700 dark:text-amber-300">
+          <p className="font-medium text-warning">
             发现 {invalidSkills.length} 个格式有误的 SKILL.md（已跳过加载）
           </p>
           <ul className="space-y-0.5 text-muted-foreground">

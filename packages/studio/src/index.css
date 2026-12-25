@@ -122,7 +122,7 @@ h3 { font-size: 1.25rem; }
 
 /* ── Premium Layout Utilities ── */
 .glass-panel {
-  backdrop-blur: 16px;
+  backdrop-filter: blur(16px);
   background-color: color-mix(in oklch, var(--card) 70%, transparent);
   border: 1px solid color-mix(in oklch, var(--border) 50%, transparent);
   box-shadow: var(--shadow-3d);
@@ -215,37 +215,43 @@ h3 { font-size: 1.25rem; }
 
 /* Running: left border pulse + subtle background breathing */
 @keyframes toolRunningPulse {
-  0%, 100% { border-left-color: oklch(0.65 0.15 250 / 0.3); background-color: oklch(0.65 0.15 250 / 0.02); }
-  50% { border-left-color: oklch(0.65 0.15 250 / 0.85); background-color: oklch(0.65 0.15 250 / 0.04); }
+  0%, 100% {
+    border-left-color: color-mix(in oklch, var(--info) 30%, transparent);
+    background-color: color-mix(in oklch, var(--info) 2%, transparent);
+  }
+  50% {
+    border-left-color: color-mix(in oklch, var(--info) 85%, transparent);
+    background-color: color-mix(in oklch, var(--info) 5%, transparent);
+  }
 }
 .tool-card-running {
-  border-left: 3px solid oklch(0.65 0.15 250 / 0.5);
+  border-left: 3px solid color-mix(in oklch, var(--info) 50%, transparent);
   animation: toolRunningPulse 2s ease-in-out infinite;
 }
 
-/* Done: green flash then fade */
+/* Done: success flash then fade */
 @keyframes toolDoneFlash {
-  0% { border-left-color: oklch(0.7 0.18 145 / 0.9); }
-  100% { border-left-color: oklch(0.7 0.18 145 / 0.2); }
+  0% { border-left-color: color-mix(in oklch, var(--success) 90%, transparent); }
+  100% { border-left-color: color-mix(in oklch, var(--success) 25%, transparent); }
 }
 .tool-card-done {
-  border-left: 3px solid oklch(0.7 0.18 145 / 0.2);
+  border-left: 3px solid color-mix(in oklch, var(--success) 25%, transparent);
   animation: toolDoneFlash 0.6s ease-out forwards;
 }
 
-/* Error: red flash then fade */
+/* Error: destructive flash then fade */
 @keyframes toolErrorFlash {
-  0% { border-left-color: oklch(0.6 0.2 25 / 0.9); }
-  100% { border-left-color: oklch(0.6 0.2 25 / 0.25); }
+  0% { border-left-color: color-mix(in oklch, var(--destructive) 90%, transparent); }
+  100% { border-left-color: color-mix(in oklch, var(--destructive) 25%, transparent); }
 }
 .tool-card-error {
-  border-left: 3px solid oklch(0.6 0.2 25 / 0.25);
+  border-left: 3px solid color-mix(in oklch, var(--destructive) 25%, transparent);
   animation: toolErrorFlash 0.6s ease-out forwards;
 }
 
-/* Pending: yellow left border, no animation */
+/* Pending: warning left border, no animation */
 .tool-card-pending {
-  border-left: 3px solid oklch(0.75 0.15 85 / 0.5);
+  border-left: 3px solid color-mix(in oklch, var(--warning) 55%, transparent);
 }
 
 /* Panel slide transition */
@@ -463,19 +469,14 @@ h3 { font-size: 1.25rem; }
   align-items: center;
   gap: 4px;
   padding: 6px 8px;
-  border-radius: 8px;
-  background: oklch(1 0 0 / 0.95);
-  border: 1px solid oklch(0.88 0.005 260);
-  box-shadow: 0 4px 16px -4px oklch(0.13 0.02 60 / 0.15);
+  border-radius: var(--radius-md);
+  background: color-mix(in oklch, var(--card) 95%, transparent);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
   backdrop-filter: blur(8px);
   font-family: var(--font-sans);
   font-size: 13px;
   max-width: 90%;
-}
-
-.dark .ide-search-bar {
-  background: oklch(0.2 0.005 260 / 0.95);
-  border-color: oklch(0.35 0.005 260);
 }
 
 .ide-search-bar__btn {
@@ -484,16 +485,17 @@ h3 { font-size: 1.25rem; }
   justify-content: center;
   width: 24px;
   height: 24px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   border: none;
   background: transparent;
-  color: oklch(0.45 0.01 260);
+  color: var(--muted-foreground);
   cursor: pointer;
   flex-shrink: 0;
 }
 
 .ide-search-bar__btn:hover {
-  background: oklch(0.94 0.005 260);
+  background: var(--muted);
+  color: var(--foreground);
 }
 
 .ide-search-bar__btn:disabled {
@@ -501,29 +503,16 @@ h3 { font-size: 1.25rem; }
   cursor: default;
 }
 
-.dark .ide-search-bar__btn {
-  color: oklch(0.7 0.01 260);
-}
-
-.dark .ide-search-bar__btn:hover {
-  background: oklch(0.3 0.005 260);
-}
-
 .ide-search-bar__field {
   display: flex;
   align-items: center;
   gap: 4px;
-  border: 1px solid oklch(0.88 0.005 260);
-  border-radius: 5px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-sm);
   padding: 2px 6px;
   height: 28px;
   min-width: 120px;
-  background: oklch(1 0 0);
-}
-
-.dark .ide-search-bar__field {
-  border-color: oklch(0.35 0.005 260);
-  background: oklch(0.15 0.005 260);
+  background: var(--background);
 }
 
 .ide-search-bar__input {
@@ -532,18 +521,14 @@ h3 { font-size: 1.25rem; }
   outline: none;
   font-size: 13px;
   font-family: var(--font-sans);
-  color: oklch(0.13 0.01 260);
+  color: var(--foreground);
   width: 100%;
   min-width: 0;
 }
 
-.dark .ide-search-bar__input {
-  color: oklch(0.9 0.005 260);
-}
-
 .ide-search-bar__count {
-  font-size: 11px;
-  color: oklch(0.5 0.01 260);
+  font-size: 12px;
+  color: var(--muted-foreground);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -551,12 +536,8 @@ h3 { font-size: 1.25rem; }
 .ide-search-bar__divider {
   width: 1px;
   height: 20px;
-  background: oklch(0.88 0.005 260);
+  background: var(--border);
   margin: 0 2px;
-}
-
-.dark .ide-search-bar__divider {
-  background: oklch(0.35 0.005 260);
 }
 
 .ide-search-bar__action {
@@ -564,10 +545,10 @@ h3 { font-size: 1.25rem; }
   align-items: center;
   height: 24px;
   padding: 0 8px;
-  border-radius: 5px;
-  border: 1px solid oklch(0.88 0.005 260);
-  background: oklch(0.97 0.005 260);
-  color: oklch(0.25 0.01 260);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--foreground);
   font-size: 12px;
   font-family: var(--font-sans);
   cursor: pointer;
@@ -575,7 +556,7 @@ h3 { font-size: 1.25rem; }
 }
 
 .ide-search-bar__action:hover {
-  background: oklch(0.94 0.005 260);
+  background: var(--accent);
 }
 
 .ide-search-bar__action:disabled {
@@ -583,19 +564,9 @@ h3 { font-size: 1.25rem; }
   cursor: default;
 }
 
-.dark .ide-search-bar__action {
-  border-color: oklch(0.35 0.005 260);
-  background: oklch(0.25 0.005 260);
-  color: oklch(0.8 0.005 260);
-}
-
-.dark .ide-search-bar__action:hover {
-  background: oklch(0.3 0.005 260);
-}
-
 .ide-search-bar__result {
-  font-size: 11px;
-  color: oklch(0.55 0.15 145);
+  font-size: 12px;
+  color: var(--success);
   white-space: nowrap;
   margin-left: 4px;
 }
