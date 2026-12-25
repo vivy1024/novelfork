@@ -7,7 +7,7 @@
     <a href="https://github.com/vivy1024/novelfork/releases/latest"><img src="https://img.shields.io/github/v/release/vivy1024/novelfork?style=flat-square&color=blue" alt="Version"></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078d4?style=flat-square" alt="Platform">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License"></a>
-    <img src="https://img.shields.io/badge/runtime-Bun%201.4.3-f472b6?style=flat-square" alt="Bun">
+    <img src="https://img.shields.io/badge/runtime-Bun%201.4.5-f472b6?style=flat-square" alt="Bun">
     <img src="https://img.shields.io/badge/TypeScript-5.x-3178c6?style=flat-square" alt="TypeScript">
   </p>
 </p>
@@ -22,7 +22,7 @@
 - **经纬（静态设定）**：角色、世界观、力量体系、卷纲、伏笔，按章号可见窗口、关联级联和 Token 预算注入写作上下文。
 - **叙事记忆（动态事实）**：每章写完自动抽取事件、状态、关系与故事时间，长篇写到几百章也能召回前情；抽取的事实直接生效，你在叙事记忆面板核对，可回退或撤销。
 - **故事走向由你拍板**：伏笔埋设与回收、人物生死、身份揭晓、阵营反转，叙述者会在对话里问你，不擅自决定；你否决过的建议不会再提。
-- **节奏档案与写作法**：剧情断档、压抑上限、高潮间隔、伏笔逾期等阈值按字数存、按本书每章字数换算章数，可选起点网文、起承转合、雪花、故事工程、英雄之旅、麦基三幕、特鲁比 22 步七种写作法。（按书覆写的设置页尚未上线，见[节奏档案](docs/architecture/节奏档案.md)）
+- **节奏档案与写作法**：剧情断档、压抑上限、高潮间隔、伏笔逾期等阈值按字数存、按本书每章字数换算章数，可选起点网文、起承转合、雪花、故事工程、英雄之旅、麦基三幕、特鲁比 22 步七种写作法。（可在「本书设置 › 本书节奏」按书选档或恢复自定义，见[节奏档案](docs/architecture/节奏档案.md)）
 - **人味链**：文风蒸馏 → 本书文风预设 → 写作注入范文与声线 → AI 味自审与人文化润色 → 文风金库记录你的改稿占比。
 - **写作工作流**：节点图编排的多步创作方案，可审批、可打回；工作流只能动当前工序允许的写类工具。
 - **投稿风险自检**：敏感词、AI 味、格式、连续性证据化汇总，带规则来源与原文定位，只供人工复核，不替平台下结论。
@@ -61,7 +61,7 @@ memory.settle       抽取事件与事实（直接生效）→ 章摘要入经�
 
 ## 源码开发
 
-依赖：Bun 1.4.3（与 Runtime `packageManager` 一致）、pnpm 10.24、Node ≥ 22.5、Chrome 或 Edge。
+依赖：Bun 1.4.5（与 Runtime `packageManager` 一致）、pnpm 10.24、Node ≥ 22.5、Chrome 或 Edge。
 
 Runtime 不随本仓库提供，由 `pnpm runtime:sync` 按 `packages/narrafork-runtime-private/UPSTREAM.lock.json` 从公开 fork `NarraFork/novelfork-runtime`（MPL-2.0）导出到本地忽略目录：
 

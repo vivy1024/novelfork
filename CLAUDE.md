@@ -28,12 +28,12 @@ NarraFork 宿主系统与开发者规则
 
 Runtime 源头权威（公开仓库，不在本仓库内）
 └─ NarraFork/novelfork-runtime（NarraFork/NarraFork 的 fork，MPL-2.0）
-   当前 fork 分支：novelfork/upgrade-0.9.15（头 61666728，已推送；UPSTREAM.lock.json 指向它）
-   v0.1.1 发货树 = MPL 快照 source/v0.1.1 = a4c7c709；上游锚点 release: v0.9.15 = d2fcd4c8a
+   当前 fork 分支：novelfork/upgrade-0.9.19（头 c942186b，本地宿主库就绪待推送；UPSTREAM.lock.json 指向它）
+   v0.1.1 发货树 = MPL 快照 source/v0.1.1 = a4c7c709；当前上游锚点 release: v0.9.19 = ae7c9e668
 
 本地辅助（均不提交）
 ├─ packages/.narrafork-runtime-sync/          宿主 git 库：公开上游镜像 + 公开 fork 分支（worktree 从这里开）
-└─ packages/.narrafork-runtime-upgrade-0.9.15/   fork 主线 worktree（novelfork/upgrade-0.9.15）
+└─ packages/.narrafork-runtime-upgrade-0.9.19/   fork 主线 worktree（novelfork/upgrade-0.9.19）
    （升级或专项时按需开 baseline-<版本>（纯上游对照）/ upgrade-<名> / upstream-pr（经 vivy-public = vivy1024/NarraFork 提上游 PR）/ wt-<名>，用完删除）
    物化目录备份已于 2026-12-01 全部清理；回滚按 UPSTREAM.lock.json 的 commit 从公开 fork 重新 runtime:sync。
 ```
@@ -292,22 +292,21 @@ NarraFork/novelfork-runtime      公开 fork，分支 novelfork/upgrade-<版本>
 
 发布 7 个产物（Windows x64 / x64 baseline、Linux x64 / x64 baseline / arm64、macOS arm64 / x64），全部在 Windows 本机交叉编译。硬规则：
 
-- 编译用的 Bun 必须与 Runtime `packageManager` 一致（当前 1.4.3），且要**前置 PATH** 跑整条链，嵌套 spawn 的子进程也会做版本检查。
+- 编译用的 Bun 必须与 Runtime `packageManager` 一致（当前 1.4.5），且要**前置 PATH** 跑整条链，嵌套 spawn 的子进程也会做版本检查。
 - 用当次编译出的 `windows-x64.exe` 做无头核验，必须含**真实库副本升级**与**空库冷启动**两条路径；带 `NOVELFORK_NO_BROWSER=1` 与临时 `NOVELFORK_HOME`；停进程只按自己启动的 PID。
 - 程序内自动更新依赖：tag 用 `v<semver>`、版本号递增、Release 不标 prerelease、7 个 `<产物>.metadata.json` 必须随产物上传。
 - `.build-tmp/` 是构建脚本常驻 scratch 目录，大扫除时不得删除。
 
 命令矩阵、步骤、Worker 入口契约、交叉编译前置条件与 EXE 绑定 IPv6 loopback 等细节见 [docs/maintainer/发版流程.md](docs/maintainer/发版流程.md)。
 
-## 当前方向与近期改动（快照：2026-12-01）
+## 当前方向与近期改动（快照：2026-12-25）
 
 本节是状态快照，便于协作者对齐。「后续方向」须经当前用户确认后才执行，不自动构成待办；与当前指令冲突时以当前指令为准。内容过时后直接改写本节，不追加历史。
 
 ### 当前版本
 
-- 最新发版 **v0.1.1**（2026-11-22，tag `v0.1.1`，22 个资产含 7 个 `.metadata.json`）：内嵌 Runtime 0.9.11 → 0.9.15、NovelFork 自有自动更新、启动状态页、长任务实时进度与可中断、文风蒸馏后台化、工作流原生写入越界拦截。详见 `CHANGELOG.md` 的 v0.1.1 节。
-- v0.1.1 之后已提交未发版（12 个提交）：AI 就地改 canon、工作流版本台账与前提演绎、移除章节字数硬限制与主叙述者写作总纲升级、技能嵌套分组、三态披露与章后防剧透 / 数值账本检测、工作台布局收口与伏笔中心、世界地图引擎、统一媒体资产库与多模态工作流、`media.manage` 工具。
-- 工作区未提交（本轮大改造）：去掉作者把关（待审下线）、事件分档 / 故事决策 / 否决记忆、节奏档案与 7 种写作法、体检降噪、改旧章状态修复、前端孤儿与后端死代码清理、技能与教程口径更新、docs 目录重排。
+- 最新本地候选版 **v0.2.0**（2026-12-25，本地已提交与编译核验、待体验后推送并发布）：内嵌 Runtime 0.9.15 → 0.9.19（fork `novelfork/upgrade-0.9.19` @ `c942186b`，Bun `1.4.5`）、全站极简高反差书房界面与 `check:ui` 静态门禁、分层世界地图 v2 与 Phaser 4 跨尺度沙盘、工作流 ⇄ 离线 draw.io 无损双向协同、写作闭环收敛/节奏档案/三态披露及统一媒体资产库（27 个小说工具）。详见 `CHANGELOG.md` 的 v0.2.0 节。
+- 上一正式发版 **v0.1.1**（2026-11-22，tag `v0.1.1`，22 个资产含 7 个 `.metadata.json`）：内嵌 Runtime 0.9.11 → 0.9.15、NovelFork 自有自动更新、启动状态页、长任务实时进度与可中断、文风蒸馏后台化、工作流原生写入越界拦截。
 - 上游 PR NarraFork/NarraFork#576、#577 已于 2026-11-24 合并；下次升级 fork 时去掉对应补丁。
 
 ### 仍有效的长期事实
