@@ -66,6 +66,8 @@ const LazyStarMap3DView = lazy(() =>
 
 export interface WorldAtlasShellProps {
   readonly bookId: string;
+  readonly onBackToWrite?: () => void;
+  readonly backButtonTestId?: string;
   readonly onOpenEntry?: (entryId: string, title: string) => void;
   readonly onOpenForeshadow?: (entryId: string) => void;
   readonly onOpenChapter?: (chapterNumber: number, quote?: string) => void;
@@ -76,6 +78,8 @@ export interface WorldAtlasShellProps {
 
 export function WorldAtlasShell({
   bookId,
+  onBackToWrite,
+  backButtonTestId,
   onOpenEntry,
   onOpenForeshadow,
   onOpenChapter,
@@ -496,9 +500,25 @@ export function WorldAtlasShell({
         }
       }}
     >
-      {/* 顶栏：面包屑导航 + 工作方式切换（沉浸浏览 / 证据对照）+ 视图 + 经纬同步 + 保存 */}
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/85 px-2.5 py-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
+      {/* 统一 40px 单行顶栏：返回 + 目录 + 面包屑 + 工作方式 + 搜索 + 同步/保存 */}
+      <header className="flex h-10 min-h-10 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-border/75 bg-card/90 px-2.5">
+        <div className="flex min-w-0 items-center gap-1">
+          {onBackToWrite ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={onBackToWrite}
+                data-testid={backButtonTestId ?? "center-overlay-back"}
+                className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-xs text-foreground hover:bg-muted/80"
+              >
+                <ArrowLeft className="size-3.5" strokeWidth={1.8} />
+                回到稿纸
+              </Button>
+              <span className="mx-0.5 h-4 w-px shrink-0 bg-border/80" aria-hidden />
+            </>
+          ) : null}
           {layoutMode === "immersive" ? (
             <Button
               ref={immersiveTreeBtnRef}
@@ -511,7 +531,7 @@ export function WorldAtlasShell({
               aria-expanded={immersiveTreeOpen}
               title="按需展开或收起地图目录"
               data-testid="immersive-tree-toggle"
-              className="h-8 gap-1 px-2 text-xs motion-reduce:transition-none"
+              className="h-7 shrink-0 gap-1 px-2 text-xs motion-reduce:transition-none"
             >
               <PanelLeftOpen className="size-3.5" />
               <span className="hidden sm:inline">目录</span>
@@ -526,9 +546,9 @@ export function WorldAtlasShell({
               aria-controls={treePanelId}
               aria-expanded={false}
               title="展开地图目录"
-              className="motion-reduce:transition-none"
+              className="size-7 shrink-0 motion-reduce:transition-none"
             >
-              <PanelLeftOpen className="size-4" />
+              <PanelLeftOpen className="size-3.5" />
             </Button>
           ) : null}
 
@@ -537,21 +557,21 @@ export function WorldAtlasShell({
               type="button"
               variant="ghost"
               size="sm"
-              className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground motion-reduce:transition-none"
+              className="h-7 shrink-0 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground motion-reduce:transition-none"
               onClick={() => ctrl.navigateToMap(currentMap.parentMapId!, "back")}
               data-testid="breadcrumb-back-btn"
               title="返回上一层 (Backspace / Esc)"
             >
               <ArrowLeft className="size-3.5" />
-              返回上层
+              <span className="hidden lg:inline">返回上层</span>
             </Button>
           ) : null}
 
-          <nav aria-label="地图层级面包屑" className="flex min-w-0 items-center gap-1 text-xs" data-testid="world-map-breadcrumbs">
+          <nav aria-label="地图层级面包屑" className="flex min-w-0 items-center gap-0.5 text-xs" data-testid="world-map-breadcrumbs">
             {breadcrumbs.map((node, index) => {
               const isCurrent = node.id === currentMap.id;
               return (
-                <span key={node.id} className="flex items-center gap-1">
+                <span key={node.id} className="flex min-w-0 items-center gap-0.5">
                   {index > 0 ? <ChevronRight className="size-3 shrink-0 text-muted-foreground" /> : null}
                   {isCurrent ? (
                     <span className="truncate font-semibold text-foreground" aria-current="page">
@@ -562,7 +582,7 @@ export function WorldAtlasShell({
                       type="button"
                       onClick={() => ctrl.navigateToMap(node.id, "back")}
                       data-testid={`breadcrumb-item-${node.id}`}
-                      className="min-h-8 truncate rounded px-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      className="h-7 truncate rounded px-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                     >
                       {node.name}
                     </button>
@@ -573,25 +593,25 @@ export function WorldAtlasShell({
           </nav>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           <div
             role="group"
             aria-label="地图工作方式"
             data-testid="atlas-layout-switcher"
-            className="inline-flex items-center gap-0.5 rounded-md border border-border bg-background p-0.5"
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border/80 bg-muted/50 p-0.5"
           >
             <button
               type="button"
               aria-pressed={layoutMode === "immersive"}
               data-testid="atlas-layout-immersive"
               onClick={() => handleLayoutModeChange("immersive")}
-              className={`inline-flex h-8 items-center gap-1 rounded px-2 text-xs transition-colors motion-reduce:transition-none ${
+              className={`inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-2xs transition-colors motion-reduce:transition-none ${
                 layoutMode === "immersive"
-                  ? "bg-primary/15 font-medium text-primary"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                  ? "bg-card font-medium text-primary shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              <MapIcon className="size-3.5 shrink-0" />
+              <MapIcon className="size-3 shrink-0" />
               <span>沉浸浏览</span>
             </button>
             <button
@@ -599,18 +619,18 @@ export function WorldAtlasShell({
               aria-pressed={layoutMode === "evidence"}
               data-testid="atlas-layout-evidence"
               onClick={() => handleLayoutModeChange("evidence")}
-              className={`inline-flex h-8 items-center gap-1 rounded px-2 text-xs transition-colors motion-reduce:transition-none ${
+              className={`inline-flex h-6 items-center gap-1 whitespace-nowrap rounded px-2 text-2xs transition-colors motion-reduce:transition-none ${
                 layoutMode === "evidence"
-                  ? "bg-primary/15 font-medium text-primary"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                  ? "bg-card font-medium text-primary shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              <Eye className="size-3.5 shrink-0" />
+              <Eye className="size-3 shrink-0" />
               <span>证据对照</span>
             </button>
           </div>
 
-          <span className="hidden text-2xs text-muted-foreground tabular-nums xl:inline">
+          <span className="hidden text-2xs text-muted-foreground tabular-nums 2xl:inline">
             {doc.locations.length} 地点 · {doc.edges.length} 路线 · {doc.factions.length} 势力
           </span>
 
@@ -618,7 +638,7 @@ export function WorldAtlasShell({
             <MapLocationSearch
               doc={draft}
               currentMapId={currentMap.id}
-              className="w-56"
+              className="w-36 lg:w-44"
               placeholder="搜索地点"
               onPick={(locationId, mapId) => {
                 if (mapId && mapId !== currentMap.id) ctrl.navigateToMap(mapId, "none");
@@ -636,7 +656,7 @@ export function WorldAtlasShell({
                 type="button"
                 size="xs"
                 variant="ghost"
-                className="h-8 px-2 text-2xs"
+                className="h-7 px-2 text-2xs whitespace-nowrap"
                 aria-pressed={pinned}
                 title={pinned ? "解除固定后 AI 写入可调整它" : "固定后 AI 写入不改它的坐标或路线参数（拖动地点也会自动固定）"}
                 onClick={() => ctrl.togglePinned(sel.kind, sel.id)}
@@ -651,19 +671,20 @@ export function WorldAtlasShell({
               type="button"
               size="xs"
               variant="ghost"
-              className="h-8 px-2 text-2xs"
+              className="h-7 px-2 text-2xs whitespace-nowrap"
               onClick={exportSvg}
               title="按地图数据生成矢量图（不含底图图片）"
               data-testid="world-map-export-svg"
             >
-              导出 SVG
+              <span className="hidden xl:inline">导出 SVG</span>
+              <span className="xl:hidden">SVG</span>
             </Button>
           ) : null}
           <AtlasViewMenu view={activeView} onChange={setView} allowEarth={allowEarth}
             playbackHint={playbackHint} rehearsalHint={rehearsalHint} />
           {readOnly ? <span className="text-xs text-muted-foreground">只读</span> : <>
           {ctrl.confirmSyncDirty ? (
-            <div className="flex items-center gap-1 rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-2xs" data-testid="world-map-sync-confirm">
+            <div className="flex items-center gap-1 rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-2xs whitespace-nowrap" data-testid="world-map-sync-confirm">
               <span className="text-foreground">有未保存改动，同步将覆盖本地草稿</span>
               <Button type="button" size="xs" variant="destructive" className="h-6 px-2 text-2xs" onClick={() => void ctrl.executeSyncJingwei()}>
                 放弃未保存并同步
@@ -675,24 +696,26 @@ export function WorldAtlasShell({
           ) : (
             <Button
               type="button"
-              variant="outline"
-              size="sm"
+              variant="ghost"
+              size="xs"
               disabled={ctrl.syncing}
-              className="h-8 gap-1 text-xs motion-reduce:transition-none"
+              className="h-7 gap-1 px-2 text-xs whitespace-nowrap motion-reduce:transition-none"
               onClick={() => (ctrl.dirty ? ctrl.setConfirmSyncDirty(true) : void ctrl.executeSyncJingwei())}
+              title={totalSyncPending > 0 ? `从经纬同步（${totalSyncPending} 项待同步）` : "从经纬同步"}
             >
               <RefreshCw className={`size-3.5 ${ctrl.syncing ? "animate-spin" : ""}`} />
-              {totalSyncPending > 0 ? `从经纬同步（${totalSyncPending}）` : "从经纬同步"}
+              <span className="hidden xl:inline">{totalSyncPending > 0 ? `从经纬同步（${totalSyncPending}）` : "从经纬同步"}</span>
+              <span className="xl:hidden">{totalSyncPending > 0 ? `同步(${totalSyncPending})` : "同步"}</span>
             </Button>
           )}
 
           <Button
             type="button"
-            variant="outline"
-            size="sm"
+            variant={ctrl.dirty ? "default" : "outline"}
+            size="xs"
             disabled={ctrl.saving}
             onClick={() => void ctrl.handleSave()}
-            className={`h-8 gap-1 text-xs motion-reduce:transition-none ${ctrl.dirty ? "border-primary text-primary" : ""}`}
+            className="h-7 gap-1 px-2.5 text-xs whitespace-nowrap motion-reduce:transition-none"
             data-testid="world-map-save-btn"
           >
             {ctrl.saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
@@ -705,12 +728,12 @@ export function WorldAtlasShell({
               ref={evidenceDrawerBtnRef}
               type="button"
               variant={evidenceDrawerOpen ? "secondary" : "outline"}
-              size="sm"
+              size="xs"
               onClick={() => setEvidenceDrawerOpen((prev) => !prev)}
               aria-controls={inspectorPanelId}
               aria-expanded={evidenceDrawerOpen}
               data-testid="atlas-evidence-drawer-trigger"
-              className="h-8 gap-1 px-2.5 text-xs motion-reduce:transition-none"
+              className="h-7 gap-1 px-2 text-xs whitespace-nowrap motion-reduce:transition-none"
             >
               <Eye className="size-3.5 text-primary" />
               <span>{evidenceTriggerLabel}</span>
@@ -719,14 +742,14 @@ export function WorldAtlasShell({
             <Button
               type="button"
               variant="outline"
-              size="sm"
+              size="xs"
               onClick={handleExpandInspector}
               aria-label="展开检查器"
               aria-controls={inspectorPanelId}
               aria-expanded={false}
               title="展开检查器"
               data-testid="atlas-evidence-reopen-btn"
-              className="h-8 gap-1 px-2 text-xs motion-reduce:transition-none"
+              className="h-7 gap-1 px-2 text-xs whitespace-nowrap motion-reduce:transition-none"
             >
               <PanelRightOpen className="size-3.5" />
               <span>{evidenceTriggerLabel}</span>
@@ -735,10 +758,10 @@ export function WorldAtlasShell({
             <Button
               type="button"
               variant="outline"
-              size="sm"
+              size="xs"
               onClick={() => setImmersiveDetailOpen(true)}
               data-testid="immersive-reopen-detail"
-              className="h-8 gap-1 px-2 text-xs motion-reduce:transition-none"
+              className="h-7 gap-1 px-2 text-xs whitespace-nowrap motion-reduce:transition-none"
             >
               <PanelRightOpen className="size-3.5" />
               <span>{evidenceTriggerLabel}</span>
@@ -747,15 +770,7 @@ export function WorldAtlasShell({
         </div>
       </header>
 
-      {/* 尺度与 2D/3D 视图切换条：七级尺度阶梯 + 2D/3D 一键切换；本书缺的尺度点开建图向导并预选该尺度。 */}
-      {!readOnly && (
-        <WorldMapScaleSwitcher
-          doc={doc}
-          currentMap={currentMap}
-          onNavigate={(mapId, direction) => ctrl.navigateToMap(mapId, direction)}
-          onCreate={openCreateWizard}
-        />
-      )}
+      {/* 尺度切换已下沉至舞台右上角悬浮胶囊，释放顶部纵向高度 */}
 
       {/* 叠层标签栏（仅同 parentMapId + 同 representsLocationId 存在多张叠层图时出现） */}
       {!readOnly && stackTabs.length > 1 ? (
@@ -937,6 +952,18 @@ export function WorldAtlasShell({
         ) : null}
 
         <main key="atlas-main-stage" className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" data-testid="world-atlas-main-stage">
+          {/* 右上角悬浮尺度与 2D/3D 切换胶囊：不再占用顶部一整条横栏 */}
+          {!readOnly && activeView === "map" ? (
+            <div className="pointer-events-none absolute top-3 right-3 z-20 flex max-w-[calc(100%-11.5rem)] justify-end">
+              <WorldMapScaleSwitcher
+                floating
+                doc={doc}
+                currentMap={currentMap}
+                onNavigate={(mapId, direction) => ctrl.navigateToMap(mapId, direction)}
+                onCreate={openCreateWizard}
+              />
+            </div>
+          ) : null}
           {readOnly && !projection ? (
             <div className="flex-1 bg-muted/25" aria-busy={ctrl.projectionStatus === "loading"} />
           ) : activeView !== "map" ? (

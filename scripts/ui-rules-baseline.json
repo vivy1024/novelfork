@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "scannedDirs": [
+    "packages/studio/src/app-next",
+    "packages/novel-plugin/src/pages"
+  ],
+  "fileCount": 170,
+  "rules": {
+    "hardcoded-palette-color": 0,
+    "sub-12px-font": 0,
+    "rounded-full-button": 0,
+    "arbitrary-font-size": 0,
+    "native-select": 70,
+    "native-check-range-number": 52,
+    "native-title-attr": 337
+  }
+}

@@ -32,6 +32,8 @@ export interface WorldMapScaleSwitcherProps {
   readonly currentMap: MapNode;
   readonly onNavigate: (mapId: string, direction: MapNavigateDirection) => void;
   readonly onCreate: (preset: MapCreateWizardPreset) => void;
+  /** 悬浮胶囊模式（用于画布右上角浮层，不再独占顶部一整行高度）。 */
+  readonly floating?: boolean;
 }
 
 const DIMENSION_META: Readonly<Record<MapDimension, { readonly label: string; readonly icon: typeof Globe }>> = {
@@ -50,7 +52,7 @@ function describeAction(action: ScaleLadderAction, target: MapNode | undefined, 
     : `本书还没有「${tierLabel}」尺度的地图：新建一张`;
 }
 
-export function WorldMapScaleSwitcher({ doc, currentMap, onNavigate, onCreate }: WorldMapScaleSwitcherProps) {
+export function WorldMapScaleSwitcher({ doc, currentMap, onNavigate, onCreate, floating = false }: WorldMapScaleSwitcherProps) {
   const ladder = useMemo(() => buildScaleLadder(doc, currentMap), [currentMap, doc]);
   const dimensionTargets = useMemo(
     () => (["2d", "3d"] as const).map((dimension) => resolveDimensionTarget(doc, currentMap, dimension)),
@@ -69,9 +71,13 @@ export function WorldMapScaleSwitcher({ doc, currentMap, onNavigate, onCreate }:
       aria-label="尺度与视图切换"
       data-testid="world-map-scale-switcher"
       data-current-dimension={currentDimension}
-      className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-border bg-muted/25 px-2.5 py-1"
+      className={
+        floating
+          ? "nf-float-pill nf-pop-enter pointer-events-auto flex max-w-full shrink-0 items-center gap-1 overflow-x-auto rounded-xl px-1 py-1"
+          : "flex shrink-0 items-center gap-2 overflow-x-auto border-b border-border bg-muted/25 px-2.5 py-1"
+      }
     >
-      <div role="group" aria-label="2D / 3D 视图" className="flex shrink-0 items-center gap-0.5 rounded-md bg-background/70 p-0.5 ring-1 ring-border">
+      <div role="group" aria-label="2D / 3D 视图" className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted/50 p-0.5 ring-1 ring-border/70">
         {dimensionTargets.map(({ dimension, targetMap, action }) => {
           const meta = DIMENSION_META[dimension];
           const active = action.type === "current";
@@ -85,13 +91,13 @@ export function WorldMapScaleSwitcher({ doc, currentMap, onNavigate, onCreate }:
               data-action={action.type}
               title={describeAction(action, targetMap, meta.label)}
               onClick={() => runAction(action)}
-              className={`inline-flex h-8 items-center gap-1 rounded px-2.5 text-xs transition-colors duration-150 ease-out motion-reduce:transition-none ${
+              className={`inline-flex ${floating ? "h-6 px-2" : "h-8 px-2.5"} items-center gap-1 rounded text-2xs whitespace-nowrap transition-colors duration-150 ease-out motion-reduce:transition-none ${
                 active
-                  ? "bg-primary/15 font-medium text-primary ring-1 ring-primary/35"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                  ? "bg-card font-medium text-primary shadow-sm ring-1 ring-primary/30"
+                  : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              <Icon className="size-3.5 shrink-0" strokeWidth={1.75} />
+              <Icon className="size-3 shrink-0" strokeWidth={1.75} />
               {meta.label}
               {action.type === "create" ? <Plus className="size-3 shrink-0" aria-hidden="true" /> : null}
             </button>
@@ -99,7 +105,7 @@ export function WorldMapScaleSwitcher({ doc, currentMap, onNavigate, onCreate }:
         })}
       </div>
 
-      <span className="h-5 w-px shrink-0 bg-border" aria-hidden="true" />
+      <span className={`${floating ? "h-4" : "h-5"} w-px shrink-0 bg-border/80`} aria-hidden="true" />
 
       <nav aria-label="尺度层级" className="flex shrink-0 items-center gap-0.5" data-testid="world-map-scale-ladder">
         {ladder.map((step, index) => {
@@ -109,7 +115,7 @@ export function WorldMapScaleSwitcher({ doc, currentMap, onNavigate, onCreate }:
           const groupBreak = index > 0 && ladder[index - 1]!.dimension !== step.dimension;
           return (
             <span key={step.tier} className="flex items-center gap-0.5">
-              {groupBreak ? <span className="mx-1 h-4 w-px shrink-0 bg-border/70" aria-hidden="true" /> : null}
+              {groupBreak ? <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/70" aria-hidden="true" /> : null}
               <button
                 type="button"
                 data-testid={`world-map-scale-${step.tier}`}
@@ -118,7 +124,7 @@ export function WorldMapScaleSwitcher({ doc, currentMap, onNavigate, onCreate }:
                 aria-current={isCurrent ? "true" : undefined}
                 title={describeAction(step.action, step.targetMap, label)}
                 onClick={() => runAction(step.action)}
-                className={`inline-flex h-8 items-center gap-1 rounded-md px-2 text-2xs whitespace-nowrap transition-colors duration-150 ease-out motion-reduce:transition-none ${
+                className={`inline-flex ${floating ? "h-6 px-1.5" : "h-8 px-2"} items-center gap-1 rounded-md text-2xs whitespace-nowrap transition-colors duration-150 ease-out motion-reduce:transition-none ${
                   isCurrent
                     ? "bg-primary/15 font-medium text-primary ring-1 ring-primary/35"
                     : isCreate
@@ -140,7 +146,14 @@ export function WorldMapScaleSwitcher({ doc, currentMap, onNavigate, onCreate }:
         })}
       </nav>
 
-      <span className="ml-auto shrink-0 whitespace-nowrap pl-2 text-2xs text-muted-foreground" data-testid="world-map-current-kind">
+      <span
+        className={
+          floating
+            ? "ml-1 hidden shrink-0 whitespace-nowrap pl-1 text-2xs text-muted-foreground 2xl:inline"
+            : "ml-auto shrink-0 whitespace-nowrap pl-2 text-2xs text-muted-foreground"
+        }
+        data-testid="world-map-current-kind"
+      >
         {SCALE_TIER_LABELS[currentMap.scaleTier]} · {MAP_KIND_LABELS[currentMap.kind]}
       </span>
     </div>

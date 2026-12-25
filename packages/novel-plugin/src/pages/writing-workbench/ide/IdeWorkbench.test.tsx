@@ -236,7 +236,15 @@ vi.mock("../practice/PracticeWorkshopPanel", () => ({
 vi.mock("../world-studio/WorldMapStudio", () => ({
   WorldMapStudio: (props: ComponentProps<typeof import("../world-studio/WorldMapStudio").WorldMapStudio>) => {
     saveHarness.worldMap = props;
-    return <div data-testid="world-map-probe" />;
+    return (
+      <div data-testid="world-map-probe">
+        {props.onBackToWrite ? (
+          <button type="button" data-testid={props.backButtonTestId ?? "center-overlay-back"} onClick={props.onBackToWrite}>
+            回到稿纸
+          </button>
+        ) : null}
+      </div>
+    );
   },
 }));
 vi.mock("../StoryProgressionCanvas", async (importOriginal) => {

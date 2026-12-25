@@ -447,47 +447,62 @@ export function PhaserAtlasView({
         </div>
       ) : null}
 
-      <div className="pointer-events-none absolute left-3 right-12 top-3 flex min-w-0 flex-col items-start gap-1">
-      <div className="flex max-w-full items-center gap-2 overflow-hidden whitespace-nowrap rounded-md bg-popover px-2 py-1 text-2xs text-muted-foreground shadow-xs tabular-nums">
-        <span className="font-medium text-foreground">{currentMap.name}</span>
-        <span>{editor ? "作者编辑" : "只读"}</span>
-        <span>{summary.locations} 地点 · {summary.routes} 路线 · {summary.regions} 区域</span>
-        {summary.inferred > 0 ? <span className="text-warning">{summary.inferred} 处推断落位</span> : null}
-        {synthetic ? <span className="text-destructive">压测合成数据</span> : null}
-      </div>
-      {showHud && stats ? (
-        <div className="rounded-md bg-popover px-2 py-1 font-mono text-2xs tabular-nums text-muted-foreground shadow-xs" data-testid="phaser-atlas-hud">
-          {stats.fps.toFixed(0)} 帧/秒 · 帧 {stats.frameCpuMs.toFixed(1)}ms · 缩放 {stats.zoom.toFixed(2)} · 图标 {stats.visibleIcons} · 标签 {stats.visibleLabels} · 瓦片 {stats.cachedTiles}/{stats.pendingTiles} @{stats.tileScale} · 重建 {stats.staticRebuilds}
+      {/* 左上角：仅保留 1 条轻量地图信息胶囊（性能 HUD 仅在开关打开时紧贴下方出现） */}
+      <div className="pointer-events-none absolute left-3 top-3 z-10 flex max-w-[16rem] min-w-0 flex-col items-start gap-1">
+        <div className="nf-float-pill flex max-w-full items-center gap-2 overflow-hidden whitespace-nowrap rounded-lg px-2.5 py-1 text-2xs text-muted-foreground tabular-nums">
+          <span className="truncate font-semibold text-foreground">{currentMap.name}</span>
+          <span className="shrink-0">{summary.locations} 地点 · {summary.routes} 路线</span>
+          {summary.inferred > 0 ? <span className="shrink-0 text-warning">{summary.inferred} 推断</span> : null}
+          {synthetic ? <span className="shrink-0 text-destructive">压测</span> : null}
         </div>
-      ) : null}
+        {showHud && stats ? (
+          <div className="nf-float-pill rounded-md px-2 py-1 font-mono text-2xs tabular-nums text-muted-foreground" data-testid="phaser-atlas-hud">
+            {stats.fps.toFixed(0)} 帧/秒 · 帧 {stats.frameCpuMs.toFixed(1)}ms · 缩放 {stats.zoom.toFixed(2)} · 图标 {stats.visibleIcons} · 标签 {stats.visibleLabels} · 瓦片 {stats.cachedTiles}/{stats.pendingTiles} @{stats.tileScale} · 重建 {stats.staticRebuilds}
+          </div>
+        ) : null}
       </div>
 
-      {status === "ready" && !synthetic && <div className={`absolute left-3 right-3 ${showHud ? "top-20" : "top-12"} z-20 w-fit max-w-[calc(100%-1.5rem)] space-y-1`}>
-        {editor && <div aria-label="画布工具分组" role="group" className="flex w-fit rounded-md bg-popover p-0.5 shadow-xs">
-          {([ ["structure", "地点与路线"], ["annotations", "标注"], ["settings", "地图设置"] ] as const).map(([key, label]) =>
-            <Button key={key} type="button" size="sm" className="h-8" variant={panel === key ? "secondary" : "ghost"} aria-pressed={panel === key} onClick={() => choosePanel(key)}>{label}</Button>)}
-          {panel !== "structure" && <>
-            <Button type="button" size="icon" variant="ghost" className="size-8" aria-label="撤销地图编辑" disabled={!editor.canUndo} onClick={editor.onUndo}><Undo2 /></Button>
-            <Button type="button" size="icon" variant="ghost" className="size-8" aria-label="重做地图编辑" disabled={!editor.canRedo} onClick={editor.onRedo}><Redo2 /></Button>
-          </>}
-        </div>}
-        {editor && panel === "structure" && <PhaserMapEditTools tools={tools} />}
-        {editor && panel === "annotations" && <PhaserAtlasAnnotations tools={annotations} />}
-        {editor && panel === "settings" && <div className="w-fit rounded-md bg-popover p-1 shadow-xs"><PhaserAtlasMapActions actions={actions} />{currentMap.kind === "sketch-2d" && <Button type="button" size="sm" variant="ghost" aria-pressed={showGrid} onClick={() => setShowGrid(!showGrid)}>网格：{showGrid ? "开" : "关"}</Button>}</div>}
-        {(!editor || panel === "settings") && <PhaserAtlasTerrainControls currentMap={currentMap} thematic={thematic} editor={editor} hasPendingStrokes={tools.strokeCount > 0} />}
-      </div>}
+      {/* 底部居中悬浮工具坞：把原本压在左上角的 3 层横条解放成 Figma/tldraw 式底部胶囊 */}
+      {status === "ready" && !synthetic && (
+        <div className="pointer-events-none absolute bottom-3 left-1/2 z-20 flex max-w-[calc(100%-7.5rem)] -translate-x-1/2 flex-col items-center gap-1.5">
+          {editor && panel === "structure" && <div className="nf-pop-enter pointer-events-auto"><PhaserMapEditTools tools={tools} /></div>}
+          {editor && panel === "annotations" && <div className="nf-pop-enter pointer-events-auto"><PhaserAtlasAnnotations tools={annotations} /></div>}
+          {editor && panel === "settings" && (
+            <div className="nf-float-pill nf-pop-enter pointer-events-auto flex w-fit flex-wrap items-center gap-1 rounded-xl px-1.5 py-1">
+              <PhaserAtlasMapActions actions={actions} />
+              {currentMap.kind === "sketch-2d" && <Button type="button" size="xs" variant="ghost" className="h-7" aria-pressed={showGrid} onClick={() => setShowGrid(!showGrid)}>网格：{showGrid ? "开" : "关"}</Button>}
+            </div>
+          )}
+          {(!editor || panel === "settings") && (
+            <div className="pointer-events-auto">
+              <PhaserAtlasTerrainControls currentMap={currentMap} thematic={thematic} editor={editor} hasPendingStrokes={tools.strokeCount > 0} />
+            </div>
+          )}
+          {editor && (
+            <div aria-label="画布工具分组" role="group" className="nf-float-pill pointer-events-auto flex w-fit items-center gap-0.5 rounded-xl p-1">
+              {([ ["structure", "地点与路线"], ["annotations", "标注"], ["settings", "地图设置"] ] as const).map(([key, label]) =>
+                <Button key={key} type="button" size="xs" className="h-7 px-2.5" variant={panel === key ? "secondary" : "ghost"} aria-pressed={panel === key} onClick={() => choosePanel(key)}>{label}</Button>)}
+              {panel !== "structure" && <>
+                <span className="mx-0.5 h-4 w-px bg-border/80" aria-hidden />
+                <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="撤销地图编辑" disabled={!editor.canUndo} onClick={editor.onUndo}><Undo2 className="size-3.5" /></Button>
+                <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="重做地图编辑" disabled={!editor.canRedo} onClick={editor.onRedo}><Redo2 className="size-3.5" /></Button>
+              </>}
+            </div>
+          )}
+        </div>
+      )}
       {status === "ready" && !synthetic && <PhaserAtlasMeasureOverlay actions={actions} worldWidth={worldWidth} getZoom={() => stageRef.current?.getStats().zoom} />}
-      {terrainError && <div role="alert" className="absolute bottom-3 left-14 rounded-md bg-popover px-3 py-2 text-sm text-destructive">地形生成失败。地点和路线仍可查看；请切换地形版本重试。</div>}
-      <div className="absolute bottom-3 left-3 flex flex-col gap-1">
-        <Button type="button" size="icon" variant="outline" className="size-8" aria-label="放大" onClick={() => stageRef.current?.zoomBy(1.25)}><Plus /></Button>
-        <Button type="button" size="icon" variant="outline" className="size-8" aria-label="缩小" onClick={() => stageRef.current?.zoomBy(0.8)}><Minus /></Button>
-        <Button type="button" size="icon" variant="outline" className="size-8" aria-label="适配全图" onClick={() => stageRef.current?.fit()}><Maximize /></Button>
+      {terrainError && <div role="alert" className="nf-float-pill absolute bottom-3 left-14 z-20 rounded-md px-3 py-2 text-sm text-destructive">地形生成失败。地点和路线仍可查看；请切换地形版本重试。</div>}
+      <div className="nf-float-pill absolute bottom-3 left-3 z-20 flex flex-col gap-0.5 rounded-xl p-1">
+        <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="放大" onClick={() => stageRef.current?.zoomBy(1.25)}><Plus className="size-3.5" /></Button>
+        <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="缩小" onClick={() => stageRef.current?.zoomBy(0.8)}><Minus className="size-3.5" /></Button>
+        <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="适配全图" onClick={() => stageRef.current?.fit()}><Maximize className="size-3.5" /></Button>
       </div>
 
       {selectedLoc ? (
         <section
           aria-label={`地点详情：${selectedLoc.name}`}
-          className="absolute bottom-3 left-14 w-64 rounded-md bg-popover p-3 text-xs shadow-md"
+          className={`nf-float-pill nf-pop-enter absolute ${showHud ? "top-20" : "top-12"} left-3 z-20 w-64 rounded-xl p-3 text-xs`}
           data-testid="phaser-atlas-detail"
         >
           <div className="flex items-start justify-between gap-2">

@@ -2971,7 +2971,7 @@ export function IdeWorkbench({
   return (
     <>
       <div
-        className="flex h-full w-full flex-col bg-background"
+        className="nf-workbench-frame flex h-full w-full flex-col"
         style={{ minHeight: 0 }}
         data-testid="ide-workbench"
         onKeyDown={event => {
@@ -2996,7 +2996,7 @@ export function IdeWorkbench({
         data-studio-zone={effectiveStudioZone}
       >
         <header
-          className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/85 px-2.5 sm:px-3 py-1"
+          className="flex h-10 min-h-10 shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-transparent px-2.5 sm:px-3"
           data-testid="studio-book-topbar"
         >
           <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
@@ -3007,8 +3007,8 @@ export function IdeWorkbench({
               aria-pressed={sidebarVisible}
               className={`inline-flex min-h-8 min-w-8 shrink-0 items-center gap-1 rounded-md border px-2 text-2xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 sidebarVisible
-                  ? "border-primary/40 bg-primary/10 font-medium text-primary"
-                  : "border-border/80 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                  ? "border-primary/35 bg-primary/10 font-medium text-primary"
+                  : "border-transparent bg-transparent text-muted-foreground hover:bg-card/80 hover:text-foreground"
               }`}
               title={sidebarVisible ? "收起本书目录 (Ctrl+B)" : "展开本书目录 (Ctrl+B)"}
             >
@@ -3018,12 +3018,12 @@ export function IdeWorkbench({
             <span className="nf-display truncate text-sm font-bold text-foreground">
               《{bookRoot?.title ?? "未命名作品"}》
             </span>
-            <span className={`shrink-0 whitespace-nowrap rounded bg-primary/10 px-2 py-0.5 text-2xs font-medium text-primary ${!worldMapOverlayOpen ? "hidden sm:inline" : ""}`}>
+            <span className={`shrink-0 whitespace-nowrap rounded bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary ${!worldMapOverlayOpen ? "hidden sm:inline" : ""}`}>
               {STUDIO_ZONE_TITLES[effectiveStudioZone]}
             </span>
             {!draftVisible && !overlayKind ? (
-              <button type="button" onClick={() => setWriteCenterMode("draft")} className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-md px-2 text-xs hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                <ArrowLeft className="size-4" />回到稿纸
+              <button type="button" onClick={() => setWriteCenterMode("draft")} className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-xs hover:bg-card/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <ArrowLeft className="size-3.5" />回到稿纸
               </button>
             ) : null}
             {/* 设定分区视角已并入右栏「设定与地图」（卡片流 + 就地详情），世界地图走中栏浮层，
@@ -3037,7 +3037,7 @@ export function IdeWorkbench({
                 aria-label="拆书与练笔"
                 title="调阅个人拆书库、本书拆书笔记或刻意练笔"
                 onClick={() => openOverlay("dissect")}
-                className="inline-flex min-h-8 min-w-8 items-center justify-center gap-1 rounded-md border border-border/80 bg-background px-2 sm:px-2.5 text-2xs text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-md border border-transparent px-2 text-2xs text-muted-foreground transition-colors motion-reduce:transition-none hover:border-border/70 hover:bg-card/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <BookOpen aria-hidden="true" className="size-3.5" />
                 <span className="hidden md:inline">拆书与练笔</span>
@@ -3049,7 +3049,7 @@ export function IdeWorkbench({
                 setPaletteMode("search");
                 setPaletteOpen(true);
               }}
-              className="inline-flex min-h-8 min-w-8 items-center justify-center gap-1 rounded-md border border-border/80 bg-background px-2 sm:px-2.5 text-2xs text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-md border border-transparent px-2 text-2xs text-muted-foreground transition-colors motion-reduce:transition-none hover:border-border/70 hover:bg-card/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               title="搜索本书、会话与知识库"
               aria-label="全局搜索"
             >
@@ -3062,21 +3062,21 @@ export function IdeWorkbench({
                 type="button"
                 onClick={toggleFocusMode}
                 aria-pressed={focusMode.active}
-                className={`hidden sm:inline-flex min-h-8 items-center gap-1 rounded-md border px-2.5 text-2xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`hidden sm:inline-flex h-7 items-center gap-1 rounded-md border px-2 text-2xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   focusMode.active
-                    ? "border-primary bg-primary/10 font-medium text-primary"
-                    : "border-border/80 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                    ? "border-primary/40 bg-primary/10 font-medium text-primary"
+                    : "border-transparent text-muted-foreground hover:border-border/70 hover:bg-card/80 hover:text-foreground"
                 }`}
                 title={focusMode.active ? "退出专注模式" : "进入专注模式"}
               >
                 {focusMode.active ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
                 <span>{focusMode.active ? "退出专注" : "专注"}</span>
               </button>
-            ) : worldMapOverlayOpen ? null : (
+            ) : worldMapOverlayOpen || overlayKind === "workflow" ? null : (
               <button
                 type="button"
                 onClick={closeCenterOverlay}
-                className="inline-flex min-h-8 items-center gap-1 rounded-md bg-primary px-2 sm:px-2.5 text-2xs font-medium text-primary-foreground transition-colors motion-reduce:transition-none hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-2xs font-medium text-primary-foreground transition-colors motion-reduce:transition-none hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <PenLine className="size-3.5" />
                 <span>回到稿纸</span>
@@ -3088,10 +3088,10 @@ export function IdeWorkbench({
                 data-testid="topbar-chat-toggle"
                 onClick={handleChatToggle}
                 aria-pressed={chatVisible && (overlayPanes || !railCollapsed)}
-                className={`inline-flex min-h-8 min-w-8 items-center gap-1 rounded-md border px-2 sm:px-2.5 text-2xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`inline-flex min-h-8 min-w-8 items-center gap-1 rounded-md border px-2 text-2xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   chatVisible && (overlayPanes || !railCollapsed)
-                    ? "border-primary/40 bg-primary/10 font-medium text-primary"
-                    : "border-border/80 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                    ? "border-primary/35 bg-primary/10 font-medium text-primary"
+                    : "border-transparent text-muted-foreground hover:border-border/70 hover:bg-card/80 hover:text-foreground"
                 }`}
                 title="展开或收起右侧陪写抽屉"
               >
@@ -3117,7 +3117,8 @@ export function IdeWorkbench({
         >
           {/* Sidebar — 纯 DOM 面板管理,React 通过 portal 渲染内容；章节目录在所有分区常驻。 */}
           <Allotment.Pane minSize={IDE_SIDEBAR_MIN_WIDTH} preferredSize={IDE_SIDEBAR_DEFAULT_WIDTH} visible={!overlayPanes && sidebarVisible}>
-            <div ref={directoryPaneRef} id={directoryPaneId} data-sidebar-width={resolvedSidebarWidth} className="flex h-full flex-col border-r border-border bg-card">
+            <div ref={directoryPaneRef} id={directoryPaneId} data-sidebar-width={resolvedSidebarWidth} className="flex h-full flex-col p-1.5 pr-1">
+              <div className="nf-workbench-pane flex h-full min-h-0 flex-1 flex-col">
               {/* PanelManager 宿主:面板容器由 React 渲染(归 React 所有),PanelManager 只切换显隐,React 通过 portal 往里渲染 */}
               <div ref={overlayPanes ? undefined : hostRef} className="flex-1 relative">
                 {VIEW_IDS.map((id) => (
@@ -3247,6 +3248,7 @@ export function IdeWorkbench({
                   </div>,
                 getContainer("resources")!
               )}
+              </div>
             </div>
           </Allotment.Pane>
 
@@ -3255,7 +3257,8 @@ export function IdeWorkbench({
             <Allotment proportionalLayout>
               {/* 主编辑区 */}
               <Allotment.Pane minSize={200}>
-                <div className="relative flex h-full flex-col overflow-hidden">
+                <div className={`relative flex h-full flex-col p-1.5 ${sidebarVisible && !overlayPanes ? "pl-1" : ""} ${chatVisible && !overlayPanes && !railCollapsed ? "pr-1" : ""}`}>
+                <div className="nf-workbench-pane relative flex min-h-0 flex-1 flex-col">
                   {/* 稿纸只切可见性，不退出正在运行的保存会话。 */}
                   <div className="h-full min-h-0 flex-col" style={{ display: draftVisible ? "flex" : "none" }} inert={!draftVisible || worldMapOverlayOpen}>
                   {draftVisible && (
@@ -3393,7 +3396,7 @@ export function IdeWorkbench({
                         }
                       }}
                     >
-                      {overlayKind !== "settings" ? (
+                      {overlayKind !== "settings" && overlayKind !== "workflow" && overlayKind !== "world-map" ? (
                         <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border bg-card/80 px-2">
                           <button
                             type="button"
@@ -3405,10 +3408,9 @@ export function IdeWorkbench({
                             回到稿纸
                           </button>
                           <span className="truncate text-xs font-semibold text-muted-foreground">
-                            {overlayKind === "world-map" ? "世界地图"
-                              : overlayKind === "lore" ? "角色与设定"
-                                : overlayKind === "outline-fullscreen" ? "大纲与伏笔"
-                                  : overlayKind === "workflow" ? "工作流" : "拆书与练笔"}
+                            {overlayKind === "lore" ? "角色与设定"
+                              : overlayKind === "outline-fullscreen" ? "大纲与伏笔"
+                                : "拆书与练笔"}
                           </span>
                         </div>
                       ) : null}
@@ -3421,6 +3423,8 @@ export function IdeWorkbench({
                                 bookId={bookId}
                                 focusEntryId={worldMapRequest?.entryId}
                                 focusEntrySeq={worldMapRequest?.seq}
+                                onBackToWrite={closeCenterOverlay}
+                                backButtonTestId="center-overlay-back"
                                 onOpenEntry={handleOpenMapEntry}
                                 onOpenForeshadow={handleOpenForeshadow}
                                 onOpenChapter={(chapterNumber, quote) => {
@@ -3471,6 +3475,8 @@ export function IdeWorkbench({
                               currentChapter={derivedWorkflowChapter}
                               {...(activeSessionId ? { narratorId: activeSessionId } : {})}
                               onSendToNarrator={onSendToNarrator}
+                              onBackToWrite={closeCenterOverlay}
+                              backButtonTestId="center-overlay-back"
                             />
                           ) : overlayKind === "dissect" && bookId ? (
                             <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
@@ -3569,6 +3575,7 @@ export function IdeWorkbench({
                     </div>
                   ) : null}
                 </div>
+                </div>
               </Allotment.Pane>
 
               {/* 分屏参考面板（VS Code "Open to the Side"） */}
@@ -3664,7 +3671,7 @@ export function IdeWorkbench({
 
         {/* 宽屏的陪写栏只挂对话，折叠时保留原生会话。 */}
         {!overlayPanes ? (
-          <div className="h-full shrink-0" style={{ display: chatVisible ? "flex" : "none" }}>
+          <div className={`h-full shrink-0 ${!railCollapsed ? "p-1.5 pl-1" : ""}`} style={{ display: chatVisible ? "flex" : "none" }}>
             <CompanionRail
               bookId={bookId}
               layoutRef={layoutHostRef}
@@ -3678,7 +3685,9 @@ export function IdeWorkbench({
                 updateDesktopPanePrefs({ railCollapsed: !open, ...(open ? { chat: true } : {}) });
               }}
             >
-              {companionChat}
+              <div className={!railCollapsed ? "nf-workbench-pane flex h-full min-h-0 w-full flex-col" : "flex h-full min-h-0 w-full flex-col"}>
+                {companionChat}
+              </div>
             </CompanionRail>
           </div>
         ) : null}

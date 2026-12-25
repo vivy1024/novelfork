@@ -9,7 +9,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Bot, CheckCircle2, Download, Play, ScrollText, Star, Upload, Workflow, X } from "lucide-react";
+import { AlertCircle, ArrowLeft, Bot, CheckCircle2, Download, Play, ScrollText, Star, Upload, Workflow, X } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -40,6 +40,7 @@ export interface BookWorkflowStudioProps {
   readonly narratorId?: string;
   readonly onSendToNarrator?: (message: string) => Promise<void> | void;
   readonly onBackToWrite?: () => void;
+  readonly backButtonTestId?: string;
   readonly initialMode?: BookWorkflowStudioMode;
 }
 
@@ -50,6 +51,7 @@ export function BookWorkflowStudio({
   narratorId,
   onSendToNarrator,
   onBackToWrite,
+  backButtonTestId,
   initialMode = "canvas",
 }: BookWorkflowStudioProps) {
   const [mode, setMode] = useState<BookWorkflowStudioMode>(initialMode);
@@ -333,22 +335,40 @@ export function BookWorkflowStudio({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background" data-testid="book-workflow-studio">
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/80 px-4 py-2">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex flex-col">
-            <div className="flex items-center gap-1.5">
-              <Workflow className="size-4 text-primary" />
-              <h2 className="text-sm font-bold text-foreground">
-                工作流无限画布 & 写作帮手{bookTitle ? ` · 《${bookTitle}》` : ""}
-              </h2>
-            </div>
-            <p className="text-2xs text-muted-foreground" data-testid="wf-studio-subtitle">
+      <header className="flex h-10 min-h-10 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-border/75 bg-card/90 px-2.5">
+        <div className="flex min-w-0 shrink-0 items-center gap-1.5">
+          {onBackToWrite ? (
+            <>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={onBackToWrite}
+                data-testid={backButtonTestId ?? "wf-back-to-write"}
+                className="h-7 shrink-0 gap-1 whitespace-nowrap px-2 text-xs text-foreground hover:bg-muted/80"
+              >
+                <ArrowLeft className="size-3.5" strokeWidth={1.8} />
+                回到稿纸
+              </Button>
+              <span className="h-4 w-px shrink-0 bg-border/80" aria-hidden />
+            </>
+          ) : null}
+
+          <div
+            className="hidden min-w-0 items-center gap-1.5 2xl:flex"
+            title={bookTitle ? `工作流工坊 · 《${bookTitle}》` : "工作流工坊"}
+          >
+            <Workflow className="size-3.5 shrink-0 text-primary" />
+            <h2 className="shrink-0 whitespace-nowrap text-xs font-semibold text-foreground">
+              工作流工坊
+            </h2>
+            <span className="truncate text-2xs text-muted-foreground" data-testid="wf-studio-subtitle">
               把写作方法、改编剧本、漫剧制作做成可复用的工作流
-            </p>
+            </span>
           </div>
 
           <div
-            className="inline-flex rounded-md border border-border bg-muted/50 p-0.5 text-xs"
+            className="inline-flex shrink-0 rounded-md border border-border/80 bg-muted/50 p-0.5 text-2xs"
             role="tablist"
             aria-label="工作流工坊模式切换"
           >
@@ -359,12 +379,12 @@ export function BookWorkflowStudio({
               data-testid="wf-studio-tab-canvas"
               onClick={() => setMode("canvas")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors",
-                mode === "canvas" ? "bg-card text-primary shadow-2xs" : "text-muted-foreground hover:text-foreground",
+                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 font-medium transition-colors",
+                mode === "canvas" ? "bg-card text-primary shadow-sm" : "text-muted-foreground hover:text-foreground",
               )}
             >
-              <Workflow className="size-3.5" />
-              <span>无限画布编排</span>
+              <Workflow className="size-3 shrink-0" />
+              <span>画布</span>
             </button>
             <button
               type="button"
@@ -373,12 +393,12 @@ export function BookWorkflowStudio({
               data-testid="wf-studio-tab-logs"
               onClick={() => setMode("logs")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors",
-                mode === "logs" ? "bg-card text-primary shadow-2xs" : "text-muted-foreground hover:text-foreground",
+                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 font-medium transition-colors",
+                mode === "logs" ? "bg-card text-primary shadow-sm" : "text-muted-foreground hover:text-foreground",
               )}
             >
-              <ScrollText className="size-3.5" />
-              <span>运行工作日志 (实时)</span>
+              <ScrollText className="size-3 shrink-0" />
+              <span>日志</span>
             </button>
             <button
               type="button"
@@ -387,17 +407,17 @@ export function BookWorkflowStudio({
               data-testid="wf-studio-tab-agents"
               onClick={() => setMode("agents")}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors",
-                mode === "agents" ? "bg-card text-primary shadow-2xs" : "text-muted-foreground hover:text-foreground",
+                "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 font-medium transition-colors",
+                mode === "agents" ? "bg-card text-primary shadow-sm" : "text-muted-foreground hover:text-foreground",
               )}
             >
-              <Bot className="size-3.5" />
-              <span>写作帮手工坊</span>
+              <Bot className="size-3 shrink-0" />
+              <span>帮手</span>
             </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
           {mode === "canvas" ? (
             <>
               <input
@@ -412,29 +432,31 @@ export function BookWorkflowStudio({
               <Button
                 type="button"
                 size="xs"
-                variant="outline"
+                variant="ghost"
                 disabled={busy || dirty}
                 onClick={() => importFileInputRef.current?.click()}
                 data-testid="wf-studio-import-json"
-                className="gap-1 whitespace-nowrap shrink-0"
+                className="h-7 shrink-0 gap-1 whitespace-nowrap px-2"
+                aria-label="导入 JSON"
                 title={dirty ? "请先保存当前画布修改再导入" : "导入单个工作流方案 JSON 包（同名自动改名避免覆盖）"}
               >
-                <Upload className="size-3.5" />
-                导入 JSON
+                <Upload className="size-3.5 shrink-0" />
+                <span className="hidden 2xl:inline">导入</span>
               </Button>
               {selected && (selectedLedger?.isBuiltin || selected.revision > 0) ? (
                 <Button
                   type="button"
                   size="xs"
-                  variant="outline"
+                  variant="ghost"
                   disabled={busy}
                   onClick={() => void handleExportSelected()}
                   data-testid="wf-studio-export-json"
-                  className="gap-1 whitespace-nowrap shrink-0"
+                  className="h-7 shrink-0 gap-1 whitespace-nowrap px-2"
+                  aria-label="导出 JSON"
                   title={`导出「${selected.name}」为可复用的单方案 JSON 文件`}
                 >
-                  <Download className="size-3.5" />
-                  导出 JSON
+                  <Download className="size-3.5 shrink-0" />
+                  <span className="hidden 2xl:inline">导出</span>
                 </Button>
               ) : null}
             </>
@@ -447,16 +469,12 @@ export function BookWorkflowStudio({
               disabled={busy || dirty || !narratorId}
               onClick={() => void handleQuickRunSelected()}
               data-testid="wf-studio-run-selected"
-              className="gap-1 whitespace-nowrap shrink-0"
+              className="h-7 shrink-0 gap-1 whitespace-nowrap px-2.5"
+              aria-label={`运行此方案（第 ${currentChapter ?? 1} 章）`}
               title={!narratorId ? "需先在右侧连接叙述者对话" : dirty ? "请先保存当前画布修改再运行" : `立即对第 ${currentChapter ?? 1} 章运行「${selected.name}」`}
             >
-              <Play className="size-3.5 shrink-0" />
-              运行此方案（第 {currentChapter ?? 1} 章）
-            </Button>
-          ) : null}
-          {onBackToWrite ? (
-            <Button type="button" size="xs" variant="outline" onClick={onBackToWrite} data-testid="wf-back-to-write" className="whitespace-nowrap shrink-0">
-              回码字台
+              <Play className="size-3 shrink-0" />
+              <span>运行 · 第 {currentChapter ?? 1} 章</span>
             </Button>
           ) : null}
         </div>
@@ -465,7 +483,7 @@ export function BookWorkflowStudio({
       <div className="min-h-0 flex-1 overflow-hidden">
         {mode === "canvas" ? (
           <div className="flex h-full min-h-0">
-            <aside className="flex w-56 shrink-0 flex-col border-r border-border bg-card/50">
+            <aside className="flex w-44 shrink-0 flex-col border-r border-border bg-card/50 xl:w-52">
               <div className="space-y-1.5 border-b border-border p-2.5 text-2xs">
                 <div className="flex items-center gap-1 font-semibold text-foreground">
                   <Star className="size-3.5 text-warning" />
@@ -524,7 +542,7 @@ export function BookWorkflowStudio({
             </aside>
 
             {/* 唯一统一无限画布：所有方案（含出厂基线）直接可编辑，不再 key={id:rev} 销毁重建 */}
-            <div className="flex min-w-0 flex-1 flex-col p-3">
+            <div className="flex min-w-0 flex-1 flex-col p-2">
               {notice ? (
                 <div role="status" className="mb-2 flex items-center justify-between rounded-md border border-success/35 bg-success/5 px-3 py-1.5 text-xs text-success" data-testid="wf-studio-notice">
                   <span className="inline-flex items-center gap-1.5">

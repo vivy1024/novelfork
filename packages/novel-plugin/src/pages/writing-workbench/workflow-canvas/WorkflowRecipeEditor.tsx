@@ -685,108 +685,77 @@ export function WorkflowRecipeEditor({
   const effectiveSelection = inspectorTab === "recipe" ? null : selection;
 
   return (
-    <section className="flex h-full min-h-[540px] flex-col gap-2 rounded-xl border bg-card p-2.5" data-testid="workflow-recipe-editor">
-      {/* 单行紧凑工具栏：draw.io 模式下隐藏，避免双层废按钮条挤压画布 */}
+    <section className="flex h-full min-h-[540px] flex-col gap-2 bg-transparent" data-testid="workflow-recipe-editor">
+      {/* 单行紧凑方案状态条：draw.io 模式下隐藏，避免双层废按钮条挤压画布 */}
       {!inDrawio ? (
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
-          <span className="truncate font-semibold">{activeRecipe.name}</span>
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto px-1">
+        <div className="flex min-w-0 shrink items-center gap-1.5 overflow-hidden text-xs">
+          <span className="min-w-0 truncate font-semibold">{activeRecipe.name}</span>
           <span
-            className={`rounded-full px-1.5 py-0.5 text-2xs font-medium ${isDraft ? "bg-warning/10 text-warning" : "bg-success/10 text-success"}`}
+            className={`shrink-0 rounded-full px-1.5 py-0.5 text-2xs font-medium ${isDraft ? "bg-warning/10 text-warning" : "bg-success/10 text-success"}`}
             data-testid="workflow-recipe-status"
           >
             {isDraft ? "草稿" : "已发布"}
           </span>
           {ledger ? (
-            <span className="rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground tabular-nums">
+            <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-2xs text-muted-foreground tabular-nums">
               {ledger.head === 0 ? "出厂" : `v${ledger.head}`}
             </span>
           ) : recipe.revision > 0 ? (
-            <span className="text-2xs text-muted-foreground tabular-nums">v{recipe.revision}</span>
+            <span className="shrink-0 text-2xs text-muted-foreground tabular-nums">v{recipe.revision}</span>
           ) : (
-            <span className="text-2xs text-muted-foreground">未保存</span>
+            <span className="shrink-0 text-2xs text-muted-foreground">未保存</span>
           )}
           {activeRecipe.createdBy === "narrator" ? (
-            <span className="inline-flex items-center gap-0.5 text-2xs text-muted-foreground" title="叙述者起草">
+            <span className="inline-flex shrink-0 items-center gap-0.5 text-2xs text-muted-foreground" title="叙述者起草">
               <Bot className="size-3" />
               叙述者起草
             </span>
           ) : null}
-          {dirty ? <span className="text-2xs font-medium text-warning" data-testid="workflow-recipe-dirty">未保存</span> : null}
+          {dirty ? <span className="shrink-0 text-2xs font-medium text-warning" data-testid="workflow-recipe-dirty">未保存</span> : null}
           {syncNotice ? (
-            <span className="inline-flex items-center gap-1 rounded bg-primary/10 px-1.5 py-0.5 text-2xs text-primary" data-testid="workflow-sync-notice">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded bg-primary/10 px-1.5 py-0.5 text-2xs text-primary" data-testid="workflow-sync-notice">
               <Sparkles className="size-3" />
               {syncNotice}
             </span>
           ) : null}
-
-          <span className="mx-1 hidden h-3.5 w-px bg-border sm:inline-block" aria-hidden />
-          <div className="flex max-w-full items-center gap-1 overflow-x-auto">
-            <Button type="button" size="xs" variant="outline" className="shrink-0 whitespace-nowrap" onClick={() => addNode("step")} disabled={!editable}>
-              <Plus className="size-3 shrink-0" />
-              工序
-            </Button>
-            <Button type="button" size="xs" variant="outline" className="shrink-0 whitespace-nowrap" onClick={() => addNode("runner")} disabled={!editable}>
-              <Plus className="size-3 shrink-0" />
-              执行器
-            </Button>
-            <Button type="button" size="xs" variant="outline" className="shrink-0 whitespace-nowrap" onClick={() => addNode("gate")} disabled={!editable}>
-              <Plus className="size-3 shrink-0" />
-              门禁
-            </Button>
-            <Button type="button" size="xs" variant="outline" className="shrink-0 whitespace-nowrap" onClick={() => addNode("join")} disabled={!editable}>
-              <GitMerge className="size-3 shrink-0" />
-              汇合
-            </Button>
-            <Button type="button" size="xs" variant="outline" className="shrink-0 whitespace-nowrap" onClick={() => addNode("end")} disabled={!editable}>
-              <Flag className="size-3 shrink-0" />
-              终点
-            </Button>
-            <Button type="button" size="xs" variant="outline" className="shrink-0 whitespace-nowrap" onClick={autoLayout} disabled={!editable} title="自动整理节点布局（拖动过的节点保持原位）">
-              <LayoutGrid className="size-3 shrink-0" />
-              排版
-            </Button>
-            {editable && (working.layout?.pinned?.length ?? 0) > 0 ? (
-              <Button type="button" size="xs" variant="outline" className="shrink-0 whitespace-nowrap" onClick={unpinAll} title="解除拖动固定，下次排版重排全部节点" data-testid="workflow-unpin-all">
-                解除固定
-              </Button>
-            ) : null}
-          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <Button
             type="button"
             size="xs"
-            variant="outline"
+            variant="ghost"
+            className="h-7 shrink-0 whitespace-nowrap px-2"
             onClick={toggleDrawioMode}
             disabled={busy || inReview || previewState !== null}
             data-testid="toggle-workflow-drawio"
+            aria-label="draw.io 编辑"
             title={inReview ? "请先完成差异审阅" : previewState !== null ? "历史版本预览中不可切换 draw.io 编辑" : "切换到嵌入式 draw.io 视图编辑当前工作流"}
           >
-            <FileCode2 className="size-3.5" />
-            draw.io 编辑
+            <FileCode2 className="size-3.5 shrink-0" />
+            <span className="hidden 2xl:inline">draw.io</span>
           </Button>
           <Button
             type="button"
             size="xs"
-            variant="outline"
+            variant={inspectorOpen ? "secondary" : "ghost"}
+            className="h-7 shrink-0 whitespace-nowrap px-2"
             onClick={() => setInspectorOpen((v) => !v)}
             data-testid="toggle-workflow-inspector"
+            aria-label={inspectorOpen ? "收起设置" : "方案设置"}
           >
-            {inspectorOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
-            {inspectorOpen ? "收起设置" : "方案设置"}
+            {inspectorOpen ? <PanelRightClose className="size-3.5 shrink-0" /> : <PanelRightOpen className="size-3.5 shrink-0" />}
+            <span className="hidden 2xl:inline">{inspectorOpen ? "收起设置" : "方案设置"}</span>
           </Button>
-          <Button type="button" size="xs" variant="outline" onClick={() => onCreate("copy")} disabled={busy || dirty} title={dirty ? "先保存或放弃当前修改" : "复制为新方案"}>
-            <CopyPlus className="size-3" />
-            复制为新方案
+          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-1.5" onClick={() => onCreate("copy")} disabled={busy || dirty} aria-label="复制为新方案" title={dirty ? "先保存或放弃当前修改" : "复制为新方案"}>
+            <CopyPlus className="size-3.5 shrink-0" />
           </Button>
-          <Button type="button" size="xs" variant="outline" onClick={() => onCreate("blank")} disabled={busy || dirty} title={dirty ? "先保存或放弃当前修改" : "新建空白方案"}>
-            <FilePlus2 className="size-3" />
-            新建空白
+          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-1.5" onClick={() => onCreate("blank")} disabled={busy || dirty} aria-label="新建空白" title={dirty ? "先保存或放弃当前修改" : "新建空白方案"}>
+            <FilePlus2 className="size-3.5 shrink-0" />
           </Button>
           {dirty ? (
-            <Button type="button" size="xs" variant="outline" onClick={discard} disabled={busy}>
+            <Button type="button" size="xs" variant="ghost" className="h-7 whitespace-nowrap" onClick={discard} disabled={busy}>
               <Undo2 className="size-3" />
               放弃
             </Button>
@@ -794,15 +763,15 @@ export function WorkflowRecipeEditor({
           {!isBuiltinRecipe ? (
             confirmDelete ? (
               <>
-                <Button type="button" size="xs" variant="outline" className="border-destructive/50 text-destructive hover:bg-destructive/10" onClick={() => void remove()} disabled={busy}>
+                <Button type="button" size="xs" variant="outline" className="h-7 whitespace-nowrap border-destructive/50 text-destructive hover:bg-destructive/10" onClick={() => void remove()} disabled={busy}>
                   确认删除
                 </Button>
-                <Button type="button" size="xs" variant="outline" onClick={() => setConfirmDelete(false)}>
+                <Button type="button" size="xs" variant="ghost" className="h-7 whitespace-nowrap" onClick={() => setConfirmDelete(false)}>
                   取消
                 </Button>
               </>
             ) : (
-              <Button type="button" size="xs" variant="outline" className="text-destructive hover:bg-destructive/10" onClick={() => setConfirmDelete(true)} disabled={busy}>
+              <Button type="button" size="xs" variant="ghost" className="h-7 whitespace-nowrap text-destructive hover:bg-destructive/10" onClick={() => setConfirmDelete(true)} disabled={busy}>
                 <Trash2 className="size-3" />
                 删除方案
               </Button>
@@ -810,7 +779,7 @@ export function WorkflowRecipeEditor({
           ) : null}
           {inReview ? null : isDraft ? (
             <>
-              <Button type="button" size="xs" variant="outline" onClick={() => void save("draft")} disabled={busy || !dirty || !editable}>
+              <Button type="button" size="xs" variant="outline" className="h-7 whitespace-nowrap" onClick={() => void save("draft")} disabled={busy || !dirty || !editable}>
                 <Save className="size-3" />
                 保存草稿
               </Button>
@@ -818,6 +787,7 @@ export function WorkflowRecipeEditor({
                 type="button"
                 size="xs"
                 variant="default"
+                className="h-7 whitespace-nowrap"
                 onClick={() => void save("published")}
                 disabled={busy || !publishable || !editable}
                 title={publishable ? "发布后可直接启动运行" : "还有结构问题，修好后才能发布"}
@@ -828,13 +798,14 @@ export function WorkflowRecipeEditor({
             </>
           ) : (
             <>
-              <Button type="button" size="xs" variant="outline" onClick={() => void save("draft")} disabled={busy || !editable}>
+              <Button type="button" size="xs" variant="ghost" className="h-7 whitespace-nowrap" onClick={() => void save("draft")} disabled={busy || !editable}>
                 转草稿
               </Button>
               <Button
                 type="button"
                 size="xs"
                 variant="default"
+                className="h-7 whitespace-nowrap"
                 onClick={() => void save("published")}
                 disabled={busy || !dirty || !publishable || !editable}
                 title={publishable ? undefined : "已发布的方案必须结构完整；有问题可以先转为草稿再改"}
@@ -976,6 +947,45 @@ export function WorkflowRecipeEditor({
           selectionEndpoint={isUnsavedNew ? null : `${apiBase}/workflow-recipes/${encodeURIComponent(recipe.id)}/selection`}
           className="h-full min-h-[420px]"
         />
+
+        {/* 画布底部居中悬浮胶囊工具坞：释放顶部纵向空间 */}
+        <div
+          role="toolbar"
+          aria-label="画布节点工具"
+          className="nf-float-pill nf-pop-enter pointer-events-auto absolute bottom-3 right-3 z-20 flex max-w-[calc(100%-3.5rem)] items-center gap-0.5 overflow-x-auto rounded-xl px-1.5 py-1 xl:right-auto xl:left-1/2 xl:-translate-x-1/2"
+          data-testid="workflow-floating-toolbar"
+        >
+          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("step")} disabled={!editable}>
+            <Plus className="size-3 shrink-0" />
+            工序
+          </Button>
+          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("runner")} disabled={!editable}>
+            <Plus className="size-3 shrink-0" />
+            执行器
+          </Button>
+          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("gate")} disabled={!editable}>
+            <Plus className="size-3 shrink-0" />
+            门禁
+          </Button>
+          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("join")} disabled={!editable}>
+            <GitMerge className="size-3 shrink-0" />
+            汇合
+          </Button>
+          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={() => addNode("end")} disabled={!editable}>
+            <Flag className="size-3 shrink-0" />
+            终点
+          </Button>
+          <span className="mx-0.5 h-4 w-px shrink-0 bg-border/80" aria-hidden />
+          <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={autoLayout} disabled={!editable} title="自动整理节点布局（拖动过的节点保持原位）">
+            <LayoutGrid className="size-3 shrink-0" />
+            排版
+          </Button>
+          {editable && (working.layout?.pinned?.length ?? 0) > 0 ? (
+            <Button type="button" size="xs" variant="ghost" className="h-7 shrink-0 whitespace-nowrap px-2" onClick={unpinAll} title="解除拖动固定，下次排版重排全部节点" data-testid="workflow-unpin-all">
+              解除固定
+            </Button>
+          ) : null}
+        </div>
 
         {inReview && proposal ? (
           <WorkflowProposalReviewPanel

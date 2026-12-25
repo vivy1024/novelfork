@@ -28,11 +28,14 @@
 :root,
 [data-nf-theme-preview] {
   --nf-sheen: color-mix(in srgb, var(--primary-foreground) 62%, transparent);
+  --nf-frame-bg: color-mix(in srgb, var(--muted) 72%, var(--background));
+  --nf-frame-radius: var(--nf-card-radius, var(--radius-lg));
 }
 
 :root.dark,
 .dark [data-nf-theme-preview] {
   --nf-sheen: color-mix(in srgb, var(--foreground) 20%, transparent);
+  --nf-frame-bg: color-mix(in srgb, var(--muted) 68%, var(--background));
 }
 /* ── 绿格稿纸（默认）：方格纸面、中性圆角、极轻影、左缘装订虚线；按钮平实轻压 ── */
 :root,
@@ -627,6 +630,19 @@
   line-height: var(--display-line-height);
 }
 
+/* ── 工作台外框与内收圆角大卡片（外框底色 vs 主体浮岛分层，随五套主题圆角自动跟随） ── */
+.nf-workbench-frame {
+  background-color: var(--nf-frame-bg);
+}
+
+.nf-workbench-pane {
+  border-radius: var(--nf-frame-radius);
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  background-color: var(--card);
+  box-shadow: var(--shadow-frame);
+  overflow: hidden;
+}
+
 /* ── OLED 纯黑：深色下把大面积底色换成纯黑，主色与文字仍随主题 ── */
 :root.dark.oled {
   --background: #000000;
@@ -635,6 +651,7 @@
   --secondary: #111111;
   --muted: #111111;
   --nf-paper: #000000;
+  --nf-frame-bg: #080808;
 }
 
 /* ── 夜更烛光暗色书房正文与面板抗光晕渲染 ── */
