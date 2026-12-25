@@ -517,11 +517,11 @@ function ChapterDirectory({
         data-testid={`chapter-card-${node.id}`}
         onClick={() => onOpenChapter(node)}
         className={cn(
-          "flex w-full flex-col gap-1 rounded-md border p-2 text-left transition-colors motion-reduce:transition-none",
+          "flex w-full flex-col gap-1 rounded-lg px-2.5 py-2 text-left transition-colors motion-reduce:transition-none",
           canTrash && "pr-10",
           active
-            ? "border-primary bg-card shadow-2xs"
-            : "border-transparent hover:border-border hover:bg-card/70",
+            ? "bg-primary/10"
+            : "hover:bg-muted/55",
         )}
       >
         <div className="flex items-center justify-between gap-1.5">
@@ -620,10 +620,10 @@ function ChapterDirectory({
         data-testid={`planned-chapter-card-${item.chapterNumber}`}
         onClick={() => onOpenPlannedChapter?.(item)}
         className={cn(
-          "flex w-full flex-col gap-1 rounded-md border border-dashed p-2 text-left transition-colors",
+          "flex w-full flex-col gap-1 rounded-lg px-2.5 py-2 text-left transition-colors",
           active
-            ? "border-primary bg-primary/8 shadow-2xs"
-            : "border-border/80 bg-card/30 hover:border-primary/50 hover:bg-card/70",
+            ? "bg-primary/10"
+            : "bg-muted/30 hover:bg-muted/55",
         )}
       >
         <div className="flex items-center justify-between gap-1.5">
@@ -652,16 +652,16 @@ function ChapterDirectory({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-card/60" data-testid="chapter-directory-sidebar">
+    <div className="flex h-full min-h-0 flex-col bg-transparent" data-testid="chapter-directory-sidebar">
       {/* 极简三栏唯一左栏顶部：← 回书架 + 当前书名 */}
       {(onBackToShelf || bookTitle) ? (
-        <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-border px-2">
+        <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-[var(--nf-hairline,var(--border))] px-2.5">
           {onBackToShelf ? (
             <button
               type="button"
               onClick={onBackToShelf}
               data-testid="sidebar-back-to-shelf"
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
               title="返回作品书架"
             >
               <ArrowLeft className="size-3.5" strokeWidth={1.75} />
@@ -676,22 +676,22 @@ function ChapterDirectory({
         </div>
       ) : null}
 
-      {/* 本书核心分区切换：大纲与伏笔 / 角色与设定（在中间主舞台展开，不再挤在右栏） */}
+      {/* 本书核心分区切换：大纲与伏笔 / 角色与设定（无框导航项） */}
       {(onOpenOutline || onOpenLore) ? (
-        <div className="grid shrink-0 grid-cols-2 gap-1 border-b border-border/70 px-2 py-1.5" data-testid="sidebar-book-sections">
+        <div className="grid shrink-0 grid-cols-2 gap-1 px-2 pt-2 pb-1" data-testid="sidebar-book-sections">
           {onOpenOutline ? (
             <button
               type="button"
               onClick={onOpenOutline}
               data-testid="sidebar-open-outline"
               className={cn(
-                "flex min-h-8 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                "flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-xs transition-colors",
                 activeStage === "outline"
-                  ? "bg-primary/10 text-primary font-semibold"
+                  ? "bg-primary/10 font-medium text-primary"
                   : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
               )}
             >
-              <ListTree className="size-3.5 shrink-0" strokeWidth={1.7} />
+              <ListTree className="size-3.5 shrink-0" strokeWidth={1.65} />
               <span className="truncate">大纲与伏笔</span>
             </button>
           ) : null}
@@ -701,59 +701,59 @@ function ChapterDirectory({
               onClick={onOpenLore}
               data-testid="sidebar-open-lore"
               className={cn(
-                "flex min-h-8 items-center justify-center gap-1 rounded-md px-2 text-2xs font-medium transition-colors",
+                "flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-xs transition-colors",
                 activeStage === "lore"
-                  ? "bg-primary/10 text-primary font-semibold"
+                  ? "bg-primary/10 font-medium text-primary"
                   : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
               )}
             >
-              <BookOpen className="size-3.5 shrink-0" strokeWidth={1.7} />
+              <BookOpen className="size-3.5 shrink-0" strokeWidth={1.65} />
               <span className="truncate">角色与设定</span>
             </button>
           ) : null}
         </div>
       ) : null}
 
-      {/* 顶栏：书稿与章纲目录 + 新章 + 搜索 + 审稿筛选 */}
-      <div className="shrink-0 space-y-2 border-b border-border px-2.5 py-2">
-        <div className="flex items-center justify-between gap-1">
-          <div className="min-w-0">
-            <h2 className="truncate text-xs font-bold text-foreground">书稿与章纲目录</h2>
-            <p className="text-2xs text-muted-foreground">
-              已写 {chapters.length} 章（含草稿）{chapterWordTarget > 0 ? ` · 目标 ${chapterWordTarget} 字/章` : ""}
-            </p>
+      {/* 顶栏：章节 + 新章 + 无框搜索 + 行内筛选 */}
+      <div className="shrink-0 space-y-2 border-b border-[var(--nf-hairline,var(--border))] px-2.5 py-2">
+        <div className="space-y-0.5">
+          <div className="flex items-center justify-between gap-1">
+            <h2 className="truncate text-xs font-medium text-foreground/90">章节</h2>
+            {onCreateChapter ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={creatingChapter}
+                onClick={onCreateChapter}
+                data-testid="sidebar-create-chapter-btn"
+                className="h-6 gap-1 px-1.5 text-2xs font-medium text-primary hover:bg-primary/10 hover:text-primary"
+              >
+                {creatingChapter ? <Loader2 className="size-3 animate-spin" /> : <FilePlus2 className="size-3" />}
+                <span>新章</span>
+              </Button>
+            ) : null}
           </div>
-          {onCreateChapter ? (
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={creatingChapter}
-              onClick={onCreateChapter}
-              data-testid="sidebar-create-chapter-btn"
-              className="h-6 gap-1 px-2 text-2xs border-primary/40 text-primary hover:bg-primary/10"
-            >
-              {creatingChapter ? <Loader2 className="size-3 animate-spin" /> : <FilePlus2 className="size-3" />}
-              <span>新章</span>
-            </Button>
-          ) : null}
+          <p className="truncate text-2xs text-muted-foreground tabular-nums">
+            已写 {chapters.length} 章（含草稿）{chapterWordTarget > 0 ? ` · 目标 ${chapterWordTarget} 字/章` : ""}
+          </p>
         </div>
 
         <div className="relative">
-          <Search className="pointer-events-none absolute left-2 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground/80" />
           <Input
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="搜章号 / 标题 / 细纲 / 附注…"
+            placeholder="搜章号 / 标题 / 细纲…"
             aria-label="筛选书稿目录"
-            className="h-7 pl-6 pr-2 text-2xs"
+            className="h-8 rounded-lg border-transparent bg-muted/65 pl-8 pr-2.5 text-xs shadow-none focus-visible:bg-muted/85 focus-visible:ring-1"
           />
         </div>
 
-        {/* 全部 / 有红标 分段筛选器 */}
+        {/* 全部 / 有红标 极简行内页签 */}
         <div
-          className="grid grid-cols-2 rounded-md border border-border/80 bg-muted/40 p-0.5 text-2xs"
+          className="flex items-center gap-3 px-0.5 text-2xs"
           role="tablist"
           aria-label="章节审稿筛选"
         >
@@ -764,8 +764,10 @@ function ChapterDirectory({
             data-testid="chapter-filter-all"
             onClick={() => setFilter("all")}
             className={cn(
-              "rounded py-0.5 font-medium transition-colors",
-              filter === "all" ? "bg-card text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground",
+              "border-b-[1.5px] pb-1 transition-colors tabular-nums",
+              filter === "all"
+                ? "border-primary font-medium text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
             全部 ({chapters.length})
@@ -777,12 +779,12 @@ function ChapterDirectory({
             data-testid="chapter-filter-issues"
             onClick={() => setFilter("issues")}
             className={cn(
-              "rounded py-0.5 font-medium transition-colors",
+              "border-b-[1.5px] pb-1 transition-colors tabular-nums",
               filter === "issues"
-                ? "bg-card text-destructive shadow-2xs"
+                ? "border-destructive font-medium text-destructive"
                 : issueChapterCount > 0
-                  ? "text-destructive/85 hover:text-destructive"
-                  : "text-muted-foreground hover:text-foreground",
+                  ? "border-transparent text-destructive/85 hover:text-destructive"
+                  : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
             有红标 ({issueChapterCount})
@@ -791,21 +793,19 @@ function ChapterDirectory({
       </div>
 
       {/* 中部：自由滑动单流列表（卷/正文 + 大纲待写章节 + 独立附注区） */}
-      <div className="min-h-0 flex-1 overflow-y-auto p-2 space-y-3">
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5 space-y-3">
         {visibleChapters.length === 0 && visiblePlanned.length === 0 && chapters.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-card/40 px-3 py-6 text-center">
-            <FileText className="size-5 text-muted-foreground" strokeWidth={1.5} />
-            <p className="text-xs font-medium text-foreground">还没有正文章节</p>
-            <p className="text-2xs leading-relaxed text-muted-foreground">
-              点右上角「新章」铺开稿纸直接写，或在右栏「AI 陪写」让叙述者陪你起草第 1 章。
-            </p>
+          <div className="flex flex-col items-center justify-center gap-2.5 px-3 py-10 text-center">
+            <FileText className="size-6 text-muted-foreground/45" strokeWidth={1.35} />
+            <p className="text-xs text-muted-foreground">还没有正文章节</p>
             {onCreateChapter ? (
               <Button
                 type="button"
                 size="xs"
+                variant="secondary"
                 disabled={creatingChapter}
                 onClick={onCreateChapter}
-                className="mt-1 gap-1"
+                className="gap-1"
               >
                 <FilePlus2 className="size-3.5" />
                 <span>新建第 1 章</span>
@@ -857,15 +857,15 @@ function ChapterDirectory({
 
         {/* 独立分栏：附注 / 作者说 / 章节说（不混入正文计数与审稿状态） */}
         {(visibleNotes.length > 0 || onCreateNote) && filter === "all" ? (
-          <section className="border-t border-border/70 pt-2" data-testid="sidebar-notes-section">
+          <section className="border-t border-[var(--nf-hairline,var(--border))] pt-2.5" data-testid="sidebar-notes-section">
             <div className="flex items-center justify-between gap-1 px-1 pb-1">
               <button
                 type="button"
                 onClick={() => setNotesExpanded((v) => !v)}
-                className="inline-flex min-w-0 flex-1 items-center gap-1 text-left text-2xs font-semibold text-muted-foreground hover:text-foreground"
+                className="inline-flex min-w-0 flex-1 items-center gap-1 text-left text-2xs font-medium text-muted-foreground hover:text-foreground"
               >
                 {notesExpanded ? <ChevronDown className="size-3 shrink-0" /> : <ChevronRight className="size-3 shrink-0" />}
-                <NotebookPen className="size-3 shrink-0 text-primary/80" />
+                <NotebookPen className="size-3 shrink-0 text-primary/75" />
                 <span className="truncate">附注 · 作者说 / 章节说 ({visibleNotes.length})</span>
               </button>
               {onCreateNote ? (
@@ -880,39 +880,33 @@ function ChapterDirectory({
                 </button>
               ) : null}
             </div>
-            {notesExpanded ? (
-              visibleNotes.length > 0 ? (
-                <div className="space-y-1">
-                  {visibleNotes.map((note) => {
-                    const active = selectedNodeId === note.id;
-                    return (
-                      <button
-                        key={note.id}
-                        type="button"
-                        data-testid={`note-card-${note.id}`}
-                        onClick={() => (onOpenNote ? onOpenNote(note) : onOpenChapter(note))}
-                        className={cn(
-                          "flex w-full items-center justify-between gap-1.5 rounded-md border px-2 py-1.5 text-left transition-colors",
-                          active
-                            ? "border-primary bg-card shadow-2xs"
-                            : "border-transparent hover:border-border hover:bg-card/70",
-                        )}
-                      >
-                        <span className={cn("min-w-0 flex-1 truncate text-xs", active ? "font-bold text-primary" : "font-medium text-foreground")}>
-                          {formatNoteTitle(note)}
-                        </span>
-                        <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-2xs">
-                          {noteKindBadge(note)}
-                        </Badge>
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="px-2 py-2 text-2xs text-muted-foreground">
-                  可用来记录上架感言、读者本章说彩蛋、物价设定备忘，独立存放不污染正文。
-                </p>
-              )
+            {notesExpanded && visibleNotes.length > 0 ? (
+              <div className="space-y-0.5">
+                {visibleNotes.map((note) => {
+                  const active = selectedNodeId === note.id;
+                  return (
+                    <button
+                      key={note.id}
+                      type="button"
+                      data-testid={`note-card-${note.id}`}
+                      onClick={() => (onOpenNote ? onOpenNote(note) : onOpenChapter(note))}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-1.5 rounded-lg px-2.5 py-1.5 text-left transition-colors",
+                        active
+                          ? "bg-primary/10"
+                          : "hover:bg-muted/55",
+                      )}
+                    >
+                      <span className={cn("min-w-0 flex-1 truncate text-xs", active ? "font-semibold text-primary" : "text-foreground")}>
+                        {formatNoteTitle(note)}
+                      </span>
+                      <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-2xs">
+                        {noteKindBadge(note)}
+                      </Badge>
+                    </button>
+                  );
+                })}
+              </div>
             ) : null}
           </section>
         ) : null}
@@ -1022,23 +1016,23 @@ function ChapterDirectory({
       ) : null}
 
       {rawFilesSlot ? (
-        <div className="shrink-0 border-t border-border bg-secondary/40" data-testid="sidebar-raw-files-drawer">
+        <div className="shrink-0 border-t border-[var(--nf-hairline,var(--border))] bg-transparent" data-testid="sidebar-raw-files-drawer">
           <button
             type="button"
             aria-expanded={rawOpen}
             onClick={() => setRawOpen((v) => !v)}
-            className="flex w-full items-center justify-between px-2.5 py-1.5 text-2xs font-medium text-muted-foreground hover:bg-card/50 hover:text-foreground"
+            className="flex h-8 w-full items-center justify-between px-2.5 text-2xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
             data-testid="sidebar-raw-files-toggle"
             title="这本书存在电脑上的原始文件（正文、设定、经纬），平时在上面的目录里写就行"
           >
             <span className="inline-flex items-center gap-1.5">
-              <FileCode2 className="size-3" />
+              <FileCode2 className="size-3.5" strokeWidth={1.6} />
               <span>书籍原始文件</span>
             </span>
             {rawOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           </button>
           {rawOpen ? (
-            <div className="max-h-72 overflow-y-auto border-t border-border/50 bg-card py-1">
+            <div className="max-h-72 overflow-y-auto border-t border-[var(--nf-hairline,var(--border))] bg-transparent py-1">
               {rawFilesSlot}
             </div>
           ) : null}

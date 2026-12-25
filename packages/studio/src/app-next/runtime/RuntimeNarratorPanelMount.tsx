@@ -179,15 +179,15 @@ export function RuntimeNarratorPanelMount({
 			{focusLabel ? (
 				<div
 					data-testid="workbench-focus-capsule"
-					className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-muted/30 px-2.5 py-1 text-xs"
+					className="flex shrink-0 items-center justify-between gap-2 px-3 pb-0.5 pt-1.5 text-2xs text-muted-foreground"
 				>
-					<div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
-						<Compass className="size-3.5 shrink-0 text-primary/80" />
+					<div className="flex min-w-0 items-center gap-1.5">
+						<Compass className="size-3 shrink-0 text-primary/70" />
 						{focusPaused ? (
 							<span className="truncate">已暂停跟随画布</span>
 						) : (
 							<span className="truncate">
-								当前跟随：<span className="font-medium text-foreground">{focusLabel}</span>
+								跟随 <span className="font-medium text-foreground/85">{focusLabel}</span>
 							</span>
 						)}
 					</div>
@@ -205,11 +205,11 @@ export function RuntimeNarratorPanelMount({
 							<button
 								type="button"
 								onClick={onToggleFocusPaused}
-								className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+								className="shrink-0 rounded p-0.5 text-muted-foreground/80 hover:bg-muted/60 hover:text-foreground"
 								aria-label="暂停跟随"
 								title="暂停跟随"
 							>
-								<X className="size-3.5" />
+								<X className="size-3" />
 							</button>
 						)
 					) : null}

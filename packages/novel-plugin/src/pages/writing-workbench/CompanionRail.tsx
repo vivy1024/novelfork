@@ -29,6 +29,8 @@ export interface CompanionRailProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly children: ReactNode;
+  /** 合并进顶栏右侧的轻量操作按钮（会话历史 / 新建 / 独立打开等）。 */
+  readonly headerActions?: ReactNode;
   /** 窄屏覆盖层铺满宿主，不提供拖宽。 */
   readonly fillWidth?: boolean;
   /** 宽屏下包含目录、稿纸与陪写栏的整行。 */
@@ -42,6 +44,7 @@ export function CompanionRail({
   open,
   onOpenChange,
   children,
+  headerActions,
   fillWidth = false,
   layoutRef,
   directoryRef,
@@ -110,7 +113,7 @@ export function CompanionRail({
   return (
     <div
       data-slot="companion-rail"
-      className={open ? "relative flex h-full min-h-0 shrink-0 border-l border-border bg-card" : "flex h-full shrink-0"}
+      className={open ? "relative flex h-full min-h-0 shrink-0 border-l border-[var(--nf-hairline,var(--border))] bg-card" : "flex h-full shrink-0"}
       style={open ? { width: fillWidth ? "100%" : `${width}px` } : undefined}
       data-testid={open ? "companion-rail" : "companion-rail-collapsed-host"}
       data-collapsed={open ? "false" : "true"}
@@ -123,7 +126,7 @@ export function CompanionRail({
           aria-controls={bodyId}
           aria-expanded={false}
           onClick={() => onOpenChange(true)}
-          className="flex h-full w-9 min-w-8 shrink-0 flex-col items-center gap-3 border-l border-border bg-card/60 py-3 text-muted-foreground transition-colors duration-150 ease-out motion-reduce:transition-none hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="flex h-full w-9 min-w-8 shrink-0 flex-col items-center gap-3 border-l border-[var(--nf-hairline,var(--border))] bg-muted/15 py-3 text-muted-foreground transition-colors duration-150 ease-out motion-reduce:transition-none hover:bg-muted/35 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <PanelRightOpen className="size-4" strokeWidth={1.65} />
           <MessageSquareText className="size-3.5 text-primary" strokeWidth={1.65} />
@@ -223,22 +226,25 @@ export function CompanionRail({
         id={bodyId}
         data-testid="companion-rail-body"
       >
-        <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/20 px-2.5">
-          <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-foreground">
-            <MessageSquareText className="size-3.5 text-primary" strokeWidth={1.65} />
-            AI 陪写
+        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--nf-hairline,var(--border))] px-3">
+          <span className="inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-foreground">
+            <MessageSquareText className="size-3.5 shrink-0 text-primary/85" strokeWidth={1.65} />
+            <span className="truncate">AI 陪写</span>
           </span>
-          <button
-            type="button"
-            aria-label="收起 AI 陪写"
-            aria-controls={bodyId}
-            aria-expanded={true}
-            data-testid="companion-rail-collapse"
-            onClick={() => onOpenChange(false)}
-            className="inline-flex size-8 min-h-8 min-w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <PanelRightClose className="size-4" strokeWidth={1.65} />
-          </button>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {headerActions}
+            <button
+              type="button"
+              aria-label="收起 AI 陪写"
+              aria-controls={bodyId}
+              aria-expanded={true}
+              data-testid="companion-rail-collapse"
+              onClick={() => onOpenChange(false)}
+              className="inline-flex size-7 min-h-7 min-w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <PanelRightClose className="size-4" strokeWidth={1.65} />
+            </button>
+          </div>
         </div>
         <div data-testid="companion-pane-narrator" className="flex min-h-0 flex-1 flex-col">
           {children}

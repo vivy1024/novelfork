@@ -860,50 +860,56 @@ function DefaultCockpitViewWithGuide({
   }
 
   return (
-    <div className="h-full overflow-y-auto bg-background p-6" data-testid="studio-newbook-desk">
-      <div className="mx-auto max-w-[680px] space-y-5">
-        {/* 和纸信纸起笔案头卡：不再用 10 问霸屏挡死书房 */}
-        <div
-          className="rounded-lg border border-border bg-[var(--nf-paper,var(--card))] p-6 shadow-xs"
-          style={{
-            backgroundImage:
-              "repeating-linear-gradient(to bottom, transparent 0, transparent 31px, var(--nf-grid, rgba(46,107,80,0.12)) 31px, var(--nf-grid, rgba(46,107,80,0.12)) 32px)",
-          }}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <Badge variant="outline" className="bg-card/80 text-primary border-primary/30">
-              书房起笔案头
-            </Badge>
-            <span className="text-2xs text-muted-foreground">可直接铺纸开写，也可先定题材与大纲</span>
-          </div>
-          <h2 className="nf-display mt-3 text-xl font-bold text-foreground">《{bookTitle}》已备好笔墨</h2>
-          <p className="mt-1.5 text-xs leading-6 text-muted-foreground">
-            左侧是本书的章节目录，右侧是专属叙述者助手。选择最顺手的方式起笔：
-          </p>
-
-          <div className="mt-5 flex flex-wrap items-center gap-2.5">
-            {onCreateFirstChapter ? (
-              <Button type="button" size="sm" onClick={onCreateFirstChapter} data-testid="desk-create-first-chapter">
-                铺开稿纸 · 新建第 1 章
+    <div
+      className="h-full overflow-y-auto bg-[var(--nf-paper,var(--card))] px-6 py-10"
+      data-testid="studio-newbook-desk"
+    >
+      <div className="mx-auto flex min-h-full max-w-[540px] flex-col items-center justify-center gap-6">
+        {!expandGuide ? (
+          <div className="flex flex-col items-center text-center">
+            <BookOpen className="mb-5 size-10 text-muted-foreground/25" strokeWidth={1.2} aria-hidden="true" />
+            <h2 className="nf-display text-2xl font-semibold tracking-tight text-foreground">
+              《{bookTitle}》
+            </h2>
+            <p className="mt-2 max-w-[34ch] text-xs leading-relaxed text-muted-foreground">
+              案头已备好，直接铺纸开写第 1 章，或先定题材与大纲。
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+              {onCreateFirstChapter ? (
+                <Button type="button" size="sm" onClick={onCreateFirstChapter} data-testid="desk-create-first-chapter">
+                  铺开稿纸 · 新建第 1 章
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setExpandGuide(true)}
+                data-testid="desk-toggle-guide"
+              >
+                创作十问 & 扫榜选材
               </Button>
-            ) : null}
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => setExpandGuide((v) => !v)}
-              data-testid="desk-toggle-guide"
-            >
-              {expandGuide ? "收起创作十问向导" : "填写创作十问 & 扫榜选材（可选）"}
-            </Button>
+            </div>
           </div>
-        </div>
-
-        {expandGuide ? (
-          <div className="rounded-lg border border-border bg-card p-4 shadow-xs">
-            <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} {...(onPrefillNarrator ? { onPrefillNarrator } : {})} />
+        ) : (
+          <div className="w-full space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="nf-display text-base font-semibold text-foreground">《{bookTitle}》· 创作十问</h2>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() => setExpandGuide(false)}
+                data-testid="desk-toggle-guide"
+              >
+                收起向导
+              </Button>
+            </div>
+            <div className="rounded-xl border border-[var(--nf-hairline,var(--border))] bg-card p-4">
+              <NewBookGuide bookId={bookId} bookTitle={bookTitle} onComplete={handleGuideComplete} {...(onPrefillNarrator ? { onPrefillNarrator } : {})} />
+            </div>
           </div>
-        ) : null}
+        )}
       </div>
     </div>
   );

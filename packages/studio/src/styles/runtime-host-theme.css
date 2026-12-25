@@ -75,7 +75,7 @@
   --mantine-color-default: var(--card);
   --mantine-color-default-hover: var(--muted);
   --mantine-color-default-color: var(--foreground);
-  --mantine-color-default-border: var(--border);
+  --mantine-color-default-border: color-mix(in srgb, var(--border) 55%, transparent);
   --mantine-color-disabled: var(--muted);
   --mantine-color-disabled-color: color-mix(in oklch, var(--muted-foreground) 70%, transparent);
   --mantine-color-disabled-border: var(--border);
@@ -129,10 +129,16 @@
   --mantine-color-dark-9: color-mix(in oklch, var(--background) 60%, black);
 }
 
-/* 书籍对话不展示 Git 状态；只有写作台陪写栏隐藏重复的 Dock 标签。 */
+/* 书籍对话不展示 Git 状态；只有写作台陪写栏隐藏重复的 Dock 标签，并柔化宿主顶部分隔线。 */
 [data-book-chat-host="true"] [data-git-slot],
 [data-hide-dock-tabs="true"] .dv-groupview > .dv-tabs-and-actions-container,
 [data-hide-dock-tabs="true"] .dv-tabs-and-actions-container.dv-single-tab {
   display: none !important;
+}
+
+[data-book-chat-host="true"] .dv-groupview > .dv-content-container,
+[data-book-chat-host="true"] [class*="border-t"],
+[data-book-chat-host="true"] [class*="border-b"] {
+  border-color: color-mix(in srgb, var(--border) 50%, transparent);
 }
 

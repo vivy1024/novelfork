@@ -28,14 +28,16 @@
 :root,
 [data-nf-theme-preview] {
   --nf-sheen: color-mix(in srgb, var(--primary-foreground) 62%, transparent);
-  --nf-frame-bg: color-mix(in srgb, var(--muted) 72%, var(--background));
+  --nf-frame-bg: color-mix(in srgb, var(--secondary) 92%, var(--foreground) 8%);
+  --nf-hairline: color-mix(in srgb, var(--border) 55%, transparent);
   --nf-frame-radius: var(--nf-card-radius, var(--radius-lg));
 }
 
 :root.dark,
 .dark [data-nf-theme-preview] {
   --nf-sheen: color-mix(in srgb, var(--foreground) 20%, transparent);
-  --nf-frame-bg: color-mix(in srgb, var(--muted) 68%, var(--background));
+  --nf-frame-bg: color-mix(in srgb, var(--card) 88%, var(--foreground) 12%);
+  --nf-hairline: color-mix(in srgb, var(--border) 68%, transparent);
 }
 /* ── 绿格稿纸（默认）：方格纸面、中性圆角、极轻影、左缘装订虚线；按钮平实轻压 ── */
 :root,
@@ -59,19 +61,19 @@
   --nf-cover-slip-ink: var(--primary);
 
   /* 组件级形态与材质令牌（供 Button / Card / Badge / Sidebar / Tabs 读取） */
-  /* 卡片：纯净素面卡片 + 左缘淡绿装订虚线；格线只留在创作稿面、书封与外观纸面预览，不污染表单与列表卡片 */
+  /* 卡片：纯净素面卡片 + 轻细发丝线；格线纹样只留在创作稿面、书封与外观纸面预览，不污染普通 UI 卡片 */
   --nf-card-radius: var(--radius-lg);
   --nf-card-bg: var(--card);
-  --nf-card-border: color-mix(in srgb, var(--border) 90%, transparent);
-  --nf-card-shadow: 0 1px 2px color-mix(in srgb, var(--foreground) 6%, transparent);
+  --nf-card-border: var(--nf-hairline);
+  --nf-card-shadow: none;
 
-  /* 卡片内缘：左缘淡绿装订虚线 + 一道极淡标尺底线 */
+  /* 普通 UI 卡片保持干净素面，不在全局叠加装订虚线边饰 */
   --nf-card-edge-inset: 0;
-  --nf-card-edge-image: repeating-linear-gradient(to bottom, color-mix(in srgb, var(--primary) 32%, transparent) 0 7px, transparent 7px 12px);
-  --nf-card-edge-size: 2px 100%;
-  --nf-card-edge-position: left top;
+  --nf-card-edge-image: none;
+  --nf-card-edge-size: auto;
+  --nf-card-edge-position: center;
   --nf-card-edge-border: 1px solid transparent;
-  --nf-card-edge-shadow: inset 1px 0 0 color-mix(in srgb, var(--primary) 10%, transparent);
+  --nf-card-edge-shadow: none;
 
   --nf-control-radius: var(--radius-md);
   --nf-badge-radius: 4px;
@@ -630,9 +632,17 @@
   line-height: var(--display-line-height);
 }
 
-/* ── 工作台外框与内收圆角大卡片（外框底色 vs 主体浮岛分层，随五套主题圆角自动跟随） ── */
+/* ── 工作台外框与内收圆角大舞台（高反差哑光外框 vs 整体圆角主舞台，内部分隔用发丝线） ── */
 .nf-workbench-frame {
   background-color: var(--nf-frame-bg);
+}
+
+.nf-workbench-stage {
+  border-radius: calc(var(--nf-card-radius, var(--radius-lg)) + 2px);
+  border: 1px solid var(--nf-hairline);
+  background-color: var(--card);
+  box-shadow: var(--shadow-raised);
+  overflow: hidden;
 }
 
 .nf-workbench-pane {
@@ -651,7 +661,7 @@
   --secondary: #111111;
   --muted: #111111;
   --nf-paper: #000000;
-  --nf-frame-bg: #080808;
+  --nf-frame-bg: #161618;
 }
 
 /* ── 夜更烛光暗色书房正文与面板抗光晕渲染 ── */

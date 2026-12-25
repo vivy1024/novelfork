@@ -2936,16 +2936,18 @@ export function IdeWorkbench({
     />
   );
 
+  const chatHeaderActions = (
+    <ChatHeaderActions
+      sessions={bookSessions}
+      activeSessionId={activeSessionId}
+      onSwitchSession={onSwitchSession}
+      onCreateSession={onCreateSession}
+      onSwitchToAgent={onSwitchToAgent}
+    />
+  );
+
   const companionChat = (
     <div className="flex h-full min-h-0 flex-col" data-testid="ide-chat-pane">
-      <ChatHeader
-        sessions={bookSessions}
-        activeSessionId={activeSessionId}
-        onSwitchSession={onSwitchSession}
-        onCreateSession={onCreateSession}
-        onSwitchToAgent={onSwitchToAgent}
-        {...(overlayPanes ? { onClose: () => setChatVisible(false) } : {})}
-      />
       {chatNoticeSlot}
       <div className="min-h-0 flex-1 overflow-hidden">
         {chatSlot ?? (
@@ -2996,81 +2998,86 @@ export function IdeWorkbench({
         data-studio-zone={effectiveStudioZone}
       >
         <header
-          className="flex h-10 min-h-10 shrink-0 items-center justify-between gap-2 border-b border-border/50 bg-transparent px-2.5 sm:px-3"
+          className="relative flex h-10 min-h-10 shrink-0 items-center justify-between gap-3 bg-transparent px-3"
           data-testid="studio-book-topbar"
         >
-          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+          <div className="flex min-w-0 shrink items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               data-testid="topbar-directory-toggle"
               onClick={handleSidebarToggle}
               aria-pressed={sidebarVisible}
-              className={`inline-flex min-h-8 min-w-8 shrink-0 items-center gap-1 rounded-md border px-2 text-2xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              className={`inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded-md px-1.5 transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 sidebarVisible
-                  ? "border-primary/35 bg-primary/10 font-medium text-primary"
-                  : "border-transparent bg-transparent text-muted-foreground hover:bg-card/80 hover:text-foreground"
+                  ? "text-foreground hover:bg-background/55"
+                  : "text-muted-foreground hover:bg-background/55 hover:text-foreground"
               }`}
               title={sidebarVisible ? "收起本书目录 (Ctrl+B)" : "展开本书目录 (Ctrl+B)"}
             >
-              {sidebarVisible ? <PanelLeftClose className="size-3.5" /> : <PanelLeftOpen className="size-3.5" />}
-              <span>目录</span>
+              {sidebarVisible ? <PanelLeftClose className="size-4" strokeWidth={1.65} /> : <PanelLeftOpen className="size-4" strokeWidth={1.65} />}
+              <span className="sr-only">目录</span>
             </button>
-            <span className="nf-display truncate text-sm font-bold text-foreground">
+            <span className="nf-display truncate text-sm font-semibold text-foreground">
               《{bookRoot?.title ?? "未命名作品"}》
             </span>
-            <span className={`shrink-0 whitespace-nowrap rounded bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary ${!worldMapOverlayOpen ? "hidden sm:inline" : ""}`}>
-              {STUDIO_ZONE_TITLES[effectiveStudioZone]}
+            <span className={`shrink-0 whitespace-nowrap text-xs text-muted-foreground ${!worldMapOverlayOpen ? "hidden sm:inline" : ""}`}>
+              · {STUDIO_ZONE_TITLES[effectiveStudioZone]}
             </span>
             {!draftVisible && !overlayKind ? (
-              <button type="button" onClick={() => setWriteCenterMode("draft")} className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-xs hover:bg-card/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+              <button type="button" onClick={() => setWriteCenterMode("draft")} className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-background/55 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                 <ArrowLeft className="size-3.5" />回到稿纸
               </button>
             ) : null}
-            {/* 设定分区视角已并入右栏「设定与地图」（卡片流 + 就地详情），世界地图走中栏浮层，
-                顶栏不再摆二级视角切换器。 */}
           </div>
 
-          <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-            {bookId && overlayKind === null ? (
-              <button
-                type="button"
-                aria-label="拆书与练笔"
-                title="调阅个人拆书库、本书拆书笔记或刻意练笔"
-                onClick={() => openOverlay("dissect")}
-                className="inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-md border border-transparent px-2 text-2xs text-muted-foreground transition-colors motion-reduce:transition-none hover:border-border/70 hover:bg-card/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <BookOpen aria-hidden="true" className="size-3.5" />
-                <span className="hidden md:inline">拆书与练笔</span>
-              </button>
-            ) : null}
+          <div className="flex min-w-0 flex-1 items-center justify-end sm:justify-center">
             <button
               type="button"
               onClick={() => {
                 setPaletteMode("search");
                 setPaletteOpen(true);
               }}
-              className="inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-md border border-transparent px-2 text-2xs text-muted-foreground transition-colors motion-reduce:transition-none hover:border-border/70 hover:bg-card/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              title="搜索本书、会话与知识库"
               aria-label="全局搜索"
+              className="inline-flex h-7 w-8 sm:w-64 md:w-80 lg:w-96 min-w-0 items-center justify-center sm:justify-between gap-2 rounded-lg border border-[var(--nf-hairline)] bg-card/55 px-2 sm:px-2.5 text-xs text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-card/85 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <Search className="size-3.5" />
-              <span className="hidden sm:inline">搜索</span>
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <Search className="size-3.5 shrink-0" strokeWidth={1.65} />
+                <span className="hidden truncate sm:inline">搜索本书、会话与知识库…</span>
+              </span>
+              <kbd className="hidden shrink-0 rounded border border-[var(--nf-hairline)] bg-background/60 px-1.5 py-0.5 font-mono text-2xs leading-none text-muted-foreground/85 sm:inline">
+                Ctrl K
+              </kbd>
             </button>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {bookId && overlayKind === null ? (
+              <button
+                type="button"
+                aria-label="拆书与练笔"
+                title="调阅个人拆书库、本书拆书笔记或刻意练笔"
+                onClick={() => openOverlay("dissect")}
+                className="inline-flex h-8 min-w-8 items-center justify-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition-colors motion-reduce:transition-none hover:bg-background/55 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <BookOpen aria-hidden="true" className="size-4" strokeWidth={1.65} />
+                <span className="hidden lg:inline">拆书与练笔</span>
+              </button>
+            ) : null}
 
             {overlayKind === null ? (
               <button
                 type="button"
                 onClick={toggleFocusMode}
                 aria-pressed={focusMode.active}
-                className={`hidden sm:inline-flex h-7 items-center gap-1 rounded-md border px-2 text-2xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`hidden sm:inline-flex h-8 min-w-8 items-center justify-center gap-1 rounded-md px-1.5 text-xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   focusMode.active
-                    ? "border-primary/40 bg-primary/10 font-medium text-primary"
-                    : "border-transparent text-muted-foreground hover:border-border/70 hover:bg-card/80 hover:text-foreground"
+                    ? "bg-background/65 font-medium text-primary"
+                    : "text-muted-foreground hover:bg-background/55 hover:text-foreground"
                 }`}
                 title={focusMode.active ? "退出专注模式" : "进入专注模式"}
               >
-                {focusMode.active ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
-                <span>{focusMode.active ? "退出专注" : "专注"}</span>
+                {focusMode.active ? <Minimize2 className="size-4" strokeWidth={1.65} /> : <Maximize2 className="size-4" strokeWidth={1.65} />}
+                <span className="sr-only">{focusMode.active ? "退出专注" : "专注"}</span>
               </button>
             ) : worldMapOverlayOpen || overlayKind === "workflow" ? null : (
               <button
@@ -3088,23 +3095,24 @@ export function IdeWorkbench({
                 data-testid="topbar-chat-toggle"
                 onClick={handleChatToggle}
                 aria-pressed={chatVisible && (overlayPanes || !railCollapsed)}
-                className={`inline-flex min-h-8 min-w-8 items-center gap-1 rounded-md border px-2 text-2xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`inline-flex min-h-8 min-w-8 items-center justify-center gap-1 rounded-md px-1.5 text-xs transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   chatVisible && (overlayPanes || !railCollapsed)
-                    ? "border-primary/35 bg-primary/10 font-medium text-primary"
-                    : "border-transparent text-muted-foreground hover:border-border/70 hover:bg-card/80 hover:text-foreground"
+                    ? "text-foreground hover:bg-background/55"
+                    : "text-muted-foreground hover:bg-background/55 hover:text-foreground"
                 }`}
                 title="展开或收起右侧陪写抽屉"
               >
-                <MessageSquare className="size-3.5" />
-                <span>陪写</span>
+                <MessageSquare className="size-4" strokeWidth={1.65} />
+                <span className="sr-only">陪写</span>
               </button>
             ) : null}
           </div>
         </header>
         <SearchReturnBanner history={search.history} onRestore={search.onRestoreOrigin} />
 
-      {/* ── Main Area（章节目录 + 稿纸 + 右栏陪写抽屉） ── */}
-      <div ref={layoutHostRef} className="relative flex min-h-0 flex-1 flex-row" style={{ minWidth: 0, minHeight: 0 }}>
+      {/* ── Main Area（高反差哑光外框包裹一整张圆角主舞台：目录 + 稿纸 + 右栏陪写） ── */}
+      <div className="flex min-h-0 flex-1 px-2 pb-2" style={{ minWidth: 0, minHeight: 0 }}>
+      <div ref={layoutHostRef} className="nf-workbench-stage relative flex min-h-0 flex-1 flex-row" style={{ minWidth: 0, minHeight: 0 }}>
         <div ref={outerSplitHostRef} className="relative min-h-0 min-w-0 flex-1">
         <Allotment
           ref={outerAllotmentRef}
@@ -3117,8 +3125,7 @@ export function IdeWorkbench({
         >
           {/* Sidebar — 纯 DOM 面板管理,React 通过 portal 渲染内容；章节目录在所有分区常驻。 */}
           <Allotment.Pane minSize={IDE_SIDEBAR_MIN_WIDTH} preferredSize={IDE_SIDEBAR_DEFAULT_WIDTH} visible={!overlayPanes && sidebarVisible}>
-            <div ref={directoryPaneRef} id={directoryPaneId} data-sidebar-width={resolvedSidebarWidth} className="flex h-full flex-col p-1.5 pr-1">
-              <div className="nf-workbench-pane flex h-full min-h-0 flex-1 flex-col">
+            <div ref={directoryPaneRef} id={directoryPaneId} data-sidebar-width={resolvedSidebarWidth} className="flex h-full flex-col border-r border-[var(--nf-hairline)] bg-muted/20">
               {/* PanelManager 宿主:面板容器由 React 渲染(归 React 所有),PanelManager 只切换显隐,React 通过 portal 往里渲染 */}
               <div ref={overlayPanes ? undefined : hostRef} className="flex-1 relative">
                 {VIEW_IDS.map((id) => (
@@ -3213,42 +3220,40 @@ export function IdeWorkbench({
                         {...(runtimeFetch ? { fetchImpl: runtimeFetch } : {})}
                       />
                     </div>
-                    {/* 底部固定入口：工作流（节点流编排）与本书设置，全屏接管走中栏浮层。 */}
-                    <div className="shrink-0 space-y-1 border-t border-border px-2 py-2" data-testid="chapter-directory-footer">
+                    {/* 底部固定入口：极简无副标题单行按钮。 */}
+                    <div className="shrink-0 space-y-0.5 border-t border-[var(--nf-hairline)] px-2 py-1.5" data-testid="chapter-directory-footer">
                       {bookId ? (
-                        <button type="button" className="flex min-h-8 w-full items-center gap-2 rounded-md px-2 text-xs font-medium hover:bg-muted/60" onClick={handleOpenQualityDashboard}>
-                          <BookOpen className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.65} />事实核对
+                        <button
+                          type="button"
+                          className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs text-muted-foreground transition-colors duration-150 ease-out hover:bg-muted/60 hover:text-foreground"
+                          onClick={handleOpenQualityDashboard}
+                        >
+                          <BookOpen className="size-4 shrink-0" strokeWidth={1.6} />
+                          <span className="truncate">事实核对</span>
                         </button>
                       ) : null}
                       <button
                         type="button"
                         data-testid="open-workflow-studio"
                         onClick={() => openOverlay("workflow")}
-                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground transition-colors duration-150 ease-out hover:bg-muted/60"
+                        className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs text-muted-foreground transition-colors duration-150 ease-out hover:bg-muted/60 hover:text-foreground"
                       >
-                        <Clapperboard className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.65} />
-                        <span className="min-w-0 flex-1">
-                          <span className="block font-medium">工作流</span>
-                          <span className="block text-2xs text-muted-foreground">剧本·生图·动画节点流</span>
-                        </span>
+                        <Clapperboard className="size-4 shrink-0" strokeWidth={1.6} />
+                        <span className="truncate">工作流</span>
                       </button>
                       <button
                         type="button"
                         data-testid="open-book-settings"
                         onClick={() => openOverlay("settings")}
-                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground transition-colors duration-150 ease-out hover:bg-muted/60"
+                        className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs text-muted-foreground transition-colors duration-150 ease-out hover:bg-muted/60 hover:text-foreground"
                       >
-                        <Settings2 className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.65} />
-                        <span className="min-w-0 flex-1">
-                          <span className="block font-medium">本书设置</span>
-                          <span className="block text-2xs text-muted-foreground">平台·文风·章节规矩</span>
-                        </span>
+                        <Settings2 className="size-4 shrink-0" strokeWidth={1.6} />
+                        <span className="truncate">本书设置</span>
                       </button>
                     </div>
                   </div>,
                 getContainer("resources")!
               )}
-              </div>
             </div>
           </Allotment.Pane>
 
@@ -3257,8 +3262,7 @@ export function IdeWorkbench({
             <Allotment proportionalLayout>
               {/* 主编辑区 */}
               <Allotment.Pane minSize={200}>
-                <div className={`relative flex h-full flex-col p-1.5 ${sidebarVisible && !overlayPanes ? "pl-1" : ""} ${chatVisible && !overlayPanes && !railCollapsed ? "pr-1" : ""}`}>
-                <div className="nf-workbench-pane relative flex min-h-0 flex-1 flex-col">
+                <div className="relative flex h-full min-h-0 flex-1 flex-col bg-[var(--nf-paper,var(--card))]">
                   {/* 稿纸只切可见性，不退出正在运行的保存会话。 */}
                   <div className="h-full min-h-0 flex-col" style={{ display: draftVisible ? "flex" : "none" }} inert={!draftVisible || worldMapOverlayOpen}>
                   {draftVisible && (
@@ -3575,14 +3579,13 @@ export function IdeWorkbench({
                     </div>
                   ) : null}
                 </div>
-                </div>
               </Allotment.Pane>
 
               {/* 分屏参考面板（VS Code "Open to the Side"） */}
               {splitNode && (
                 <Allotment.Pane minSize={200} visible={draftVisible}>
-                  <div className="h-full flex-col overflow-hidden border-l border-border" style={{ display: draftVisible ? "flex" : "none" }} inert={!draftVisible || worldMapOverlayOpen}>
-                    <div className="flex min-h-9 shrink-0 items-center justify-between border-b border-border bg-secondary/40 px-3">
+                  <div className="h-full flex-col overflow-hidden border-l border-[var(--nf-hairline)]" style={{ display: draftVisible ? "flex" : "none" }} inert={!draftVisible || worldMapOverlayOpen}>
+                    <div className="flex min-h-9 shrink-0 items-center justify-between border-b border-[var(--nf-hairline)] bg-muted/20 px-3">
                       <span className="text-xs text-foreground truncate">{splitNode.title}</span>
                       <button
                         type="button"
@@ -3671,13 +3674,14 @@ export function IdeWorkbench({
 
         {/* 宽屏的陪写栏只挂对话，折叠时保留原生会话。 */}
         {!overlayPanes ? (
-          <div className={`h-full shrink-0 ${!railCollapsed ? "p-1.5 pl-1" : ""}`} style={{ display: chatVisible ? "flex" : "none" }}>
+          <div className="h-full shrink-0" style={{ display: chatVisible ? "flex" : "none" }}>
             <CompanionRail
               bookId={bookId}
               layoutRef={layoutHostRef}
               {...(sidebarVisible ? { directoryRef: directoryPaneRef } : {})}
               minimumDraftWidth={IDE_DRAFT_COMFORTABLE_MIN_WIDTH}
               open={!railCollapsed}
+              headerActions={chatHeaderActions}
               onOpenChange={(open) => {
                 railAutoCollapsedRef.current = false;
                 setRailCollapsed(!open);
@@ -3685,9 +3689,7 @@ export function IdeWorkbench({
                 updateDesktopPanePrefs({ railCollapsed: !open, ...(open ? { chat: true } : {}) });
               }}
             >
-              <div className={!railCollapsed ? "nf-workbench-pane flex h-full min-h-0 w-full flex-col" : "flex h-full min-h-0 w-full flex-col"}>
-                {companionChat}
-              </div>
+              {companionChat}
             </CompanionRail>
           </div>
         ) : null}
@@ -3705,16 +3707,16 @@ export function IdeWorkbench({
         ) : null}
         {overlayPanes ? (
           <div
-            className={`absolute inset-y-0 left-0 z-30 flex w-[min(20rem,calc(100%_-_3rem))] flex-col border-r border-border bg-card shadow-lg transition-transform duration-200 motion-reduce:transition-none ${sidebarVisible && !worldMapOverlayOpen ? "translate-x-0" : "invisible -translate-x-full"}`}
+            className={`absolute inset-y-0 left-0 z-30 flex w-[min(20rem,calc(100%_-_3rem))] flex-col border-r border-[var(--nf-hairline)] bg-card shadow-overlay transition-transform duration-200 motion-reduce:transition-none ${sidebarVisible && !worldMapOverlayOpen ? "translate-x-0" : "invisible -translate-x-full"}`}
             data-testid="ide-sidebar-overlay"
             aria-hidden={!sidebarVisible || worldMapOverlayOpen}
             inert={!sidebarVisible || worldMapOverlayOpen}
           >
-            <div className="flex min-h-9 shrink-0 items-center justify-between border-b border-border px-2">
-              <span className="pl-2 text-xs font-semibold tracking-wide text-foreground">
+            <div className="flex min-h-10 shrink-0 items-center justify-between border-b border-[var(--nf-hairline)] px-2.5">
+              <span className="pl-1 text-xs font-medium tracking-wide text-foreground">
                 本书目录
               </span>
-              <button type="button" className="flex size-8 min-h-8 min-w-8 items-center justify-center rounded text-muted-foreground hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label="关闭侧栏" onClick={() => setSidebarVisible(false)}>
+              <button type="button" className="flex size-8 min-h-8 min-w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label="关闭侧栏" onClick={() => setSidebarVisible(false)}>
                 <X className="size-3.5" />
               </button>
             </div>
@@ -3726,11 +3728,12 @@ export function IdeWorkbench({
           </div>
         ) : null}
         {overlayPanes && chatVisible ? (
-          <div className="absolute inset-y-0 right-0 z-30 flex w-[min(22rem,calc(100%_-_3rem))] flex-col border-l border-border bg-card shadow-lg" data-testid="ide-chat-overlay"
+          <div className="absolute inset-y-0 right-0 z-30 flex w-[min(22rem,calc(100%_-_3rem))] flex-col border-l border-[var(--nf-hairline)] bg-card shadow-overlay" data-testid="ide-chat-overlay"
             style={worldMapOverlayOpen ? { display: "none" } : undefined} inert={worldMapOverlayOpen}>
             <CompanionRail
               bookId={bookId}
               open
+              headerActions={chatHeaderActions}
               onOpenChange={(open) => { if (!open) setChatVisible(false); }}
               fillWidth
             >
@@ -3738,6 +3741,7 @@ export function IdeWorkbench({
             </CompanionRail>
           </div>
         ) : null}
+      </div>
       </div>
     </div>
 
@@ -3758,22 +3762,20 @@ export function IdeWorkbench({
   );
 }
 
-// ── ChatHeader ──────────────────────────────────────────
+// ── ChatHeaderActions ───────────────────────────────────
 
-function ChatHeader({
+function ChatHeaderActions({
   sessions,
   activeSessionId,
   onSwitchSession,
   onCreateSession,
   onSwitchToAgent,
-  onClose,
 }: {
   sessions?: readonly { id: string; title: string; updatedAt?: string }[];
   activeSessionId?: string | null;
   onSwitchSession?: (id: string) => void;
   onCreateSession?: () => void;
   onSwitchToAgent?: () => void;
-  onClose?: () => void;
 }) {
   const [showHistory, setShowHistory] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -3786,40 +3788,27 @@ function ChatHeader({
   }, [sessions, searchQuery]);
 
   return (
-    <div className="relative shrink-0" data-testid="ide-chat-header">
-      <div className="flex h-9 items-center border-b border-border bg-secondary/50 px-3">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span className="truncate text-xs font-bold text-foreground">叙述者对话</span>
-        </div>
-        <div className="flex items-center gap-1">
-          <button type="button" title="会话历史" aria-label="会话历史" onClick={() => { setShowHistory(v => !v); setSearchQuery(""); }}
-            className="flex size-7 items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted/50">
-            <Clock className="size-4" />
-          </button>
-          {onCreateSession && (
-            <button type="button" title="新建对话" aria-label="新建对话" onClick={onCreateSession}
-              className="flex size-7 items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted/50">
-              <PlusCircle className="size-4" />
-            </button>
-          )}
-          {onSwitchToAgent && (
-            <button type="button" title="在独立页面打开对话" aria-label="在独立页面打开对话" onClick={onSwitchToAgent}
-              className="flex size-7 items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted/50">
-              <MessageSquare className="size-4" />
-            </button>
-          )}
-          {onClose && (
-            <button type="button" title="关闭对话" aria-label="关闭对话" onClick={onClose}
-              className="flex size-7 items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-muted/50">
-              <X className="size-4" />
-            </button>
-          )}
-        </div>
-      </div>
+    <div className="relative flex shrink-0 items-center gap-0.5" data-testid="ide-chat-header">
+      <button type="button" title="会话历史" aria-label="会话历史" onClick={() => { setShowHistory(v => !v); setSearchQuery(""); }}
+        className="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground">
+        <Clock className="size-3.5" strokeWidth={1.65} />
+      </button>
+      {onCreateSession && (
+        <button type="button" title="新建对话" aria-label="新建对话" onClick={onCreateSession}
+          className="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground">
+          <PlusCircle className="size-3.5" strokeWidth={1.65} />
+        </button>
+      )}
+      {onSwitchToAgent && (
+        <button type="button" title="在独立页面打开对话" aria-label="在独立页面打开对话" onClick={onSwitchToAgent}
+          className="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground">
+          <MessageSquare className="size-3.5" strokeWidth={1.65} />
+        </button>
+      )}
 
       {showHistory && (
-        <div className="absolute right-0 top-9 z-50 w-72 rounded-md border border-border bg-card shadow-lg">
-          <div className="flex items-center gap-2 border-b border-border px-3 py-2">
+        <div className="absolute right-0 top-9 z-50 w-72 rounded-xl border border-[var(--nf-hairline)] bg-popover shadow-overlay">
+          <div className="flex items-center gap-2 border-b border-[var(--nf-hairline)] px-3 py-2">
             <Search className="size-3.5 text-muted-foreground shrink-0" />
             <input type="text" placeholder="搜索会话..." value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
