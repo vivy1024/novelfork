@@ -48,3 +48,12 @@ export function jsonRequest(method: string, body: unknown): RequestInit {
 export interface OkResponse {
   readonly ok: boolean;
 }
+
+export async function prepareNovelForkLibrary(
+  options: RuntimeAdminClientOptions = {},
+): Promise<{ readonly path: string }> {
+  return createRuntimeAdminRequest(options)<{ readonly path: string }>(
+    "/api/novelfork/prepare-library",
+    { method: "POST" },
+  );
+}

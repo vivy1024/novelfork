@@ -118,6 +118,9 @@ describe.skipIf(!existsSync(runtimeServicePath))("内置配方与 Runtime 项目
       narratorProjectLinks: { narratorId: "narratorId", projectId: "projectId", role: "role" },
       skillDirectoryCaches: {},
     }));
+    vi.doMock(runtimePath("db/worker-read.ts"), () => ({
+      readQuery: async <T>(value: T) => await value,
+    }));
     vi.doMock(runtimePath("lib/logger.ts"), () => ({ logger: { warn: vi.fn() } }));
     vi.doMock(runtimePath("lib/errors.ts"), () => ({
       AppError: Error, NotFoundError: Error, ValidationError: Error,
@@ -127,7 +130,7 @@ describe.skipIf(!existsSync(runtimeServicePath))("内置配方与 Runtime 项目
   });
 
   afterAll(() => {
-    for (const path of ["db/index.ts", "db/schema.ts", "lib/logger.ts", "lib/errors.ts"]) {
+    for (const path of ["db/index.ts", "db/schema.ts", "db/worker-read.ts", "lib/logger.ts", "lib/errors.ts"]) {
       vi.doUnmock(runtimePath(path));
     }
   });

@@ -25,6 +25,7 @@ export const copyFile = unavailable("fs/promises.copyFile");
 export const cp = unavailable("fs/promises.cp");
 export const lstat = unavailable("fs/promises.lstat");
 export const mkdir = unavailable("fs/promises.mkdir");
+export const mkdtemp = unavailable("fs/promises.mkdtemp");
 export const open = unavailable("fs/promises.open");
 export const opendir = unavailable("fs/promises.opendir");
 export const readdir = unavailable("fs/promises.readdir");
@@ -41,6 +42,7 @@ export const writeFile = unavailable("fs/promises.writeFile");
 /** node:fs 的常量表：只在服务端读文件时用，前端拿到空对象不会被调用。 */
 export const constants = Object.freeze({}) as Readonly<Record<string, number>>;
 export const copyFileSync = unavailable("fs.copyFileSync");
+export const createWriteStream = unavailable("fs.createWriteStream");
 export const existsSync = unavailable("fs.existsSync") as unknown as (path: string) => boolean;
 export const lstatSync = unavailable("fs.lstatSync");
 export const mkdirSync = unavailable("fs.mkdirSync");
@@ -87,6 +89,7 @@ export class EventEmitter {
 }
 
 // ── node:zlib ───────────────────────────────────────────────────────
+export const createInflateRaw = unavailable("zlib.createInflateRaw");
 export const deflateRawSync = unavailable("zlib.deflateRawSync");
 export const gunzipSync = unavailable("zlib.gunzipSync");
 export const gzipSync = unavailable("zlib.gzipSync");

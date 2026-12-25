@@ -24,6 +24,8 @@ export default {
       "@vivy1024/novelfork-core/models/genre-profiles": resolve(__dirname, "../core/src/models/genre-profiles.ts"),
       "@vivy1024/novelfork-core/storage": resolve(__dirname, "../core/src/storage/index.ts"),
       "@vivy1024/novelfork-core": resolve(__dirname, "../core/src/index.ts"),
+      "@shared": resolve(__dirname, "../narrafork-runtime-private/shared"),
+      "@server": resolve(__dirname, "../narrafork-runtime-private/server"),
       "@": resolve(__dirname, "../studio/src"),
     },
     dedupe: ["react", "react-dom", "@tiptap/react"],
